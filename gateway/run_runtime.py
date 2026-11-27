@@ -411,6 +411,19 @@ def stop_managed_turns(runner, reason=None):
     return sum(stop_authority_turns(authority, reason=reason) for authority in _authorities(runner))
 
 
+def _profile_stop_reason(runner) -> str:
+    """The honest cause a profile-authority stop stamps on turns and cron cancellations
+    (t_3bfb7f6a): restart vs shutdown tracks the same flags ``_shutdown_interrupt_reason``
+    uses; a plain retire (profile hot-swap) says so explicitly. Every string is in cron's
+    gateway-stop family, so a torn-down run books ``cancelled`` and never a paging failure."""
+    from gateway.run import _INTERRUPT_REASON_GATEWAY_RESTART, _INTERRUPT_REASON_GATEWAY_SHUTDOWN
+    if getattr(runner, '_restart_requested', False):
+        return _INTERRUPT_REASON_GATEWAY_RESTART
+    if getattr(runner, '_draining', False):
+        return _INTERRUPT_REASON_GATEWAY_SHUTDOWN
+    return "Gateway stopping profile work"
+
+
 def interrupt_side_agents(runner, reason):
     """Whole-runtime shutdown: interrupt every counted side agent (``session_runtime_workers``)."""
     from gateway.session_runtime_workers import interrupt_side_agents as interrupt
@@ -433,13 +446,16 @@ async def _retire_profile_authority(authority, timeout=None):
     authority.retiring = True
     if getattr(authority.runner, 'session_ticket_store', None) is not None:
         _publish_served_set(authority.runner)  # discovery and tickets stop naming it now
-    stop_authority_work(authority)
+    # Stamp the honest stop cause on everything this retire stops, cron runs included
+    # (t_3bfb7f6a) — a drained run must report "Gateway …", never "ownership was lost".
+    stop_reason = _profile_stop_reason(authority.runner)
+    stop_authority_work(authority, reason=stop_reason)
     from gateway.session_llm_oneshot import stop as stop_oneshots
     stop_oneshots(authority)
     service = getattr(authority, 'hosted_room_service', None)
     rooms = None if service is None else asyncio.ensure_future(asyncio.to_thread(service.stop, timeout=timeout))
     try:
-        await join_authority_work(authority, timeout)
+        await join_authority_work(authority, timeout, reason=stop_reason)
         workers_stopped = True
     except TimeoutError:
         logger.error('Profile %s workers did not stop; ownership retained', authority.profile_id)
@@ -811,9 +827,14 @@ async def settle_gateway_runtime(runner, budget=None, reason=None):
             logger.warning('%d authority task(s) did not settle within %.0fs; left for recovery',
                            len(pending), wait)
     from gateway.session_runtime_workers import join_authority_work
+    # Every cron cancellation these joins fire carries the shutdown/restart cause
+    # (t_3bfb7f6a), so interrupted runs book cancelled with an honest reason.
+    stop_reason = reason or _profile_stop_reason(runner)
     for authority in authorities:
         try:
-            await join_authority_work(authority, max(0.0, deadline - asyncio.get_running_loop().time()))
+            await join_authority_work(
+                authority, max(0.0, deadline - asyncio.get_running_loop().time()),
+                stop_reason)
         except TimeoutError:
             logger.warning('Profile %s still has live writers at shutdown; its admissions stay for recovery',
                            getattr(authority, 'profile_id', '?'))
