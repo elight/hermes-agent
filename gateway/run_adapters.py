@@ -797,11 +797,24 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
         ``retry_now`` still set here was raised DURING this attempt (the pass clears it when it starts):
         what the attempt lacked arrived after it began (relay credentials), so the retry stays immediate.
         """
-        from gateway.run import _reconnect_backoff
+        from gateway.run import _RECONNECT_BACKOFF_CAP, _reconnect_backoff
         self._update_platform_runtime_status(
             platform.value, platform_state="retrying", error_code=error_code, error_message=error_message,
         )
         backoff = 0 if info.pop("retry_now", False) else _reconnect_backoff(attempt)
+        if backoff >= _RECONNECT_BACKOFF_CAP and not info.get("cap_announced"):
+            # Self-announcing suppression (fleet doctrine ADR-235): the retry cadence is about to
+            # go quiet on purpose — the one line says so, and recovery is announced when it lands.
+            # No suppression without a line saying so. The cap is 30 min (_RECONNECT_BACKOFF_CAP)
+            # because a flat 300s cadence retried exactly on a provider login-limiter window and
+            # kept it permanently primed (t_fcc0463e, 2026-11-19: matrix relocated, 69 x 429).
+            info["cap_announced"] = True
+            logger.warning(
+                "Reconnect %s: persistently failing (attempt %d) — backing off to the %ds cap. "
+                "Retries continue at this interval without a line each time; recovery will be "
+                "announced when the platform connects.",
+                platform.value, attempt, backoff,
+            )
         info["attempts"] = attempt
         info["next_retry"] = time.monotonic() + backoff
         return backoff
