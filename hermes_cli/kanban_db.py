@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from hermes_cli.kanban_workflow import DEFAULT_STATUSES as VALID_STATUSES
+from hermes_cli.kanban_deliverable_gate import NoDeliverableError, gate_deliverable
 from toolsets import get_toolset_names
 from utils import unlink_files_older_than
 
@@ -2649,15 +2650,14 @@ def complete_task(
     approval. A ``running`` task under a live claim is only completed with
     proof of ownership (``expected_run_id``) or ``force=True`` (explicit
     operator override) — otherwise :class:`LiveClaimError`, the same fence
-    :func:`request_review` applies. With no active run the handoff fields survive via
-    :func:`_synthesize_ended_run`. ``summary`` (defaults to ``result``) and
-    ``metadata`` land on the closing run for :func:`build_worker_context`.
-    ``created_cards`` are verified first — a phantom id raises
-    :class:`HallucinatedCardsError` after an auditable event; afterwards the
-    prose is scanned for unresolvable ``t_<hex>`` refs (advisory event only).
-    Completions from non-review statuses need evidence: a stripped ``result``
-    or ``summary``, or a stripped result already stored on the card. Empty or
-    whitespace-only evidence raises :class:`EmptyCompletionError` after an
+    :func:`request_review` applies. With no active run, ``summary`` (defaults
+    to ``result``) and ``metadata`` survive on a synthesized run for
+    :func:`build_worker_context`. ``created_cards`` are verified first — a
+    phantom id raises :class:`HallucinatedCardsError` after an auditable
+    event; prose ``t_<hex>`` refs only get an advisory event afterwards.
+    Non-review completions need evidence: empty ``result``/``summary`` raises
+    :class:`EmptyCompletionError`; a run with no durable work product raises
+    :class:`NoDeliverableError` (kanban_deliverable_gate); both after an
     auditable event. Approving a card out of ``review`` stays exempt.
     """
     now = int(time.time())
@@ -2671,6 +2671,7 @@ def complete_task(
         conn, task_id, metadata, summary=summary, result=result,
     )
     handoff_summary = summary if summary is not None else result
+    metadata = gate_deliverable(conn, task_id, "complete", prose=(handoff_summary, result), metadata=metadata, force=force, verified_cards=verified_cards)
     acceptance = prepare_acceptance(conn, task_id, expected_run_id, metadata)
     if acceptance is False:
         return False
@@ -3284,10 +3285,10 @@ def request_review(
 
     summary = redact_review_value(summary)
     metadata = redact_review_value(metadata)
-    # Declared (metadata["artifacts"]) and prose-referenced files
-    # must be durable BEFORE anything can clean the scratch workspace up: for a
-    # review-bound card the reviewer's completion is the cleanup trigger.
+    # Declared and prose-referenced files must be durable BEFORE anything can
+    # clean the scratch workspace up: the reviewer's completion is the trigger.
     metadata = _merge_completion_prose_artifacts(conn, task_id, metadata, summary=summary, result=None)
+    metadata = gate_deliverable(conn, task_id, "review", prose=(summary,), metadata=metadata, force=force)
     now = int(time.time())
     # Staged copies live outside the txn: a rollback after staging must not
     # leave orphans that make the retry stage ``name_1.ext`` beside them.
