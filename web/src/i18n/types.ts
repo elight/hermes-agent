@@ -129,6 +129,10 @@ export interface Translations {
     diskElevatedBanner?: string;
     /** Multi-profile host whose gateway boots standalone on a guard — optional, English fallback. */
     multiplexStandaloneBanner?: string;
+    /** Provider-path locks banner (provider egress lock): header sentence, Reopen button, CLI hint — optional, English fallback. */
+    providerPathsLockedBanner?: string;
+    providerPathReopen?: string;
+    providerPathReopenCliHint?: string;
     dismiss?: string;
     /** First-run shared-metrics offer — optional, English fallback. */
     sharedMetricsTitle?: string;

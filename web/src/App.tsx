@@ -73,6 +73,7 @@ import { useProfileScope } from "@/contexts/useProfileScope";
 import { ProfileSwitcher } from "@/components/ProfileSwitcher";
 import { ProfileScopeBanner } from "@/components/ProfileScopeBanner";
 import { MemoryPressureBanner } from "@/components/MemoryPressureBanner";
+import { ProviderLocksBanner } from "@/components/ProviderLocksBanner";
 import { MultiplexStandaloneBanner } from "@/components/MultiplexStandaloneBanner";
 import { SharedMetricsConsentBanner } from "@/components/SharedMetricsConsentBanner";
 import { useSystemActions } from "@/contexts/useSystemActions";
@@ -578,6 +579,7 @@ export default function App() {
       <PluginSlot name="header-banner" />
       <ProfileScopeBanner />
       <MemoryPressureBanner status={sidebarStatus} />
+      <ProviderLocksBanner />
       <MultiplexStandaloneBanner status={sidebarStatus} />
       <SharedMetricsConsentBanner />
 

@@ -33,6 +33,9 @@ from agent.prompt_cache_lifecycle.replay import (
     replay_cap_honoured,
     replay_output_cap,
 )
+# Same-host provider-path locks: a keep-alive must not dial a path closed after a provider
+# refused for good (a spend cap); the refusal rides the existing warm-failed stop below.
+from agent.provider_locks import dial as dial_lock
 
 logger = logging.getLogger(__name__)
 
@@ -620,6 +623,11 @@ class PromptCacheWarmer:
         logger.info("%sprompt cache warming disabled for session: keep-alive missed", self._prefix())
 
     def _send(self, run: _Run) -> Any:
+        # The one shared dial check, before the request exists: a closed provider path
+        # raises, the caller logs it as a failed warm and stops warming this session.
+        billing = getattr(run, "billing", None) or {}
+        dial_lock(str(billing.get("provider") or ""), model=str(run.model or ""),
+                  base_url=str(billing.get("base_url") or ""), component="prompt-cache-warm")
         client = run.client
         with_options = getattr(client, "with_options", None)
         if callable(with_options):
