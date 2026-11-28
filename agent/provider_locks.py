@@ -185,7 +185,7 @@ def lock_file(path: str) -> Path:
 def _parse_lock_file(file: Path) -> Optional[ProviderLock]:
     """Read one record; an unreadable or expired one is removed and reads as open."""
     try:
-        text = file.read_text(encoding="utf-8")
+        text = file.read_text(encoding="utf-8-sig")
     except FileNotFoundError:
         # Another process reopened the path between the directory scan and this read: a
         # healthy race, not a corrupt record. Say nothing.

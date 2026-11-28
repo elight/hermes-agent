@@ -6,6 +6,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ComponentProps,
   type ComponentType,
   type FocusEvent,
   type MouseEvent,
@@ -373,6 +374,21 @@ function buildRoutes(
 
 const SIDEBAR_COLLAPSED_KEY = "hermes-sidebar-collapsed";
 
+/** The status-banner stack under the header. A component of its own so the App
+ *  function stays inside its size cap: new banners land here, not inside App. */
+function AppBanners({
+  sidebarStatus,
+}: {
+  sidebarStatus: ComponentProps<typeof MemoryPressureBanner>["status"];
+}) {
+  return (
+    <>
+      <MemoryPressureBanner status={sidebarStatus} />
+      <ProviderLocksBanner />
+    </>
+  );
+}
+
 export default function App() {
   const { t } = useI18n();
   const { pathname } = useLocation();
@@ -578,8 +594,7 @@ export default function App() {
       <div aria-hidden className="h-14 shrink-0 lg:hidden" />
       <PluginSlot name="header-banner" />
       <ProfileScopeBanner />
-      <MemoryPressureBanner status={sidebarStatus} />
-      <ProviderLocksBanner />
+      <AppBanners sidebarStatus={sidebarStatus} />
       <MultiplexStandaloneBanner status={sidebarStatus} />
       <SharedMetricsConsentBanner />
 
