@@ -24,6 +24,7 @@ canonical clone's own ``origin``/``upstream`` remotes), ``canonical_clone``
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -34,6 +35,8 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
+
+log = logging.getLogger(__name__)
 
 STATE_FILENAME = "hermes-fork-first.json"
 DEFAULT_CANONICAL = "~/work/hermes-agent"
@@ -122,7 +125,8 @@ def spec_from_config(echo: Callable[[str], None] = print) -> Optional[ForkFirstS
         from hermes_cli.update_cmd import _updates_config
 
         section = _updates_config()
-    except Exception:
+    except (ImportError, OSError, ValueError, AttributeError) as exc:
+        log.warning("fork-first: updates config unreadable (%s); feature disabled", exc)
         return None
     if section.get("fork_first") is False:
         return None
@@ -226,7 +230,8 @@ def _write_state(spec: ForkFirstSpec, outcome: ForkFirstOutcome) -> None:
                     "retargeted": outcome.retargeted,
                     "pre_restart_pids": pids,
                 }
-            )
+            ),
+            encoding="utf-8",
         )
 
 
@@ -248,23 +253,51 @@ def run_fork_first(
     git = git or _default_git
     file_card = kanban_file or _file_kanban_card
     live, canonical = spec.live_root, spec.canonical
-    outcome = ForkFirstOutcome(status="failed")
+    outcome = ForkFirstOutcome(status="ok")
 
     # 1. Refuse a dirty live checkout before changing ANYTHING (t_ce243dee class of loss).
     dirty = _dirty_paths(git, live)
     if dirty:
         outcome.status, outcome.dirty_files = "dirty", dirty
         echo("✗ fork-first update stopped: the live checkout has uncommitted changes:")
-        for f in outcome.dirty_files:
+        for f in dirty:
             echo(f"    {f}")
         echo(
             "  Commit or remove them first. They are NOT stashed and carried across branches."
         )
         return outcome
-
     outcome.old_live_sha = _out(git, live, ["rev-parse", "HEAD"], timeout=30)
 
     # 2. Fetch both sides in the canonical clone. No network -> clean failure.
+    refs = _fetch_both_sides(git, canonical, spec, outcome, echo)
+    if refs is None:
+        return outcome
+    fork_sha, upstream_sha = refs
+
+    # 3. Merge upstream into our main in a throwaway worktree and push (one retry).
+    new_main = _merge_and_push(
+        git, canonical, spec, outcome, file_card, fork_sha, upstream_sha, echo
+    )
+    if new_main is None:
+        return outcome  # stopped with a card (or a loud failure); production untouched
+    outcome.fork_after = new_main
+
+    # 4/5. Put the live checkout and the canonical clone on the pushed commit.
+    _retarget_live(git, live, spec, new_main, outcome, echo)
+    _fast_forward_canonical(git, canonical, spec, new_main, outcome, echo)
+    echo(
+        f"✓ fork-first: our main at {_short(new_main)}"
+        + (
+            f" (merged upstream {_short(upstream_sha)})"
+            if outcome.merged
+            else " (upstream unchanged)"
+        )
+    )
+    return outcome
+
+
+def _fetch_both_sides(git, canonical, spec, outcome, echo):
+    """Fetch fork and upstream main in the canonical clone; (fork_sha, up_sha) or None."""
     for remote, url in (("origin", spec.fork_url), ("upstream", spec.upstream_url)):
         proc = git(
             canonical,
@@ -287,7 +320,7 @@ def run_fork_first(
             echo(f"✗ fork-first update stopped: cannot fetch {remote} ({url}).")
             echo(f"  {err}")
             echo("  Nothing was merged, pushed, or moved; production is unchanged.")
-            return outcome
+            return None
     fork_sha = _out(
         git, canonical, ["rev-parse", f"refs/remotes/origin/{spec.branch}"], timeout=30
     )
@@ -301,132 +334,139 @@ def run_fork_first(
     if not fork_sha or not upstream_sha:
         outcome.status = "no-network"
         echo(f"✗ fork-first update stopped: missing refs in {canonical} after fetch.")
-        return outcome
+        return None
+    return fork_sha, upstream_sha
 
-    # 3. Merge upstream into our main in a throwaway worktree — unless upstream adds nothing.
+
+def _merge_and_push(
+    git, canonical, spec, outcome, file_card, fork_sha, upstream_sha, echo
+):
+    """Merge upstream main into our main in a throwaway worktree and push it.
+
+    Returns the new main sha, or None when the step stopped (status set, card filed
+    where due); the live checkout was not touched in that case.
+    """
     ahead = _out(
         git,
         canonical,
         ["rev-list", "--count", f"{fork_sha}..{upstream_sha}"],
         timeout=60,
     )
-    outcome.merged = (ahead or "0") != "0"
-    new_main = fork_sha
-    if outcome.merged:
-        tmp = Path(tempfile.mkdtemp(prefix="hermes-fork-merge-"))
-        tmp.rmdir()
-        wt_ok = (
-            git(
-                canonical, ["worktree", "add", "--detach", str(tmp), fork_sha]
-            ).returncode
-            == 0
-        )
-        pushed_ok = False
-        try:
-            if not wt_ok:
-                outcome.status = "failed"
-                echo(
-                    "✗ fork-first update stopped: could not create the merge worktree in the canonical clone."
-                )
-                return outcome
-            for attempt in (1, 2):
-                rc = _merge_upstream(git, tmp, upstream_sha)
-                if rc == "conflict":
-                    outcome.status, outcome.conflict_files = (
-                        "conflict",
-                        _conflict_files(git, tmp),
-                    )
-                    with suppress(Exception):
-                        git(tmp, ["merge", "--abort"])
-                    break
-                if rc != "ok":
-                    outcome.status = "failed"
-                    outcome.message = "git merge upstream failed (see git output above)"
-                    echo(
-                        "✗ fork-first update stopped: merging upstream into our main failed."
-                    )
-                    return outcome
-                proc = git(
-                    tmp,
-                    ["push", "origin", f"HEAD:refs/heads/{spec.branch}"],
-                    timeout=900,
-                )
-                if proc is not None and proc.returncode == 0:
-                    pushed_ok = True
-                    # A detached-HEAD push does NOT refresh remote-tracking refs; set it
-                    # explicitly from the commit we just pushed so every later read of
-                    # refs/remotes/origin/<branch> in the canonical clone is exact.
-                    pushed_sha = _out(git, tmp, ["rev-parse", "HEAD"], timeout=30)
-                    if pushed_sha:
-                        git(
-                            canonical,
-                            [
-                                "update-ref",
-                                f"refs/remotes/origin/{spec.branch}",
-                                pushed_sha,
-                            ],
-                            timeout=30,
-                        )
-                    break
-                if attempt == 2:
-                    outcome.status = "push-rejected"
-                    outcome.message = (
-                        (proc.stderr.strip().splitlines() or ["rejected"])[-1]
-                        if proc
-                        else "rejected"
-                    )
-                    break
-                # Rejected once: our main moved elsewhere. Refetch and redo the merge once.
-                echo("↻ push rejected — our main moved; fetching and re-merging once.")
-                git(
-                    canonical,
-                    [
-                        "fetch",
-                        "--force",
-                        "origin",
-                        f"+refs/heads/{spec.branch}:refs/remotes/origin/{spec.branch}",
-                    ],
-                    timeout=900,
-                )
-                fresh = _out(
-                    git,
-                    canonical,
-                    ["rev-parse", f"refs/remotes/origin/{spec.branch}"],
-                    timeout=30,
-                )
-                if not fresh:
-                    outcome.status, outcome.message = (
-                        "push-rejected",
-                        "origin/main unreadable after refetch",
-                    )
-                    break
-                # Reset the THROWAWAY worktree only — main itself is never reset.
-                git(tmp, ["reset", "--hard", fresh])
-        finally:
-            with suppress(Exception):
-                git(canonical, ["worktree", "remove", "--force", str(tmp)])
-            with suppress(Exception):
-                git(canonical, ["worktree", "prune"])
-        if pushed_ok:
-            outcome.status = "ok"
-        if outcome.status in ("conflict", "push-rejected", "failed"):
-            outcome.card_filed = _stop_with_card(
-                spec, git, canonical, file_card, outcome, echo
+    if (ahead or "0") == "0":
+        outcome.merged = False
+        return fork_sha  # upstream adds nothing; our main already carries everything
+    outcome.merged = True
+    tmp = Path(tempfile.mkdtemp(prefix="hermes-fork-merge-"))
+    tmp.rmdir()
+    wt_proc = git(
+        canonical, ["worktree", "add", "--detach", str(tmp), fork_sha], timeout=300
+    )
+    wt_ok = wt_proc is not None and wt_proc.returncode == 0
+    pushed_ok = False
+    try:
+        if not wt_ok:
+            outcome.status = "failed"
+            echo(
+                "✗ fork-first update stopped: could not create the merge worktree in the canonical clone."
             )
-            return outcome
-        # The temp worktree is gone; read the pushed sha back from the remote.
-        new_main = (
-            _out(
+            return None
+        for attempt in (1, 2):
+            rc = _merge_upstream(git, tmp, upstream_sha)
+            if rc == "conflict":
+                outcome.status, outcome.conflict_files = (
+                    "conflict",
+                    _conflict_files(git, tmp),
+                )
+                with suppress(Exception):
+                    git(tmp, ["merge", "--abort"])
+                break
+            if rc != "ok":
+                outcome.status = "failed"
+                outcome.message = "git merge upstream failed (see git output above)"
+                echo(
+                    "✗ fork-first update stopped: merging upstream into our main failed."
+                )
+                return None
+            proc = git(
+                tmp, ["push", "origin", f"HEAD:refs/heads/{spec.branch}"], timeout=900
+            )
+            if proc is not None and proc.returncode == 0:
+                pushed_ok = True
+                # A detached-HEAD push does NOT refresh remote-tracking refs; set it
+                # explicitly so every later read of refs/remotes/origin/<branch> is exact.
+                pushed_sha = _out(git, tmp, ["rev-parse", "HEAD"], timeout=30)
+                if pushed_sha:
+                    git(
+                        canonical,
+                        [
+                            "update-ref",
+                            f"refs/remotes/origin/{spec.branch}",
+                            pushed_sha,
+                        ],
+                        timeout=30,
+                    )
+                break
+            if attempt == 2:
+                outcome.status = "push-rejected"
+                outcome.message = (
+                    (proc.stderr.strip().splitlines() or ["rejected"])[-1]
+                    if proc
+                    else "rejected"
+                )
+                break
+            # Rejected once: our main moved elsewhere. Refetch and redo the merge once.
+            echo("↻ push rejected — our main moved; fetching and re-merging once.")
+            git(
+                canonical,
+                [
+                    "fetch",
+                    "--force",
+                    "origin",
+                    f"+refs/heads/{spec.branch}:refs/remotes/origin/{spec.branch}",
+                ],
+                timeout=900,
+            )
+            fresh = _out(
                 git,
                 canonical,
                 ["rev-parse", f"refs/remotes/origin/{spec.branch}"],
                 timeout=30,
             )
-            or new_main
+            if not fresh:
+                outcome.status, outcome.message = (
+                    "push-rejected",
+                    "origin/main unreadable after refetch",
+                )
+                break
+            # Reset the THROWAWAY worktree only — main itself is never reset.
+            git(tmp, ["reset", "--hard", fresh])
+    finally:
+        with suppress(Exception):
+            git(canonical, ["worktree", "remove", "--force", str(tmp)])
+        with suppress(Exception):
+            git(canonical, ["worktree", "prune"])
+    if not pushed_ok:
+        if outcome.status == "ok":
+            outcome.status = "failed"
+        outcome.card_filed = _stop_with_card(
+            spec, git, canonical, file_card, outcome, echo
         )
-    outcome.fork_after = new_main
+        return None
+    # The temp worktree is gone; read the pushed sha back from the remote.
+    return (
+        _out(
+            git,
+            canonical,
+            ["rev-parse", f"refs/remotes/origin/{spec.branch}"],
+            timeout=30,
+        )
+        or fork_sha
+    )
 
-    # 4. Retarget the live checkout at the fork (case: origin still points upstream today).
+
+def _retarget_live(git, live, spec, new_main, outcome, echo) -> None:
+    """Point the live checkout at the fork (it may still point at upstream today) and
+    fetch the pushed commit into it so the existing update flow lands exactly on it."""
     origin_url = _out(git, live, ["remote", "get-url", "origin"], timeout=30) or ""
     if _norm_url(origin_url) == _norm_url(spec.upstream_url):
         if git(live, ["remote", "set-url", "origin", spec.fork_url]).returncode != 0:
@@ -443,9 +483,9 @@ def run_fork_first(
             f"ℹ fork-first: live origin is {_short(origin_url)} (neither fork nor upstream); left alone."
         )
     _ensure_remote(git, live, "upstream", spec.upstream_url)
-    # Fetch the pushed commit INTO the live checkout so origin/<branch> can point at it
-    # (update-ref cannot write a ref for an object the repo does not have yet). The
-    # existing update flow's own fetch is then a no-op and its merge lands exactly here.
+    # update-ref cannot write a ref for an object the repo does not have yet; FETCH the
+    # pushed commit into the live checkout instead. The existing update flow's own fetch
+    # is then a no-op and its merge lands exactly here.
     proc = git(
         live,
         [
@@ -461,31 +501,22 @@ def run_fork_first(
             "⚠ fork-first: live checkout could not fetch the new main; the update's own fetch will."
         )
 
-    # 5. Fast-forward the canonical clone's main to what we just pushed. Its worktrees
-    #    are untouched by a main-worktree ff; a diverged/dirty main checkout only warns.
+
+def _fast_forward_canonical(git, canonical, spec, new_main, outcome, echo) -> None:
+    """Fast-forward the canonical clone's main. Its worktrees are untouched by a
+    main-worktree ff; a diverged/dirty main checkout (or a non-main HEAD) only warns."""
     head_ref = _out(git, canonical, ["symbolic-ref", "--quiet", "HEAD"], timeout=30)
-    if head_ref == f"refs/heads/{spec.branch}":
-        proc = git(canonical, ["merge", "--ff-only", new_main], timeout=120)
-        outcome.canonical_updated = proc is not None and proc.returncode == 0
-        if not outcome.canonical_updated:
-            echo(
-                "⚠ fork-first: canonical clone main not fast-forwarded (dirty or diverged); left as-is."
-            )
-    else:
+    if head_ref != f"refs/heads/{spec.branch}":
         echo(
             f"⚠ fork-first: canonical clone is on {head_ref or 'detached HEAD'}; main not fast-forwarded."
         )
-
-    echo(
-        f"✓ fork-first: our main at {_short(new_main)}"
-        + (
-            f" (merged upstream {_short(upstream_sha)})"
-            if outcome.merged
-            else " (upstream unchanged)"
+        return
+    proc = git(canonical, ["merge", "--ff-only", new_main], timeout=120)
+    outcome.canonical_updated = proc is not None and proc.returncode == 0
+    if not outcome.canonical_updated:
+        echo(
+            "⚠ fork-first: canonical clone main not fast-forwarded (dirty or diverged); left as-is."
         )
-    )
-    outcome.status = "ok"
-    return outcome
 
 
 def _dirty_paths(git, root) -> list:
@@ -585,7 +616,8 @@ def _stop_with_card(
     body = "\n".join(lines)
     try:
         filed = bool(file_card(spec, title=title, body=body))
-    except Exception:
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        log.warning("fork-first: kanban card filing failed: %s", exc, exc_info=True)
         filed = False
     if filed:
         echo(
@@ -667,7 +699,7 @@ def guard_gateway_health_after_restart(
     if not path.exists():
         return
     try:
-        state = json.loads(path.read_text())
+        state = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         path.unlink(missing_ok=True)
         return
@@ -699,10 +731,9 @@ def guard_gateway_health_after_restart(
     while True:
         try:
             rows = list(probe() or [])
-        except (
-            Exception
-        ) as exc:  # health: allow BLE001 — an unreadable fleet must be visible
+        except Exception as exc:
             rows, probe_failed = [], True
+            log.warning("fork-first: fleet probe failed", exc_info=True)
             echo(f"⚠ fork-first: fleet probe raised {type(exc).__name__}: {exc}")
         ill = [r for r in rows if r.get("state") in ("down", "stale")]
         if ill or (
@@ -753,6 +784,7 @@ def _rollback(git, root, old_sha: str, restart, echo) -> None:
     try:
         restart()
     except Exception as exc:
+        log.warning("fork-first: rollback restart failed", exc_info=True)
         echo(f"✗ the rollback restart raised {type(exc).__name__}: {exc}")
 
 
