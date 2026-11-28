@@ -66,6 +66,12 @@ def finish_update(*, root, assume_yes, gateway_mode, pre_update_snapshot_id,
                                   update_complete=bool(runtime_safe) and not tail_owed)
     except (Exception, SystemExit) as exc:  # health: allow BLE001 -- the code is committed (C3): the fleet obligation stays armed
         update_receipt.owe_followup(update_id, "gateway_restart", str(exc) or type(exc).__name__)
+    # Fork-first (t_ee3785a1): outside the C3 catch on purpose. This fork's rule is that
+    # a gateway fleet that did not come back healthy on the new commit is a FAILED update:
+    # roll the live checkout back to the pre-update commit, restart once more, exit non-zero.
+    # No-op unless the fork-first preflight recorded state for this run.
+    from hermes_cli.update_fork_first import guard_gateway_health_after_restart
+    guard_gateway_health_after_restart(root)
 
 
 def _restore_plan(data):
