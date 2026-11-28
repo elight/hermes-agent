@@ -786,9 +786,12 @@ def _ensure_git_worktree(repo_root: Path, target: Path, branch_name: str) -> Non
         args = ["worktree", "add", str(target), branch_name]
     else:
         # New card branch: start from the reviewed mainline, not this clone's
-        # HEAD, which is often a stale feature branch (t_bdc80dd8).
+        # HEAD, which is often a stale feature branch (t_bdc80dd8). --no-track
+        # (review round 1): tracking origin/main would make a bare `git pull`
+        # merge main into the card, and push.default=upstream would push the
+        # card's work straight onto main.
         base = _worktree_base_ref(repo_root)
-        args = ["worktree", "add", "-b", branch_name, str(target), base]
+        args = ["worktree", "add", "--no-track", "-b", branch_name, str(target), base]
     result = _git(repo_root, *args, timeout=60)
     if result.returncode != 0:
         stderr = (result.stderr or result.stdout or "").strip()

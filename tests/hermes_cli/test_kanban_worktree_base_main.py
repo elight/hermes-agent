@@ -116,6 +116,26 @@ def test_falls_back_to_local_main_when_no_origin(tmp_path: Path) -> None:
     assert side_tip not in _git(target, "rev-list", "HEAD").split()
 
 
+def test_new_branch_does_not_track_origin_main(tmp_path: Path) -> None:
+    """A card branch must have NO upstream. Cut from ``refs/remotes/origin/main``
+    without ``--no-track``, git auto-tracks it: a bare ``git pull`` on the card
+    branch merges main into the card, and a push under ``push.default=upstream``
+    lands the card's work straight on main (t_bdc80dd8 review round 1)."""
+    clone = _canonical_clone(tmp_path)
+    target = clone / ".worktrees" / "t_track5555"
+    kbw._ensure_git_worktree(clone, target, "wt/t_track5555")
+
+    probe = subprocess.run(
+        ["git", "-C", str(target), "rev-parse", "--abbrev-ref",
+         "wt/t_track5555@{upstream}"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        timeout=30, check=False,
+    )
+    assert probe.returncode != 0, (
+        f"card branch unexpectedly tracks an upstream: {probe.stdout.strip()}"
+    )
+
+
 def test_raises_when_neither_origin_nor_local_main_exists(tmp_path: Path) -> None:
     """A master-only repo gets a loud failure, not a HEAD-based branch."""
     repo = tmp_path / "masteronly"
