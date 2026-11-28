@@ -789,8 +789,12 @@ def _worktree_base_ref(repo_root: Path) -> str:
     try:
         _git(repo_root, "fetch", "--quiet", "origin", "main",
              timeout=_WORKTREE_BASE_FETCH_TIMEOUT)
-    except Exception:
-        pass  # offline / no origin remote: fall through to the local probes
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        # Offline / no origin remote / hung fetch. Not fatal: the ref probe
+        # below decides whether a main we already have is usable. _git never
+        # raises on a non-zero exit, so anything caught here is process-level;
+        # a blind catch would let a genuine bug hide (t_bdc80dd8 review).
+        _kb._log.debug("could not fetch origin/main in %s: %s", repo_root, exc)
     for ref in ("refs/remotes/origin/main", "refs/heads/main"):
         probe = _git(repo_root, "rev-parse", "--verify", "--quiet", ref, timeout=15)
         if probe.returncode == 0:

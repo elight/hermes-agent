@@ -430,7 +430,8 @@ KANBAN_CREATE_SCHEMA = _schema(
             "description": (
                 "Workspace flavor: 'scratch' (fresh tmp dir, default), "
                 "'dir' (shared absolute workspace_path), 'worktree' (git "
-                "worktree). Repo-bound boards default tasks to a worktree."
+                "worktree). Boards whose board.json names a project_id "
+                "default tasks to a worktree of that project."
             ),
         },
         "workspace_path": _prop("string", (
