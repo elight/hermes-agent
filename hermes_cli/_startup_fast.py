@@ -31,6 +31,7 @@ __all__ = [
     "active_profile_may_override_home",
     "container_mode_may_be_active",
     "ensure_project_root_on_path",
+    "exported_profile_home_is_pinned",
     "is_container_startup_environment",
     "is_desktop_ssh_backend_argv",
     "is_global_fast_version_argv",
@@ -82,6 +83,53 @@ def normalize_hermes_home_env() -> None:
     expanded = os.path.expanduser(os.path.expandvars(raw.strip()))
     if expanded != raw:
         os.environ["HERMES_HOME"] = expanded
+
+
+# Env names a LIVE Hermes session or worker run sets on itself and every command it
+# spawns (session identity bridged by gateway.session_context, Kanban worker pins,
+# delegation context). A systemd unit, wrapper script, or operator shell never names
+# them; gateway_runtime_start.DAEMON_STRIPPED_ENV refuses to donate the same class to a
+# daemon for exactly the reason below: "a Kanban worker's or terminal's pins would
+# retarget every later session's board, cwd and source."
+_INHERITED_SESSION_ENV_VARS = (
+    "HERMES_SESSION_ID",
+    "HERMES_GATEWAY_SESSION",
+    "HERMES_KANBAN_TASK",
+    "HERMES_DELEGATED_CHILD_CONTEXT",
+    "HERMES_CRON_SESSION",
+)
+_INHERITED_SESSION_RESIDUE_VARS = ("HERMES_HOME", "HERMES_PROFILE", "HERMES_PROFILE_NAME")
+
+
+def session_env_is_inherited() -> bool:
+    """True when this process env was exported by a live Hermes session/worker run."""
+    return any(os.environ.get(name) for name in _INHERITED_SESSION_ENV_VARS)
+
+
+def exported_profile_home_is_pinned() -> bool:
+    """Whether the env's ``HERMES_HOME`` is a deliberate per-process pin on a profile dir.
+
+    True when it points at ``<root>/profiles/<name>`` and nothing proves the value was
+    merely INHERITED. A Hermes session exports its own profile home into every command
+    it runs (``tools.environments.local`` bridges it on purpose), so a plain ``hermes``
+    typed inside another profile's session used to hit this same branch and silently
+    adopt the LAUNCHING profile — config reads, state, and skill writes landing in
+    someone else's tree (a nine-profile skill sweep ran the default-profile card as
+    ``principal-engineer`` and rewrote 18 of its files). With a session marker present
+    the exported home is residue, not a selector: scrub it and the launching run's
+    identity pins (a mislabelled author is the same bug wearing a name tag) and return
+    False, so the run resolves the default profile's own tree — ``-p`` is the only
+    selector. Without markers the pin stays trusted: unit files, wrapper scripts, and a
+    detached gateway pass the home through an env with no session residue.
+    """
+    home = os.environ.get("HERMES_HOME", "")
+    if not home or os.path.basename(os.path.dirname(home)) != "profiles":
+        return False
+    if not session_env_is_inherited():
+        return True
+    for name in _INHERITED_SESSION_RESIDUE_VARS:
+        os.environ.pop(name, None)
+    return False
 
 
 def _realpath_or_self(path: str) -> str:

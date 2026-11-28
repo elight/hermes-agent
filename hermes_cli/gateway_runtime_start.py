@@ -110,7 +110,7 @@ def spawn_unmanaged_gateway(profile_home: Path, *, deadline: float, idle_exit: b
     from gateway.session_context import _VAR_MAP  # the launching turn's session identity, too
     from tools.environments.local_env_policy import carry_gateway_profile_pin
     carry_gateway_profile_pin(env)  # the supervisor markers go; the daemon's tools keep their pin
-    for key in (*DAEMON_STRIPPED_ENV, *_VAR_MAP):
+    for key in (*DAEMON_STRIPPED_ENV, *_VAR_MAP, "HERMES_DELEGATED_CHILD_CONTEXT"):
         env.pop(key, None)
     remaining(deadline)
     logs = home / "logs"
