@@ -360,14 +360,25 @@ def _is_managed_scratch_path(p: Path) -> bool:
 
 
 _FULL_CLONE_MAX_DEPTH = 2
+# Bounds on the size measurement: a nested clone of a multi-GB repo must not
+# stall complete_task in an unbounded os.walk (observed 31 s on the fleet's
+# hermes-agent clone). Cut off and report size_mb: null instead.
+_FULL_CLONE_SIZE_MAX_FILES = 20_000
+_FULL_CLONE_SIZE_MAX_SECONDS = 2.0
 
 
-def _dir_size_mb(path: Path) -> int:
+def _dir_size_mb(path: Path) -> Optional[int]:
+    """Size of ``path`` in MB, or ``None`` when the bounded walk cut off."""
     total = 0
-    for base, _dirs, files in os.walk(path, onerror=lambda *_: None):
-        for name in files:
+    files = 0
+    deadline = time.monotonic() + _FULL_CLONE_SIZE_MAX_SECONDS
+    for base, _dirs, names in os.walk(path, onerror=lambda *_: None):
+        for name in names:
             with contextlib.suppress(OSError):
                 total += os.lstat(os.path.join(base, name)).st_size
+            files += 1
+            if files >= _FULL_CLONE_SIZE_MAX_FILES or time.monotonic() > deadline:
+                return None
     return total // (1024 * 1024)
 
 
@@ -381,13 +392,24 @@ def _flag_full_clone_in_workspace(
     ``.git`` DIRECTORY whose clone root sits at most ``_FULL_CLONE_MAX_DEPTH``
     directories below the workspace root — defeats that lifecycle (gigabytes
     per card, stale bases, worktrees of worktrees). A linked worktree's
-    ``.git`` FILE is the managed shape and is never flagged. Loud, never
-    fatal: the caller's best-effort guard swallows any failure.
+    ``.git`` FILE is the managed shape and is never flagged. The rule,
+    narrowly (t_bdc80dd8 review round 1):
+
+    * Scan only kanban-managed workspace kinds; the caller gates on
+      ``_REMOVABLE_KINDS`` (scratch/worktree). A ``dir`` workspace is the
+      operator's chosen persistent workdir — on this fleet it IS the canonical
+      clone — and flagging that cries wolf on every card.
+    * The workspace root's own ``.git`` is never a candidate: it belongs to
+      the repo the workspace was cut from (worktree pointer, or an inherited
+      default_workdir), not to a stray clone inside the workspace.
+    * The size measurement is bounded; ``size_mb`` is null when cut off.
+
+    Loud, never fatal: the caller's best-effort guard swallows any failure.
     """
     root = Path(workspace_path)
     if not root.is_dir():
         return
-    candidates = [root / ".git"]
+    candidates: list[Path] = []
     for depth in range(1, _FULL_CLONE_MAX_DEPTH + 1):
         candidates.extend(root.glob("/".join(["*"] * depth) + "/.git"))
     clones = [
@@ -406,7 +428,10 @@ def _flag_full_clone_in_workspace(
             conn, task_id, "workspace_full_clone",
             {"path": str(clone_root), "size_mb": size_mb},
         )
-    listing = "\n".join(f"- {p} ({mb} MB)" for p, mb in clones)
+    listing = "\n".join(
+        f"- {clone_root} ({'size not measured' if size_mb is None else f'{size_mb} MB'})"
+        for clone_root, size_mb in clones
+    )
     _kb.add_comment(
         conn, task_id, "hermes",
         "workspace_full_clone: this task's workspace holds full git clone(s). "
@@ -427,9 +452,11 @@ def _cleanup_workspace(conn: sqlite3.Connection, task_id: str) -> None:
             return
         kind: Optional[str] = row["workspace_kind"]
         path: Optional[str] = row["workspace_path"]
-        if path:
-            # Loud before anything is removed: nested full clones are flagged
-            # for every workspace kind, including the preserved ``dir`` ones.
+        if path and kind in _REMOVABLE_KINDS:
+            # Loud before anything is removed. Kanban-managed kinds only
+            # (scratch/worktree): a ``dir`` workspace is the operator's
+            # persistent workdir — flagging the canonical clone there would
+            # fire on every dir card on this board (t_bdc80dd8 review).
             _flag_full_clone_in_workspace(conn, task_id, path)
         if kind not in _REMOVABLE_KINDS or not path:
             # Not removable itself, but completing may still unblock a deferred
