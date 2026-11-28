@@ -324,6 +324,20 @@ def _moved_aside_by_this_door(authority, holder, pinned):
     return str((current.title if current is not None else None) or '').startswith('Bot Chat (')
 
 
+def _pins_this_chat(store, pinned, live_session_id):
+    """Whether *pinned*, the Bot Chat the producer discovered, names the chat this delivery's
+    ``_target`` resolved: its live generation, or an earlier generation of the same local
+    conversation. The producers share one by-title walk (``tools.bot_live_delivery._bot_chat_tip``)
+    that follows the COMPRESSION chain from the titled row, and a reset is not a compression step:
+    after ``/new`` or the idle boundary — whose new generation earns its own title and keeps the
+    canonical one on the owning root — that walk names the dead generation for good, so every beat
+    would be refused here, permanently, for the chat's own next turn. The door resolves the live
+    generation through the receipt's own lineage; the rows are one conversation (one policy, one
+    FIFO, one Bot Chat), so a pin may name any of them. A pin naming a different conversation is
+    still the producer delivering to a chat that moved: ``admission_conflict``."""
+    return pinned == live_session_id or pinned in store.bindings.conversation_ids(live_session_id)
+
+
 def _displace_bot_chat(store, sid):
     """Free the canonical title from *sid*: it keeps its id and history under a visible name the
     user can find, rename or delete: ``Bot Chat (API <id>)`` for an API conversation, else named by
@@ -869,7 +883,8 @@ async def _deliver(connection, params):
             holder = authority_persistence(authority).sessions.get_by_title('Bot Chat')
             ref, live, entry = await _target(authority, actor)
             pinned = params.get('session_id', entry.session_id)
-            if pinned != entry.session_id and not _moved_aside_by_this_door(authority, holder, pinned):
+            if not (_pins_this_chat(authority_persistence(authority), pinned, entry.session_id)
+                    or _moved_aside_by_this_door(authority, holder, pinned)):
                 raise AuthorityRefusal('admission_conflict')
             return await _admit(authority, actor, home, root, key, message, ref, live, entry, author=author,
                                 notification_category=category)
