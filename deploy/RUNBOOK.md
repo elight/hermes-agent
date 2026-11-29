@@ -16,6 +16,8 @@ below. The test env exists so the ship rule has a real step 3: branch -> review
 | Front door | `https://llmbox.tail291e4.ts.net:10119` (llmbox `tailscale serve` → ssh tunnel → this VM's loopback) |
 | Profile | `hermes-test` (`~/.hermes/profiles/hermes-test/`: `config.yaml` + `.env`) |
 | Deploy script | `deploy/deploy-test.sh` (in the checkout; self-heals a copy to `~/.hermes/tools/test-deploy/deploy-test.sh`) |
+| Soak probe | `deploy/soak-probe.sh` (self-heals a copy next to the deploy script; cron runs that copy) |
+| Soak pin | `SOAK.json` + `SOAK.log` at the test-checkout root (untracked; written by the deploy, read by the probe) |
 | QA machine | `deploy/qa_gateway.py` (in the checkout) |
 | Dashboard SPA | `hermes_cli/web_dist/` (build output, gitignored) |
 | Webapp bundle | `apps/desktop/dist-webapp/` (build output, gitignored) |
@@ -40,6 +42,8 @@ clone's object store and costs only its working files.
 cd /home/claude/work/hermes-agent-test
 deploy/deploy-test.sh                          # deploys the fork's main (the default)
 BRANCH=some/branch deploy/deploy-test.sh       # deploys a branch under test (ship-rule step 3)
+REF=some-name deploy/deploy-test.sh            # branch OR tag ($BRANCH still works; REF wins if both)
+REF=elight-stable-2026.11.1 CARD=t_xxxx deploy/deploy-test.sh   # soak-pin a release tag
 ```
 
 Before this tooling lands on `main`, bootstrap from the self-healed copy (it
@@ -52,8 +56,12 @@ survives the reset because it is untracked):
 What it does, every run:
 
 1. Creates the test worktree from the canonical clone if it does not exist,
-   then `git fetch` + detach at the fork's `$BRANCH` (default `main`; the fork
-   is `origin` in the canonical clone).
+   then resolves `$REF` (or `$BRANCH`; default `main`; the fork is `origin` in
+   the canonical clone). `ls-remote` decides the kind: a tag is fetched with
+   `git fetch --no-tags --force origin refs/tags/<ref>:refs/tags/<ref>` and
+   detached at its `^{commit}`; a branch uses the head-refspec path
+   (`refs/remotes/…`). A name that is *both* a branch and a tag is refused as
+   ambiguous, and the branch path never runs for a tag.
 2. Re-lock locally if `uv lock --check` fails (see "Known conditions").
 3. `scripts/run-in-hermes-env bash -c 'pnpm install --frozen-lockfile'`.
 4. `pnpm --dir web run build` → `hermes_cli/web_dist/` — **the dashboard SPA the
@@ -69,9 +77,10 @@ What it does, every run:
    `http://127.0.0.1:10119/api/health` until it returns 200 (`HEALTH_TIMEOUT`,
    default 180 s).
 8. Prints the deployed commit sha and subject.
+9. Rewrites `SOAK.json` at the checkout root — see "Soak pinning" below.
 
 Escape hatches: `SKIP_FRONTEND=1` (restart only — the builds are the slow
-part), `BRANCH=… REPO_DIR=… HEALTH_TIMEOUT=… INSTALL_UNIT=0`. The unit name and
+part), `REF=… CARD=… REPO_DIR=… HEALTH_TIMEOUT=… INSTALL_UNIT=0`. The unit name and
 the port are *not* overridable in practice: the script fails closed on anything
 but `hermes-test-serve` and `:10119`, refuses production's checkout, the
 canonical clone, and any `$REPO_DIR` that is not a worktree of the canonical
@@ -109,6 +118,43 @@ hermes-test-serve.service:
 - Test env vars live only on this unit's `Environment=` lines, never in
   `~/.config/environment.d/`: the systemd user manager applies that directory
   to EVERY user unit, production included.
+
+## Soak pinning and the daily probe (SOAK.json / soak-probe.sh)
+
+The fork release process (llmbox-wiki `hermes-agent-fork-release-process.md`)
+soaks a release candidate on THIS slot for 3 calendar days before it may go to
+production. The mechanics:
+
+- **Pin.** `REF=elight-stable-YYYY.MM.N CARD=t_xxxx deploy-test.sh` deploys the
+  tag and writes `/home/claude/work/hermes-agent-test/SOAK.json`:
+  `{ref, kind, ref_kind, commit, deployed_at, card, nrestarts, last_probe_at,
+  last_result}`. `kind` is `soak` for an `elight-stable-*` tag and `branch` or
+  `tag` otherwise. **Every** deploy rewrites the file — what the slot holds and
+  what the file says can never disagree. `nrestarts`/`last_probe_*` are the
+  probe's counters; a deploy resets them because it restarts the unit on
+  purpose.
+- **Probe.** `deploy/soak-probe.sh` prints exactly one line and exits non-zero
+  on FAIL:
+  `soak: idle` (no SOAK.json — nothing pinned) | `soak: PASS …` | `soak: FAIL …
+  reasons=[…]`. Checks: unit active; `/api/health` == 200 on 127.0.0.1:10119;
+  `git rev-parse HEAD` == the pinned commit; `NRestarts` unchanged since the
+  last probe (first probe after a deploy only records the baseline); and new
+  err-or-worse journal lines for the unit since the last probe — more than
+  `ERR_LIMIT` (default 10) fails. It appends the same line, UTC-stamped, to
+  `SOAK.log` and records its counters back into `SOAK.json`. It NEVER restarts
+  or redeploys anything.
+- **Schedule.** hermes cron job `hermes-test-soak-probe` on the
+  **principal-engineer** profile, daily ~06:00 `America/New_York`, `--no-agent`
+  (the script IS the job — zero LLM cost), `--deliver local`. It runs the
+  self-installed copy at `~/.hermes/tools/test-deploy/soak-probe.sh`, which
+  every deploy refreshes. 3 consecutive PASS days pin the release candidate;
+  the verdict itself is a human/principal call reading `SOAK.log`, not a
+  property of this file.
+- **On FAIL** the cron run books a failure and `SOAK.log` carries the reasons.
+  Diagnose with `journalctl --user -u hermes-test-serve -p err --since
+  <last_probe_at>`. A soak that fails is not silently re-pinned: the release
+  candidate is dead, cut or pick the next one (rollback = deploy the previous
+  `elight-stable-*` with the same script).
 
 ## QA gateway (`deploy/qa_gateway.py`)
 
