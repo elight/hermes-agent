@@ -429,8 +429,6 @@ def test_terminal_provider_exit_blocks_after_one_attempt_in_either_lane(kanban_h
         assert kb.get_task(conn, tid).status == "blocked"
 
 
-
-
 def test_respawn_guard_defers_rate_limited_within_cooldown(
     kanban_home, monkeypatch,
 ):
@@ -910,8 +908,6 @@ def test_request_review_rollback_discards_staged_copies(kanban_home):
 # ---------------------------------------------------------------------------
 
 
-
-
 def test_dir_child_completion_unblocks_deferred_scratch_parent(kanban_home, tmp_path):
     """A non-scratch ('dir') child completing must still sweep its scratch parent.
 
@@ -943,8 +939,6 @@ def test_dir_child_completion_unblocks_deferred_scratch_parent(kanban_home, tmp_
         "A 'dir' child completing must trigger the parent scratch sweep"
     )
     assert child_dir.exists(), "Non-scratch 'dir' child workspace is never deleted"
-
-
 
 
 def test_is_managed_scratch_path_rejects_kanban_metadata_subtrees(kanban_home):
