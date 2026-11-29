@@ -38,7 +38,7 @@ clone's object store and costs only its working files.
 
 ```bash
 cd /home/claude/work/hermes-agent-test
-deploy/deploy-test.sh                          # deploys elight/main (the default)
+deploy/deploy-test.sh                          # deploys the fork's main (the default)
 BRANCH=some/branch deploy/deploy-test.sh       # deploys a branch under test (ship-rule step 3)
 ```
 
@@ -52,7 +52,8 @@ survives the reset because it is untracked):
 What it does, every run:
 
 1. Creates the test worktree from the canonical clone if it does not exist,
-   then `git fetch` + detach at `elight/$BRANCH` (default `main`).
+   then `git fetch` + detach at the fork's `$BRANCH` (default `main`; the fork
+   is `origin` in the canonical clone).
 2. Re-lock locally if `uv lock --check` fails (see "Known conditions").
 3. `scripts/run-in-hermes-env bash -c 'pnpm install --frozen-lockfile'`.
 4. `pnpm --dir web run build` → `hermes_cli/web_dist/` — **the dashboard SPA the

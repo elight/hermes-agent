@@ -7,7 +7,8 @@
 #                     — a git WORKTREE of the canonical clone, detached at the
 #                       deployed ref. Never a second clone: this repo's clone
 #                       costs 2-5 GB on a VM whose disk runs at 99%.
-#   ref under test  : $BRANCH      (default main; any branch name on $REMOTE)
+#   ref under test  : $BRANCH      (default main; any branch name on $REMOTE,
+#                                   which defaults to the elight fork's 'origin')
 #   unit            : $UNIT        (fixed: hermes-test-serve)
 #   listener        : 127.0.0.1:10119 (fixed — this script deploys nothing else)
 #
@@ -49,7 +50,7 @@ set -euo pipefail
 CANON_DIR="${CANON_DIR:-/home/claude/work/hermes-agent}"
 REPO_DIR="${REPO_DIR:-/home/claude/work/hermes-agent-test}"
 BRANCH="${BRANCH:-main}"
-REMOTE="${REMOTE:-elight}"
+REMOTE="${REMOTE:-origin}"   # in the canonical clone, origin == the elight fork (upstream == NousResearch)
 UNIT="${UNIT:-hermes-test-serve}"
 PORT="${PORT:-10119}"
 HEALTH_TIMEOUT="${HEALTH_TIMEOUT:-180}"
@@ -96,11 +97,13 @@ if [ -e "$REPO_DIR/.git" ]; then
   esac
 fi
 
-# --- 0. self-heal: keep an untracked copy that survives the reset -----------
+# --- 0. self-heal: keep a copy that survives the reset ----------------------
+# Any copy may deploy: when run from the test checkout itself, this installs
+# the checkout's own version, so $TOOLS_DIR always holds the newest script
+# that has ever been deployed.
 mkdir -p "$TOOLS_DIR"
 SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
-[ "$SELF" = "$REPO_DIR/deploy/deploy-test.sh" ] \
-  && cp "$SELF" "$TOOLS_DIR/deploy-test.sh"
+cp "$SELF" "$TOOLS_DIR/deploy-test.sh"
 
 # --- 0b. create the test worktree on first run ------------------------------
 if [ ! -e "$REPO_DIR/.git" ]; then
