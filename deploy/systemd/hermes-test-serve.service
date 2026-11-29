@@ -1,0 +1,24 @@
+[Unit]
+Description=Hermes TEST dashboard (worktree of ~/work/hermes-agent, profile hermes-test, :10119)
+Documentation=file:/home/claude/work/hermes-agent-test/deploy/RUNBOOK.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# The test checkout is a git worktree of the canonical clone (deploy/deploy-test.sh
+# creates and updates it). It is NOT ~/.hermes/hermes-agent — that is production.
+WorkingDirectory=/home/claude/work/hermes-agent-test
+ExecStart=/home/claude/work/hermes-agent-test/scripts/run-in-hermes-env /home/claude/work/hermes-agent-test/hermes --profile hermes-test dashboard --isolated --skip-build --host 127.0.0.1 --port 10119
+Environment=HERMES_HOME=/home/claude/.hermes/profiles/hermes-test
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# Declares the public HTTPS address of THIS instance and engages the auth gate.
+Environment=HERMES_DASHBOARD_PUBLIC_URL=https://llmbox.tail291e4.ts.net:10119
+# Deliberately NOT set: HERMES_DASHBOARD_SESSION_TOKEN (would disable the auth gate).
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+MemoryMax=6G
+
+[Install]
+WantedBy=default.target
