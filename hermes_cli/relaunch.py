@@ -124,6 +124,14 @@ def relaunch(
 
     new_argv = build_relaunch_argv(extra_args, preserve_inherited=preserve_inherited, original_argv=original_argv)
     restore_osc7577_token()
+    # A relaunch is a fresh run of THIS run's identity: the profile selector lives in argv
+    # (when preserved) or in the settled HERMES_HOME, never in session markers. The startup
+    # gate reads markers as another session's residue and scrubs that session's profile
+    # home -- right for a stranger's env, wrong here: the relaunched process IS this run,
+    # and a marker-carrying relaunch of a `-p <name>` session would silently retarget the
+    # default tree (t_2e83bf2b). Both exec paths inherit os.environ, so scrub in place.
+    from hermes_cli._startup_fast import strip_inherited_session_env
+    strip_inherited_session_env(os.environ)
     if sys.platform == "win32":
         import subprocess
         try:
