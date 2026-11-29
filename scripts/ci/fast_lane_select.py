@@ -79,7 +79,13 @@ def main(argv: list[str] | None = None) -> int:
 
     durations: dict[str, float] = {}
     for path in args.durations:
-        durations.update(json.loads(path.read_text(encoding="utf-8-sig")))
+        for file, dur in json.loads(path.read_text(encoding="utf-8-sig")).items():
+            # Worst observed duration wins: merge order must not launder a
+            # cold-clone measurement into an earlier warm one. The gate
+            # always runs on a fresh clone, so the pessimistic figure is the
+            # honest budget input.
+            if isinstance(dur, (int, float)) and dur > durations.get(file, 0.0):
+                durations[file] = float(dur)
     lane = select(durations, args.budget_s, args.max_file_s)
     total = sum(lane.values())
     print(f"{len(lane)} files, {total:.0f} worker-s, "

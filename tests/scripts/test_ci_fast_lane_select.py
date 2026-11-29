@@ -35,3 +35,18 @@ def test_slow_files_are_not_lane_material_even_with_budget():
     durations = {"tests/slowpoke_test.py": 60.0, "tests/quick_test.py": 1.0}
     lane = sel.select(durations, budget_s=500.0, max_file_s=10.0)
     assert set(lane) == {"tests/quick_test.py"}
+
+
+def test_worst_observed_duration_wins_across_rounds(tmp_path, capsys):
+    warm = tmp_path / "warm.json"
+    cold = tmp_path / "cold.json"
+    warm.write_text('{"tests/a_test.py": 1.0}', encoding="utf-8")
+    cold.write_text('{"tests/a_test.py": 2.5}', encoding="utf-8")
+    # A cold-clone measurement of 2.5 must not be laundered to 1.0 by merge
+    # order: the file does not fit a 2.2 budget whichever file is read first.
+    assert sel.main(["--budget-s", "2.2", str(warm), str(cold)]) == 0
+    first = capsys.readouterr().out
+    assert sel.main(["--budget-s", "2.2", str(cold), str(warm)]) == 0
+    second = capsys.readouterr().out
+    assert first.startswith("0 files")
+    assert second == first
