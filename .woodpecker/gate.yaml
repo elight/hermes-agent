@@ -1,0 +1,52 @@
+# The merge gate for this fork, run by the house Woodpecker server on llmbox
+# (elight/llmbox ADR-222). There is no webhook: an in-box poller asks GitHub
+# whether branch heads moved and asks Woodpecker to build, so builds arrive as
+# `manual` events — that is why `manual` is listed in `when:`. Registering this
+# repo with the poller is one env file: elight/llmbox services/ci/watch/hermes-agent.env.
+#
+# Design rule, shared with the house gates for llmbox, llmbox-wiki, and catsdb:
+# the gate runs the repo's OWN check chain and does not hand-list individual
+# checks. The rules live in `scripts/check`, so the pre-commit hook and CI
+# cannot drift apart and both go green.
+#
+# The interpreter follows the repo's own pins, not the container tag's mood:
+# `.python-version` says 3.14 and `[tool.uv] environments` locks the resolution
+# to 3.14 only, so the image must be a 3.14 image or uv would have to download
+# its own interpreter — into a path that the next step's fresh container does
+# not have (see the UV_PYTHON_PREFERENCE comment below for the trap).
+
+when:
+  event: [push, pull_request, manual]
+
+labels:
+  role: fast
+
+steps:
+  # uv.lock is the dependency contract. `--frozen` is the constraint that CI
+  # never rewrites it: a stale lock fails the build instead of fixing itself.
+  # dev+test groups are explicit because `[tool.uv] default-groups = []` —
+  # naming a group does not imply `dev`, and a venv without ruff/pytest is a
+  # refusal, not a pass.
+  - name: deps
+    image: python:3.14-bookworm
+    commands:
+      - apt-get update -qq
+      - apt-get install -y -qq --no-install-recommends ripgrep ca-certificates
+      - pip install -q uv
+      # only-system: build the venv from the image's interpreter. Woodpecker
+      # gives each step a fresh container sharing only the workspace; a venv
+      # whose python symlinks into a uv-downloaded interpreter inside the deps
+      # container is a dangling symlink everywhere else. This env makes that
+      # trap an immediate error instead of a green step followed by a 127.
+      - UV_PYTHON_PREFERENCE=only-system uv sync --frozen --group dev --group test
+
+  # Every blocking lint check the repo defines: the static guards, the ratchet,
+  # pinned ruff. It judges a diff, so the base must exist in the clone; CI
+  # clones can be single-branch, hence the defensive fetch of main.
+  - name: check
+    image: python:3.14-bookworm
+    commands:
+      - apt-get update -qq
+      - apt-get install -y -qq --no-install-recommends ripgrep ca-certificates
+      - git fetch --no-tags origin main
+      - .venv/bin/python scripts/check --base $(git merge-base HEAD origin/main)
