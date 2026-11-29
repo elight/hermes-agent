@@ -217,15 +217,26 @@ def _arm_unanswered_warning(req: ServerRequest) -> None:
             still_waiting = _open.get(req.id) is req and not req.answered
         if not still_waiting:
             return
-        labels: list[str] = []
-        with contextlib.suppress(Exception):  # naming the room must never break the log line
-            labels = _client_labels(req.sid)
-        logger.warning(
-            "Server request %s %s for %s unanswered after %.0fs by %s — the prompt reached the attached "
-            "app(s) but no window answered it; a client without a handler for this request type stays "
-            "silent until the wait times out",
-            req.method, req.id, req.sid or "(pinned)", _UNANSWERED_WARN_SECONDS,
-            ", ".join(labels) if labels else "the pinned transport")
+        reached = "the pinned transport" if req.transport is not None else ""
+        if req.transport is None:
+            labels: list[str] = []
+            with contextlib.suppress(Exception):  # naming the room must never break the log line
+                labels = _client_labels(req.sid)
+            reached = ", ".join(labels)
+        if reached:
+            logger.warning(
+                "Server request %s %s for %s unanswered after %.0fs by %s — the prompt reached the attached "
+                "app(s) but no window answered it; a client without a handler for this request type stays "
+                "silent until the wait times out",
+                req.method, req.id, req.sid or "(pinned)", _UNANSWERED_WARN_SECONDS, reached)
+        else:
+            # Parked path (the handoff line's "no live client (replayed on reconnect)"): zero clients
+            # attached. Claiming delivery to apps that do not exist sends the operator hunting a
+            # phantom destination — the exact disease this watchdog exists to cure.
+            logger.warning(
+                "Server request %s %s for %s unanswered after %.0fs — no live client attached; the prompt "
+                "is parked for reconnect replay and no client has seen it yet",
+                req.method, req.id, req.sid or "(pinned)", _UNANSWERED_WARN_SECONDS)
 
     timer = threading.Timer(_UNANSWERED_WARN_SECONDS, warn)
     timer.daemon = True  # a settling log line must never hold the process open

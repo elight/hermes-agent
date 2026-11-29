@@ -177,6 +177,24 @@ def test_an_unanswered_prompt_warns_by_naming_the_quiet_clients(wire, monkeypatc
     assert "approval" in warning.getMessage() and "Hermex" in warning.getMessage()
 
 
+def test_the_unanswered_warning_names_the_parked_path_when_no_client_is_attached(wire, monkeypatch, caplog):
+    """Worker session with no watch window: nothing pinned, zero clients attached — the request is
+    parked for reconnect replay. The WARNING must mirror the handoff line's parked wording and must
+    not blame a transport or claim the prompt reached apps that do not exist: naming the wrong
+    destination is the disease this watchdog exists to cure."""
+    _handoff_env(wire, monkeypatch)  # no answering client attached, no pinned transport
+    server_requests.send_async("approval", "s1",
+                               {"request_id": "r1", "command": "rm", "description": ""},
+                               lambda result: None)
+    assert len(_FakeTimer.created) == 1
+    with caplog.at_level("WARNING", logger="tui_gateway.server_requests"):
+        _FakeTimer.created[-1].callback()
+    warning = next(r for r in caplog.records if "unanswered" in r.getMessage()).getMessage()
+    assert "approval" in warning and "srq-" in warning
+    assert "no live client" in warning and "reconnect" in warning
+    assert "pinned transport" not in warning and "reached the attached" not in warning
+
+
 def test_the_watchdog_is_quiet_once_the_prompt_is_answered_or_withdrawn(wire, monkeypatch, caplog):
     _handoff_env(wire, monkeypatch, "Hermex")
     server_requests.send_async("approval", "s1",
