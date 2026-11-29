@@ -33,7 +33,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 REPO = Path(__file__).resolve().parents[2]
 MANIFEST = REPO / "scripts" / "ci" / "fast_lane_tests.txt"
@@ -48,9 +48,15 @@ def select(durations: dict[str, float], budget_s: float, max_file_s: float) -> d
 
     Ascending by duration then name, so the selection is deterministic and a
     regrow of the lane from a bigger measurement never evicts a file that was
-    already affordable.
+    already affordable. Only repo-relative ``tests/**.py`` entries are
+    admitted: tests that run pytest inside pytest (the runner's own meta
+    tests) write their temp dirs' paths into ``test_durations.json``, and
+    those are lane poison, not lane material.
     """
-    runnable = {f: t for f, t in durations.items() if 0.0 < t <= max_file_s}
+    runnable = {f: t for f, t in durations.items()
+                if 0.0 < t <= max_file_s
+                and not f.startswith(("/", "\\")) and ":" not in f[:2]
+                and PurePosixPath(f).as_posix().startswith("tests/") and f.endswith(".py")}
     chosen: dict[str, float] = {}
     total = 0.0
     for path, dur in sorted(runnable.items(), key=lambda kv: (kv[1], kv[0])):
