@@ -343,9 +343,10 @@ _HERMES_BEHAVIORAL_VARS = frozenset({
 # dispatcher refuses (raises "no current run id") when the claimed Task has no
 # run to trace the scope to. That guard is correct — the pytest process is
 # simply never the supervised gateway it would assume. Left ambient, it killed
-# every default-spawn test that builds a run-id-less Task fixture: four deterministic
-# failures on a systemd-hosted shell, green everywhere else (CI's clean env,
-# macOS) — the classic red-locally-green-on-CI shape. The suite must assert the
+# every default-spawn test that builds a run-id-less Task fixture: six
+# deterministic failures across five files on a systemd-hosted shell, green
+# everywhere else (CI's clean env, macOS) — the classic
+# red-locally-green-on-CI shape. The suite must assert the
 # ordinary non-systemd topology by default; tests simulating a systemd host
 # setenv explicitly (``tests/e2e/test_platform_commands.py``,
 # ``tests/gateway/test_systemd_notify.py``), which an autouse fixture strips
