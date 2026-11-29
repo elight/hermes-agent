@@ -185,6 +185,19 @@ VALID_HOOKS: set[str] = {
     #   (privacy: task ids, assignees, workspace paths).
     "on_kanban_worker_spawned", "on_kanban_worker_exited", "on_kanban_worker_stale_claim",
     "on_kanban_task_updated", "on_kanban_dispatch_tick",
+    # kanban_dispatch_limits: DIRECTIVE transform (hermes_cli.kanban_dispatch_limits), the one hook
+    # by which a plugin supplies the dispatcher's own concurrency numbers. Fired by dispatch_once
+    # once per board per tick, BEFORE the single-writer dispatch lock is taken (the #64231 rule: a
+    # slow resolver must not extend the writer critical section). Kwargs: board, dry_run, and the
+    # caps as config/CLI/daemon resolved them (None = unset): max_spawn, max_in_progress,
+    # max_in_progress_per_profile. Dict results apply field-by-field in registration order,
+    # last-writer-wins per key (pre_transcription idiom); each accepted value is a positive int and
+    # REPLACES the configured cap for that tick, up or down; omitted/None/invalid keys keep the
+    # configured value. Fail-open: no hook registered, a bad return, or a raising callback leave
+    # the caps exactly as configured. It feeds only the kanban dispatcher's three caps — never
+    # gateway.max_concurrent_sessions or delegation.max_concurrent_children (different resources,
+    # enforced in other processes).
+    "kanban_dispatch_limits",
     # gateway_platform_event: normalized envelopes only, never raw SDK objects or adapter handles.
     # Kwargs: platform, event_type, payload (event_type-local; see hooks.md). New event types land
     # only together with real fire-sites.
@@ -218,7 +231,12 @@ VALID_HOOKS: set[str] = {
 
 # Hooks whose directive the shell-hook response parser has no channel for. VALID_HOOKS doubles as
 # the shell-hook allow-list, so these are refused loudly instead of having output silently ignored.
-SHELL_UNSUPPORTED_HOOKS: set[str] = {"transform_api_error_classification"}
+SHELL_UNSUPPORTED_HOOKS: set[str] = {
+    "transform_api_error_classification",
+    # A positive-int dict transform: _parse_response has no channel for these fields
+    # (stdout lands in _parse_context and is dropped) — refuse the shell registration.
+    "kanban_dispatch_limits",
+}
 
 _env_enabled = env_var_enabled  # imported by plugins/memory
 

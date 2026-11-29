@@ -1905,60 +1905,6 @@ def configured_max_in_progress() -> Optional[int]:
     return ival if ival >= 1 else None
 
 
-def count_running_tasks(conn: sqlite3.Connection) -> int:
-    """Number of tasks in ``status='running'``.
-
-    Used by the multi-board sweep to count OTHER boards' workers against the
-    host-level budget — the memory-derived cap bounds the machine, not the
-    board. Fails open to 0 so a broken board doesn't brick dispatch on healthy ones.
-    """
-    try:
-        return int(
-            conn.execute(
-                "SELECT COUNT(*) FROM tasks WHERE status = 'running'"
-            ).fetchone()[0]
-        )
-    except Exception:
-        return 0
-
-
-def count_running_tasks_other_boards(board: Optional[str] = None) -> int:
-    """Total ``running`` tasks across every board EXCEPT ``board``.
-
-    Caps bound the HOST, but each board's tick only sees its own DB; without
-    this a derived cap of N gets multiplied by the number of active boards.
-    Boards are matched by resolved DB path, so ``HERMES_KANBAN_DB`` (pins every
-    board to one file) yields 0. Fails open per board.
-    """
-    try:
-        current_path = str(_kb.kanban_db_path(board=board).expanduser().resolve())
-    except Exception:
-        current_path = None
-    try:
-        boards = _kb.list_boards(include_archived=False)
-    except Exception:
-        return 0
-    total = 0
-    for meta in boards:
-        slug = meta.get("slug") or _kb.DEFAULT_BOARD
-        try:
-            path = _kb.kanban_db_path(board=slug).expanduser()
-            resolved = str(path.resolve())
-            if current_path is not None and resolved == current_path:
-                continue
-            if not path.exists():
-                continue
-            other = _kbc.connect(board=slug)
-            try:
-                total += count_running_tasks(other)
-            finally:
-                with contextlib.suppress(Exception):
-                    other.close()
-        except Exception:
-            continue
-    return total
-
-
 def _memory_pressure_level(sample: Optional[Mapping[str, Any]] = None) -> str:
     """Classify system memory pressure: ok/elevated/critical/unknown.
 
@@ -2000,7 +1946,19 @@ def dispatch_once(
     returns an empty ``DispatchResult`` with ``skipped_locked=True``, writing
     nothing. The lock is keyed on the resolved DB path so unrelated boards
     tick in parallel.
+
+    A registered ``kanban_dispatch_limits`` hook may replace the three caps
+    for this tick (up or down); it fires here, BEFORE the lock is taken, so a
+    slow resolver cannot extend the writer critical section. No hook
+    registered, a bad return, or a raising callback all fall back to the caps
+    exactly as passed in (fail-open).
     """
+    max_spawn, max_in_progress, max_in_progress_per_profile = apply_dispatch_limits_hook(
+        board=board, dry_run=dry_run,
+        max_spawn=max_spawn, max_in_progress=max_in_progress,
+        max_in_progress_per_profile=max_in_progress_per_profile,
+    )
+
     def _locked_tick() -> DispatchResult:
         return _dispatch_once_locked(
             conn,
@@ -2893,5 +2851,8 @@ def run_daemon(
 # module is fully populated before ``kanban_db`` imports from it.
 from hermes_cli import kanban_db as _kb
 from hermes_cli import kanban_db_connect as _kbc
+from hermes_cli.kanban_dispatch_limits import apply_dispatch_limits_hook
+from hermes_cli.kanban_dispatch_limits import count_running_tasks
+from hermes_cli.kanban_dispatch_limits import count_running_tasks_other_boards
 from hermes_cli import kanban_db_default_assignee as _kbda
 from hermes_cli import kanban_db_workspace as _kbw

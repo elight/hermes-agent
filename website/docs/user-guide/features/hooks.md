@@ -502,6 +502,7 @@ Payload fields below are the exact event-specific fields supplied by each call s
 | `on_kanban_worker_stale_claim` | Observer | After a TTL-expired claim is reclaimed; live-PID extensions don't fire. Return ignored. | `task_id`, `profile_name`, `board`, `assignee`, `run_id`, `worker_pid`, `heartbeat_stale`, `retry_status` | Identifiers and claim metadata only. |
 | `on_kanban_task_updated` | Observer | After a committed task-field write outside the claim/complete/block lifecycle (assign, overrides, dashboard editors). Return ignored. | `task_id`, `profile_name`, `board`, `assignee`, `run_id`, `changed_fields` | `changed_fields` carries field names only, never values; the named title/body values in the board DB may contain user/project content. |
 | `on_kanban_dispatch_tick` | Observer | Once per dispatcher tick, strictly after the dispatch lock is released; idle and contended ticks fire too. Return ignored. | `board`, `profile_name`, `dry_run`, `outcome`, `result` | `result` is the tick's `DispatchResult` and carries task ids, assignees, and workspace paths. |
+| [`kanban_dispatch_limits`](#kanban_dispatch_limits) | Transform | Once per board per dispatcher tick, BEFORE the dispatch lock is taken; dict results are applied in registration order, last-writer-wins per key (`max_spawn`, `max_in_progress`, `max_in_progress_per_profile`; positive ints only). No hook, a bad return, or a raising callback falls back to the configured caps. | `board`, `dry_run`, `max_spawn`, `max_in_progress`, `max_in_progress_per_profile` | Carries no task content; the plugin's own numbers replace the dispatcher's caps for that tick. |
 
 ---
 
@@ -2014,6 +2015,53 @@ Five additional observers (RFC #58548) extend the kanban family. All are observe
 - **`on_kanban_worker_stale_claim`** — when a TTL-expired claim is reclaimed; live-PID extensions don't fire. Adds `worker_pid`, `heartbeat_stale`, `retry_status`.
 - **`on_kanban_task_updated`** — after a committed task-field write outside the claim/complete/block lifecycle (`assign_task`, model/reasoning overrides, dashboard editors). Adds `changed_fields` — field names only, never values.
 - **`on_kanban_dispatch_tick`** — once per dispatcher tick, strictly after the dispatch lock is released, including idle and lock-contended ticks. Payload: `board`, `profile_name`, `dry_run`, `outcome`, `result`.
+
+---
+
+### `kanban_dispatch_limits`
+
+The one hook by which a plugin supplies **the kanban dispatcher's own concurrency numbers**. The dispatcher's caps (`kanban.max_in_progress`, `kanban.max_in_progress_per_profile`, `kanban.max_spawn`) are otherwise static config, and on the gateway path they are captured at boot; a plugin that wants to feed them — a VRAM-aware scheduler, a cost governor, an operator policy of "one card per profile at a time" — had nowhere to answer. This hook is that answer: a **resolve-at-dispatch-time** API, fired by `dispatch_once` once per board per tick, so both entry points (the `hermes kanban dispatch`/`daemon` CLI path and the gateway's embedded dispatcher) get the same numbers from the same place.
+
+It deliberately feeds **only** the kanban dispatcher's three caps. It says nothing about `gateway.max_concurrent_sessions` or `delegation.max_concurrent_children` — different resources, enforced in different processes.
+
+**Callback signature:**
+
+```python
+def my_resolver(
+    board: str | None,
+    dry_run: bool,
+    max_spawn: int | None,
+    max_in_progress: int | None,
+    max_in_progress_per_profile: int | None,
+    **kwargs,
+) -> dict | None:
+```
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `board` | `str \| None` | Board being ticked, or `None` for the default board. |
+| `dry_run` | `bool` | True on `--dry-run` ticks; side-effect-free resolvers only need to check this if they mutate external state. |
+| `max_spawn` | `int \| None` | The per-board cap as config/`--max` resolved it; `None` = unset. |
+| `max_in_progress` | `int \| None` | The host-wide cap as config (or the memory-derived default) resolved it; `None` = unset. |
+| `max_in_progress_per_profile` | `int \| None` | The per-profile cap as config resolved it; `None` = unset. |
+
+**Return value:** a `dict` with any of `max_spawn`, `max_in_progress`, `max_in_progress_per_profile` mapped to a **positive int**, or `None` for no opinion. Results apply field-by-field in **registration order, last-writer-wins per key** (the [`pre_transcription`](#pre_transcription) idiom). An accepted value **replaces** the configured cap for that tick — up *or* down; an omitted key, an explicit `None`, or an invalid value (0, negative, `bool`, float, string, unknown key) leaves the configured cap in place for that field.
+
+**Firing and fallback (normative):**
+
+- Fired **before** the board's single-writer dispatch lock is taken: a slow resolver cannot extend the writer critical section (the same #64231 rule that moved `on_kanban_dispatch_tick` post-lock). Budget your resolver accordingly — it runs every tick, per board.
+- Gated on `has_hook`: with **no plugin registered, dispatch behavior is byte-identical to before this hook existed** — the configured/derived caps pass through untouched.
+- **Fail-open:** a raising callback is isolated by `invoke_hook`, and any plumbing error keeps the configured caps. The dispatcher never loses its concurrency cap because a resolver misbehaved.
+
+**Use cases:** clamp the fleet to the free VRAM your GPU scheduler reports; hold `max_in_progress_per_profile` at 1 during an incident; scale the board back up when the rate-limit window resets.
+
+```python
+def one_card_per_profile(max_in_progress_per_profile, **kwargs):
+    return {"max_in_progress_per_profile": 1}
+
+def register(ctx):
+    ctx.register_hook("kanban_dispatch_limits", one_card_per_profile)
+```
 
 ---
 
