@@ -15,11 +15,15 @@ verifies, or (no manifest) when the floor is met by any of:
   a comment, outside code fences — the escape hatch for decision-only/ruling
   cards. Prose that quotes the rule does NOT count (review round 2, F1).
 
-Manifest blocks live in the card body or any comment::
+A declaration binds only as a fenced block whose ``deliverables:`` head line
+is inside the fence, in the card body or any comment — unfenced prose is an
+example, never a contract (this design discussion quotes such examples)::
 
+    ```
     deliverables:
       commit: docs/shape-v5.md
       attach: hermes-shape-v5.pdf
+    ```
 
 ``commit:<path>`` must appear in the workspace repo's commits since the run
 started; ``attach:<name>`` must match a card attachment (collision renames
@@ -155,14 +159,17 @@ def _run_window_start(conn, task_id: str, row) -> int:
 
 # --- text scan (fence-aware) --------------------------------------------------
 
-def _fence_walk(text: str) -> Iterable[tuple[str, bool]]:
-    """Yield ``(line, in_fence)`` over *text*; fence marker lines are consumed
-    by the walker and never emitted. One walker for both fence-aware readers
-    below so sentinel and manifest can't drift on what "inside a fence" means."""
+def _fence_walk(text: str) -> Iterable[tuple[Optional[str], bool]]:
+    """Yield ``(line, in_fence)`` over *text*; a fence marker line is yielded
+    as ``(None, in_fence_after_marker)`` so both readers can see fence
+    boundaries (block content must end when its fence closes). One walker for
+    both fence-aware readers below so sentinel and manifest can't drift on
+    what "inside a fence" means."""
     in_fence = False
     for line in text.splitlines():
         if _FENCE_RE.match(line):
             in_fence = not in_fence
+            yield None, in_fence
             continue
         yield line, in_fence
 
@@ -174,30 +181,34 @@ def _has_standalone_sentinel(text: Optional[str]) -> bool:
     open the escape hatch (review round 2, F1)."""
     if not text:
         return False
-    return any(not fenced and _SENTINEL_RE.match(line)
+    return any(line is not None and not fenced and _SENTINEL_RE.match(line)
                for line, fenced in _fence_walk(text))
 
 
 # --- manifest ---------------------------------------------------------------
 
 def _parse_manifest(texts: Iterable[str]) -> Optional[list[tuple[str, str]]]:
-    """Union of ``deliverables:`` blocks across card body and comments.
+    """Union of declared ``deliverables:`` blocks across card body and comments.
 
-    None = no manifest on the card (floor applies). A block runs from its head
-    line while indented ``commit:``/``attach:`` entries follow; code fences are
-    skipped, any other non-blank line ends the block.
+    A block binds ONLY when its head line sits inside a fenced block — the
+    design note says "declare deliverables in the body as a fenced block", and
+    cards quote the design's example block as prose (review round 2, F2).
+    None = no manifest on the card (floor applies). A bound block runs from
+    its head line while indented ``commit:``/``attach:`` entries follow; the
+    fence closing or any other non-blank line ends it. A head with no entries
+    is not a contract yet: fall back to the floor.
     """
     entries: list[tuple[str, str]] = []
-    seen = False
     for text in texts:
         if not text or "deliverable" not in text.lower():
             continue
         in_block = False
-        for line in text.splitlines():
-            if _FENCE_RE.match(line):
+        for line, in_fence in _fence_walk(text):
+            if line is None:
+                in_block = False  # fence boundary closes any open block
                 continue
             if _MANIFEST_HEAD_RE.match(line):
-                in_block = seen = True
+                in_block = in_fence  # outside a fence it's prose, not a contract
                 continue
             if not in_block:
                 continue
@@ -211,8 +222,7 @@ def _parse_manifest(texts: Iterable[str]) -> Optional[list[tuple[str, str]]]:
                     entries.append(pair)
             else:
                 in_block = False
-    # A head with no entries is not a contract yet: fall back to the floor.
-    return entries if seen and entries else None
+    return entries or None
 
 
 def _verify_manifest(conn, task_id: str, manifest, workspace_path, since: int) -> list[str]:

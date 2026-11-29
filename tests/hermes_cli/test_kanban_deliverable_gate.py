@@ -249,9 +249,11 @@ def test_review_approval_exempt(conn):
 
 _MANIFEST_BODY = """Implement shape v5.
 
+```
 deliverables:
   commit: docs/shape.md
   attach: shape-report.pdf
+```
 """
 
 
@@ -274,7 +276,7 @@ def test_manifest_missing_entry_refuses_and_names_it(conn, tmp_path):
 
 
 def test_manifest_commit_entry_names_failure(conn, tmp_path):
-    tid = _running_task(conn, body="deliverables:\n  commit: docs/missing.md\n")
+    tid = _running_task(conn, body="```\ndeliverables:\n  commit: docs/missing.md\n```\n")
     repo = _git_repo(tmp_path / "ws", {"docs/other.md": "x"})
     _set_workspace(conn, tid, repo)
     with pytest.raises(kb.NoDeliverableError) as ei:
@@ -291,19 +293,47 @@ def test_manifest_from_comment(conn, tmp_path):
 
 
 def test_manifest_attachment_matches_collision_rename(conn, tmp_path):
-    tid = _running_task(conn, body="deliverables:\n  attach: report.pdf\n")
+    tid = _running_task(conn, body="```\ndeliverables:\n  attach: report.pdf\n```\n")
     _attach(conn, tid, "report_1.pdf")  # kernel collision rename of report.pdf
     assert kb.complete_task(conn, tid, result="done") is True
 
 
 def test_sentinel_does_not_override_failed_manifest(conn):
-    tid = _running_task(conn, body="deliverables:\n  attach: thing.pdf\ndeliverable: none\n")
+    tid = _running_task(conn,
+                       body="```\ndeliverables:\n  attach: thing.pdf\n```\ndeliverable: none\n")
     with pytest.raises(kb.NoDeliverableError):
         kb.complete_task(conn, tid, result="done")
 
 
+def test_unfenced_manifest_is_prose_not_contract(conn):
+    # Review round 2, F2: this card's design discussion quotes Evan's example
+    # block as unfenced prose. Quoting the shape of a manifest must never make
+    # a card contract-bound to deliverables it never promised — the floor
+    # decides, and a floor signal still passes.
+    tid = _running_task(conn, body=(
+        "Declare deliverables in the body as a fenced block, e.g.\n\n"
+        "deliverables:\n"
+        "  commit: docs/marisa/shape-v5.md\n"
+        "  attach: marisa-hermes-shape-v5.pdf\n\n"
+        "Kernel behavior then verifies every entry.\n"))
+    with pytest.raises(kb.NoDeliverableError) as ei:
+        kb.complete_task(conn, tid, result="done")
+    assert "no durable work product" in str(ei.value)      # floor verdict
+    assert "shape-v5" not in str(ei.value)                  # never read as manifest
+    _comment(conn, tid, "Filed https://github.com/acme/repo/pull/3")
+    assert kb.complete_task(conn, tid, result="done") is True
+
+
+def test_unfenced_manifest_head_does_not_skip_the_floor(conn):
+    # An unfenced head must not short-circuit the floor into a manifest
+    # refusal: the card below has a real product and must pass.
+    tid = _running_task(conn, body="deliverables:\n  attach: never-declared.pdf\n")
+    _attach(conn, tid, "real-report.pdf")
+    assert kb.complete_task(conn, tid, result="done") is True
+
+
 def test_manifest_passes_no_warning_field(conn, tmp_path):
-    tid = _running_task(conn, body="deliverables:\n  attach: report.pdf\n")
+    tid = _running_task(conn, body="```\ndeliverables:\n  attach: report.pdf\n```\n")
     _attach(conn, tid, "report.pdf")
     assert kb.complete_task(conn, tid, result="done") is True
     assert "deliverables_warning" not in _run_metadata(conn, tid)
