@@ -11,6 +11,9 @@ verifies, or (no manifest) when the floor is met by any of:
 * new commits in the card's workspace repo since the run started;
 * a GitHub PR URL in a comment, the summary/result prose, or metadata values;
 * cards created by this task inside the run window (orchestrator output);
+* a file declared in the transition's ``metadata["artifacts"]`` that exists on
+  disk — the completion txn stages it into attachments after this gate reads
+  (F4: the gate's own primary rescue must clear its own floor);
 * the sentinel ``deliverable: none`` on a line of its own in the card body or
   a comment, outside code fences — the escape hatch for decision-only/ruling
   cards. Prose that quotes the rule does NOT count (review round 2, F1).
@@ -36,8 +39,12 @@ With no manifest the floor decides, and the run's metadata records
 declaring. Refusals are retryable: the gate runs before the write txn, stamps
 only an audit event, and raises :class:`NoDeliverableError` (a ``ValueError``,
 so tool wrappers report a recoverable error — never a run failure).
-``force=True`` (operator/dashboard override) and human review approvals
-(complete from ``review``) are exempt.
+``force=True`` (operator/dashboard override) and review approvals are exempt
+— completing from live ``review`` status (unclaimed/dashboard) or from a run
+whose ``claimed`` event has ``source_status: "review"`` (dispatched reviewer,
+whose claim already flipped the card to ``running``). Cards whose
+``completion_contract`` names a PR defer to the acceptance machinery, which
+already refuses that transition without exact-head CI evidence.
 """
 
 from __future__ import annotations
@@ -117,19 +124,31 @@ def gate_deliverable(
     from hermes_cli.kanban_db import write_txn  # lazy: kanban_db imports this module
 
     row = conn.execute(
-        "SELECT status, body, workspace_path, current_run_id, started_at, created_at, result "
-        "FROM tasks WHERE id = ?", (task_id,),
+        "SELECT status, body, workspace_path, current_run_id, started_at, created_at, "
+        "result, completion_contract FROM tasks WHERE id = ?", (task_id,),
     ).fetchone()
     if row is None or force:
         return metadata
-    if verb == "complete" and row["status"] == "review":
-        return metadata  # human review approval: the reviewer is the record
+    contract = (row["completion_contract"] or "").strip()
+    if contract and contract != "local-only" and verb == "complete":
+        # PR-acceptance contract: prepare_acceptance/record_acceptance own
+        # this transition (exact-head CI evidence, else False + a retry
+        # receipt) — a stronger, machine-verified requirement than the floor.
+        # The floor must not preempt that verdict with an exception; same
+        # classification as prepare_acceptance (surfaced by
+        # test_kanban_pr_acceptance, which passes at main).
+        return metadata
+    if verb == "complete" and (
+        row["status"] == "review" or _run_claimed_from_review(conn, task_id, row)
+    ):
+        return metadata  # review approval: the reviewer is the record
     since = _run_window_start(conn, task_id, row)
     comment_bodies = [r["body"] for r in conn.execute(
         "SELECT body FROM task_comments WHERE task_id = ? ORDER BY id", (task_id,)).fetchall()]
     manifest = _parse_manifest([row["body"] or "", *comment_bodies])
     if manifest is not None:
-        failures = _verify_manifest(conn, task_id, manifest, row["workspace_path"], since)
+        failures = _verify_manifest(conn, task_id, manifest, row["workspace_path"], since,
+                                    metadata)
         if failures:
             _refuse(conn, write_txn, task_id, verb, failures, manifest=True, since=since)
         return metadata
@@ -143,6 +162,26 @@ def gate_deliverable(
 
 
 # --- run window ------------------------------------------------------------
+
+def _run_claimed_from_review(conn, task_id: str, row) -> bool:
+    """True when the card's current run was claimed out of ``review``.
+
+    ``claim_review_task`` flips ``review -> running`` before the reviewer
+    does anything, so the live status can no longer identify a reviewer —
+    the dispatched reviewer approving a bare/ruling card was refused by the
+    live-status check (review round 2, F3). The run's ``claimed`` event still
+    carries ``source_status: "review"``; same predicate as kanban_db's
+    ``_retry_status_for_run``. Scoped to the current run, so the exemption
+    cannot leak to the implementer's next run after a request_changes cycle.
+    """
+    if row["current_run_id"] is None:
+        return False
+    from hermes_cli.kanban_db import _json_dict, _latest_event  # lazy, as above
+
+    event = _latest_event(conn, task_id, "claimed", row["current_run_id"])
+    payload = _json_dict(event["payload"]) if event is not None else {}
+    return payload.get("source_status") == "review"
+
 
 def _run_window_start(conn, task_id: str, row) -> int:
     """Start of the card's latest run; falls back to claim/creation time when
@@ -225,18 +264,24 @@ def _parse_manifest(texts: Iterable[str]) -> Optional[list[tuple[str, str]]]:
     return entries or None
 
 
-def _verify_manifest(conn, task_id: str, manifest, workspace_path, since: int) -> list[str]:
+def _verify_manifest(conn, task_id: str, manifest, workspace_path, since: int,
+                     metadata: Optional[dict] = None) -> list[str]:
     """One failure string per manifest entry that cannot be verified."""
     commit_paths = _commit_paths_since(workspace_path, since)
     attached = [
         r["filename"] for r in conn.execute(
             "SELECT filename FROM task_attachments WHERE task_id = ?", (task_id,)).fetchall()
     ]
+    from hermes_cli.kanban_db import _cleaned_artifact_paths  # lazy, as above
+    declared_names = [os.path.basename(p) for p in _cleaned_artifact_paths(metadata)
+                      if os.path.isfile(p)]
     failures: list[str] = []
     for kind, value in manifest:
         label = f"{kind}:{value}"
         if kind == "attach":
-            if not any(_attachment_matches(name, value) for name in attached):
+            # An attachment row, or an existing file declared in this very
+            # call's metadata["artifacts"] (staged on commit, F4 ordering).
+            if not any(_attachment_matches(name, value) for name in attached + declared_names):
                 failures.append(f"{label} — no attachment named {value} on this card")
             continue
         if commit_paths is None:
@@ -282,6 +327,8 @@ def _floor_failures(
         (task_id, since),
     ).fetchone() is not None:
         return []
+    if _declared_artifact_declared(metadata):
+        return []
     pr_texts = [p for p in prose if p]
     if row["result"]:
         pr_texts.append(row["result"])
@@ -304,6 +351,20 @@ def _floor_failures(
         "no cards created this run",
         "no standalone `deliverable: none` line in card body/comments",
     ]
+
+
+def _declared_artifact_declared(metadata: Optional[dict]) -> bool:
+    """True when the transition declares artifacts that exist on disk.
+
+    ``metadata["artifacts"]`` paths are staged into ``task_attachments`` INSIDE
+    the completion txn — i.e. after this gate has run. The kernel's own primary
+    deliverable path therefore reads as "declared here, attached on commit":
+    at least one declared path existing is the signal (none existing = nothing
+    durable = the floor still fails). (self-found, review round 2, F4)
+    """
+    from hermes_cli.kanban_db import _cleaned_artifact_paths  # lazy, as above
+
+    return any(os.path.isfile(p) for p in _cleaned_artifact_paths(metadata)[:50])
 
 
 def _metadata_strings(metadata: Any) -> list[str]:

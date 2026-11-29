@@ -210,6 +210,33 @@ def test_fenced_sentinel_does_not_count(conn):
         kb.complete_task(conn, tid, result="ruled")
 
 
+def test_pass_with_declared_artifacts(tmp_path, conn):
+    # F4: metadata["artifacts"] files are staged INSIDE the completion txn —
+    # the gate must recognize a declared existing file at declaration time.
+    # (The kernel only COPIES scratch-workspace files to attachments; a file
+    # elsewhere is still a durable product, so the gate pass is the promise.)
+    tid = _running_task(conn)
+    report = tmp_path / "report.pdf"
+    report.write_bytes(b"%PDF-1.4 fake")
+    assert kb.complete_task(
+        conn, tid, result="done", metadata={"artifacts": [str(report)]}) is True
+
+
+def test_declared_artifacts_none_exist_still_refused(conn):
+    tid = _running_task(conn)
+    with pytest.raises(kb.NoDeliverableError):
+        kb.complete_task(conn, tid, result="done",
+                         metadata={"artifacts": ["/nonexistent/report.pdf"]})
+
+
+def test_manifest_attach_satisfied_by_declared_artifact(tmp_path, conn):
+    tid = _running_task(conn, body="```\ndeliverables:\n  attach: report.pdf\n```\n")
+    report = tmp_path / "report.pdf"
+    report.write_bytes(b"%PDF-1.4 fake")
+    assert kb.complete_task(
+        conn, tid, result="done", metadata={"artifacts": [str(report)]}) is True
+
+
 def test_pass_with_created_cards_param(conn):
     tid = _running_task(conn)
     child = kb.create_task(
@@ -243,6 +270,33 @@ def test_review_approval_exempt(conn):
     assert kb.get_task(conn, tid).status == "review"
     # Human approval from `review` carries no new deliverable — must stay allowed.
     assert kb.complete_task(conn, tid) is True
+
+
+def test_reviewer_approval_exempt_after_claim(conn):
+    # Review round 2, F3: the DISPATCHED reviewer is the common path, and
+    # claim_review_task flips review->running before they complete — the live
+    # status lies. The claimed event's source_status must carry the exemption.
+    tid = _running_task(conn)
+    assert kb.request_review(conn, tid, summary="please look", reviewer="levi", force=True) is True
+    assert kb.claim_review_task(conn, tid, claimer=kb._claimer_id()) is not None
+    claimed = kb.get_task(conn, tid)
+    assert claimed is not None and claimed.status == "running"  # live status no longer says review
+    assert kb.complete_task(conn, tid, result="Reviewed and approved") is True
+    done = kb.get_task(conn, tid)
+    assert done is not None and done.status == "done"
+
+
+def test_reviewer_exemption_does_not_leak_to_next_run(conn):
+    # After a request_changes cycle the implementer's NEW run was not claimed
+    # from review — the exemption must not follow the card across runs.
+    tid = _running_task(conn)
+    assert kb.request_review(conn, tid, summary="please look", reviewer="levi", force=True) is True
+    assert kb.claim_review_task(conn, tid, claimer=kb._claimer_id()) is not None
+    ok, _ = kb.request_changes(conn, tid, reason="rework needed")
+    assert ok is True
+    assert kb.claim_task(conn, tid, claimer=kb._claimer_id()) is not None
+    with pytest.raises(kb.NoDeliverableError):
+        kb.complete_task(conn, tid, result="done, trust me")
 
 
 # --- manifest --------------------------------------------------------------
