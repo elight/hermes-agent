@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-import hermes_state_wal
+import sqlite_support
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
@@ -401,6 +401,7 @@ def test_terminal_provider_exit_blocks_after_one_attempt_in_either_lane(kanban_h
         tid = kb.create_task(conn, title="terminal", assignee="a", max_retries=5)
         claimed = kb.claim_task(conn, tid, claimer=f"{host}:w0")
         if lane == "review":
+            kb.add_comment(conn, tid, "worker", "deliverable: none")  # crash-lane fixture ships nothing
             assert kb.request_review(conn, tid, summary="done", reviewer="r",
                                      expected_run_id=claimed.current_run_id)
             assert kb.claim_review_task(conn, tid, claimer=f"{host}:r0") is not None
@@ -426,8 +427,6 @@ def test_terminal_provider_exit_blocks_after_one_attempt_in_either_lane(kanban_h
         # until an operator fixes the provider and unblocks it.
         kb.recompute_ready(conn)
         assert kb.get_task(conn, tid).status == "blocked"
-
-
 
 
 def test_respawn_guard_defers_rate_limited_within_cooldown(
@@ -909,8 +908,6 @@ def test_request_review_rollback_discards_staged_copies(kanban_home):
 # ---------------------------------------------------------------------------
 
 
-
-
 def test_dir_child_completion_unblocks_deferred_scratch_parent(kanban_home, tmp_path):
     """A non-scratch ('dir') child completing must still sweep its scratch parent.
 
@@ -931,17 +928,17 @@ def test_dir_child_completion_unblocks_deferred_scratch_parent(kanban_home, tmp_
         parent_ws = kbw.resolve_workspace(p_task)
         kbw.set_workspace_path(conn, parent, parent_ws)
 
+        kb.add_comment(conn, parent, "worker", "deliverable: none")  # teardown regression fixture ships nothing
         kb.complete_task(conn, parent, result="handoff")
         assert parent_ws.exists(), "deferred while dir child active"
 
+        kb.add_comment(conn, child, "worker", "deliverable: none")
         kb.complete_task(conn, child, result="built")
 
     assert not parent_ws.exists(), (
         "A 'dir' child completing must trigger the parent scratch sweep"
     )
     assert child_dir.exists(), "Non-scratch 'dir' child workspace is never deleted"
-
-
 
 
 def test_is_managed_scratch_path_rejects_kanban_metadata_subtrees(kanban_home):
@@ -1005,6 +1002,7 @@ def test_symlinked_workspaces_root_does_not_widen_scratch_cleanup(kanban_home, t
         # Legacy explicit-path scratch task pointing straight at user data.
         t = kb.create_task(conn, title="scratch")
         kbw.set_workspace_path(conn, t, victim)
+        kb.add_comment(conn, t, "worker", "deliverable: none")  # symlink guard fixture ships nothing
         assert kb.complete_task(conn, t, result="done")
     assert (victim / "keep.txt").is_file()
 
@@ -1187,7 +1185,7 @@ class TestSharedBoardPaths:
 
 
 # ---------------------------------------------------------------------------
-# NFS / network-filesystem fallback (see hermes_state_wal.apply_wal_with_fallback)
+# NFS / network-filesystem fallback (see sqlite_support.apply_wal_with_fallback)
 # ---------------------------------------------------------------------------
 
 def test_connect_falls_back_to_delete_on_locking_protocol(tmp_path, monkeypatch, caplog):
@@ -1217,16 +1215,15 @@ def test_connect_falls_back_to_delete_on_locking_protocol(tmp_path, monkeypatch,
 
     # These tests exercise the WAL-attempt path; assume a fixed SQLite so the
     # WAL-reset vulnerability gate doesn't short-circuit before the pragma.
-    import hermes_state_wal as _hermes_state_wal
     monkeypatch.setattr(
-        _hermes_state_wal, "is_sqlite_wal_reset_vulnerable",
+        sqlite_support, "is_sqlite_wal_reset_vulnerable",
         lambda version_info=None: False,
     )
-    _hermes_state_wal._wal_fallback_warned_paths.clear()
+    sqlite_support._wal_fallback_warned_paths.clear()
 
     # Clear module cache so a fresh connect() is attempted
     kb._INITIALIZED_PATHS.clear()
-    hermes_state_wal._wal_fallback_warned_paths.clear()
+    sqlite_support._wal_fallback_warned_paths.clear()
 
     real_connect = _sqlite3.connect
 
@@ -1277,10 +1274,10 @@ def test_connect_works_when_wal_is_silently_refused(tmp_path, monkeypatch, caplo
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
 
     kb._INITIALIZED_PATHS.clear()
-    hermes_state_wal._wal_fallback_warned_paths.clear()
+    sqlite_support._wal_fallback_warned_paths.clear()
     # Assume a fixed SQLite so the WAL-reset gate doesn't short-circuit.
     monkeypatch.setattr(
-        hermes_state_wal, "is_sqlite_wal_reset_vulnerable",
+        sqlite_support, "is_sqlite_wal_reset_vulnerable",
         lambda version_info=None: False,
     )
 
@@ -1398,6 +1395,7 @@ def test_link_tasks_no_dependency_wait_when_parent_done(kanban_home):
     """A done parent demotes nothing and reports no gate."""
     with kbc.connect() as conn:
         parent = kb.create_task(conn, title="done parent")
+        kb.add_comment(conn, parent, "worker", "deliverable: none")  # link-gate fixture ships nothing
         kb.complete_task(conn, parent, result="done")
         child = kb.create_task(conn, title="follower")
 
@@ -1454,6 +1452,7 @@ def test_unlink_tasks_triggers_recompute_ready(kanban_home):
     with kbc.connect() as conn:
         # A is done.
         a = kb.create_task(conn, title="parent-done")
+        kb.add_comment(conn, a, "worker", "deliverable: none")  # unlink regression fixture ships nothing
         kb.complete_task(conn, a, result="done")
 
         # C is running (not done) — blocks child B.

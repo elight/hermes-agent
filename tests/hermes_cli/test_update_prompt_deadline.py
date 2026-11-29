@@ -3,231 +3,456 @@
 While ``hermes update`` holds its marker + checkout flock the fence is fleet-wide: for every profile
 in the install ``gateway_runtime._update_fenced()`` is True and ``_fenced_verdict()`` answers
 ``draining/update_paused``, so every cron run and every kanban worker admission is refused. A
-non-gateway run also ignores SIGHUP (``main_dashboard._install_hangup_protection``), so abandoning the
-terminal cannot end that fence.
+non-gateway run also ignores SIGHUP (``main_dashboard._install_hangup_protection``), so abandoning
+the terminal cannot end that fence.
 
 Measured: on 2026-11-12 one *no-op* update (``pre_update.sha == post_update.sha``) held the lock for
 12 h 04 m — 11 h 59 m 58 s of it parked in a bare ``input()`` at ``Restore local changes now? [Y/n]``
-(``update_cmd_stash._confirm_restore``, which had no bound; its ``--gateway`` sibling
-``update_cmd._gateway_prompt`` is bounded at 300 s). 82 cron executions were declined in that window.
+(``update_cmd_stash._confirm_restore``; its ``--gateway`` sibling ``update_cmd._gateway_prompt`` is
+bounded at 300 s). 82 cron executions were declined in that window.
 
-``hermes_cli.update_cmd_wait`` bounds the RUN's stdin instead of one call site per prompt, so these
-tests drive the prompts themselves — unpatched, through the real ``input()`` — with a stubbed clock, a
-stubbed reader and no sleeps.
+``hermes_cli.update_cmd_wait`` bounds the run's ``input`` builtin with ``select()`` on the stdin
+descriptor. The decisive tests here run a real ``python`` child on a real pty — fd 0 and fd 1 both
+ttys, the shape on which CPython's builtin reads the C-level stream and ignores any ``sys.stdin``
+wrapper, and the shape on which these prompts' isatty gates actually open (round 1's bound covered
+zero real cases; a faked tty stream is not evidence here). Short deadlines (2-8 s) with generous
+``wait_until`` budgets: lower-bound assertions are ≥ 2 s, sync is event-based on what the child
+prints, never on sleeps.
 """
 
 from __future__ import annotations
 
-import queue
+import builtins
+import io
+import json
+import os
+import pty
+import select
 import sys
+import time
+from pathlib import Path
 
 import pytest
 
-from hermes_cli import main_dashboard, update_cmd_config, update_cmd_stash
+from tests.waiting import wait_until
+
+pytestmark = pytest.mark.platforms("posix")  # pty + termios are the whole point of this file
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+# Runs as a fresh python child with fds 0/1/2 on a pty: the incident's real shape. The bound is
+# installed the way the production update installs it (inside _install_hangup_protection); only the
+# constants are lowered first, and no prompt call site is patched.
+_DRIVER = '''
+import builtins, json, os, sys, traceback
+from pathlib import Path
+
+root = os.environ["_UPD_REPO"]
+sys.path.insert(0, root)
+arm = os.environ["_UPD_ARM"]
+final = {"arm": arm}
 
 
-class _WouldBlock(Exception):
-    """A read that would park on a stdin nobody answers — the pre-fix shape of the defect."""
+def report():
+    with open(os.environ["_UPD_RESULT"], "w") as fh:
+        json.dump(final, fh)
 
 
-class _StubClock:
-    """This run's clock: one second of wall clock per read, so the bound is real time and no test
-    sleeps. Elapsed "seconds" therefore count reads — including the read that starts a wait."""
+try:
+    from hermes_cli import main_dashboard, update_cmd_stash
+    from hermes_cli import update_cmd_wait as bounded
+except ImportError as exc:  # pre-fix revision: no bound to install. The arm still runs, so an
+    # unanswered prompt here shows up as the incident's parked prompt, not as an import error.
+    bounded = None
+    final["import_error"] = repr(exc)
+if bounded is not None:
+    bounded.PROMPT_TIMEOUT_SECONDS = float(os.environ["_UPD_TIMEOUT"])
+    bounded.NOTICE_INTERVAL_SECONDS = float(os.environ["_UPD_NOTICE"])
 
-    def __init__(self, now: float = 1000.0):
-        self.now = now
-
-    def __call__(self) -> float:
-        self.now += 1.0
-        return self.now
-
-
-class _Terminal:
-    """The run's stream. A test never lets a read reach it (the reader is injected); at the pre-fix
-    revision a prompt reads it directly and fails here instead of parking the suite."""
-
-    def isatty(self) -> bool:
-        return True
-
-    def readline(self, *_args) -> str:
-        raise _WouldBlock("the prompt read stdin with no deadline")
+real_input = builtins.input
+state = main_dashboard._install_hangup_protection()
+final["installed_bounded"] = bounded is not None and isinstance(builtins.input, bounded.BoundedInput)
 
 
-def _bounded_run(monkeypatch, *, timeout=900.0, answer=None):
-    """Point this run's stdin at a stub clock and a stub terminal, the way the update installs it.
-
-    ``answer=None`` models a terminal nobody ever answers; a string models what the terminal's next
-    ``readline()`` returns (``"\\n"`` = a bare Enter, ``""`` = the stream is closed). Returns
-    ``(module, clock, reader)``, ``clock.now`` being the run's elapsed stub time. The reader is
-    injected, so no thread starts and ``reader["box"]`` is the queue the run reads from — which lets
-    a test type a line after the deadline has already passed. At the PRE-FIX revision there is no
-    module to install, so the terminal above stays in place and every test fails behaviourally
-    instead of erroring at collection: the red-on-base evidence.
-    """
-    terminal = _Terminal()
-    monkeypatch.setattr(sys, "stdin", terminal)
-    try:
-        from hermes_cli import update_cmd_wait
-    except ImportError:  # pre-fix revision: no bound, and no stubbed clock to measure it with
-        return None, _StubClock(), {"box": None}
-
-    clock = _StubClock()
-    reader = {"box": None}
-
-    def _start_reader(_source, box):
-        """Stand in for the reader thread: what the terminal will have typed, and when."""
-        reader["box"] = box
-        if answer is not None:
-            box.put(answer)
-
-    monkeypatch.setattr(update_cmd_wait, "_POLL_SLICE_SECONDS", 0)  # a poll, without waiting
-    monkeypatch.setattr(update_cmd_wait, "_start_reader", _start_reader)
-    monkeypatch.setattr(sys, "stdin", update_cmd_wait.bounded_stdin(
-        terminal, timeout=timeout, clock=clock))
-    return update_cmd_wait, clock, reader
+def run_bounded_input():
+    return input()  # the builtin, at an unpatched call site
 
 
-def _as_tty(monkeypatch):
-    """The house isatty stub (``tests/hermes_cli/test_cli_light_mode.py``), for the prompt gates."""
-    monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
+def collect_secret():
+    from hermes_cli import secret_prompt
+    return secret_prompt.masked_secret_prompt("Secret> ")
 
 
-def test_an_unanswered_restore_prompt_gives_up_instead_of_blocking(monkeypatch, capsys):
-    """The 2026-11-12 shape: a stashed run whose restore question is never answered."""
-    _wait, clock, _reader = _bounded_run(monkeypatch)
-
-    started = clock.now
-    assert update_cmd_stash._confirm_restore("stash@{0}", None) is False
-
-    assert 900.0 <= clock.now - started <= 901.0  # one deadline, + the read that starts it
-    assert "Skipped restoring local changes." in capsys.readouterr().out
-
-
-def test_the_wait_is_announced_while_it_happens(monkeypatch, capsys):
-    """A run that is waiting must say so, from the outside: the deadline, each minute, and the end."""
-    update_cmd_wait, _clock, _reader = _bounded_run(monkeypatch)
-
-    update_cmd_stash._confirm_restore("stash@{0}", None)
-    out = capsys.readouterr().out
-
-    assert "(Waiting up to 15m for an answer" in out
-    waiting = [line for line in out.splitlines() if "still waiting on stdin" in line]
-    assert len(waiting) == 14, out  # every 60 s of a 900 s wait, the last a minute before the end
-    assert waiting[0] == "  ⏳ still waiting on stdin (60s of 900s) — no answer yet"
-    assert waiting[-1] == "  ⏳ still waiting on stdin (840s of 900s) — no answer yet"
-    assert "  ⏱ No answer after 900s — continuing with this prompt's default" in out
-    assert "Restore local changes now? [Y/n]" in out  # the human's question is unchanged
-    assert update_cmd_wait.PROMPT_TIMEOUT_SECONDS == 900.0
-    assert update_cmd_wait.NOTICE_INTERVAL_SECONDS == 60.0
-
-
-def test_the_wait_lands_in_update_log_while_the_run_still_holds_the_fence(monkeypatch, tmp_path):
-    """Observable from outside the run: the notice goes to stdout, which the update mirrors into the
-    root home's ``logs/update.log`` — read here while the wait is still in progress."""
-    import hermes_constants
-
-    from hermes_cli import update_cmd_wait
-
-    _module, clock, _reader = _bounded_run(monkeypatch)
-    monkeypatch.setattr(update_cmd_wait, "bounded_stdin", lambda source=None: update_cmd_wait.BoundedStdin(
-        _Terminal(), timeout=900.0, clock=clock))
-    monkeypatch.setattr(hermes_constants, "get_default_hermes_root", lambda: tmp_path)
-
-    state = main_dashboard._install_hangup_protection()
-    try:
-        assert sys.stdin.readline() == ""  # gives up, says so, and hands the prompt an EOF
-        logged = (tmp_path / "logs" / "update.log").read_text(encoding="utf-8")
-    finally:
+try:
+    if arm == "unanswered":
+        print("PARK", flush=True)  # about to wait; nobody will ever type
+        final["restore"] = update_cmd_stash._confirm_restore("stash@{0}", None)
+    elif arm == "typed":
+        final["answers"] = []
+        for i in range(3):
+            print("READY%d" % i, flush=True)
+            final["answers"].append(update_cmd_stash._confirm_restore("stash@{0}", None))
+    elif arm == "secret":
+        print("READY", flush=True)
+        final["secret"] = collect_secret()
+    elif arm == "prompts":
+        from hermes_cli import update_cmd_config, update_cmd_git
+        print("PARK", flush=True)  # config prompt waits its deadline; upstream sees the retired run
+        final["config"] = update_cmd_config._ask_configure_new_options(
+            assume_yes=False, gateway_mode=False)
+        final["upstream"] = update_cmd_git._offer_upstream_remote(
+            ["git"], Path(os.environ["_UPD_CWD"]), assume_yes=False, input_fn=None)
+    elif arm == "theft":
+        if os.environ.get("_UPD_EAT") == "expire":
+            try:
+                run_bounded_input()
+                final["first"] = "returned"
+            except EOFError:
+                final["first"] = "expired"
+        else:
+            print("READY", flush=True)
+            final["first"] = run_bounded_input()
         main_dashboard._finalize_update_output(state)
+        final["builtin_restored"] = builtins.input is real_input
+        print("RESTORED", flush=True)  # the parent types the NEXT reader's byte only now
+        final["later_byte"] = os.read(0, 1).decode()
+    else:
+        final["unknown_arm"] = arm
+except BaseException:
+    final["driver_error"] = traceback.format_exc()
 
-    assert "⏳ still waiting on stdin (60s of 900s) — no answer yet" in logged, logged
-    assert "⏱ No answer after 900s" in logged, logged
-
-
-def test_a_typed_answer_still_restores_or_skips_as_today(monkeypatch, capsys):
-    """A human at a keyboard is not timed out: yes restores, no skips, and bare Enter restores."""
-    for answer, expected in (("y", True), ("n", False), ("\n", True)):
-        _bounded_run(monkeypatch, answer=answer)
-        assert update_cmd_stash._confirm_restore("stash@{0}", None) is expected, answer
-        assert "still waiting on stdin" not in capsys.readouterr().out
-
-
-def test_a_closed_stdin_is_not_a_timeout(monkeypatch, capsys):
-    """EOF is its own case: a closed stdin resolves at once, as the prompt's ``except EOFError`` did."""
-    _wait, clock, _reader = _bounded_run(monkeypatch, answer="")
-
-    started = clock.now
-    assert update_cmd_stash._confirm_restore("stash@{0}", None) is False
-    assert clock.now - started <= 2.0  # no deadline was waited for
-    assert "still waiting on stdin" not in capsys.readouterr().out
+main_dashboard._finalize_update_output(state)
+final["builtin_restored"] = builtins.input is real_input
+final["ok"] = True
+report()
+'''
 
 
-def test_a_second_prompt_in_the_run_does_not_wait_again(monkeypatch, capsys):
-    """One deadline per run: after a prompt gives up, later prompts answer EOF at once — and do not
-    steal the line a reader is still holding."""
-    _wait, clock, reader = _bounded_run(monkeypatch)
+class PtyRun:
+    """One python child with fds 0/1/2 on a real pty; the parent drives it through the master."""
 
-    assert update_cmd_stash._confirm_restore("stash@{0}", None) is False
-    waited = clock.now
+    def __init__(self, master: int, pid: int, result_path: Path, home: Path):
+        self.master = master
+        self.pid = pid
+        self.result_path = result_path
+        self.home = home
+        self.screen = ""
+        self._exited = False
+        self._eof = False
 
-    reader["box"].put("y\n")  # the answer arrives after the deadline: it is not waited for
-    assert update_cmd_stash._confirm_restore("stash@{0}", None) is False
-    assert clock.now == waited  # the second prompt ran out no clock at all
-    assert reader["box"].qsize() == 1
-    assert "this run will not wait on stdin again" in capsys.readouterr().out
+    def pump(self) -> None:
+        while True:
+            ready, _, _ = select.select([self.master], [], [], 0)
+            if not ready:
+                return
+            try:
+                chunk = os.read(self.master, 65536)
+            except OSError:  # EIO once the child's side of the pty is gone
+                self._eof = True
+                return
+            if not chunk:
+                self._eof = True
+                return
+            self.screen += chunk.decode(errors="replace")
+
+    def _finished(self) -> bool:
+        """True once the child is gone AND the master is drained — nothing new can ever arrive."""
+        if not self._exited:
+            try:
+                self._exited = bool(os.waitpid(self.pid, os.WNOHANG)[0])
+            except ChildProcessError:
+                self._exited = True
+        return self._exited and self._eof
+
+    def expect(self, needle: str, timeout: float = 60.0) -> None:
+        """Wait until *needle* reaches the screen — event sync on what the child actually printed.
+        A child that died without printing it fails at once instead of burning the timeout."""
+        def poll() -> bool:
+            self.pump()
+            if needle in self.screen:
+                return True
+            if self._finished():
+                raise AssertionError(f"{needle!r} can no longer arrive: the child exited. "
+                                     f"report={self.result_path.read_text() if self.result_path.exists() else None}"
+                                     f"\nscreen:\n{self.screen}")
+            return False
+
+        wait_until(poll, timeout=timeout, interval=0.02, what=f"{needle!r} on the pty")
+
+    def type_bytes(self, data: bytes) -> None:
+        os.write(self.master, data)
+
+    def result(self, timeout: float = 90.0) -> dict:
+        """The child's report, taken after it exits. A child still parked in an unbounded prompt
+        never reports — that timeout IS the fence defect, so the *what* says so."""
+        def poll() -> bool:
+            self.pump()
+            if self._finished() and not self.result_path.exists():
+                raise AssertionError(f"the pty child exited without writing a report.\nscreen:\n{self.screen}")
+            return self._exited and self.result_path.exists()
+
+        wait_until(poll, timeout=timeout, interval=0.05,
+                   what="the pty child to report (a child still parked in an unanswered prompt "
+                        f"never reports — that is the {timeout:.0f}s fence defect this test bounds)")
+        return json.loads(self.result_path.read_text())
+
+    def close(self) -> None:
+        try:
+            os.kill(self.pid, 9)
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            os.waitpid(self.pid, 0)
+        except ChildProcessError:
+            pass
+        os.close(self.master)
 
 
-def test_any_read_of_the_runs_stdin_is_bounded(monkeypatch):
-    """The fence is held by the run, not by the updater's own prompts: a prompt from any module —
-    the interactive config migration, or one a later revision adds — waits on the same deadline."""
-    _wait, clock, _reader = _bounded_run(monkeypatch)
+@pytest.fixture
+def pty_run(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    driver = tmp_path / "driver.py"
+    driver.write_text(_DRIVER, encoding="utf-8")
+    runs: list[PtyRun] = []
 
-    started = clock.now
+    def _spawn(arm: str, *, timeout: str = "3.0", notice: str = "1.0",
+               eat: str | None = None, cwd: Path | None = None) -> PtyRun:
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
+            "HOME": str(tmp_path), "HERMES_HOME": str(home), "TZ": "UTC", "LANG": "C.UTF-8",
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "_UPD_ARM": arm, "_UPD_TIMEOUT": timeout, "_UPD_NOTICE": notice,
+            "_UPD_RESULT": str(tmp_path / f"result-{arm}-{eat or 'x'}.json"),
+            "_UPD_REPO": str(REPO_ROOT),
+        }
+        if eat:
+            env["_UPD_EAT"] = eat
+        if cwd:
+            env["_UPD_CWD"] = str(cwd)
+        pid, master = pty.fork()
+        if pid == 0:
+            try:
+                os.execve(sys.executable, [sys.executable, "-B", str(driver)], env)
+            finally:
+                os._exit(127)
+        run = PtyRun(master, pid, Path(env["_UPD_RESULT"]), home)
+        runs.append(run)
+        return run
+
+    yield _spawn
+    for run in runs:
+        run.close()
+
+
+def _assert_bound_installed(report: dict) -> None:
+    """A child that could not install the bound (the pre-fix revision) fails with the import error."""
+    assert "import_error" not in report, f"no bound to install at this revision: {report['import_error']}"
+    assert "driver_error" not in report, report.get("driver_error")
+    assert report.get("installed_bounded") is True, report
+
+
+class _PipeStdin:
+    """A faithful non-tty stdin: a real descriptor with nothing buffered behind it (the builtin's
+    own view of a pipe), so ``select`` on the fd sees exactly what has been written."""
+
+    def __init__(self, fd: int):
+        self._fd = fd
+
+    def fileno(self) -> int:
+        return self._fd
+
+    @property
+    def encoding(self) -> str:
+        return "utf-8"
+
+
+@pytest.fixture
+def pipe_stdin(monkeypatch):
+    """Point ``sys.stdin`` at a fresh pipe. Returns a writer: call it with the bytes the stream
+    carries and whether the write end then closes (stream closed) or stays open (a terminal that
+    will never answer)."""
+    open_writers: list[int] = []
+
+    def _drive(data: bytes | None, *, close_writer: bool = False) -> int:
+        read_fd, write_fd = os.pipe()
+        if data:
+            os.write(write_fd, data)
+        if close_writer:
+            os.close(write_fd)
+        else:
+            open_writers.append(write_fd)  # open writer == silence, not EOF
+        monkeypatch.setattr(sys, "stdin", _PipeStdin(read_fd))
+        return read_fd
+
+    yield _drive
+    for fd in open_writers:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------------------------------------
+# The real terminal (fd 0 and fd 1 are ttys). Round 1's bound died here; these are the tests.
+# ---------------------------------------------------------------------------------------------
+
+def test_unanswered_prompt_on_a_real_terminal_times_out_with_notices(pty_run):
+    """Nobody types on the pty: the restore prompt resolves to its safe default within its
+    deadline, announces the wait on the screen, and the wait is visible in update.log."""
+    run = pty_run("unanswered", timeout="3.0", notice="1.0")
+    run.expect("PARK")
+    report = run.result()
+    _assert_bound_installed(report)
+    assert report.get("ok") is True, report
+    assert report.get("restore") is False  # EOF at the deadline == "skip the restore", changes intact
+    assert "Restore local changes now? [Y/n]" in run.screen
+    assert "Waiting up to 3s" in run.screen
+    assert "still waiting on stdin" in run.screen
+    assert "No answer after 3s" in run.screen
+    log = (run.home / "logs" / "update.log").read_text()
+    assert "Restore local changes now? [Y/n]" in log  # the prompt: the incident's last log line for 12 h
+    assert "Waiting up to 3s" in log
+    assert "⏳ still waiting on stdin" in log  # ... now announced, while it happens, every minute
+    assert "⏱ No answer after 3s" in log
+
+
+def test_typed_answers_on_a_real_terminal_resolve_exactly_as_today(pty_run):
+    """The keyboard at a human's hands is unchanged: y restores, n skips, bare Enter keeps the
+    prompt's local default (yes)."""
+    run = pty_run("typed", timeout="30.0", notice="10.0")
+    run.expect("READY0")
+    run.type_bytes(b"y\n")
+    run.expect("READY1")
+    run.type_bytes(b"n\n")
+    run.expect("READY2")
+    run.type_bytes(b"\n")
+    report = run.result()
+    _assert_bound_installed(report)
+    assert report.get("answers") == [True, False, True], report
+    assert report.get("builtin_restored") is True, report
+
+
+def test_masked_secret_prompt_still_returns_the_typed_key(pty_run):
+    """It reads ``sys.stdin.read(1)`` in raw mode, so Enter arrives as ``\\r``: the bound must not
+    touch the stream (round 1's wrapper waited for a line raw mode never sends and lost the key)."""
+    run = pty_run("secret", timeout="8.0", notice="10.0")
+    run.expect("READY")
+    run.type_bytes(b"abc\r")
+    report = run.result()
+    _assert_bound_installed(report)
+    assert report.get("secret") == "abc", report
+
+
+def test_later_updater_prompts_decline_after_the_first_deadline(pty_run, tmp_path):
+    """The isatty gates on the config and upstream prompts open for real (a pty), so they reach
+    the bound: the first expires after its deadline ("n"), and the retired run declines the second
+    at once instead of waiting another full deadline."""
+    work = tmp_path / "repo"
+    work.mkdir()
+    run = pty_run("prompts", timeout="3.0", notice="10.0", cwd=work)
+    run.expect("PARK")
+    report = run.result()
+    _assert_bound_installed(report)
+    assert report.get("config") == "n", report  # wizard declined: its fd-level readers stay unreachable
+    assert report.get("upstream") is False, report
+    assert run.screen.count("No answer after 3s") == 1  # one deadline; the next prompt did not wait
+    assert "Skipped." in run.screen
+
+
+@pytest.mark.parametrize("eat", ("answer", "expire"))
+def test_next_reader_of_fd_0_gets_its_byte_after_the_prompt_ends(pty_run, eat):
+    """No reader may outlive its prompt: after the bounded prompt ends (answered here, expired in
+    the sibling arm) and the builtin is restored, the NEXT byte typed must reach the next reader."""
+    run = pty_run("theft", timeout="30.0" if eat == "answer" else "2.0", notice="10.0", eat=eat)
+    if eat == "answer":
+        run.expect("READY")
+        run.type_bytes(b"y\n")
+    run.expect("RESTORED")
+    run.type_bytes(b"Z\n")  # canonical mode delivers a line on Enter; the first byte read must be Z
+    report = run.result()
+    _assert_bound_installed(report)
+    assert report.get("first") == ("y" if eat == "answer" else "expired"), report
+    assert report.get("builtin_restored") is True, report
+    assert report.get("later_byte") == "Z", f"the keystroke was stolen: {report}"
+
+
+# ---------------------------------------------------------------------------------------------
+# The builtin's contract, pinned on a pipe (fast, in-process). Where the tty seam above cannot see.
+# ---------------------------------------------------------------------------------------------
+
+def test_bare_enter_answers_empty_string(pipe_stdin):
+    pipe_stdin(b"\n")
+    from hermes_cli.update_cmd_wait import BoundedInput
+    assert BoundedInput(timeout=30.0)("Q> ") == ""
+
+
+def test_typed_letter_returns_before_the_deadline(pipe_stdin):
+    pipe_stdin(b"y\n")
+    from hermes_cli.update_cmd_wait import BoundedInput
+    assert BoundedInput(timeout=30.0)() == "y"
+
+
+def test_partial_line_at_end_of_stream_is_the_answer_like_the_builtin(pipe_stdin):
+    """``printf abc | python -c 'input()'`` returns 'abc'; the bound must not invent an EOFError."""
+    pipe_stdin(b"abc", close_writer=True)
+    from hermes_cli.update_cmd_wait import BoundedInput
+    assert BoundedInput(timeout=30.0)() == "abc"
+
+
+def test_closed_stream_is_eof_now_and_does_not_retire_the_run(pipe_stdin):
+    """A closed stdin is not a deadline: EOFError today, and a later prompt may still be served."""
+    pipe_stdin(b"", close_writer=True)
+    from hermes_cli.update_cmd_wait import BoundedInput
+    bounded = BoundedInput(timeout=30.0)
     with pytest.raises(EOFError):
-        input("A prompt outside hermes_cli.update_cmd*: ")
-    assert clock.now - started <= 901.0
-
-    assert sys.stdin.read() == ""       # the other two ways text leaves this stream
-    assert list(sys.stdin) == []
-
-
-def test_the_deadline_bounds_the_config_prompt(monkeypatch, capsys):
-    """Skipping is the safe default: "y" opens an interactive migration this run cannot serve."""
-    _bounded_run(monkeypatch)
-    _as_tty(monkeypatch)
-
-    assert update_cmd_config._ask_configure_new_options(assume_yes=False, gateway_mode=False) == "n"
-    assert "No answer after 900s" in capsys.readouterr().out
+        bounded()
+    assert bounded.expired is False
+    pipe_stdin(b"z\n")
+    assert bounded() == "z"
 
 
-def test_the_deadline_bounds_the_upstream_prompt(monkeypatch, tmp_path, capsys):
-    """The upstream-remote question sits on the same path: unanswered means no remote, no block."""
-    from hermes_cli import update_cmd_git
+def test_expiry_retires_the_run_and_leaves_later_bytes_unconsumed(pipe_stdin, monkeypatch):
+    """One deadline per run: after an expiry every later prompt answers EOF at once — and it does
+    NOT eat what the next reader will want."""
+    from hermes_cli.update_cmd_wait import BoundedInput
+    pipe_stdin(None)  # a stream that will never answer
+    bounded = BoundedInput(timeout=2.0, notice_every=100.0)
+    started = time.monotonic()
+    with pytest.raises(EOFError):
+        bounded()
+    assert time.monotonic() - started >= 2.0  # it waited its deadline before giving up
+    assert bounded.expired is True
+    answer_fd, answer_write = os.pipe()
+    os.write(answer_write, b"z")
+    os.close(answer_write)
+    monkeypatch.setattr(sys, "stdin", _PipeStdin(answer_fd))
+    with pytest.raises(EOFError):
+        bounded()  # retired: answers immediately
+    assert os.read(answer_fd, 1) == b"z"  # and the pending byte was never consumed
 
-    _bounded_run(monkeypatch)
-    _as_tty(monkeypatch)
 
-    assert update_cmd_git._offer_upstream_remote(["git"], tmp_path, assume_yes=False,
-                                                input_fn=None) is False
-    out = capsys.readouterr().out
-    assert "No answer after 900s" in out
-    assert "Adding upstream remote" not in out
+def test_carriage_return_stays_content_on_a_non_tty(pipe_stdin):
+    """Measured builtin behaviour (``input()`` on ``a\\rb\\r`` returns it whole): only a tty treats
+    Enter's ``\\r`` as end of line."""
+    pipe_stdin(b"a\rb\r", close_writer=True)
+    from hermes_cli.update_cmd_wait import BoundedInput
+    assert BoundedInput(timeout=30.0)() == "a\rb\r"
 
 
-def test_the_run_installs_and_restores_the_bounded_stdin(monkeypatch, tmp_path):
-    """One install point, restored by ``_finalize_update_output`` — no run keeps a bound stdin."""
-    import hermes_constants
+def test_stdin_without_a_descriptor_falls_back_to_the_real_builtin(monkeypatch):
+    """In-process harnesses that replace sys.stdin with a StringIO must not wedge on select."""
+    monkeypatch.setattr(sys, "stdin", io.StringIO("hello\n"))
+    from hermes_cli.update_cmd_wait import BoundedInput
+    assert BoundedInput(timeout=30.0)() == "hello"
 
-    from hermes_cli import update_cmd_wait
 
-    monkeypatch.setattr(hermes_constants, "get_default_hermes_root", lambda: tmp_path)
-    real_stdin = sys.stdin
-
-    state = main_dashboard._install_hangup_protection()
+def test_install_and_restore_swap_the_builtin_and_put_it_back():
+    from hermes_cli.update_cmd_wait import BoundedInput, install_prompt_bound, restore_prompt_bound
+    original = builtins.input
     try:
-        assert isinstance(sys.stdin, update_cmd_wait.BoundedStdin)
-        assert state["prev_stdin"] is real_stdin
+        previous = install_prompt_bound(timeout=1.0, notice_every=0.5)
+        assert isinstance(builtins.input, BoundedInput)
     finally:
-        main_dashboard._finalize_update_output(state)
-
-    assert sys.stdin is real_stdin
+        restore_prompt_bound(previous)
+    assert builtins.input is original
