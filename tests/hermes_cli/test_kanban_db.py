@@ -401,6 +401,7 @@ def test_terminal_provider_exit_blocks_after_one_attempt_in_either_lane(kanban_h
         tid = kb.create_task(conn, title="terminal", assignee="a", max_retries=5)
         claimed = kb.claim_task(conn, tid, claimer=f"{host}:w0")
         if lane == "review":
+            kb.add_comment(conn, tid, "worker", "deliverable: none")  # crash-lane fixture ships nothing
             assert kb.request_review(conn, tid, summary="done", reviewer="r",
                                      expected_run_id=claimed.current_run_id)
             assert kb.claim_review_task(conn, tid, claimer=f"{host}:r0") is not None
@@ -931,9 +932,11 @@ def test_dir_child_completion_unblocks_deferred_scratch_parent(kanban_home, tmp_
         parent_ws = kbw.resolve_workspace(p_task)
         kbw.set_workspace_path(conn, parent, parent_ws)
 
+        kb.add_comment(conn, parent, "worker", "deliverable: none")  # teardown regression fixture ships nothing
         kb.complete_task(conn, parent, result="handoff")
         assert parent_ws.exists(), "deferred while dir child active"
 
+        kb.add_comment(conn, child, "worker", "deliverable: none")
         kb.complete_task(conn, child, result="built")
 
     assert not parent_ws.exists(), (
@@ -1005,6 +1008,7 @@ def test_symlinked_workspaces_root_does_not_widen_scratch_cleanup(kanban_home, t
         # Legacy explicit-path scratch task pointing straight at user data.
         t = kb.create_task(conn, title="scratch")
         kbw.set_workspace_path(conn, t, victim)
+        kb.add_comment(conn, t, "worker", "deliverable: none")  # symlink guard fixture ships nothing
         assert kb.complete_task(conn, t, result="done")
     assert (victim / "keep.txt").is_file()
 
@@ -1397,6 +1401,7 @@ def test_link_tasks_no_dependency_wait_when_parent_done(kanban_home):
     """A done parent demotes nothing and reports no gate."""
     with kbc.connect() as conn:
         parent = kb.create_task(conn, title="done parent")
+        kb.add_comment(conn, parent, "worker", "deliverable: none")  # link-gate fixture ships nothing
         kb.complete_task(conn, parent, result="done")
         child = kb.create_task(conn, title="follower")
 
@@ -1453,6 +1458,7 @@ def test_unlink_tasks_triggers_recompute_ready(kanban_home):
     with kbc.connect() as conn:
         # A is done.
         a = kb.create_task(conn, title="parent-done")
+        kb.add_comment(conn, a, "worker", "deliverable: none")  # unlink regression fixture ships nothing
         kb.complete_task(conn, a, result="done")
 
         # C is running (not done) — blocks child B.

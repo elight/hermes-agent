@@ -108,6 +108,7 @@ def test_dependency_then_parent_done_promotes(kanban_home: Path) -> None:
         with kb.write_txn(conn):
             conn.execute("UPDATE tasks SET status='ready' WHERE id=?", (parent,))
         kb.claim_task(conn, parent, claimer="worker")
+        kb.add_comment(conn, parent, "worker", "deliverable: none")  # dependency test ships nothing
         kb.complete_task(conn, parent, result="done")
         kb.recompute_ready(conn)
         assert kb.get_task(conn, child).status == "ready"
@@ -183,6 +184,7 @@ def test_dependency_block_with_open_parent_stays_parked_across_dispatch_tick(
         with kb.write_txn(conn):
             conn.execute("UPDATE tasks SET status='ready' WHERE id=?", (parent,))
         kb.claim_task(conn, parent, claimer="alice")
+        kb.add_comment(conn, parent, "worker", "deliverable: none")  # dependency test ships nothing
         kb.complete_task(conn, parent, result="done")
         res2 = kbd.dispatch_once(conn, spawn_fn=fake_spawn)
         assert child in [row[0] for row in res2.spawned]

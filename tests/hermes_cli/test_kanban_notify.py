@@ -565,6 +565,7 @@ async def test_notifier_wakes_origin_for_review_and_keeps_subscription(kanban_ho
         )
         task = kb.claim_task(conn, task_id, claimer="builder:1")
         assert task is not None
+        kb.add_comment(conn, task_id, "worker", "deliverable: none")  # notify test ships nothing
         assert kb.request_review(
             conn,
             task_id,
@@ -1060,6 +1061,7 @@ def _make_done_task_with_sub(kb, conn, *, title, chat_id):
         conn, task_id=tid, platform="telegram", chat_id=chat_id,
         notifier_profile="default",
     )
+    kb.add_comment(conn, tid, "worker", "deliverable: none")  # GC fixture ships nothing
     assert kb.complete_task(conn, tid, summary="done")
     return tid
 
