@@ -30,17 +30,41 @@ after the dispatch lock is released). Each tick:
    `task_events` rows past a persisted watermark.
 2. First sight of a board seeds the watermark at the event head: **history is
    never paged retroactively.**
-3. Classifies each new event (below), renders the page, sends it through
-   `hermes -p <send_profile> send --to matrix:<room> --file … --json`, and
-   demands a `message_id` in the JSON result — the notify-evan-matrix ground
-   truth. A send without an id is logged as a failure, not counted as delivered.
+3. Classifies each new event (below), renders the page, and **enqueues it into
+   a durable delivery queue** (`plugin-data/kanban-gate-pager/pending.json`).
+   Then the tick is done — it does not send.
 4. Watermarks are keyed by the **resolved DB path**, not the slug: several
    slugs can pin one physical file (`HERMES_KANBAN_DB`), and a per-slug
    watermark would page those events once per slug.
 
-The watermark advances **after** the sends, so a crash mid-tick re-pages
-rather than silently dropping a page. Duplicate pings are recoverable; a
-silent gate is the failure this plugin exists to fix.
+## Delivery: a queue and a worker, never the tick thread
+
+A worker thread started by the plugin drains the queue. It claims the oldest
+due record, runs `hermes -p <send_profile> send --to matrix:<room> --file …
+--json`, and demands a `message_id` in the JSON result — the notify-evan-matrix
+ground truth; a send without an id is a failure, not a delivery. On success the
+record leaves the queue; on failure it stays and retries with exponential
+backoff (`retry_backoff_seconds` doubled per attempt, capped at
+`max_retry_backoff_seconds`).
+
+Why a queue and not inline sends: `on_kanban_dispatch_tick` fires on the
+dispatcher thread, which runs every board one after another — a cold `hermes`
+CLI start costs 5-7 s and a send up to `send_timeout_seconds`, so inline sends
+would hold every board's dispatch behind each page.
+
+Why the watermark may advance at enqueue time: the page is already durable in
+`pending.json` before the watermark moves, so advancing can never strand a
+page. The queue records are keyed `db-digest:event-id`, which also keeps the
+"one page per card per gate entry" dedup (a crash between enqueue and
+watermark write replays the rescan without duplicating a page). A crash
+between claim and send redelivers after the claim goes stale
+(`send_timeout_seconds` + 30 s). At-least-once is deliberate: duplicate pings
+are recoverable; a silent gate is the failure this plugin exists to fix.
+
+Mutual exclusion lives in the filesystem, not in a module lock: `flock` on
+`queue.lock` (precedent: `hermes_cli/plugins_state.py`) plus an in-queue
+`claimed_at` stamp, so plugin reloads that leave an old worker running — or a
+second process sharing the file — still deliver each record once.
 
 ### What pages, and what never does
 
@@ -54,11 +78,26 @@ silent gate is the failure this plugin exists to fix.
 | `transient` blocks | **never** | may clear on retry |
 | `respawn_guarded`, `crashed`, `timed_out`, `status`, … | **never** | dispatcher bookkeeping, auto-retried |
 
-Dedup is per **gate entry**: the watermark pages every *new* blocking event,
-so unblock → re-block pages again (a fresh human wait), while a parked card's
-later ticks — including respawn-guard events appended every tick — see no new
-events and stay silent. Review requests addressed to an agent reviewer (Levi)
-do not page; Evan reads those through the review lane.
+Dedup is per **gate entry**: the watermark + queue key page every *new*
+blocking event, so unblock → re-block pages again (a fresh human wait), while a
+parked card's later ticks — including respawn-guard events appended every tick
+— see no new events and stay silent. Review requests addressed to an agent
+reviewer (Levi) do not page; Evan reads those through the review lane.
+
+Two classification calls, stated on purpose (the audit counted both, the card
+build list left both out):
+
+* `completion_blocked_empty_result` / `completion_blocked_hallucination` do
+  **not** page. They mark a worker's *result* rejected by completion audit, not
+  a card parked waiting on a human decision; the run re-queues automatically.
+  If that re-queue ever proves silent in practice, adding both kinds is a
+  branch on `build_page`'s kind chain.
+* A breaker-parked card pages on `gave_up`; if an operator later classifies it
+  in place (`block_task` on an already-blocked card appends a `blocked` event
+  with a kind, `kanban_db.py:3164-3177`), the same parking pages a **second**
+  time. Accepted: the second page carries the operator's classification, which
+  is new information, and suppressing it would need cross-event state for no
+  real gain.
 
 ## Why events-scanning and not the lifecycle hooks
 
@@ -84,6 +123,9 @@ kanban:
     human_block_kinds: [needs_input, capability]
     human_reviewers: [evan]
     send_timeout_seconds: 60
+    retry_backoff_seconds: 30        # doubled per failed attempt…
+    max_retry_backoff_seconds: 900   # …capped here
+    poll_seconds: 5                  # worker wake bound between sends
 ```
 
 ## Declared private imports
@@ -103,12 +145,18 @@ Everything else is the public hook surface, stdlib `sqlite3`, and stdlib
 
 The hook is an observer: every exception is swallowed at the boundary with a
 warning (a broken pager must never break a dispatch tick). Config unreadable →
-defaults. Send fails → logged error with the target and the CLI output; the
-watermark has already advanced, so **one failed send costs one page** — the
-trade is deliberate (the alternative, re-paging on every tick until a send
-succeeds, recreates the ping-storm the dedup requirement forbids). Recovery:
-`hermes -p ops send` by hand, or bump nothing — the next gate event pages
-again on its own.
+defaults. The delivery worker catches everything per iteration and outlives
+any single bad send.
+
+A failed send does **not** cost a page: the record stays in `pending.json`
+and retries on backoff until the CLI reports a `message_id`, and the queue is
+durable, so a gateway restart picks the same records up where they died
+(`_maybe_resume_delivery` wakes the worker on every tick that finds queued
+work — a homeserver outage drains itself once the transport recovers).
+If Matrix stays down long enough to matter, the log carries every failed
+attempt (`… returned no message_id …`, `… will retry`), and
+`cat ~/.hermes/plugin-data/kanban-gate-pager/pending.json` shows what is
+still owed.
 
 ## Tests
 

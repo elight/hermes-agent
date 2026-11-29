@@ -11,14 +11,16 @@ the board and the reason.
 
 It subscribes to ``on_kanban_dispatch_tick``, which fires once per board in
 the dispatcher process strictly after the dispatch lock is released, and scans
-``task_events`` past a watermark claimed inside the board DB. The scan-claim
-design is deliberate: ``gave_up`` and ``review_requested`` fire no lifecycle
-hook at all (they only append events), the events table is the single complete
-surface, and the persisted watermark is what makes "one page per card per gate
-entry, not one per tick" true across processes and restarts.
-
-Everything is best-effort: the observer must never break a dispatch tick, so
-every failure is swallowed at the boundary with a warning. See README.md.
+``task_events`` past a watermark persisted in the plugin's data dir. The
+scan design is deliberate: ``gave_up`` and ``review_requested`` fire no
+lifecycle hook at all (they only append events), the events table is the
+single complete surface, and the persisted watermark is what makes "one page
+per card per gate entry, not one per tick" true across processes and restarts.
+Queued pages are delivered by the plugin's own worker thread — the tick only
+enqueues, so the shared dispatcher thread never waits on a send — and the
+durable queue retries a failed send instead of dropping it. Everything is
+best-effort: the observer must never break a dispatch tick, so every failure
+is swallowed at the boundary with a warning. See README.md.
 """
 
 from __future__ import annotations

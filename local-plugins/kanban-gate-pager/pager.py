@@ -1,6 +1,6 @@
-"""The pager's per-tick work: claim new gate events, page the ones waiting on Evan.
+"""The pager's per-tick work: queue pages for gate events waiting on Evan.
 
-Three deliberate choices are load-bearing (README.md carries the full case):
+Four deliberate choices are load-bearing (README.md carries the full case):
 
 * We read ``task_events``, not lifecycle hooks. ``gave_up`` and
   ``review_requested`` fire no hook at all — they exist only as events — so the
@@ -11,18 +11,29 @@ Three deliberate choices are load-bearing (README.md carries the full case):
 * Delivery shells out to ``hermes -p ops send`` — the one Matrix path proven to
   carry the real ``m.mentions`` field (notify-evan-matrix; PR #32). A plugin
   must not re-implement the adapter, or it silently regresses the mention.
+* Delivery runs on the pager's own worker thread, off the dispatcher thread
+  (a cold CLI start alone costs 5-7 s and a send up to ``send_timeout_seconds``,
+  and one dispatcher tick paces every board). Before the watermark advances,
+  every page is durable in ``pending.json``; the worker removes a record only
+  once the CLI returns a ``message_id``. A failed send is therefore retried —
+  by the worker on its backoff, and by the next process after a crash — never
+  dropped. At-least-once is deliberate: duplicate pings are recoverable, a
+  silent gate is not.
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
 import sqlite3
 import subprocess
 import tempfile
+import threading
+import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +52,12 @@ DEFAULTS = {
     "human_block_kinds": ["needs_input", "capability"],
     "human_reviewers": ["evan"],
     "send_timeout_seconds": 60,
+    # Delivery worker: a failed send retries after retry_backoff_seconds,
+    # doubled per attempt up to max_retry_backoff_seconds; poll_seconds bounds
+    # how long a due retry waits when no tick wakes the worker first.
+    "retry_backoff_seconds": 30.0,
+    "max_retry_backoff_seconds": 900.0,
+    "poll_seconds": 5.0,
 }
 
 # Event kinds that mean "a human is now the critical path". ``dependency_wait``
@@ -81,11 +98,15 @@ def _state_dir() -> Path:
     return plugin_data_dir(PLUGIN_NAME)
 
 
+def _db_digest(db_path: Path) -> str:
+    """Stable identity for a physical board DB (see ``_watermark_path``)."""
+    return hashlib.sha256(str(db_path).encode("utf-8")).hexdigest()[:16]
+
+
 def _watermark_path(db_path: Path) -> Path:
     """One watermark per physical DB, not per slug: several slugs can pin one
     file, and a per-slug watermark would page that board's events twice."""
-    digest = hashlib.sha256(str(db_path).encode("utf-8")).hexdigest()[:16]
-    return _state_dir() / f"{digest}.watermark"
+    return _state_dir() / f"{_db_digest(db_path)}.watermark"
 
 
 def _read_watermark(path: Path) -> Optional[int]:
@@ -101,15 +122,203 @@ def _write_watermark(path: Path, value: int) -> None:
     tmp.replace(path)
 
 
+# --------------------------------------------------------- delivery queue --
+#
+# One durable JSON file, shared by every board, drained by a worker thread.
+# The tick is a producer: it appends gate pages and never sends. The worker
+# is the sender: it claims the oldest due record, attempts it, and removes
+# it only once the CLI reports a message_id.
+#
+# Mutual exclusion lives in the filesystem, not in a module-level lock: a
+# plugin reload (``discover_plugins(force=True)``) can leave a previous
+# module instance's worker running alongside the new one, and two gateway
+# processes are possible in dev. ``flock`` (precedent: plugins_state.py) plus
+# an in-queue ``claimed_at`` stamp make one record deliver exactly once
+# regardless of how many pollers share the file. A claim older than
+# ``send_timeout_seconds`` + slack is dead — the holder crashed — and becomes
+# claimable again, so a crash mid-send redelivers rather than wedging the
+# queue. All writes are tmp+rename.
+
+_QUEUE_LOCK = threading.Lock()
+_WAKE = threading.Event()
+_WORKER: Optional[threading.Thread] = None
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover — non-POSIX dev hosts: process-local only
+    fcntl = None  # type: ignore[assignment]
+
+
+@contextlib.contextmanager
+def _queue_locked() -> Iterator[None]:
+    """Exclusive access to pending.json across threads, module re-imports,
+    and processes sharing the file. Degrades to the process lock where
+    ``fcntl`` is unavailable (Windows dev boxes; the fleet is POSIX)."""
+    with _QUEUE_LOCK:
+        if fcntl is None:
+            yield
+            return
+        with open(_state_dir() / "queue.lock", "a+", encoding="utf-8") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def _pending_path() -> Path:
+    return _state_dir() / "pending.json"
+
+
+def _claim_stale_seconds(cfg: dict[str, Any]) -> float:
+    """A claim whose holder has not finished within the send timeout plus
+    slack is abandoned: the sender died with it."""
+    return float(cfg["send_timeout_seconds"]) + 30.0
+
+
+def _read_pending(path: Path) -> list[dict[str, Any]]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def _write_pending(path: Path, records: list[dict[str, Any]]) -> None:
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(records), encoding="utf-8")
+    tmp.replace(path)
+
+
+def _enqueue(slug: str, db_path: Path, pages: list[tuple[int, str]]) -> int:
+    """Durably append ``(event_id, page)`` records; returns how many were new.
+
+    Keyed ``db-digest:event-id`` so a crash between the enqueue and the
+    watermark write replays the rescan without duplicating a page: the dedup
+    that used to live only in the watermark now lives in the queue key too.
+    """
+    if not pages:
+        return 0
+    digest = _db_digest(db_path)
+    now = time.time()
+    path = _pending_path()
+    with _queue_locked():
+        records = _read_pending(path)
+        known = {str(r.get("key")) for r in records}
+        added = 0
+        for event_id, page in pages:
+            key = f"{digest}:{event_id}"
+            if key in known:
+                continue
+            records.append({"key": key, "slug": slug, "page": page, "attempts": 0, "due": now})
+            added += 1
+        if added:
+            _write_pending(path, records)
+    if added:
+        _WAKE.set()
+    return added
+
+
+def _ensure_worker() -> None:
+    global _WORKER
+    with _QUEUE_LOCK:
+        if _WORKER is not None and _WORKER.is_alive():
+            return
+        _WORKER = threading.Thread(
+            target=_delivery_loop, name="kanban-gate-pager", daemon=True
+        )
+        _WORKER.start()
+
+
+def _claim_due(cfg: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """Claim the oldest due record: stamp ``claimed_at`` durably, then return
+    it. Other pollers skip live claims, so a record in flight sends once; a
+    claim older than the send timeout plus slack belongs to a dead sender and
+    goes back into circulation (at-least-once)."""
+    now = time.time()
+    stale_after = _claim_stale_seconds(cfg)
+    with _queue_locked():
+        path = _pending_path()
+        records = _read_pending(path)
+        due = [
+            r
+            for r in records
+            if float(r.get("due", 0.0)) <= now
+            and now - float(r.get("claimed_at", 0.0)) >= stale_after
+        ]
+        if not due:
+            return None
+        due.sort(key=lambda r: (float(r.get("due", 0.0)), str(r.get("key", ""))))
+        record = due[0]  # the same dict object held in records
+        record["claimed_at"] = now
+        _write_pending(path, records)
+    return record
+
+
+def _mark_delivered(key: str) -> None:
+    path = _pending_path()
+    with _queue_locked():
+        records = _read_pending(path)
+        remaining = [r for r in records if r.get("key") != key]
+        if len(remaining) != len(records):
+            _write_pending(path, remaining)
+
+
+def _mark_failed(key: str, cfg: dict[str, Any]) -> None:
+    path = _pending_path()
+    with _queue_locked():
+        records = _read_pending(path)
+        for r in records:
+            if r.get("key") != key:
+                continue
+            attempts = int(r.get("attempts", 0)) + 1
+            backoff = float(cfg["retry_backoff_seconds"]) * (2 ** min(attempts - 1, 16))
+            r["attempts"] = attempts
+            r["due"] = time.time() + min(backoff, float(cfg["max_retry_backoff_seconds"]))
+            r.pop("claimed_at", None)  # the holder survived; it may claim again
+        _write_pending(path, records)
+
+
+def _delivery_loop() -> None:
+    """The pager's only sender. Runs off the dispatcher thread, forever."""
+    while True:
+        try:
+            cfg = settings()
+            if not cfg.get("enabled", True):
+                _WAKE.wait(float(cfg["poll_seconds"]))
+                _WAKE.clear()
+                continue
+            record = _claim_due(cfg)
+            if record is None:
+                _WAKE.wait(float(cfg["poll_seconds"]))
+                _WAKE.clear()
+                continue
+            if send_page(cfg, str(record["page"])):
+                _mark_delivered(str(record["key"]))
+            else:
+                _mark_failed(str(record["key"]), cfg)
+                logger.warning(
+                    "kanban-gate-pager: page %s failed (attempt %s), will retry",
+                    record["key"], record.get("attempts", 0) + 1,
+                )
+        except Exception:  # the worker must outlive every bad tick and send
+            logger.exception("kanban-gate-pager: delivery loop iteration failed")
+            time.sleep(1.0)
+
+
 # -------------------------------------------------------------- the scan --
 
 def tick_board(slug: str) -> int:
-    """Page every gate event committed since this board's last tick.
+    """Queue every gate event committed since this board's last tick.
 
-    Returns the number of pages sent. The watermark advances after the sends,
-    never before: a crash mid-tick re-pages rather than silently dropping a
-    page (duplicate pings are recoverable; a silent gate is the failure this
-    card exists to fix).
+    Returns the number of new pages enqueued (delivery happens on the worker
+    thread, never here). Durability order is the contract: pages land in
+    ``pending.json`` *before* the watermark advances, so the advance can never
+    strand a page — the only ways to lose a gate are to never scan it (watermark
+    not yet advanced — retried next tick) or to lose the queue file (same file
+    the watermark lives in). A crash after enqueue, before delivery, re-pages
+    from the queue on the next process; duplicate pings are recoverable, a
+    silent gate is the failure this card exists to fix.
     """
     cfg = settings()
     if not cfg.get("enabled", True):
@@ -123,18 +332,30 @@ def tick_board(slug: str) -> int:
 
     scan = _new_events(db_path, slug)
     if scan is None:  # first sight: seeded at the head, never page history
+        _maybe_resume_delivery()
         return 0
     events, head = scan
 
-    sent = 0
+    pages: list[tuple[int, str]] = []
     for event in events:
         page = build_page(cfg, slug, event)
-        if page is None:
-            continue
-        if send_page(cfg, page):
-            sent += 1
+        if page is not None:
+            pages.append((int(event["id"]), page))
+    added = _enqueue(slug, db_path, pages)
     _write_watermark(_watermark_path(db_path), head)
-    return sent
+    _maybe_resume_delivery()
+    return added
+
+
+def _maybe_resume_delivery() -> None:
+    """Start (or wake) the delivery worker whenever the queue holds work.
+
+    Cheap read per tick; this is also how pages left queued by a crashed or
+    restarted gateway get moving again without waiting for a new gate event.
+    """
+    if _read_pending(_pending_path()):
+        _WAKE.set()
+        _ensure_worker()
 
 
 def _new_events(db_path: Path, slug: str) -> Optional[tuple[list[dict[str, Any]], int]]:
@@ -247,7 +468,12 @@ def _board_line(slug: str) -> str:
 def send_page(cfg: dict[str, Any], page: str) -> bool:
     """One Matrix send through ``hermes -p <profile> send``. True when the CLI
     reported a ``message_id`` (the notify-evan-matrix ground truth; a bare
-    exit-0 without an id is NOT proof of delivery)."""
+    exit-0 without an id is NOT proof of delivery).
+
+    Called only from the delivery worker — ``send_timeout_seconds`` bounds that
+    thread's stall, never the dispatcher's. A ``False`` here means "retry", not
+    "drop": the caller keeps the queue record for another attempt.
+    """
     target = f"matrix:{cfg['room']}"
     argv = [
         str(cfg["hermes_bin"]), "-p", str(cfg["send_profile"]), "send",
