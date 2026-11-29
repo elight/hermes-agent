@@ -108,3 +108,90 @@ def test_an_error_answer_is_logged_with_its_code(wire, caplog, code):
         assert _answer_with_error(code, "handler crashed: TypeError") == [None]
 
     assert any(str(code) in r.getMessage() and "handler crashed" in r.getMessage() for r in caplog.records)
+
+
+class _FakeTimer:
+    """Records armed watchdogs; tests fire them by hand (pattern: test_detached_loop_keepalive)."""
+    created: list = []
+
+    def __init__(self, delay, callback):
+        self.delay, self.callback = delay, callback
+        self.daemon = False
+        _FakeTimer.created.append(self)
+
+    def start(self):
+        pass
+
+    def cancel(self):
+        pass
+
+
+class _NamedClient:
+    def __init__(self, name):
+        self.client_identity = {"name": name, "version": "1.0", "kind": "desktop"}
+
+
+def _handoff_env(wire, monkeypatch, *names):
+    monkeypatch.setattr(server_requests.threading, "Timer", _FakeTimer)
+    _FakeTimer.created = []
+    clients = [_NamedClient(n) for n in names]
+    monkeypatch.setattr(server_requests, "_clients", lambda sid: list(clients))
+    return clients
+
+
+def test_the_handoff_log_names_which_client_was_handed_the_prompt(wire, monkeypatch, caplog):
+    """A written request frame must name its receiving clients at INFO: when the renderer then stays
+    silent (advertising client, no handler), the timeout is no longer the only record of the wait."""
+    _handoff_env(wire, monkeypatch, "Hermex", "Hermes Desktop")
+    with caplog.at_level("INFO", logger="tui_gateway.server_requests"):
+        server_requests.send_async("approval", "s1",
+                                   {"request_id": "r1", "command": "rm", "description": ""},
+                                   lambda result: None)
+    line = next(r.getMessage() for r in caplog.records if "written to" in r.getMessage())
+    assert "approval" in line and "srq-" in line and "Hermex" in line and "Hermes Desktop" in line
+    assert "session=s1" in line and "correlation=r1" in line
+
+
+def test_a_request_parked_for_reconnect_replay_says_so(wire, monkeypatch, caplog):
+    _handoff_env(wire, monkeypatch)  # no answering client attached
+    with caplog.at_level("INFO", logger="tui_gateway.server_requests"):
+        server_requests.send_async("approval", "s1",
+                                   {"request_id": "r1", "command": "rm", "description": ""},
+                                   lambda result: None)
+    line = next(r.getMessage() for r in caplog.records if "written to" in r.getMessage())
+    assert "no live client (replayed on reconnect)" in line
+
+
+def test_an_unanswered_prompt_warns_by_naming_the_quiet_clients(wire, monkeypatch, caplog):
+    """The Hermex case: advertised server_requests, received the approval frame, has no handler —
+    answers nothing. Within a minute the log must say the prompt reached that app and no window
+    answered, instead of the wait dying silently at its (hours-long) deadline."""
+    _handoff_env(wire, monkeypatch, "Hermex")
+    server_requests.send_async("approval", "s1",
+                               {"request_id": "r1", "command": "rm", "description": ""},
+                               lambda result: None)
+    assert len(_FakeTimer.created) == 1
+    with caplog.at_level("WARNING", logger="tui_gateway.server_requests"):
+        _FakeTimer.created[-1].callback()
+    warning = next(r for r in caplog.records if "unanswered" in r.getMessage())
+    assert "approval" in warning.getMessage() and "Hermex" in warning.getMessage()
+
+
+def test_the_watchdog_is_quiet_once_the_prompt_is_answered_or_withdrawn(wire, monkeypatch, caplog):
+    _handoff_env(wire, monkeypatch, "Hermex")
+    server_requests.send_async("approval", "s1",
+                               {"request_id": "r1", "command": "rm", "description": ""},
+                               lambda result: None)
+    rid = wire[-1][1]
+    assert server_requests.resolve_response({"jsonrpc": "2.0", "id": rid, "result": {"value": "once"}})
+    with caplog.at_level("WARNING", logger="tui_gateway.server_requests"):
+        _FakeTimer.created[-1].callback()
+    assert not [r for r in caplog.records if "unanswered" in r.getMessage()]
+
+    server_requests.send_async("approval", "s2",
+                               {"request_id": "r2", "command": "rm", "description": ""},
+                               lambda result: None)
+    server_requests.cancel("s2")
+    with caplog.at_level("WARNING", logger="tui_gateway.server_requests"):
+        _FakeTimer.created[-1].callback()
+    assert not [r for r in caplog.records if "unanswered" in r.getMessage()]

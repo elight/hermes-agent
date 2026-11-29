@@ -38,6 +38,7 @@ return the same ``None`` an error response produces without writing the frame (#
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import threading
@@ -177,6 +178,60 @@ def _emit_cancel(req: ServerRequest, reason: str) -> None:
     _emit("request.cancel", req.sid, {"id": req.id, "method": req.method, "reason": reason})
 
 
+#: A client that advertised ``server_requests`` but has no handler for one method answers NOTHING —
+#: the frame is dropped in the renderer and the wait sat silent until its deadline (approvals can be
+#: configured for hours). Warn once at this delay naming the clients that received the frame, so an
+#: unrenderable prompt is visible in the log within a minute instead of at timeout.
+_UNANSWERED_WARN_SECONDS = 60.0
+
+
+def _client_labels(sid: str) -> list[str]:
+    """Announced names of the answering clients attached to *sid* (``client.capabilities.client``),
+    sorted, ``unlabeled-client`` for a peer that named itself nothing. Log-only: an identity dict
+    that fails validation is still worth naming by its absence, never raised on."""
+    labels = []
+    for peer in _clients(sid):
+        identity = getattr(peer, "client_identity", None)
+        name = identity.get("name") if isinstance(identity, dict) else None
+        labels.append(str(name) if name else "unlabeled-client")
+    return sorted(labels)
+
+
+def _log_handoff(req: ServerRequest, correlation: str | None) -> None:
+    """Name the destination the frame was just written to. ``send``/``send_async`` returning meant
+    only "the local write did not raise"; when the renderer then stayed silent, nothing recorded
+    WHO was handed the prompt. Correlation is the caller's own id (an approval's request_id) when it
+    carried one — the two ends of one prompt become joinable."""
+    if req.transport is not None:
+        destination = "the pinned transport"
+    else:
+        labels = _client_labels(req.sid)
+        destination = ", ".join(labels) if labels else "no live client (replayed on reconnect)"
+    logger.info("Server request %s %s written to %s (session=%s%s)", req.method, req.id, destination,
+                req.sid or "(pinned)", f", correlation={correlation}" if correlation else "")
+
+
+def _arm_unanswered_warning(req: ServerRequest) -> None:
+    def warn() -> None:
+        with _lock:
+            still_waiting = _open.get(req.id) is req and not req.answered
+        if not still_waiting:
+            return
+        labels: list[str] = []
+        with contextlib.suppress(Exception):  # naming the room must never break the log line
+            labels = _client_labels(req.sid)
+        logger.warning(
+            "Server request %s %s for %s unanswered after %.0fs by %s — the prompt reached the attached "
+            "app(s) but no window answered it; a client without a handler for this request type stays "
+            "silent until the wait times out",
+            req.method, req.id, req.sid or "(pinned)", _UNANSWERED_WARN_SECONDS,
+            ", ".join(labels) if labels else "the pinned transport")
+
+    timer = threading.Timer(_UNANSWERED_WARN_SECONDS, warn)
+    timer.daemon = True  # a settling log line must never hold the process open
+    timer.start()
+
+
 def _register(req: ServerRequest) -> None:
     from tui_gateway.contracts import registry as contracts
 
@@ -187,6 +242,10 @@ def _register(req: ServerRequest) -> None:
     if problem is not None:
         raise ValueError(problem)  # a key the renderer's typed handler would never read: our bug
     frame = req.frame()
+    # Correlation id survives even where params are dropped below (non-replayable) or cleared by a
+    # settle: captured from the wire frame while it exists. Only this one key is ever logged.
+    correlation = frame.get("params", {}).get("request_id")
+    correlation = str(correlation)[:64] if isinstance(correlation, (str, int)) else None
     if not req.replayable:
         # Build the immediate wire frame first; pending state keeps only correlation
         # and cancellation metadata, never the secret-bearing expression.
@@ -203,6 +262,9 @@ def _register(req: ServerRequest) -> None:
     if withdrawn is not None:
         # cancel() landed between publish and write: its request.cancel must follow the frame, not precede it.
         _emit_cancel(req, withdrawn)
+    with contextlib.suppress(Exception):  # delivery happened; observability must never undo it
+        _log_handoff(req, correlation)
+        _arm_unanswered_warning(req)
 
 
 def send(method: str, sid: str, params: dict, *, timeout: float | None,
