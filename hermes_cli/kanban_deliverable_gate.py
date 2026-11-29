@@ -11,8 +11,9 @@ verifies, or (no manifest) when the floor is met by any of:
 * new commits in the card's workspace repo since the run started;
 * a GitHub PR URL in a comment, the summary/result prose, or metadata values;
 * cards created by this task inside the run window (orchestrator output);
-* the sentinel ``deliverable: none`` in the card body or a comment — the
-  escape hatch for decision-only/ruling cards.
+* the sentinel ``deliverable: none`` on a line of its own in the card body or
+  a comment, outside code fences — the escape hatch for decision-only/ruling
+  cards. Prose that quotes the rule does NOT count (review round 2, F1).
 
 Manifest blocks live in the card body or any comment::
 
@@ -48,8 +49,12 @@ _log = logging.getLogger(__name__)
 # Same shape as kanban_db_dispatch's active-PR guard regex (kept local: the gate
 # must not pull the dispatcher's import graph into kanban_db's module load).
 _PR_URL_RE = re.compile(r"https?://github\.com/[^/\s]+/[^/\s]+/pull/\d+")
-# `deliverable: none` / `deliverables: none`, case-insensitive, tolerant spacing.
-_SENTINEL_RE = re.compile(r"deliverables?\s*:\s*none", re.IGNORECASE)
+# The sentinel is a STANDALONE-LINE declaration: a line whose whole content is
+# `deliverable: none` / `deliverables: none` (case-insensitive, tolerant
+# spacing). Deliberately NOT a prose substring — cards quote this rule and
+# paste this gate's refusal text, and a substring match disarms the gate on
+# exactly the cards it exists to catch (review round 2, F1).
+_SENTINEL_RE = re.compile(r"^\s*deliverables?\s*:\s*none\s*$", re.IGNORECASE)
 _MANIFEST_HEAD_RE = re.compile(r"^\s*deliverables?\s*:\s*$", re.IGNORECASE)
 _MANIFEST_ENTRY_RE = re.compile(r"^\s+(commit|attach)\s*:\s*(\S.*?)\s*$", re.IGNORECASE)
 _FENCE_RE = re.compile(r"^\s*(?:```|~~~)")
@@ -62,9 +67,10 @@ _GIT_LOG_LIMIT = 400
 
 _RESCUE = (
     "Attach the work products (kanban_complete artifacts / kanban_attach / CLI attach) "
-    "or commit them to the card's workspace repo; add a `deliverable: none` comment if "
-    "this card produces nothing shareable. Nothing changed on the card — fix and call "
-    "again (this refusal is not a run failure)."
+    "or commit them to the card's workspace repo; if this card produces nothing "
+    "shareable, add a comment with a line that is exactly `deliverable: none` "
+    "(on its own line — quoting this rule inside prose does not count). "
+    "Nothing changed on the card — fix and call again (this refusal is not a run failure)."
 )
 
 _EVENT_KINDS = {
@@ -145,6 +151,31 @@ def _run_window_start(conn, task_id: str, row) -> int:
         (row["current_run_id"], task_id, row["started_at"], row["created_at"]),
     ).fetchone()["s"]
     return int(started if started is not None else row["created_at"])
+
+
+# --- text scan (fence-aware) --------------------------------------------------
+
+def _fence_walk(text: str) -> Iterable[tuple[str, bool]]:
+    """Yield ``(line, in_fence)`` over *text*; fence marker lines are consumed
+    by the walker and never emitted. One walker for both fence-aware readers
+    below so sentinel and manifest can't drift on what "inside a fence" means."""
+    in_fence = False
+    for line in text.splitlines():
+        if _FENCE_RE.match(line):
+            in_fence = not in_fence
+            continue
+        yield line, in_fence
+
+
+def _has_standalone_sentinel(text: Optional[str]) -> bool:
+    """True when a line is exactly ``deliverable: none``, outside code fences.
+    Prose mentions, inline code, and fenced examples do NOT count: cards quote
+    this rule (including this gate's own refusal text) and quoting must never
+    open the escape hatch (review round 2, F1)."""
+    if not text:
+        return False
+    return any(not fenced and _SENTINEL_RE.match(line)
+               for line, fenced in _fence_walk(text))
 
 
 # --- manifest ---------------------------------------------------------------
@@ -231,7 +262,8 @@ def _floor_failures(
     """The floor is the OR of its signals: any one product clears it.
     Returns [] on pass, else the full missing-signals list for the refusal.
     Cheap signals first; the git probe only runs when nothing cheaper passed."""
-    if _SENTINEL_RE.search(row["body"] or "") or any(_SENTINEL_RE.search(c) for c in comment_bodies):
+    if _has_standalone_sentinel(row["body"]) or any(
+            _has_standalone_sentinel(c) for c in comment_bodies):
         return []
     if verified_cards is not None and list(verified_cards):
         return []
@@ -260,7 +292,7 @@ def _floor_failures(
         "no new commits in the workspace repo",
         "no PR URL in comments/summary/metadata",
         "no cards created this run",
-        "no `deliverable: none` sentinel in card body/comments",
+        "no standalone `deliverable: none` line in card body/comments",
     ]
 
 

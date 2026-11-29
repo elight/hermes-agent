@@ -182,8 +182,32 @@ def test_pass_with_sentinel_in_body(conn):
 
 def test_pass_with_sentinel_in_comment(conn):
     tid = _running_task(conn)
-    _comment(conn, tid, "decision-only card — deliverable: none")
+    _comment(conn, tid, "deliverable: none")  # the comment's whole line is the sentinel
     assert kb.complete_task(conn, tid, result="ruled") is True
+
+
+def test_body_quoting_the_rule_is_refused(conn):
+    # Review round 2, F1: the escape hatch must not open for prose that
+    # QUOTES the rule — this is exactly the card-body sentence that used to
+    # walk a zero-work-product run straight through the gate.
+    tid = _running_task(conn, body=(
+        "Per the Deliverable Rule, attach it or add a `deliverable: none` "
+        "comment if this card produces nothing shareable."))
+    with pytest.raises(kb.NoDeliverableError):
+        kb.complete_task(conn, tid, result="all done, trust me")
+
+
+def test_inline_sentinel_in_comment_is_refused(conn):
+    tid = _running_task(conn)
+    _comment(conn, tid, "decision-only card — deliverable: none")
+    with pytest.raises(kb.NoDeliverableError):
+        kb.complete_task(conn, tid, result="ruled")
+
+
+def test_fenced_sentinel_does_not_count(conn):
+    tid = _running_task(conn, body="Ruling example:\n\n```\ndeliverable: none\n```\n")
+    with pytest.raises(kb.NoDeliverableError):
+        kb.complete_task(conn, tid, result="ruled")
 
 
 def test_pass_with_created_cards_param(conn):
