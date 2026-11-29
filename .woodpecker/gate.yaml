@@ -32,7 +32,10 @@ steps:
     commands:
       - apt-get update -qq
       - apt-get install -y -qq --no-install-recommends ripgrep ca-certificates
-      - pip install -q uv
+      # uv pinned to the version this repo's own pm stages (uv 0.13.5): one
+      # canonical uv across the gate and local provisioning, and a bad uv
+      # release cannot silently change what --frozen accepts.
+      - pip install -q uv==0.13.5
       # only-system: build the venv from the image's interpreter. Woodpecker
       # gives each step a fresh container sharing only the workspace; a venv
       # whose python symlinks into a uv-downloaded interpreter inside the deps
