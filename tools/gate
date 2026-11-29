@@ -69,18 +69,18 @@ def lane(root):
 
 def run_pytest(root, paths, arm, require_pass=False):
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-    rc, out = sh([tree_exe(root, "python"), "-m", "pytest", *paths, "-q", "-rf",
+    rc, out = sh([tree_exe(root, "python"), "-m", "pytest", *paths, "-q", "-rfE",
                   "-p", "no:cacheprovider"], cwd=root, env=env,
                  timeout=int(os.environ.get("GATE_TEST_TIMEOUT", "1800")))
-    if rc >= 2:
-        raise Fail(arm, f"pytest run in {root} broken rc={rc}: {out.strip()[-300:]}")
-    if require_pass and not re.search(r"\d+ passed", out):
-        raise Fail(arm, f"fast lane showed no passing tests (broken env?): {out.strip()[-300:]}")
     fails = set()
     for line in out.splitlines():
         if m := FAIL_RE.match(line):
             exc = re.match(r"([A-Za-z_][A-Za-z0-9_.]*)", (m.group(3) or "").strip())
             fails.add((m.group(2), exc.group(1) if exc else "error"))
+    if rc >= 2 and not fails:  # pytest itself crashed; parseable ERROR lines are red, not a crash
+        raise Fail(arm, f"pytest run in {root} broken rc={rc}: {out.strip()[-300:]}")
+    if require_pass and not re.search(r"\d+ passed", out):
+        raise Fail(arm, f"fast lane showed no passing tests (broken env?): {out.strip()[-300:]}")
     return fails, rc
 
 
