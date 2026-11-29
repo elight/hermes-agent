@@ -54,6 +54,7 @@ def test_claim_fires_hook(kanban_home, captured_hooks):
     conn = kbc.connect()
     try:
         tid = kb.create_task(conn, title="t", assignee="worker")
+        kb.add_comment(conn, tid, "fixture", "deliverable: none")
         claimed = kb.claim_task(conn, tid)
         assert claimed is not None
     finally:
@@ -100,6 +101,7 @@ def test_block_hook_runs_after_commit_with_write_lock_free(
     conn = kbc.connect()
     try:
         tid = kb.create_task(conn, title="child", assignee="worker")
+        kb.add_comment(conn, tid, "fixture", "deliverable: none")
         kb.link_tasks(conn, parent_id=kb.create_task(conn, title="parent"), child_id=tid)
         with kb.write_txn(conn):
             conn.execute("UPDATE tasks SET status = 'ready' WHERE id = ?", (tid,))
@@ -122,6 +124,7 @@ def test_misbehaving_hook_does_not_break_transition(kanban_home, monkeypatch):
         conn = kbc.connect()
         try:
             tid = kb.create_task(conn, title="t", assignee="worker")
+            kb.add_comment(conn, tid, "fixture", "deliverable: none")
             kb.claim_task(conn, tid)
             # Despite the raising hook, completion succeeds and persists.
             assert kb.complete_task(conn, tid, summary="ok") is True

@@ -2609,6 +2609,13 @@ class ArtifactPreservationError(RuntimeError):
     """Raised when a declared scratch deliverable cannot be preserved."""
 
 
+def _prefence_live_claim(conn: sqlite3.Connection, task_id: str) -> bool:
+    """Cheap pre-read of the live-claim fence; the authoritative check re-runs
+    inside each write txn. Ownership outranks deliverable evidence ordering."""
+    row = conn.execute("SELECT status, claim_lock, worker_pid, worker_started_at FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    return bool(row and _claim_is_live(row))
+
+
 class LiveClaimError(ValueError):
     """``complete_task`` refused: the task is ``running`` under a live claim and
     the caller neither owns its run (``expected_run_id``) nor passed ``force``.
@@ -2655,10 +2662,9 @@ def complete_task(
     :func:`build_worker_context`. ``created_cards`` are verified first — a
     phantom id raises :class:`HallucinatedCardsError` after an auditable
     event; prose ``t_<hex>`` refs only get an advisory event afterwards.
-    Non-review completions need evidence: empty ``result``/``summary`` raises
-    :class:`EmptyCompletionError`, no durable work product raises
-    :class:`NoDeliverableError` (kanban_deliverable_gate); both audit an event.
-    Approving out of ``review`` stays exempt."""
+    Non-review completions need evidence: no substantive result/summary
+    raises :class:`EmptyCompletionError`, no durable work product raises
+    :class:`NoDeliverableError`; both audit an event. Review approvals exempt."""
     now = int(time.time())
     # Cheap pre-check; re-checked inside the txn to close the parent-reopen race.
     if not _parents_satisfied(conn, task_id):
@@ -2666,17 +2672,18 @@ def complete_task(
     from hermes_cli.kanban_pr_acceptance_store import prepare_acceptance, record_acceptance
     verified_cards = _gate_created_cards(conn, task_id, created_cards, summary or result)
     _gate_empty_completion(conn, task_id, result=result, summary=summary)
-    metadata = _merge_completion_prose_artifacts(
-        conn, task_id, metadata, summary=summary, result=result,
-    )
+    metadata = _merge_completion_prose_artifacts(conn, task_id, metadata, summary=summary, result=result)
     handoff_summary = summary if summary is not None else result
+    # Ownership first (cheap; the txn re-checks authoritatively): the fence
+    # answers "may you touch this?"; the gate answers "anything to hand off?".
+    if expected_run_id is None and not force and _prefence_live_claim(conn, task_id):
+        raise LiveClaimError(task_id)
     metadata = gate_deliverable(conn, task_id, "complete", prose=(handoff_summary, result), metadata=metadata, force=force, verified_cards=verified_cards)
     acceptance = prepare_acceptance(conn, task_id, expected_run_id, metadata)
     if acceptance is False:
         return False
     with write_txn(conn):
-        # Hard invariant even for human review approval: a parent may have
-        # reopened while this task waited.
+        # Hard invariant even for human review approval: a parent may reopen.
         if not _parents_satisfied(conn, task_id):
             return False
         if acceptance is not None and not record_acceptance(conn, task_id, acceptance):
@@ -2686,9 +2693,8 @@ def complete_task(
             (task_id,),
         ).fetchone()
         prior_status = trow["status"] if trow else None
-        # Refuse to close a LIVE worker's run without proof of ownership
-        # (expected_run_id) or an explicit human override (force=True); see
-        # _claim_is_live for what "live" means.
+        # Refuse to close a LIVE worker's run without ownership proof or an
+        # explicit human override (force=True); see _claim_is_live for "live".
         if expected_run_id is None and not force and trow and _claim_is_live(trow):
             raise LiveClaimError(task_id)
         sql = """
@@ -3282,11 +3288,12 @@ def request_review(
     def _ret(ok: bool, reason: Optional[str] = None):
         return (ok, reason) if with_reason else ok
 
-    summary = redact_review_value(summary)
-    metadata = redact_review_value(metadata)
+    summary, metadata = redact_review_value(summary), redact_review_value(metadata)
     # Declared and prose-referenced files must be durable BEFORE anything can
     # clean the scratch workspace up: the reviewer's completion is the trigger.
     metadata = _merge_completion_prose_artifacts(conn, task_id, metadata, summary=summary, result=None)
+    if expected_run_id is None and not force and _prefence_live_claim(conn, task_id):
+        return _ret(False, "task is running under a live claim; pass expected_run_id or force=True")
     metadata = gate_deliverable(conn, task_id, "review", prose=(summary,), metadata=metadata, force=force)
     now = int(time.time())
     # Staged copies live outside the txn: a rollback after staging must not
@@ -3302,9 +3309,8 @@ def request_review(
             ).fetchone()
             if trow is None:
                 return _ret(False, "task not found")
-            # Refuse to clear a live worker's claim without proof of ownership
-            # (expected_run_id) or an explicit human override (force=True);
-            # the same fence as complete_task (_claim_is_live).
+            # Refuse to clear a live worker's claim without ownership proof or
+            # an explicit human override (force=True); same fence as above.
             if expected_run_id is None and not force and _claim_is_live(trow):
                 return _ret(
                     False, "task is running under a live claim; pass expected_run_id "
@@ -3361,21 +3367,15 @@ def request_review(
                     False, "task is not in running/ready (or expected_run_id did not match the current run)",
                 )
             if isinstance(metadata, dict):
-                staged_copies = _stage_completion_artifacts(
-                    conn, task_id, metadata, now, uploaded_by="kanban_request_review",
-                )
+                staged_copies = _stage_completion_artifacts(conn, task_id, metadata, now, uploaded_by="kanban_request_review")
             run_id = _end_or_synthesize_run(
                 conn, task_id, outcome="review_requested", status="review",
                 summary=summary, metadata=metadata, synthesize=bool(summary or metadata),
                 profile=implementer,
             )
-            payload: dict = {
-                "summary": _first_line(summary, 400) or None,
-                "implementer": implementer,
-                "reviewer": reviewer,
-            }
-            staged = _cleaned_artifact_paths(metadata)
-            if staged:
+            payload: dict = {"summary": _first_line(summary, 400) or None,
+                             "implementer": implementer, "reviewer": reviewer}
+            if staged := _cleaned_artifact_paths(metadata):
                 payload["artifacts"] = staged
             _append_event(conn, task_id, "review_requested", payload, run_id=run_id)
     except Exception:
