@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""tools/gate — every machine check before review, one verdict line, status `gate`.
+
+Run from a worktree on the committed HEAD: tools/gate [--base REF] [--post-status]
+[--skip-missing-scanners]. Env: GATE_BASE (default: merge-base with origin/main), GATE_TESTS
+(overrides the fast lane — the local self-check knob), GATE_SIZE_BUDGET (300), GATE_TEST_TIMEOUT
+(s per pytest run, 1800), GATE_SHA/GATE_REPO + GITHUB_TOKEN/GH_TOKEN (status post, automatic
+with a token; --post-status uses `gh auth token`). Arms, in order, stop at first hard failure:
+install = uv sync --locked --group dev --group test (from uv.lock) in the change tree and base
+worktree; tests = fast lane on change and base, only (test id, exception type) pairs NEW on the change fail (red on base too
+= pre-existing: reported, non-blocking); redgreen = every added/changed test file red on base and
+green on the change; quality = ruff + ty counts on changed .py files non-rising (JS/TS: repo-
+native eslint when installed in both trees); scan = gitleaks over base..head commits + semgrep
+open-source p/default ERROR findings on changed files (missing scanner fails unless
+--skip-missing-scanners); size = changed non-test non-generated lines under budget.
+"""
+import argparse
+import atexit
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.request
+
+TEST_RE = re.compile(r"(^|/)tests?/|(^|/)test_[^/]*\.py$|\.(test|spec)\.[cm]?[jt]sx?$")
+GEN_RE = re.compile(r"(\.lock$|(^|/)(package|pnpm)-lock\.|\.snap$|\.min\.|\.generated\.|(^|/)(dist|node_modules|generated)/)")
+FAIL_RE = re.compile(r"^(FAILED|ERROR) (\S+)(?: - (.*))?$")
+DEFAULT_LANE = ("tests/ci/test_check_line_endings.py", "tests/ci/test_classify_changes.py",
+                "tests/ci/test_workflow_job_graph.py", "tests/ci/test_ci_concurrency_cancel.py", "tests/scripts/test_bash_shebangs.py",
+                "tests/scripts/test_activation_guard.py", "tests/agent/test_message_content.py", "tests/cron/test_cron_cancel.py")
+
+
+class Fail(Exception):
+    def __init__(self, arm, reason):
+        super().__init__(reason)
+        self.arm, self.reason = arm, reason
+
+
+def sh(args, cwd=None, timeout=600, env=None):
+    r = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env, check=False)
+    return r.returncode, (r.stdout or "") + (r.stderr or "")
+
+
+def tree_exe(root, name):
+    for p in (os.path.join(root, f".venv/bin/{name}"), os.path.join(root, f".venv/Scripts/{name}.exe")):
+        if os.path.exists(p):
+            return p
+    raise Fail("install", f"no {name} under {root} after uv sync")
+
+
+def uv_sync(root):
+    if not (uv := shutil.which("uv")):
+        raise Fail("install", "uv not on PATH — the gate installs deps from uv.lock with uv")
+    rc, out = sh([uv, "sync", "--locked", "--group", "dev", "--group", "test"], cwd=root, timeout=2400)
+    if rc:
+        raise Fail("install", f"uv sync --locked rc={rc} in {root}: {out.strip()[-300:]}")
+
+
+def lane(root):
+    paths = (os.environ.get("GATE_TESTS") or "").split()
+    f = os.path.join(root, "scripts/ci/fast_lane_tests.txt")
+    if not paths and os.path.isfile(f):
+        paths = [ln.strip() for ln in open(f, encoding="utf-8") if ln.strip() and not ln.startswith("#")]
+    return [p for p in (paths or DEFAULT_LANE) if os.path.exists(os.path.join(root, p))]
+
+
+def run_pytest(root, paths, arm, require_pass=False):
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    rc, out = sh([tree_exe(root, "python"), "-m", "pytest", *paths, "-q", "-rf",
+                  "-p", "no:cacheprovider"], cwd=root, env=env,
+                 timeout=int(os.environ.get("GATE_TEST_TIMEOUT", "1800")))
+    if rc >= 2:
+        raise Fail(arm, f"pytest run in {root} broken rc={rc}: {out.strip()[-300:]}")
+    if require_pass and not re.search(r"\d+ passed", out):
+        raise Fail(arm, f"fast lane showed no passing tests (broken env?): {out.strip()[-300:]}")
+    fails = set()
+    for line in out.splitlines():
+        if m := FAIL_RE.match(line):
+            exc = re.match(r"([A-Za-z_][A-Za-z0-9_.]*)", (m.group(3) or "").strip())
+            fails.add((m.group(2), exc.group(1) if exc else "error"))
+    return fails, rc
+
+
+def git(repo, *args, timeout=600):
+    return sh(["git", "-C", repo, *args], timeout=timeout)
+
+
+def merge_base(repo, base):
+    rc, out = git(repo, "merge-base", base, "HEAD")
+    if rc or not out.strip():
+        raise Fail("install", f"git merge-base {base} HEAD failed: {out.strip()[-200:]}")
+    return out.strip()
+
+
+def changed(repo, base, extra=()):
+    rc, out = git(repo, "diff", "--name-only", *extra, f"{base}...HEAD")
+    if rc:
+        raise Fail("install", f"git diff against {base} failed: {out.strip()[-200:]}")
+    return [ln for ln in out.splitlines() if ln]
+
+
+def base_tree(repo, base):
+    parent = tempfile.mkdtemp(prefix="gate-base-")
+    atexit.register(shutil.rmtree, parent, ignore_errors=True)
+    rc, out = git(repo, "worktree", "add", "--detach", os.path.join(parent, "wt"), base, timeout=900)
+    if rc:
+        raise Fail("install", f"git worktree add of base {base[:12]} failed: {out.strip()[-200:]}")
+    return os.path.join(parent, "wt")
+
+
+def redgreen(repo, base, bt):
+    files = [p for p in changed(repo, base, extra=["--diff-filter=AM"]) if TEST_RE.search(p)]
+    if not files:
+        return "no added/changed test files"
+    for p in files:  # the new tests run against base code: that run must be red
+        dst = os.path.join(bt, p)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copyfile(os.path.join(repo, p), dst)
+    red, _ = run_pytest(bt, files, "redgreen")
+    green, _ = run_pytest(repo, files, "redgreen")
+
+    def touches(fails, f):
+        return any(i == f or i.startswith(f + "::") for i, _ in fails)
+    if not_red := [f for f in files if not touches(red, f)]:
+        raise Fail("redgreen", f"changed tests green on base (not proven red): {', '.join(not_red[:6])}")
+    if not_green := [f for f in files if touches(green, f)]:
+        raise Fail("redgreen", f"changed tests failing on the change: {', '.join(not_green[:6])}")
+    return f"red on base, green on change: {len(files)} file(s)"
+
+
+def counts(root, files):
+    if not files:
+        return 0, 0
+    _, out = sh([tree_exe(root, "ruff"), "check", "--output-format=concise", *files], cwd=root, timeout=600)
+    n_ruff = len([ln for ln in out.splitlines() if re.match(r"\S+:\d+:\d+:", ln)])
+    rc, out = sh([tree_exe(root, "ty"), "check", *files], cwd=root, timeout=900)
+    if m := re.search(r"Found (\d+)", out):
+        return n_ruff, int(m.group(1))
+    return n_ruff, 0 if rc == 0 else len([ln for ln in out.splitlines() if ln.startswith("error")])
+
+
+def quality(repo, base, bt):
+    files = changed(repo, base)
+    py = [p for p in files if p.endswith(".py") and not GEN_RE.search(p)]
+    hr, ht = counts(repo, py)
+    br, b0 = counts(bt, [p for p in py if os.path.exists(os.path.join(bt, p))])
+    if hr > br or ht > b0:
+        raise Fail("quality", f"counts rose vs base: ruff {br}->{hr}, ty {b0}->{ht} on {len(py)} changed .py file(s)")
+    notes = [f"py ruff {br}->{hr} ty {b0}->{ht}"]
+    ts = [p for p in files if re.search(r"\.(ts|tsx|js|jsx)$", p) and not GEN_RE.search(p)]
+    if not ts:
+        return ", ".join(notes)
+    if not all(os.path.exists(os.path.join(r, "node_modules/.bin/eslint")) for r in (repo, bt)):
+        return ", ".join([*notes, "eslint skipped (node_modules not installed in both trees)"])
+
+    def n_eslint(root):
+        _, out = sh([os.path.join(root, "node_modules/.bin/eslint"), "-f", "unix",
+                     *[p for p in ts if os.path.exists(os.path.join(root, p))]], cwd=root, timeout=900)
+        return len([ln for ln in out.splitlines() if re.search(r":\d+:\d+:", ln)])
+    hn, bn = n_eslint(repo), n_eslint(bt)
+    if hn > bn:
+        raise Fail("quality", f"eslint findings rose: {bn}->{hn}")
+    return ", ".join([*notes, f"eslint {bn}->{hn}"])
+
+
+def scan(repo, base, head_sha, files, allow_missing, tmp):
+    notes = []
+    if gl := shutil.which("gitleaks"):
+        rep = os.path.join(tmp, "gitleaks.json")
+        sh([gl, "detect", "--source", repo, "--no-banner", "--report-format", "json",
+            "--report-path", rep, "--log-opts", f"{base}..{head_sha} --no-color -p"], cwd=repo, timeout=900)
+        try:
+            leaks = json.load(open(rep, encoding="utf-8"))
+        except (OSError, ValueError):
+            raise Fail("scan", "gitleaks produced no readable report") from None
+        if leaks:
+            raise Fail("scan", f"gitleaks found {len(leaks)} secret(s) in the diff: "
+                       f"{', '.join(sorted({str(f.get('RuleID')) for f in leaks}))[:120]}")
+        notes.append("gitleaks clean")
+    elif not allow_missing:
+        raise Fail("scan", "gitleaks not installed (or pass --skip-missing-scanners)")
+    sg, targets = shutil.which("semgrep"), [p for p in files if not GEN_RE.search(p) and os.path.exists(os.path.join(repo, p))]
+    if sg and targets:
+        rc, _ = sh([sg, "scan", "--config", "p/default", "--metrics=off", "--severity", "ERROR",
+                    "--error", "--quiet", *targets], cwd=repo, timeout=1800)
+        if rc == 1:
+            raise Fail("scan", "semgrep ERROR-severity findings on changed files")
+        if rc > 1:
+            raise Fail("scan", f"semgrep run failed rc={rc}")
+        notes.append(f"semgrep clean on {len(targets)} file(s)")
+    elif not sg and not allow_missing:
+        raise Fail("scan", "semgrep not installed (or pass --skip-missing-scanners)")
+    else:
+        notes.append("semgrep skipped (nothing scannable changed)")
+    return ", ".join(notes)
+
+
+def size(repo, base, budget):
+    _, out = git(repo, "diff", "--numstat", f"{base}...HEAD")
+    rows = [ln.split("\t", 2) for ln in out.splitlines()]
+    n = sum(int(a) + int(d) for a, d, p in rows if a != "-" and not TEST_RE.search(p) and not GEN_RE.search(p))
+    if n >= budget:
+        raise Fail("size", f"{n} changed non-test non-generated lines >= budget {budget}")
+    return f"{n} changed non-test lines (< {budget})"
+
+
+def post_status(post_flag, state, desc):
+    tok = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+           or (sh(["gh", "auth", "token"], timeout=30)[1].strip() if post_flag else ""))
+    if not tok:
+        return "not posted (no token)"
+    sha = os.environ.get("GATE_SHA") or sh(["git", "rev-parse", "HEAD"])[1].strip()
+    m = re.search(r"[:/]([\w.-]+/[\w.-]+?)(?:\.git)?/?$", sh(["git", "remote", "get-url", "origin"])[1].strip())
+    repo = os.environ.get("GATE_REPO") or (m.group(1) if m else "")
+    if not (sha and repo):
+        return "not posted (no sha/repo)"
+    body = json.dumps({"state": state, "description": desc[:140], "context": "gate"}).encode()
+    req = urllib.request.Request(f"https://api.github.com/repos/{repo}/statuses/{sha}", body, {
+        "Authorization": f"Bearer {tok}", "Accept": "application/vnd.github+json",
+        "Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return f"posted {state} to {repo}@{sha[:8]} (http {r.status})"
+    except Exception as e:
+        return f"post failed: {e}"
+
+
+def main():
+    ap = argparse.ArgumentParser(description="repo gate: one verdict, status `gate`")
+    ap.add_argument("--base", default=os.environ.get("GATE_BASE") or "origin/main")
+    ap.add_argument("--post-status", action="store_true")
+    ap.add_argument("--skip-missing-scanners", action="store_true")
+    args = ap.parse_args()
+    rc, repo = sh(["git", "rev-parse", "--show-toplevel"])
+    if rc:
+        sys.exit("tools/gate must run inside a git worktree")
+    repo, state, desc = repo.strip(), "failure", "gate: FAIL [crash] (before arms)"
+    tmp = tempfile.mkdtemp(prefix="gate-run-")
+    atexit.register(shutil.rmtree, tmp, ignore_errors=True)
+    try:
+        uv_sync(repo)  # arm install: the change side, from uv.lock
+        mb = merge_base(repo, args.base)
+        bt = base_tree(repo, mb)
+        uv_sync(bt)  # the base side too, from its own uv.lock
+        print(f"[install] uv.lock installed in change and base trees (base {mb[:12]})")
+        hf, _ = run_pytest(repo, lane(repo), "tests", require_pass=True)  # arm tests: (id, exception) sets
+        bf, _ = run_pytest(bt, lane(bt), "tests")
+        new, pre = sorted(hf - bf), sorted(hf & bf)
+        print(f"[tests] change fails={len(hf)} base fails={len(bf)} pre-existing={len(pre)}")
+        for i, e in pre[:20]:
+            print(f"  pre-existing (red on base too): {i} ({e})")
+        if new:
+            raise Fail("tests", f"{len(new)} new failure(s): " + "; ".join(f"{i} ({e})" for i, e in new[:10]))
+        head_sha = sh(["git", "rev-parse", "HEAD"])[1].strip()
+        for arm, note in (("redgreen", redgreen(repo, mb, bt)), ("quality", quality(repo, mb, bt)),
+                          ("scan", scan(repo, mb, head_sha, changed(repo, mb), args.skip_missing_scanners, tmp)),
+                          ("size", size(repo, mb, int(os.environ.get("GATE_SIZE_BUDGET", "300"))))):
+            print(f"[{arm}] {note}")  # every arm reports, one line each, before the verdict
+        state, desc = "success", "gate: PASS"
+    except Fail as f:
+        state, desc = "failure", f"gate: FAIL [{f.arm}] {f.reason}"[:140]
+    except Exception as e:
+        state, desc = "failure", f"gate: FAIL [crash] {type(e).__name__}: {e}"[:140]
+    print(f"[status] {post_status(args.post_status, state, desc)}")
+    print(desc)
+    return 0 if state == "success" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
