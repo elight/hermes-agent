@@ -1,0 +1,67 @@
+# Nightly full-suite lane for the house Woodpecker server (elight/llmbox
+# ADR-222 family; calibration and split decision: kanban card t_cdfc7708).
+#
+# The fast gate (.woodpecker/gate.yaml) fits ~2 minutes of tests; the full
+# suite is hours of wall at this box's core count. Time is not the scarce
+# resource at night, so the whole suite runs here, on a role:slow agent.
+#
+# Scheduling is SERVER CONFIGURATION, not repo content: a schedule entry on
+# the Woodpecker server for this repo (targeting main, e.g. `0 5 * * *`)
+# produces the `cron` events this file selects. Without that entry this file
+# is inert — pushes and pull requests never match `event: cron`, and the
+# fast gate's steps never match a cron build.
+#
+# Honesty rule: this lane runs the whole discovered suite, including files
+# that fail in a fresh python:3.14-bookworm container for environmental
+# reasons (root uid permission checks, locale/ICU folding, SQLite build
+# differences). Calibration 2026-11-29 measured 15 of 823 sampled files
+# failing there. That red is the point: it gets fixed, host-configured, or
+# explicitly excluded with a printed reason — not laundered out of CI.
+
+when:
+  event: [cron]
+
+labels:
+  role: slow
+
+steps:
+  # Full history here too: parts of the suite drive the checkout's own git
+  # (install/update paths), so this lane does not gamble on a treeless
+  # default clone.
+  - name: clone
+    image: woodpeckerci/plugin-git:2.11.0
+    settings:
+      depth: 0
+      partial: false
+
+  - name: deps
+    image: python:3.14-bookworm
+    commands:
+      - apt-get update -qq
+      - apt-get install -y -qq --no-install-recommends ripgrep ca-certificates
+      - pip install -q uv==0.13.5
+      # Extras mirror the setup-pm extras list of upstream's test job
+      # (.github/workflows/tests.yml), so the nightly sees the dependency
+      # shapes the GitHub lane sees. No UV_PYTHON_PREFERENCE games: same
+      # only-system reasoning as the fast gate — the venv must not symlink
+      # into a container that is gone by the test step.
+      - UV_PYTHON_PREFERENCE=only-system uv sync --frozen --group dev --group test --extra all --extra anthropic --extra bedrock --extra mistral --extra fal --extra modal --extra daytona --extra parallel-web --extra keychain
+
+  - name: test
+    image: python:3.14-bookworm
+    # No YAML timeout exists in Woodpecker v3 (the pipeline schema has no
+    # such field; verified against v3.20.1's own linter schema). Wall-clock
+    # bounds come from the server's per-repo timeout setting, default 60
+    # minutes — the whole suite at 12 cpus is ~3 h, so the repo setting must
+    # be raised to >= 240 when this lane gets its cron entry.
+    commands:
+      - apt-get update -qq
+      - apt-get install -y -qq --no-install-recommends ripgrep ca-certificates
+      # uv on PATH: tests/pm/_fixtures.py::isolated_python requires a real
+      # uv for the worker contract.
+      - pip install -q uv==0.13.5
+      # No --files: the runner discovers the suite, exactly like upstream's
+      # `just test-all` job; addopts keep integration/live tests out.
+      # HERMES_TEST_FILE_TIMEOUT matches upstream's 600 s allowance — at
+      # this core count, contention, not the test, is what would time out.
+      - HERMES_PYTHON="$PWD/.venv/bin/python" HERMES_TEST_FILE_TIMEOUT=600 scripts/run_tests.sh -j 10 -q

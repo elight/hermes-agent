@@ -48,12 +48,17 @@ steps:
       # canonical uv across the gate and local provisioning, and a bad uv
       # release cannot silently change what --frozen accepts.
       - pip install -q uv==0.13.5
+      # keychain extra: the fast lane's vault tests import keyring at
+      # collection (tests/hermes_cli/test_vault_key_cli.py); upstream's test
+      # job installs the same extra (.github/workflows/tests.yml). It rides
+      # the one sync so the test step cannot need a second resolution.
+      #
       # only-system: build the venv from the image's interpreter. Woodpecker
       # gives each step a fresh container sharing only the workspace; a venv
       # whose python symlinks into a uv-downloaded interpreter inside the deps
       # container is a dangling symlink everywhere else. This env makes that
       # trap an immediate error instead of a green step followed by a 127.
-      - UV_PYTHON_PREFERENCE=only-system uv sync --frozen --group dev --group test
+      - UV_PYTHON_PREFERENCE=only-system uv sync --frozen --group dev --group test --extra keychain
 
   # Every blocking lint check the repo defines: the static guards, the ratchet,
   # pinned ruff. It judges a diff, so the base must exist in the clone; CI
@@ -65,3 +70,30 @@ steps:
       - apt-get install -y -qq --no-install-recommends ripgrep ca-certificates
       - git fetch --no-tags origin main
       - .venv/bin/python scripts/check --base $(git merge-base HEAD origin/main)
+
+  # The fast test lane: a MEASURED SUBSET of the suite, not a slice. Slices
+  # of this suite each carry the slow tail (calibration: slice 1/40 was
+  # 4m23s of wall at -j 10 on a 12-cpu box), so a fast gate cannot be built
+  # by slicing. scripts/ci/fast_lane_select.py picks files by the durations
+  # run_tests.sh records for green first attempts, measured in this container
+  # shape (python:3.14-bookworm, --cpus=12, -j 10): ~520 worker-s of tests,
+  # a ~75 s wall with the observed 1.44 contention factor. The full suite
+  # runs nightly: .woodpecker/tests-nightly.yaml.
+  - name: test
+    image: python:3.14-bookworm
+    commands:
+      - apt-get update -qq
+      - apt-get install -y -qq --no-install-recommends ripgrep ca-certificates
+      # Real uv on PATH again — this is a fresh container and the venv from
+      # deps does not carry one: tests/pm/_fixtures.py asserts
+      # shutil.which("uv") ("the worker contract requires real uv") and the
+      # memory-admission test locks with uv. Pin the version pm stages.
+      - pip install -q uv==0.13.5
+      # Enter through the repo's own runner, never bare pytest: per-file
+      # subprocess isolation IS the CI parity (tests/AGENTS.md). HERMES_PYTHON
+      # reuses the deps step's venv so the runner does not re-exec under
+      # scripts/run-in-hermes-env and pm does not download a managed CPython
+      # into a container that dies with the step. Do NOT export
+      # UV_PYTHON_PREFERENCE here: only-system belongs to the deps sync; in
+      # the runner pm passes --managed-python and the two collide.
+      - HERMES_PYTHON="$PWD/.venv/bin/python" scripts/run_tests.sh --files-from scripts/ci/fast_lane_tests.txt -j 10 -q
