@@ -79,9 +79,12 @@ original working-tree gate, ported to drive the real dispatch path
 (`model_tools.handle_function_call("kanban_create", …)`), one per rule:
 
 ```bash
-# green: plugin loaded through real discovery from a temp HERMES_HOME
-pytest tests/plugins/test_kanban_duplicate_title_gate.py
+# green: the plugin is installed into a temp home and loaded by real discovery
+scripts/run_tests.sh tests/plugins/test_kanban_duplicate_title_gate.py
 
-# red: same file, plugin not installed — nothing refuses the second create
-HERMES_TEST_DUP_GATE=0 pytest tests/plugins/test_kanban_duplicate_title_gate.py
+# red: the same file with the plugin's directory renamed aside, so nothing
+# subscribes to pre_tool_call and every duplicate is created
+mv local-plugins/kanban-duplicate-gate{,.off}
+scripts/run_tests.sh tests/plugins/test_kanban_duplicate_title_gate.py
+mv local-plugins/kanban-duplicate-gate{.off,}
 ```
