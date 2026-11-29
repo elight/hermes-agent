@@ -1,0 +1,26 @@
+name: gate
+# Pull-request-only on purpose: the upstream-sync merge flow pushes main directly and
+# must never trigger or wait on this workflow. Nothing here blocks a merge (no branch
+# protection); tools/gate posts the `gate` commit status and the merge tool reads it.
+on: {pull_request: {types: [opened, synchronize, reopened]}}
+concurrency:
+  group: gate-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+  statuses: write
+jobs:
+  gate:
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    steps:
+      - uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a # v1
+        with:
+          fetch-depth: 0 # tools/gate needs the merge-base with the base branch
+      - uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # 8.2.0
+      - run: uv python install 3.14
+      - run: tools/gate --post-status
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GATE_REPO: ${{ github.repository }}
+          GATE_SHA: ${{ github.event.pull_request.head.sha }}
+          GATE_BASE: origin/${{ github.base_ref }}
