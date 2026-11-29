@@ -49,9 +49,11 @@ steps:
 
   - name: test
     image: python:3.14-bookworm
-    # Step backstop in whole minutes: the discovered suite is ~3 h at this
-    # core count. A real schedule should finish far inside it.
-    timeout: 240
+    # No YAML timeout exists in Woodpecker v3 (the pipeline schema has no
+    # such field; verified against v3.20.1's own linter schema). Wall-clock
+    # bounds come from the server's per-repo timeout setting, default 60
+    # minutes — the whole suite at 12 cpus is ~3 h, so the repo setting must
+    # be raised to >= 240 when this lane gets its cron entry.
     commands:
       - apt-get update -qq
       - apt-get install -y -qq --no-install-recommends ripgrep ca-certificates
