@@ -438,14 +438,14 @@ def _apply_profile_override() -> None:
     profile_name, consume, profile_index = scan_profile_flag(argv)
     from_sticky_profile = False
 
-    # HERMES_HOME already set with no explicit flag: trust it only when it points
-    # at a specific profile dir ("profiles" as immediate parent) and the env is not
-    # a live session's own -- a plain `hermes` spawned inside another profile's run
-    # resolves default/sticky, never the launching profile (t_2e83bf2b). A root home
-    # (systemd hardcodes HERMES_HOME=/root/.hermes) still reads active_profile, so
-    # `hermes profile use` is honoured (#22502). See exported_profile_home_is_pinned.
-    if profile_name is None and _startup_fast.exported_profile_home_is_pinned():
-        return
+    # No explicit flag: a live session's HERMES_HOME export is residue, not a pin --
+    # scrub it so a plain `hermes` inside another profile's run resolves default/sticky
+    # (t_2e83bf2b), then honour only a deliberate profile-dir pin (#22502). A root home
+    # (systemd hardcodes HERMES_HOME=/root/.hermes) still reads active_profile.
+    if profile_name is None:
+        _startup_fast.scrub_inherited_profile_export()
+        if _startup_fast.exported_profile_home_is_pinned():
+            return
 
     if (profile_name is None and not _under_gateway_supervisor(argv)
             and not _startup_fast.is_desktop_ssh_backend_argv(argv)
