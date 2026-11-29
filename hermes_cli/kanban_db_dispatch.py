@@ -15,8 +15,7 @@ import sqlite3
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
-from dataclasses import field
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from typing import Callable
@@ -29,6 +28,7 @@ from typing import TYPE_CHECKING
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 from hermes_cli._startup_fast import project_root_str
 from hermes_cli.kanban_worker_log import open_task_worker_log as _open_worker_log
+from hermes_cli.kanban_review_staleness import warn_stale_reviews
 
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import Task
@@ -1996,10 +1996,10 @@ def dispatch_once(
     """Run one dispatcher tick under the board's single-writer lock.
 
     Wraps :func:`_dispatch_once_locked` in the non-blocking :func:`_dispatch_tick_lock`
-    so two dispatchers on one ``kanban.db`` never race a write tick on WAL
-    frames. The loser returns an empty ``DispatchResult`` with
-    ``skipped_locked=True`` and writes nothing; the lock is keyed on the
-    resolved DB path so unrelated boards tick in parallel.
+    so two dispatchers on one ``kanban.db`` never race a write tick; the loser
+    returns an empty ``DispatchResult`` with ``skipped_locked=True``, writing
+    nothing. The lock is keyed on the resolved DB path so unrelated boards
+    tick in parallel.
     """
     def _locked_tick() -> DispatchResult:
         return _dispatch_once_locked(
@@ -2348,6 +2348,9 @@ def _dispatch_once_locked(
         conn, result, stale_timeout_seconds=stale_timeout_seconds,
         failure_limit=failure_limit, reconcile_orphans=reconcile_orphans, board=board,
     )
+    # Timeliness is half the deliverable gate: warn (Loki token review_stale)
+    # about review cards waiting past threshold with no reviewer activity.
+    warn_stale_reviews(conn)
     may_spawn, spawn_budget = _tick_spawn_budget(
         conn, result, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board,
     )
@@ -2355,8 +2358,7 @@ def _dispatch_once_locked(
         return result
 
     ready_rows = _lane_rows(conn, "ready")
-    # Review rows are enumerated up front so the budget split can see whether
-    # review work exists at all.
+    # Enumerated up front: the budget split must see whether review work exists.
     review_rows = _lane_rows(conn, "review") if review_dispatch_enabled() else []
     # Per-profile cap. Deferred tasks go to skipped_per_profile_capped, not
     # skipped_unassigned — "busy, retry later" differs from "needs routing".
@@ -2845,10 +2847,9 @@ def run_daemon(
     """Run the dispatcher in a loop until interrupted.
 
     Calls :func:`dispatch_once` every ``interval`` seconds; exits cleanly on
-    SIGINT / SIGTERM so it is systemd-friendly. ``stop_event`` and ``on_tick``
-    are test hooks. Each tick resolves ``kanban.max_in_progress`` exactly like
-    the gateway dispatcher and ``hermes kanban dispatch`` — the standalone
-    daemon must not be the one uncapped entry point.
+    SIGINT / SIGTERM (systemd-friendly). ``stop_event``/``on_tick`` are test
+    hooks. Each tick re-resolves ``kanban.max_in_progress`` like the gateway
+    dispatcher — the standalone daemon must not be an uncapped entry point.
     """
     import threading
 
@@ -2869,8 +2870,7 @@ def run_daemon(
 
     while not stop_event.is_set():
         try:
-            # Re-resolved every tick (config load is mtime-cached) so operator
-            # edits apply without a restart.
+            # Re-resolved every tick (mtime-cached config load) so operator edits apply without a restart.
             max_in_progress = resolve_max_in_progress(configured_max_in_progress())
             with contextlib.closing(_kbc.connect()) as conn:
                 res = dispatch_once(

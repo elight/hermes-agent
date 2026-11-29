@@ -2656,10 +2656,9 @@ def complete_task(
     phantom id raises :class:`HallucinatedCardsError` after an auditable
     event; prose ``t_<hex>`` refs only get an advisory event afterwards.
     Non-review completions need evidence: empty ``result``/``summary`` raises
-    :class:`EmptyCompletionError`; a run with no durable work product raises
-    :class:`NoDeliverableError` (kanban_deliverable_gate); both after an
-    auditable event. Approving a card out of ``review`` stays exempt.
-    """
+    :class:`EmptyCompletionError`, no durable work product raises
+    :class:`NoDeliverableError` (kanban_deliverable_gate); both audit an event.
+    Approving out of ``review`` stays exempt."""
     now = int(time.time())
     # Cheap pre-check; re-checked inside the txn to close the parent-reopen race.
     if not _parents_satisfied(conn, task_id):
