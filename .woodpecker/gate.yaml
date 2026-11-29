@@ -22,6 +22,18 @@ labels:
   role: fast
 
 steps:
+  # The default Woodpecker clone is `--depth=1 --filter=tree:0`. That is fine
+  # for lint-only gates, but scripts/check JUDGES A DIFF against a merge-base
+  # with main, and a shallow treeless clone has no common ancestor to find.
+  # Naming a step `clone` replaces the built-in one; depth 0 + no partial
+  # filter = the real history (~1.3 GiB, ~6.5 min from this box to GitHub —
+  # the clone is the gate's wall-clock floor).
+  - name: clone
+    image: woodpeckerci/plugin-git:2.11.0
+    settings:
+      depth: 0
+      partial: false
+
   # uv.lock is the dependency contract. `--frozen` is the constraint that CI
   # never rewrites it: a stale lock fails the build instead of fixing itself.
   # dev+test groups are explicit because `[tool.uv] default-groups = []` —
