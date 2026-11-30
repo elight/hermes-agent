@@ -280,3 +280,28 @@ def test_boot_session_ids_keeps_a_receipt_that_names_no_row(backend, scope_a):
     _seed_receipt_text(backend, scope_a, "h-mal", "not json")
     # CONTRACT: an undecodable receipt joins no row, so it reads as open and boot restores it (its own reads then refuse it).
     assert boot() == ["h-mal"]
+
+
+def test_boot_session_ids_excludes_a_receipt_whose_named_row_is_gone(backend, scope_a):
+    store = backend.open(scope_a)
+    boot = store.bindings.boot_session_ids
+    require_failpoints(backend)
+    epoch = begin(store)
+    # A receipt's current target with a live, open row: a boot target.
+    _seed_receipt_text(backend, scope_a, "h-open", json.dumps({"entry": {"session_id": "h-open"}}))
+    store.sessions.create(NewSession(session_id=SessionId("h-open"), source="cli"))
+    # The same after compression end: catch-up keeps it a boot target.
+    _seed_receipt_text(backend, scope_a, "h-comp", json.dumps({"entry": {"session_id": "h-comp"}}))
+    store.sessions.create(NewSession(session_id=SessionId("h-comp"), source="cli"))
+    store.sessions.end(SessionId("h-comp"), "compression")
+    # A deleted (not merely ended) session: its orphan receipt names a row that is gone. It must
+    # NEVER boot — the LEFT JOIN that read the missing row as open resurrected it into every boot.
+    _seed_receipt_text(backend, scope_a, "h-dead", json.dumps({"entry": {"session_id": "h-dead"}}))
+    # A target ended for good, but an unsettled admission on the receipt id still catches up.
+    _seed_receipt_text(backend, scope_a, "h-queue", json.dumps({"entry": {"session_id": "h-queue"}}))
+    store.sessions.create(NewSession(session_id=SessionId("h-queue"), source="cli"))
+    _admit(store, epoch, "h-queue", "h-queue-in")
+    store.sessions.end(SessionId("h-queue"), "user_exit")
+    # CONTRACT: a receipt naming a row that no longer exists drops out; open, compression-ended
+    # and unsettled-admission receipts stay.
+    assert set(boot()) == {"h-open", "h-comp", "h-queue"}

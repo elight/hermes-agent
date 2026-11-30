@@ -1180,3 +1180,48 @@ def test_gc_purges_blocked_task_that_never_done(kanban_home):
         assert kbn.list_notify_subs(conn, tid) == []
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------------------
+# purge_notify_subs_for_chat / purge_notify_subs_for_chats_on_all_boards
+# (deleted-session cascade, incident t_62245e41)
+# ---------------------------------------------------------------------------
+
+def test_purge_notify_subs_for_chat_hits_every_platform_and_keeps_others(kanban_home):
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="purge sub task", assignee="worker1")
+        kbn.add_notify_sub(conn, task_id=tid, platform="tui", chat_id="local-dead")
+        kbn.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="local-dead", thread_id="7")
+        kbn.add_notify_sub(conn, task_id=tid, platform="discord", chat_id="local-live")
+        assert kbn.purge_notify_subs_for_chat(conn, ["local-dead", ""]) == 2
+        assert [s["chat_id"] for s in kbn.list_notify_subs(conn, tid)] == ["local-live"]
+        # Empty input is a no-op, not an unscoped DELETE.
+        assert kbn.purge_notify_subs_for_chat(conn, []) == 0
+        assert kbn.purge_notify_subs_for_chat(conn, ["", None]) == 0
+        assert len(kbn.list_notify_subs(conn, tid)) == 1
+    finally:
+        conn.close()
+
+
+def test_purge_notify_subs_for_chats_on_all_boards_fans_out(kanban_home):
+    from hermes_cli import kanban_db_boards as kbb
+
+    kbb.create_board("alpha")
+    for board in (None, "alpha"):
+        conn = kbc.connect(board=board)
+        try:
+            tid = kb.create_task(conn, title=f"fanout {board}", assignee="worker1")
+            kbn.add_notify_sub(conn, task_id=tid, platform="tui", chat_id="local-dead")
+            kbn.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="chat-live")
+        finally:
+            conn.close()
+    assert kbn.purge_notify_subs_for_chats_on_all_boards(["local-dead"]) == 2
+    assert kbn.purge_notify_subs_for_chats_on_all_boards(["local-dead"]) == 0
+    for board in (None, "alpha"):
+        conn = kbc.connect(board=board)
+        try:
+            rows = conn.execute("SELECT chat_id FROM kanban_notify_subs").fetchall()
+            assert [r[0] for r in rows] == ["chat-live"]
+        finally:
+            conn.close()
