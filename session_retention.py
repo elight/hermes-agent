@@ -112,13 +112,35 @@ def collect_retired_media(store, store_home) -> None:
             store.admissions.drop_retired_candidates(gone)
 
 
+def purge_dead_notify_subs(removed_ids: Sequence[str]) -> int:
+    """Drop kanban subscriptions whose platform chat is one of *removed_ids*, from every live board.
+
+    A deleted TUI session's ``chat_id`` IS its session id: ``kanban_notify_subs`` rows pointing at it
+    could never deliver or self-heal again, and the wake path refused them forever (incident t_62a6555f).
+    Best effort — the delete already committed, so cleanup never raises into the caller."""
+    ids = sorted({sid for sid in removed_ids or () if isinstance(sid, str) and sid})
+    if not ids:
+        return 0
+    try:
+        from hermes_cli.kanban_db_notify import purge_notify_subs_for_chats_on_all_boards
+
+        removed = purge_notify_subs_for_chats_on_all_boards(ids)
+        if removed:
+            logger.info("purged %d kanban notification subscription(s) of deleted session(s)", removed)
+        return removed
+    except Exception:
+        logger.warning("kanban notify-subscription purge failed", exc_info=True)
+        return 0
+
+
 def after_sessions_removed(store, store_home, removed_ids: Sequence[str], *, reason: str, primary: Optional[str] = None,
                            sessions_dir: Optional[Path] = None) -> None:
-    """The work a delete or prune runs after its write commits, in order: the plugin hook over *removed_ids*, retired-media collection (also when nothing was removed), then the transcript files of every removed id under *sessions_dir*."""
+    """The work a delete or prune runs after its write commits, in order: the plugin hook over *removed_ids*, retired-media collection (also when nothing was removed), then the transcript files of every removed id under *sessions_dir*, then the kanban subscription cascade for those ids."""
     emit_session_deleted(store_home, removed_ids, reason=reason, primary=primary, sessions_dir=sessions_dir)
     collect_retired_media(store, store_home)
     for session_id in removed_ids:
         remove_session_files(sessions_dir, session_id)
+    purge_dead_notify_subs(removed_ids)
 
 
 def archive_sessions(store, store_home, older_than_days: Optional[float] = None, source: Optional[str] = None, *,

@@ -194,10 +194,16 @@ def handoff_head(holder, session_id):
 # The receipts boot restores: an open row (or one compressed away, for its catch-up), unsettled input
 # or a stored close. An ended session keeps its receipt and stays resumable; ``authorize`` restores it
 # on first touch, so the live registry no longer grows with every session ever opened (#143547 LC-36).
+# A receipt whose target row is decided but missing (the session was DELETED) is never a boot target:
+# the LEFT JOIN must not read the absent row as open, or an orphan receipt resurrects the dead session
+# into every boot and it retries forever. A receipt that decides no target (undecodable, or naming
+# none) keeps the old fail-open — its own reads refuse it — per contract.
+_TARGET = "CASE WHEN json_valid(m.value) THEN json_extract(m.value, '$.entry.session_id') END"
 _BOOT_RECEIPTS_SQL = (
     "SELECT m.key FROM state_meta m LEFT JOIN sessions s "
-    "ON s.id = CASE WHEN json_valid(m.value) THEN json_extract(m.value, '$.entry.session_id') END "
-    "WHERE m.key LIKE ? AND (s.ended_at IS NULL OR s.end_reason = 'compression' "
+    "ON s.id = " + _TARGET + " "
+    "WHERE m.key LIKE ? AND (" + _TARGET + " IS NULL "
+    "OR (s.id IS NOT NULL AND (s.ended_at IS NULL OR s.end_reason = 'compression')) "
     "OR EXISTS (SELECT 1 FROM session_admissions a WHERE a.target_session_id = substr(m.key, ?) "
     "AND a.status IN ('queued','started','unknown')) "
     "OR EXISTS (SELECT 1 FROM state_meta c WHERE c.key = ? || substr(m.key, ?)))")

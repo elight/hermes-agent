@@ -332,6 +332,47 @@ def purge_stale_done_notify_subs(conn: sqlite3.Connection, *, max_age_days: int 
     return int(cur.rowcount or 0)
 
 
+def purge_notify_subs_for_chat(conn: sqlite3.Connection, chat_ids: Iterable[str]) -> int:
+    """Delete every subscription row whose chat is one of *chat_ids* (any platform), returning rows
+    deleted. A platform chat that no longer exists — a deleted TUI session — can never receive or
+    self-heal a delivery, so its rows are dead weight the notifier rescans every tick. Chunks of 500
+    keep the SQL variable cap; empty ids are ignored."""
+    chats = sorted({c for c in chat_ids if c})
+    if not chats:
+        return 0
+    removed = 0
+    with _kb.write_txn(conn):
+        for start in range(0, len(chats), 500):
+            chunk = chats[start:start + 500]
+            cur = conn.execute(
+                f"DELETE FROM kanban_notify_subs WHERE chat_id IN ({','.join('?' * len(chunk))})", chunk,
+            )
+            removed += int(cur.rowcount or 0)
+    return removed
+
+
+def purge_notify_subs_for_chats_on_all_boards(chat_ids: Iterable[str]) -> int:
+    """Purge *chat_ids* subscriptions from every live (non-archived) board DB, returning total rows
+    deleted. A session's subscriptions can sit on any board it watched; one unreadable board must
+    never abort the sweep for the others (delete is a committed fact; this cleanup is best effort)."""
+    from hermes_cli import kanban_db_connect, kanban_db_boards
+
+    chats = sorted({c for c in chat_ids if c})
+    if not chats:
+        return 0
+    total = 0
+    for meta in kanban_db_boards.list_boards(include_archived=False):
+        path = Path(str(meta.get("db_path") or ""))
+        if not path.is_file():
+            continue
+        try:
+            with kanban_db_connect.connect_closing(db_path=path) as conn:
+                total += purge_notify_subs_for_chat(conn, chats)
+        except sqlite3.Error:
+            pass  # one board that cannot be purged must not abort the rest
+    return total
+
+
 def _notify_cursor(
     conn: sqlite3.Connection, task_id: str, platform: str, chat_id: str, thread_id: Optional[str],
 ) -> Optional[int]:
