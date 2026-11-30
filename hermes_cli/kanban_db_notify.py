@@ -355,8 +355,6 @@ def purge_notify_subs_for_chats_on_all_boards(chat_ids: Iterable[str]) -> int:
     """Purge *chat_ids* subscriptions from every live (non-archived) board DB, returning total rows
     deleted. A session's subscriptions can sit on any board it watched; one unreadable board must
     never abort the sweep for the others (delete is a committed fact; this cleanup is best effort)."""
-    from pathlib import Path
-
     from hermes_cli import kanban_db_connect, kanban_db_boards
 
     chats = sorted({c for c in chat_ids if c})
