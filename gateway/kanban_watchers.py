@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import threading
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -26,6 +27,7 @@ from gateway.kanban_watchers_common import (
 )
 from gateway.kanban_watchers_notifier import _KanbanNotification, _notifier_collect
 from gateway.kanban_watchers_dispatcher import (
+    _DispatcherPhaseTimeout,
     _KanbanDispatcher,
     _log_spawn_results,
     _resolve_dispatcher_settings,
@@ -35,6 +37,9 @@ _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 _VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".3gp"}
 _GC_INTERVAL_SECONDS = 3600.0
 _HEALTH_WINDOW = 6
+# How often the hang/stuck warnings repeat while a dispatcher tick is stuck
+# (seconds). Class attribute on the mixin so tests can collapse the cadence.
+_HUNG_WARN_SECONDS = 300.0
 
 
 class GatewayKanbanWatchersMixin:
@@ -254,6 +259,83 @@ class GatewayKanbanWatchersMixin:
                            "on config control alone.", _lock_path)
         return _load_config, _kb, kanban_cfg
 
+    async def _dispatcher_phase(self, phase: str, timeout: float, fn, /, *args):
+        """Run one dispatcher tick phase in a thread with a deadline.
+
+        t_8b8889bb: on 2026-11-28 an embedded tick awaited a thread that never
+        returned. ``_spawn_supervised`` respawns loops that DIE but a HUNG loop
+        looks healthy, and the "kanban dispatcher stuck" warning lives inside
+        the same frozen coroutine — so the gateway went perfectly silent for
+        hours while CLI dispatch kept working. This wrapper makes a hung phase
+        loud (ERROR the moment the deadline blows), keeps the stuck bookkeeping
+        for the loop's stuck warning, and records the phase as in-flight so the
+        loop SKIPS ticks instead of fanning out concurrent dispatchers over the
+        same DB (concurrent claims/checkpoints are exactly what the singleton
+        lock exists to prevent).
+
+        Python cannot kill the stuck thread; the entry clears when the thread
+        itself returns (``_tracked``'s finally), and the late return is logged
+        as discarded. ``timeout <= 0`` disables the deadline (pre-fix wait).
+        """
+        loop = asyncio.get_running_loop()
+        # Lazily created per instance (runner __init__ may be bypassed in
+        # tests; a class-level dict would be shared mutable state).
+        inflight = getattr(self, "_kanban_dispatcher_inflight", None)
+        if inflight is None:
+            inflight = self._kanban_dispatcher_inflight = {}
+        hb: dict[str, Any] = getattr(self, "_kanban_dispatcher_heartbeat", None)
+        if hb is None:
+            hb = self._kanban_dispatcher_heartbeat = {"last_tick_completed_at": 0.0}
+        hb["phase"] = phase
+        hb["phase_started_at"] = time.time()
+
+        returned = threading.Event()
+        timed_out = [False]
+
+        def _tracked():
+            # The thread's own finally is the ONLY place the in-flight entry
+            # clears: the awaited future can settle early (cancelled by
+            # wait_for) while this thread is still stuck, and clearing then
+            # would re-open the concurrent-tick door.
+            try:
+                return fn(*args)
+            finally:
+                returned.set()
+                if timed_out[0]:
+                    stuck_for = time.monotonic() - started
+                    loop.call_soon_threadsafe(
+                        logger.info,
+                        "kanban dispatcher: phase '%s' finally returned after "
+                        "%.1fs stuck — its late result is discarded",
+                        phase, stuck_for,
+                    )
+                inflight.pop(phase, None)
+
+        started = time.monotonic()
+        inflight[phase] = {"started": started, "since_boot": hb["phase_started_at"]}
+        # Via _to_thread_process_service (fresh empty context) so the process-
+        # owned writer keeps tripping the delegated-child DB guard correctly,
+        # exactly like the pre-watchdog tick did.
+        fut = asyncio.ensure_future(_to_thread_process_service(_tracked))
+        try:
+            return await asyncio.wait_for(fut, timeout if timeout > 0 else None)
+        except TimeoutError as exc:
+            timed_out[0] = True
+            hb["phase_timed_out_at"] = time.time()
+            raise _DispatcherPhaseTimeout(phase, timeout) from exc
+
+    def _kanban_dispatcher_stuck_phase(self) -> Optional[str]:
+        """Name of the oldest still-in-flight tick phase, or None.
+
+        While this is non-None the loop must not start another board tick: the
+        previous tick's thread still holds (or may still hold) the DB
+        connection and claim bookkeeping of that tick.
+        """
+        inflight = getattr(self, "_kanban_dispatcher_inflight", None) or {}
+        if not inflight:
+            return None
+        return min(inflight.items(), key=lambda kv: kv[1]["started"])[0]
+
     async def _kanban_dispatcher_watcher(self) -> None:
         """Embedded kanban dispatcher — one tick every `dispatch_interval_seconds`.
 
@@ -262,6 +344,17 @@ class GatewayKanbanWatchersMixin:
         tick runs :func:`kanban_db_dispatch.dispatch_once` in a thread; one tick's
         failure never stops the next. Shutdown: ``self._running`` is checked
         between ticks and the in-flight ``to_thread`` returns on its own.
+
+        Hang watchdog (t_8b8889bb): every tick phase goes through
+        :meth:`_dispatcher_phase` with a per-phase deadline
+        (``kanban.dispatch_tick_timeout_seconds``, default 10 intervals floored
+        at 600s). A blown deadline is a loud ERROR plus a repeating stuck
+        warning that KEEPS COUNT while the thread is frozen (the pre-fix
+        warning shared the frozen coroutine and went silent exactly when it
+        should have shouted), and ticks are skipped until the thread returns.
+        The loop coroutine itself never blocks on the stuck thread, so
+        ``_spawn_supervised`` supervision, the heartbeat stamp, and the stuck
+        warning all survive a hang — self-healing the moment the block clears.
         """
         boot = self._kanban_dispatcher_boot()
         if boot is None:
@@ -269,6 +362,7 @@ class GatewayKanbanWatchersMixin:
         _load_config, _kb, kanban_cfg = boot
         settings = _resolve_dispatcher_settings(kanban_cfg, _kb)
         interval = settings.interval
+        tick_timeout = settings.tick_timeout_seconds
 
         # Initial delay so adapters are wired before workers spawn (matches the notifier).
         await asyncio.sleep(5)
@@ -277,41 +371,110 @@ class GatewayKanbanWatchersMixin:
         # is non-empty but spawns are 0 for N consecutive ticks — usually a
         # broken PATH, missing venv, or credential loss.
         bad_ticks = 0
-        last_warn_at = 0
+        last_warn_at = 0.0
         results: Optional[list] = None
+        ready_pending = False
         dispatcher = _KanbanDispatcher(_kb, settings)
 
         logger.info("kanban dispatcher: embedded in gateway (interval=%.1fs)", interval)
         while self._running:
-            try:
-                # Reap zombies before per-board work so a board DB failure
-                # cannot block cleanup of unrelated workers.
-                from hermes_cli import kanban_db_dispatch as _kbd
-                pids = await _to_thread_process_service(_kbd.reap_worker_zombies)
-                if pids:
-                    logger.info("kanban dispatcher: reaped %d zombie worker(s), pids=%s", len(pids), pids)
-            except Exception:
-                logger.exception("kanban dispatcher: zombie reaper failed")
+            hung = False
+            stuck_phase = self._kanban_dispatcher_stuck_phase()
+            if stuck_phase is not None:
+                # A previous tick's thread is still in flight. Everything that
+                # does NOT touch the board DB still runs, so this iteration
+                # still produces log lines and still counts toward the stuck
+                # warning below — the loop must never go silent on a hang.
+                hung = True
+            else:
+                try:
+                    # Reap zombies before per-board work so a board DB failure
+                    # cannot block cleanup of unrelated workers.
+                    from hermes_cli import kanban_db_dispatch as _kbd
+                    pids = await self._dispatcher_phase(
+                        "reap_workers", tick_timeout, _kbd.reap_worker_zombies)
+                    if pids:
+                        logger.info("kanban dispatcher: reaped %d zombie worker(s), pids=%s", len(pids), pids)
+                except _DispatcherPhaseTimeout as exc:
+                    hung = True
+                    logger.error(
+                        "kanban dispatcher: %s — the tick thread is HUNG and "
+                        "still running (DB lock, I/O stall, or CPU starvation). "
+                        "Board ticks SKIPPED until it returns. Ops workaround: "
+                        "manual `hermes kanban --board <board> dispatch`.", exc)
+                except Exception:
+                    logger.exception("kanban dispatcher: zombie reaper failed")
 
-            try:
-                # Emergency stop (`hermes pause`): no auto-decompose or
-                # dispatch while paused; running workers finish naturally.
-                if not _kanban_dispatch_allowed():
-                    bad_ticks = 0
+            if not hung:
+                try:
+                    # Emergency stop (`hermes pause`): no auto-decompose or
+                    # dispatch while paused; running workers finish naturally.
+                    if not _kanban_dispatch_allowed():
+                        bad_ticks = 0
+                    else:
+                        # Re-read the auto-decompose toggle live so disabling it
+                        # takes effect on the next tick, not on restart.
+                        _ad_enabled, _ad_per_tick = _resolve_auto_decompose_settings(_load_config)
+                        # See #49638.
+                        if _ad_enabled:
+                            await self._dispatcher_phase(
+                                "auto_decompose", tick_timeout,
+                                dispatcher.auto_decompose_tick, _ad_per_tick)
+                        results = await self._dispatcher_phase(
+                            "tick_once", tick_timeout, dispatcher.tick_once)
+                        any_spawned = _log_spawn_results(results)
+                        ready_pending = await self._dispatcher_phase(
+                            "ready_probe", tick_timeout, dispatcher.ready_nonempty)
+                        bad_ticks = bad_ticks + 1 if ready_pending and not any_spawned else 0
+                except _DispatcherPhaseTimeout as exc:
+                    hung = True
+                    logger.error(
+                        "kanban dispatcher: %s — the tick thread is HUNG and "
+                        "still running (DB lock, I/O stall, or CPU starvation). "
+                        "This matches the 2026-11-28 silent stall where CLI "
+                        "dispatch worked while the embedded tick froze. Board "
+                        "ticks SKIPPED until it returns; no concurrent fan-out "
+                        "will pile on. Ops workaround meanwhile: manual "
+                        "`hermes kanban --board <board> dispatch`.", exc)
+                except asyncio.CancelledError:
+                    logger.debug("kanban dispatcher: cancelled")
+                    self._release_kanban_dispatcher_lock()
+                    raise
+                except Exception:
+                    logger.exception("kanban dispatcher: unexpected watcher error")
+
+            if hung and ready_pending:
+                # The 2026-11-28 lesson: a hang ALSO means ready work is
+                # backed up, so it feeds the same health counter — the stuck
+                # warning keeps counting (and firing) while the thread is
+                # frozen instead of going silent with the tick.
+                bad_ticks += 1
+
+            now = time.monotonic()
+            if bad_ticks >= _HEALTH_WINDOW and now - last_warn_at >= _HUNG_WARN_SECONDS:
+                stuck_phase = self._kanban_dispatcher_stuck_phase()
+                if stuck_phase is not None:
+                    _inflight = getattr(self, "_kanban_dispatcher_inflight", None) or {}
+                    age = now - _inflight[stuck_phase]["started"]
+                    logger.warning(
+                        "kanban dispatcher stuck: tick phase '%s' has been in "
+                        "flight for %.0fs and the ready queue is non-empty "
+                        "(%d ticks with no spawn). Ticks are being SKIPPED, "
+                        "not failing — the stuck thread is not killed and no "
+                        "concurrent dispatch is attempted. Investigate the "
+                        "block; ops workaround: `hermes kanban --board "
+                        "<board> dispatch` from CLI (proven safe: singleton "
+                        "lock serialises claim+spawn).",
+                        stuck_phase, age, bad_ticks,
+                    )
                 else:
-                    # Re-read the auto-decompose toggle live so disabling it
-                    # takes effect on the next tick, not on restart.
-                    _ad_enabled, _ad_per_tick = _resolve_auto_decompose_settings(_load_config)
-                    # See #49638.
-                    if _ad_enabled:
-                        await _to_thread_process_service(dispatcher.auto_decompose_tick, _ad_per_tick)
-                    results = await _to_thread_process_service(dispatcher.tick_once)
-                    any_spawned = _log_spawn_results(results)
-                    ready_pending = await _to_thread_process_service(dispatcher.ready_nonempty)
-                    bad_ticks = bad_ticks + 1 if ready_pending and not any_spawned else 0
-                now = int(time.time())
-                if bad_ticks >= _HEALTH_WINDOW and now - last_warn_at >= 300:
-                    held = _kbd.describe_suppression(res for _slug, res in (results or []))
+                    held = ""
+                    try:
+                        from hermes_cli import kanban_db_dispatch as _kbd
+                        held = _kbd.describe_suppression(
+                            res for _slug, res in (results or []))
+                    except Exception:
+                        pass
                     logger.warning(
                         "kanban dispatcher stuck: ready queue non-empty for "
                         "%d consecutive ticks but 0 workers spawned.%s Check "
@@ -319,13 +482,11 @@ class GatewayKanbanWatchersMixin:
                         "`hermes kanban list --status ready`.",
                         bad_ticks, f" Last tick held back: {held}." if held else "",
                     )
-                    last_warn_at = now
-            except asyncio.CancelledError:
-                logger.debug("kanban dispatcher: cancelled")
-                self._release_kanban_dispatcher_lock()
-                raise
-            except Exception:
-                logger.exception("kanban dispatcher: unexpected watcher error")
+                last_warn_at = now
+
+            hb = getattr(self, "_kanban_dispatcher_heartbeat", None)
+            if hb is not None and not hung:
+                hb["last_tick_completed_at"] = time.time()
 
             await self._sleep_between_ticks(interval)
 
