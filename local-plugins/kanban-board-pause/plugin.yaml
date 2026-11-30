@@ -1,0 +1,22 @@
+name: kanban-board-pause
+label: Kanban Board Pause
+kind: standalone
+version: 1.1.0
+author: Evan Light / Hermes
+description: >
+  Per-board kanban dispatch pause from any chat surface. /kanban-pause
+  [<board>] stops the dispatcher spawning workers on one board (or every
+  board with no arg); /kanban-resume [<board>] restarts it. In-flight
+  workers are never killed. State persists in
+  <kanban home>/kanban-board-pause/paused.json as a versioned envelope; a
+  corrupt state file fails safe (dispatch treated as paused) like `hermes
+  pause`. A format bump must ship its migration in the same change, and the
+  reader always accepts the previous version — mixed plugin generations
+  across long-lived processes are steady state (incident 2026-11-28). A
+  command failure is echoed AND injected into the calling session so the
+  current agent can react — requires
+  plugins.entries.kanban-board-pause.allow_gateway_injection: true for the
+  gateway/TUI injection path.
+manifest_version: 1
+provides_tools: []
+provides_hooks: []
