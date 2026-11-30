@@ -179,18 +179,135 @@ def test_migration_never_deletes_state_and_survives_write_failure(kbp, state_fil
     assert state_file.read_text(encoding="utf-8") == before
 
 
-def test_legacy_boards_with_ambiguous_keys_take_version_precedence(kbp, state_file):
-    # A board literally keyed "version" whose entry is a dict is still v0
-    # (the envelope test needs an int "version"); boards are carried untouched.
-    boards = {
-        "version": {"paused_at": "x", "reason": None},
-        "boards": {"paused_at": "y", "reason": None},
+def test_version_key_with_dict_value_fails_safe_never_reads_as_v0(kbp, state_file):
+    # v0 is detected STRUCTURALLY: a bare boards mapping has no top-level
+    # "version" key at all. A present "version" key always means the envelope
+    # dialect, so a dict-valued "version" is unrecognizable — failing safe
+    # (paused) beats guessing it is a v0 slug and silently mis-attributing
+    # pause state (review round 1, 2026-11-30).
+    text = json.dumps(
+        {
+            "version": {"paused_at": "x", "reason": None},
+            "boards": {"paused_at": "y", "reason": None},
+        }
+    )
+    plant(state_file, text)
+    with pytest.raises(ValueError) as caught:
+        kbp._load_boards()
+    assert str(state_file) in str(caught.value)
+    assert kbp._paused_set() == {"__all__"}
+    assert state_file.read_text(encoding="utf-8") == text
+
+
+# --- explicit-version envelopes (review round 1, 2026-11-30) -----------------
+# The bug these pin: a one-step migration lookup keyed on the file's own
+# "version" accepted {"version":0,"boards":X}, ran the *bare-dict* v0->v1
+# migration on the whole envelope, and silently dropped X from the pause set
+# (under-pause — the one failure mode the ESTOP doctrine forbids) while
+# rewriting the file nested. Explicit envelope versions outside
+# 1..STATE_VERSION must fail safe; v0 lives only in the structural dialect.
+
+
+@pytest.mark.parametrize(
+    "envelope",
+    [
+        # the exact review-probe shape: explicit version 0 with real boards
+        {"version": 0, "updated_at": "x", "boards": LEGACY_BOARDS},
+        {"version": 0, "boards": {"board-a": {"paused_at": "x", "reason": None}}},
+        {"version": -1, "boards": {}},
+        {"version": True, "boards": {}},  # bool is not an int version
+        {"version": "1", "boards": {}},  # string is not an int version
+        {"version": 1},  # in-range version but no boards object
+    ],
+)
+def test_explicit_version_envelope_not_1_to_current_fails_safe(
+    kbp, state_file, envelope
+):
+    text = json.dumps(envelope)
+    plant(state_file, text)
+    with pytest.raises(ValueError) as caught:
+        kbp._load_boards()
+    assert str(state_file) in str(caught.value)  # recovery path in the error
+    assert kbp._paused_set() == {"__all__"}  # never under-pause
+    # the reader never re-wraps/nests a file it does not understand
+    assert state_file.read_text(encoding="utf-8") == text
+
+
+# --- the chain runs stepwise (bump-recipe proof) ------------------------------
+
+
+def _fake_v1_to_v2(envelope: dict) -> dict:
+    """Stand-in for the migration a future v2 bump would register."""
+    return {
+        "version": 2,
+        "updated_at": envelope["updated_at"],
+        "boards": envelope["boards"],
     }
-    plant(state_file, json.dumps(boards))
-    assert kbp._load_boards() == boards
+
+
+def test_migration_chain_runs_stepwise_v0_through_v2(kbp, state_file, monkeypatch):
+    """A bare v0 file must walk the FULL chain 0->1->2, never one step.
+
+    This is the card's "a format bump carries a version number plus a reader
+    that accepts N-1" requirement: with STATE_VERSION=2 and a registered
+    v1->v2 step, the oldest dialect still reaches the current shape, every
+    board survives, and the on-disk rewrite is the v2 envelope.
+    """
+    monkeypatch.setattr(kbp, "STATE_VERSION", 2)
+    monkeypatch.setattr(
+        kbp, "_MIGRATIONS", {0: kbp._migrate_v0_to_v1, 1: _fake_v1_to_v2}
+    )
+    plant(state_file, json.dumps(LEGACY_BOARDS))
+    assert kbp._load_boards() == LEGACY_BOARDS  # every board survives the chain
     on_disk = json.loads(state_file.read_text(encoding="utf-8"))
-    assert on_disk["version"] == 1
-    assert on_disk["boards"] == boards
+    assert on_disk["version"] == 2
+    assert on_disk["boards"] == LEGACY_BOARDS
+
+
+def test_v1_envelope_steps_to_v2_when_current_is_2(kbp, state_file, monkeypatch):
+    monkeypatch.setattr(kbp, "STATE_VERSION", 2)
+    monkeypatch.setattr(
+        kbp, "_MIGRATIONS", {0: kbp._migrate_v0_to_v1, 1: _fake_v1_to_v2}
+    )
+    plant(
+        state_file,
+        json.dumps({"version": 1, "updated_at": "t", "boards": LEGACY_BOARDS}),
+    )
+    assert kbp._load_boards() == LEGACY_BOARDS
+    on_disk = json.loads(state_file.read_text(encoding="utf-8"))
+    assert on_disk["version"] == 2
+    assert on_disk["boards"] == LEGACY_BOARDS
+
+
+def test_missing_migration_step_fails_safe(kbp, state_file, monkeypatch):
+    # STATE_VERSION=2 but no 1->2 step registered: the chain stops and the
+    # reader must fail safe, not hand back a v1-shaped "migrated" answer.
+    monkeypatch.setattr(kbp, "STATE_VERSION", 2)
+    monkeypatch.setattr(kbp, "_MIGRATIONS", {0: kbp._migrate_v0_to_v1})
+    text = json.dumps(LEGACY_BOARDS)
+    plant(state_file, text)
+    with pytest.raises(ValueError) as caught:
+        kbp._load_boards()
+    assert str(state_file) in str(caught.value)
+    assert kbp._paused_set() == {"__all__"}
+    assert state_file.read_text(encoding="utf-8") == text
+
+
+def test_broken_migration_step_output_fails_safe(kbp, state_file, monkeypatch):
+    # A migration that returns garbage (not the promised N+1 envelope) is a
+    # reader bug; it must fail safe and leave the file untouched, not write
+    # the garbage forward.
+    monkeypatch.setattr(kbp, "STATE_VERSION", 2)
+    monkeypatch.setattr(
+        kbp, "_MIGRATIONS", {0: kbp._migrate_v0_to_v1, 1: lambda env: {"nope": True}}
+    )
+    text = json.dumps(LEGACY_BOARDS)
+    plant(state_file, text)
+    with pytest.raises(ValueError) as caught:
+        kbp._load_boards()
+    assert str(state_file) in str(caught.value)
+    assert kbp._paused_set() == {"__all__"}
+    assert state_file.read_text(encoding="utf-8") == text
 
 
 # --- fail-safe doctrine -------------------------------------------------------

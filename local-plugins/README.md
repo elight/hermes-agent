@@ -1,8 +1,20 @@
 # local-plugins
 
-House plugins that live in this repo instead of patching core. Plugins are
-preferred over core patches; the precedent is `kanban-duplicate-gate`
-(`feat(local-plugins): extract the kanban duplicate-card gate into a plugin`).
+House plugins that live in this repo instead of patching core. Plugins are the
+preferred vehicle for house behaviour where the plugin surface allows it.
+(`kanban-duplicate-gate`, PR #20, proposes this layout and is still open at the
+time of writing — a proposal, not yet a merged precedent.)
+
+> **Merging into this directory deploys nothing.** No installer, setup script,
+> or reconciler in this repo references `local-plugins/` — verified 2026-11-30:
+> zero `git grep` hits outside this directory and its own tests, and no
+> `kanban-board-pause` entry in `~/.hermes/plugins/.install-metadata.json`.
+> What lands here is the *version-controlled source of truth* for the plugin
+> body. The route that copies it to `~/.hermes/plugins/` (from this fork's
+> checkout, its own plugin repo, or a reconciler payload) is an open decision
+> for Evan, tracked as a follow-up card. Until that route exists, the live
+> estate runs copies maintained by hand — which is exactly the drift this
+> directory exists to end.
 
 Layout per plugin: `plugin.yaml` + code + `README.md`. Tests go in
 `tests/plugins/test_<plugin>.py` and drive the plugin from this directory
@@ -21,7 +33,12 @@ not a suggestion:
 
 1. **Version the file.** The current format carries an explicit `version`
    number, and every format bump bumps it in the same commit that adds the
-   migration.
+   migration. Write migrations as single steps (`N -> N+1`) and apply the
+   chain in a loop, so the oldest accepted dialect always walks forward to
+   the current version — never a one-step lookup that assumes a specific
+   input shape. An explicit version the reader does not recognize (older
+   than its chain, or from the future) is unrecognizable state, not a
+   migration input guess.
 2. **The reader accepts N and N-1 — permanently.** Desktop and web controls
    (and any long-lived process that survives the push) make mixed plugin
    generations a *steady state*, not a transition window. A one-shot

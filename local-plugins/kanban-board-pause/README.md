@@ -54,10 +54,21 @@ decision — the code never deletes it as a "repair".
 
 ### Format versions and migration
 
+The dialects are discriminated by the top-level `version` key — they are
+mutually exclusive:
+
 | Version | Dialect | This reader |
 |---|---|---|
-| 1 (current) | envelope: `{"version", "updated_at", "boards"}` | reads + writes |
-| 0 (legacy, implicit) | bare boards mapping at the top level: `{"<slug>": {"paused_at", "reason"}, …}` | reads, migrates to v1 on read (atomic rewrite) |
+| 1 (current) | envelope: `{"version": int in 1..STATE_VERSION, "updated_at", "boards"}` | reads + writes |
+| 0 (legacy, implicit) | bare boards mapping at the top level, **no `version` key**: `{"<slug>": {"paused_at", "reason"}, …}` | reads, migrates to v1 on read (atomic rewrite) |
+
+A top-level `version` key **always** means the envelope dialect. An explicit
+version outside `1..STATE_VERSION` (0, negative, a future value, a bool or
+string, or missing/non-dict `boards`) is unrecognizable and fails safe — the
+reader never re-wraps a file it does not understand. (Review round 1 caught a
+one-step migration lookup doing exactly that: `{"version": 0, "boards": X}`
+got wrapped as if bare, silently dropping X from the pause set — an
+under-pause, the one failure mode the ESTOP doctrine forbids.)
 
 Rules, learned the hard way on 2026-11-28 (board `island-of-misfit-cards`):
 an estate-wide plugin push raised the format to v1 while a long-lived process
@@ -65,7 +76,12 @@ still running the v0 writer later cleared the pause list in the old dialect;
 the v1 validator read the bare `{}` as corrupt and `/kanban-resume` failed.
 
 - **A format change must ship its migration in the same change.** Bump
-  `STATE_VERSION` and add `_MIGRATIONS[STATE_VERSION - 1]` together.
+  `STATE_VERSION` and register `_MIGRATIONS[N]` (`N` = the old
+  `STATE_VERSION`) together. Each entry turns dialect `N` into dialect
+  `N+1` **exactly**; the loader applies the steps in a loop, so the oldest
+  dialect walks the whole chain (`0 -> 1 -> … -> STATE_VERSION`) and a bump
+  only ever registers one step. Every step's output shape is verified before
+  the next runs.
 - **The reader accepts N-1 permanently, not once.** Desktop and web controls
   mean mixed plugin generations are steady state: an old-generation process
   can write its dialect at any time, so legacy reads must keep working after
@@ -73,9 +89,10 @@ the v1 validator read the bare `{}` as corrupt and `/kanban-resume` failed.
 - **Migration rewrites are atomic and best effort.** Temp file + `os.replace`
   (same as every save); a failed rewrite logs and the read still succeeds; the
   original file is never deleted.
-- **Unrecognizable state keeps the fail-safe.** Anything neither the current
-  version nor a migratable one raises with the file path in the message, and
-  the dispatcher gate treats dispatch as fully paused until it is repaired.
+- **Unrecognizable state keeps the fail-safe.** Anything neither a recognized
+  version nor stepwise-migratable raises with the file path in the message,
+  and the dispatcher gate treats dispatch as fully paused until it is
+  repaired.
 
 ## Known limits
 
@@ -89,5 +106,14 @@ the v1 validator read the bare `{}` as corrupt and `/kanban-resume` failed.
 ## Tests
 
 `tests/plugins/test_kanban_board_pause_state.py` — envelope reads, legacy v0
-reads (and their atomic rewrite to the envelope), fail-safe on junk and on
-unknown versions, migration never deletes the state file.
+reads (and their atomic rewrite to the envelope), the stepwise chain (v0
+walks `0 -> 1 -> 2` when a v2 bump is registered; a missing or broken step
+fails safe), explicit-version envelopes outside `1..STATE_VERSION` failing
+safe without touching the file, fail-safe on junk and unknown versions, and
+migration never deleting the state file.
+
+## Deployment
+
+Merging this directory deploys nothing — see `local-plugins/README.md`. The
+deploy route for `local-plugins/*` is an open decision (follow-up card); until
+it lands, keeping the live copies current is a manual op.

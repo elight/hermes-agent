@@ -33,8 +33,15 @@ State format and migration (incident 2026-11-28, board island-of-misfit-cards)
       not a transition window. The reader accepts N-1 writes permanently; a
       one-shot migrate-on-upgrade cannot work when an old writer is still
       alive and will keep writing its dialect.
-    * A format bump must ship its migration in the same change, and the reader
-      must accept the previous version (see ``_MIGRATIONS``).
+    * A format bump must ship its migration in the same change. The chain is
+      applied as a LOOP of single steps (``_MIGRATIONS[N]`` turns dialect N
+      into dialect N+1), so a bump only ever registers one step and every
+      older dialect still walks forward to the current shape.
+    * A top-level ``version`` key always means the envelope dialect: an
+      explicit version outside ``1..STATE_VERSION`` (0, negative, future) is
+      UNRECOGNIZABLE and fails safe — the reader never re-wraps a file it
+      does not understand. v0 is detected structurally: a bare boards
+      mapping with no ``version`` key at all.
     * Migration rewrites are atomic (temp file + ``os.replace``) and best
       effort: a failed rewrite never fails the read and never touches the
       original file. paused.json is never deleted as a repair.
@@ -57,7 +64,7 @@ import logging
 import os
 import tempfile
 import threading
-from datetime import datetime, timezone, UTC
+from datetime import datetime, UTC
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -70,11 +77,14 @@ _STATE_DIRNAME = "kanban-board-pause"
 _STATE_FILENAME = "paused.json"
 
 # Envelope format written by this generation. v0 (implicit) is the legacy
-# pre-envelope dialect: the bare boards mapping at the top level, no version
-# key. A future format bump raises STATE_VERSION and adds a
-# ``_MIGRATIONS[STATE_VERSION - 1]`` entry in the SAME change; the reader then
-# still accepts every version listed in ``_MIGRATIONS`` (N-1, and v0
-# permanently — mixed generations are steady state, see module docstring).
+# pre-envelope dialect: the bare boards mapping at the top level, NO version
+# key — it is detected structurally, never by a version number, so it stays
+# separate from envelope versions. FORMAT BUMP RECIPE: raise STATE_VERSION and
+# register ``_MIGRATIONS[N]`` (N = the old STATE_VERSION) in the SAME change;
+# that one entry turns dialect N into dialect N+1. ``_load_boards`` applies
+# the steps in a loop, so every older dialect (v0 included, permanently —
+# mixed generations are steady state, see module docstring) still walks
+# forward to the current shape.
 STATE_VERSION = 1
 
 _gate_lock = threading.Lock()
@@ -113,6 +123,11 @@ def _now_iso() -> str:
 def _migrate_v0_to_v1(raw: dict) -> dict:
     """v0 (pre-envelope) -> v1: wrap the bare boards mapping in the envelope.
 
+    Contract: consumes the v0 *dialect* (a bare boards mapping, guaranteed by
+    the structural detection in ``_detect_version``) and produces the v1
+    dialect exactly — never "the current shape" (the loader runs the chain one
+    step at a time; see ``_MIGRATIONS``).
+
     The v0 writer emitted ``{"<slug>": {"paused_at": ..., "reason": ...}, ...}``
     directly at the top level; board keys and entry bodies are carried over
     untouched. ``updated_at`` is the migration time — the old format recorded
@@ -121,7 +136,9 @@ def _migrate_v0_to_v1(raw: dict) -> dict:
     return {"version": 1, "updated_at": _now_iso(), "boards": dict(raw)}
 
 
-# version -> migrate(version) -> envelope dict of STATE_VERSION shape.
+# version -> migrate(dialect of `version`) -> dialect of version+1.
+# Each step must produce EXACTLY the version+1 envelope (the loader verifies
+# ``raw["version"] == version+1`` and a dict ``boards`` after every step).
 # Keys are versions this reader ACCEPTS but cannot write natively.
 _MIGRATIONS: dict[int, Callable[[dict], dict]] = {0: _migrate_v0_to_v1}
 
@@ -129,21 +146,33 @@ _MIGRATIONS: dict[int, Callable[[dict], dict]] = {0: _migrate_v0_to_v1}
 def _detect_version(raw: Any) -> Optional[int]:
     """The dialect of a parsed state file, or None when nothing fits.
 
-    Precedence is deliberate: the envelope test (int ``version`` + dict
-    ``boards``) runs first, so a file whose boards keys happen to include the
-    words "version"/"boards" still reads as v0 whenever ``version``'s value is
-    a board entry (dict) rather than an int.
+    Two mutually exclusive dialects, discriminated by the ``version`` key:
+
+    * A top-level ``version`` key means the ENVELOPE dialect. Only an int
+      (non-bool) version in ``1..STATE_VERSION`` with a dict ``boards`` is
+      recognized; anything else — ``version`` 0, negative, a future value,
+      a bool/string, a missing/non-dict ``boards`` — returns None so the
+      caller fails safe. An explicit version is never fed to a migration
+      written for a different dialect (that re-wrap lost real boards once:
+      review round 1, 2026-11-30).
+    * No ``version`` key: legacy v0, a bare boards mapping — every value an
+      entry dict. v0 acceptance is permanent (mixed plugin generations are
+      steady state). A board slug literally named "version" in a v0 file is
+      therefore unreadable by design: over-pausing (fail-safe) beats
+      silently mis-attributing pause state.
     """
     if isinstance(raw, dict):
-        version = raw.get("version")
-        if (
-            isinstance(version, int)
-            and not isinstance(version, bool)
-            and isinstance(raw.get("boards"), dict)
-        ):
-            return int(version)
-        # v0: a bare boards mapping — every key a slug, every value an entry.
-        if all(isinstance(k, str) and isinstance(v, dict) for k, v in raw.items()):
+        if "version" in raw:
+            version = raw["version"]
+            if (
+                isinstance(version, int)
+                and not isinstance(version, bool)
+                and 1 <= version <= STATE_VERSION
+                and isinstance(raw.get("boards"), dict)
+            ):
+                return version
+            return None
+        if all(isinstance(v, dict) for v in raw.values()):
             return 0
     return None
 
@@ -193,11 +222,15 @@ def _migrate_on_read(path: Path, envelope: dict) -> None:
 def _load_boards() -> dict:
     """The ``boards`` mapping from the state file; {} when it does not exist.
 
-    Legacy dialects listed in ``_MIGRATIONS`` are accepted and rewritten to the
-    current envelope on read (atomically; ``updated_at`` then reflects the
-    migration, not a state change). Raises on a present-but-unreadable or
-    unrecognizable file — always naming the file path — so callers can
-    distinguish "nothing paused" from "state unknown".
+    Legacy dialects are accepted and rewritten to the current envelope on
+    read (atomically; ``updated_at`` then reflects the migration, not a
+    state change). The migration chain is a LOOP, not a lookup: dialect
+    ``N`` is stepped ``N -> N+1`` by ``_MIGRATIONS[N]`` repeatedly until it
+    reaches STATE_VERSION, verifying each step's output shape before
+    continuing, so a bump only ever registers one step and no dialect can
+    jump past a step or stall below the current version. Raises on a
+    present-but-unreadable or unrecognizable file — always naming the file
+    path — so callers can distinguish "nothing paused" from "state unknown".
     """
     path = _state_path()
     if not path.exists():
@@ -209,18 +242,37 @@ def _load_boards() -> dict:
     except OSError as exc:
         raise OSError(f"cannot read {path}: {exc}") from exc
     version = _detect_version(raw)
-    if version == STATE_VERSION:
-        return raw["boards"]
-    migrate = _MIGRATIONS.get(version) if version is not None else None
-    if migrate is not None:
-        envelope = migrate(raw)
-        _migrate_on_read(path, envelope)
-        return envelope["boards"]
-    raise ValueError(
-        f"{path} must be an object with a 'boards' object, at a format version "
-        f"this reader can migrate (<= {STATE_VERSION}); repair it by hand or "
-        f"delete it (dispatch fails safe as PAUSED until you do)"
-    )
+    if version is None or version < 0 or version > STATE_VERSION:
+        raise ValueError(
+            f"{path} must be a legacy bare boards mapping (no 'version' key) "
+            f"or an envelope with an int 'version' in 1..{STATE_VERSION} and a "
+            f"'boards' object; repair it by hand or delete it (dispatch fails "
+            f"safe as PAUSED until you do)"
+        )
+    original_version = version
+    while version < STATE_VERSION:
+        migrate = _MIGRATIONS.get(version)
+        if migrate is None:
+            raise ValueError(
+                f"{path} is state format version {version} and this reader has "
+                f"no migration step {version}->{version + 1}; repair it by hand "
+                f"or delete it (dispatch fails safe as PAUSED until you do)"
+            )
+        raw = migrate(raw)
+        version += 1
+        if (
+            not isinstance(raw, dict)
+            or raw.get("version") != version
+            or not isinstance(raw.get("boards"), dict)
+        ):
+            raise ValueError(
+                f"internal error: migration step {version - 1}->{version} "
+                f"produced an invalid envelope; {path} left untouched "
+                f"(dispatch fails safe as PAUSED)"
+            )
+    if version != original_version:
+        _migrate_on_read(path, raw)
+    return raw["boards"]
 
 
 def _save_boards(boards: dict) -> None:
