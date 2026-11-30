@@ -2379,6 +2379,7 @@ dev = [
 test = [
     { name = "anthropic" },
     { name = "distlib", marker = "sys_platform == 'win32'" },
+    { name = "python-telegram-bot", extra = ["webhooks"] },
 ]
 
 [package.metadata]
@@ -2563,6 +2564,7 @@ dev = [
 test = [
     { name = "anthropic", specifier = "==0.125.0" },
     { name = "distlib", marker = "sys_platform == 'win32'", specifier = "==0.4.4" },
+    { name = "python-telegram-bot", extras = ["webhooks"], specifier = "==22.8" },
 ]
 
 [[package]]

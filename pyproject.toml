@@ -571,9 +571,15 @@ dev = [
 # Native launcher and provider-catalog E2E dependencies belong in the test
 # environment, not the core runtime. Keep the Anthropic SDK at the same
 # reviewed version as the optional runtime extra above.
+# python-telegram-bot is likewise test-only: the *_ptb.py contract suites in
+# tests/plugins/ drive the real PTB Application/ConversationHandler (the
+# stand-in suites in tests/plugins/platforms/telegram/ need no extras). Keep
+# the same reviewed pin as the runtime `telegram` extra above; environments
+# without this group keep collecting those suites as clean skips.
 test = [
   "distlib==0.4.4; sys_platform == 'win32'",
   "anthropic==0.125.0",
+  "python-telegram-bot[webhooks]==22.8",
 ]
 
 [build-system]
