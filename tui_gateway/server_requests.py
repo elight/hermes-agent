@@ -62,6 +62,7 @@ class ServerRequest:
         "method",
         "on_result",
         "params",
+        "prompt_hook",
         "qids",
         "replayable",
         "result",
@@ -93,6 +94,9 @@ class ServerRequest:
         # Published but frame not yet written; a cancel in that gap parks its reason in ``withdrawn`` for _register.
         self.writing = False
         self.withdrawn: str | None = None
+        # ``session_prompt_hooks`` handle for a person this frame asked (None for window reads);
+        # claimed once by ``_settled_prompt`` so the settled hook fires at most once.
+        self.prompt_hook: Any = None
 
     def frame(self) -> dict:
         return {"jsonrpc": "2.0", "id": self.id, "method": self.method,
@@ -176,6 +180,27 @@ def _unanswerable(method: str, sid: str) -> bool:
 
 def _emit_cancel(req: ServerRequest, reason: str) -> None:
     _emit("request.cancel", req.sid, {"id": req.id, "method": req.method, "reason": reason})
+
+
+def _announce_prompt(req: ServerRequest, params: dict) -> None:
+    """``on_session_prompt`` for a frame that asked a PERSON — the observer a push plugin needs.
+    An approval is announced under the approval-queue id its params carry, the same correlation id
+    :func:`_log_handoff` prints, so the push, the handoff line, and the agent's approval wait join
+    on one id. Window reads announce nothing."""
+    from gateway import session_prompt_hooks
+
+    req.prompt_hook = session_prompt_hooks.tui_request_opened(req.sid, req.id, req.method, params)
+
+
+def _settled_prompt(req: ServerRequest, reason: str) -> None:
+    """Once: claim the announce handle, then say the prompt is no longer open."""
+    hook, req.prompt_hook = req.prompt_hook, None
+    if hook is None:
+        return
+    with contextlib.suppress(Exception):  # health: allow BLE001 -- an observer never breaks a prompt
+        from gateway import session_prompt_hooks
+
+        session_prompt_hooks.tui_request_settled(hook, reason)
 
 
 #: A client that advertised ``server_requests`` but has no handler for one method answers NOTHING —
@@ -276,6 +301,8 @@ def _register(req: ServerRequest) -> None:
     with contextlib.suppress(Exception):  # delivery happened; observability must never undo it
         _log_handoff(req, correlation)
         _arm_unanswered_warning(req)
+    with contextlib.suppress(Exception):  # delivery happened; a prompt observer never undoes it
+        _announce_prompt(req, frame["params"])
 
 
 def send(method: str, sid: str, params: dict, *, timeout: float | None,
@@ -305,6 +332,7 @@ def send(method: str, sid: str, params: dict, *, timeout: float | None,
             still_open = _open.pop(req.id, None) is req
         if still_open:
             _emit_cancel(req, "interrupted")
+        _settled_prompt(req, "interrupted")
         raise
     with _lock:
         # The verdict is the state committed under the lock, never wait()'s return value: a
@@ -312,6 +340,7 @@ def send(method: str, sid: str, params: dict, *, timeout: float | None,
         # settlement (resolve_response / lock_answer / cancel) already popped it (#112548).
         timed_out = _open.pop(req.id, None) is req
         answered, result, locked = req.answered, req.result, dict(req.locked)
+    _settled_prompt(req, "answered" if answered else "timeout" if timed_out else "cancelled")
     if answered:
         return result
     if timed_out:
@@ -336,6 +365,7 @@ def send_async(method: str, sid: str, params: dict, on_result: Callable[[dict | 
             still_open = _open.pop(req.id, None) is not None
         if still_open:
             _emit_cancel(req, reason)
+        _settled_prompt(req, reason)
 
     return settle
 

@@ -5,7 +5,9 @@ that answers it; ``on_session_prompt_settled`` fires once when that prompt stops
 an ``approval.request`` / ``clarify.request`` event (``PendingControls``; answered by ``approval.respond`` /
 ``clarify.respond`` with ``prompt_id``) and a server-to-client request frame whose method is in
 ``PERSON_METHODS`` (``session_server_requests._ask``; answered by a response frame or ``clarify.lock`` with
-the frame's ``srq-`` id). Window requests a client app answers on its own never fire.
+the frame's ``srq-`` id). The same person prompts opened over the ``tui_gateway`` WS windows fire through
+:func:`tui_request_opened` too, with ``approval`` added (announced under the approval-queue id its params
+carry). Window requests a client app answers on its own never fire.
 
 Observers only: return values are ignored and a failing plugin never affects the prompt. Calls run in
 order on one worker thread, so plugin code never runs under ``event_stream.lock`` or
@@ -108,6 +110,40 @@ def request_opened(events, session_id, request_id, method, params, replay) -> _O
 
 def request_settled(opened: _Opened | None, reason: str) -> None:
     """``_ask`` published the request's ``request.cancel`` with *reason*."""
+    _settle(opened, reason)
+
+
+#: Server→client request methods ``tui_gateway`` asks a PERSON through. ``PERSON_METHODS`` plus
+#: ``approval``: the tui_gateway WS windows are where desktop-chat prompts open, and an approval is a
+#: prompt a person answers too. An approval is announced under the approval-queue id its params
+#: carry (the id ``resolve_gateway_approval`` takes and the correlation id the handoff log names),
+#: so push ↔ server-request log lines ↔ agent.log join on one id; every other method is announced
+#: under its request frame's ``srq-`` id.
+TUI_PERSON_METHODS = frozenset(PERSON_METHODS | {"approval"})
+
+
+def tui_request_opened(session_id: str, request_id: str, method: str, params: dict) -> _Opened | None:
+    """``tui_gateway`` wrote a request frame asking a person: fire OPENED and return the handle for
+    :func:`tui_request_settled`, or None when nobody is being asked (a window request, or an approval
+    frame without the queue id that answers it). Fires in this process's scope — the gateway process,
+    where the prompt's viewers and the push platform adapters live — as ``_frame_owner`` already does
+    for a process running no gateway API runner."""
+    if method not in TUI_PERSON_METHODS:
+        return None
+    prompt_id = (str(params.get("request_id") or "") if method == "approval" else str(request_id or ""))
+    if not prompt_id:
+        logger.info("Session prompt %s opened for session %s without an answering id; not announced",
+                    method, session_id or "(pinned)")
+        return None
+    opened = _Opened(None, str(session_id or ""), method, prompt_id, None)
+    logger.info("Session prompt %s opened for session %s (request_id=%s)", method,
+                session_id or "(pinned)", prompt_id)
+    _enqueue(OPENED, None, {**opened.payload(), "params": dict(params)})
+    return opened
+
+
+def tui_request_settled(opened: _Opened | None, reason: str) -> None:
+    """The ``tui_gateway`` wait on that prompt ended (answered, withdrawn, or timed out)."""
     _settle(opened, reason)
 
 
