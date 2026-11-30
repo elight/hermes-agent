@@ -49,6 +49,22 @@ _INTERPRETER_PREFIXES = tuple({
 _normcase = os.path.normcase
 _INTERPRETER_PREFIX_STRS = tuple(_normcase(os.fspath(p)) for p in _INTERPRETER_PREFIXES)
 
+# The two directories pm/environments.py::_payload_manifest probes for a sealed-payload
+# manifest on every start: beside the running checkout, and one level above it.
+_CHECKOUT_STR = _normcase(os.fspath(Path(__file__).resolve().parent.parent))
+_PAYLOAD_MANIFEST_PARENTS = (_CHECKOUT_STR, os.path.dirname(_CHECKOUT_STR))
+_PAYLOAD_MANIFEST_NAME = "manifest.json"
+
+
+def _is_payload_manifest_probe(path: str) -> bool:
+    """``path`` is where ``_payload_manifest`` looks for its ``manifest.json``: the file
+    named exactly that, directly beside the checkout running pytest or in the checkout
+    root's parent."""
+    return (
+        os.path.basename(path) == _PAYLOAD_MANIFEST_NAME
+        and os.path.dirname(path) in _PAYLOAD_MANIFEST_PARENTS
+    )
+
 
 def _within(path: str, prefix: str) -> bool:
     """``Path(path).is_relative_to(prefix)`` for two normalized, case-folded absolute strings."""
@@ -108,18 +124,25 @@ class HomeIOGuard:
             # realpath()s the entry itself (is it a Hermes-managed bin dir?), which lstats each of
             # its ancestors. A developer shell puts PM's tool store (~/.hermes/tools/...) on PATH;
             # probing there is command lookup, not reading Hermes state. CI has no such entries.
-            if metadata:
-                path = os.environ.get("PATH", "")
-                cwd = os.getcwd() if self._relative_path_entries(path) else None
-                entries = self._path_entries(path, cwd)
-                if os.path.dirname(absolute) in entries or any(_contains(absolute, entry) for entry in entries):
-                    return
+            if metadata and self._is_command_lookup(absolute):
+                return
             # The interpreter's own installation (a PM-managed python under ~/.hermes/tools):
             # stdlib source reads (linecache, traceback) are not Hermes state either, nor is
             # realpath() walking up through its ancestors.
             for prefix in _INTERPRETER_PREFIX_STRS:
                 if _within(absolute, prefix) or (metadata and _contains(absolute, prefix)):
                     return
+            # ``pm/environments.py::_payload_manifest`` asks on every start whether the
+            # running checkout is a sealed payload's root: it reads ``manifest.json``
+            # beside the checkout and one level above it, and treats OSError/ValueError
+            # as "not a payload" — but AssertionError outruns that except. A checkout
+            # under the real home (kanban board workspaces, review worktrees on a running
+            # Hermes host) would otherwise turn the probe's swallowed miss into a test
+            # failure for anything reaching build_subprocess_env. Reads and stats of the
+            # probe's exact two paths are that question, not Hermes state; writes stay
+            # refused.
+            if (metadata or not destructive) and _is_payload_manifest_probe(absolute):
+                return
             # Check the lexical path first: resolving must not probe a protected
             # tree merely to decide that the original path was forbidden.
             for root in roots:
@@ -175,6 +198,14 @@ class HomeIOGuard:
             _normcase(os.path.normpath(os.path.join(cwd or "", entry)))
             for entry in path.split(os.pathsep) if entry
         )
+
+    def _is_command_lookup(self, absolute: str) -> bool:
+        """*absolute* (normalized) is a PATH entry or under one, or an ancestor of one
+        — the realpath()/lstat chain of resolving a command, not Hermes state."""
+        path = os.environ.get("PATH", "")
+        cwd = os.getcwd() if self._relative_path_entries(path) else None
+        entries = self._path_entries(path, cwd)
+        return os.path.dirname(absolute) in entries or any(_contains(absolute, entry) for entry in entries)
 
     def install(self, monkeypatch):
         def wrap(module, name, parameters, *, metadata=False, destructive=False):
