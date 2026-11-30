@@ -148,9 +148,25 @@ def kanban_command(args: argparse.Namespace) -> int:
                   "Run 'hermes kanban --help' for the full list of actions.", file=sys.stderr)
         return 0
 
+    # Cross-board ruling gate (t_5e200bf8, Evan 2026-11-29) runs FIRST: when a
+    # fenced execution points a mutation at a sibling board, the refusal must
+    # name the ruling — not the older same-board child denial it would otherwise
+    # trip. The single sanctioned write (cross-board COMMENT) bypasses the
+    # child-context fast-fail below and resolves onto the board --board NAMES.
+    ruling = _cross_board_ruling(args)
+    if ruling == _XBOARD_REFUSE:
+        label = (f"boards {getattr(args, 'boards_action', None) or 'list'}"
+                 if action == "boards" else str(action))
+        return _err(
+            f"kanban: cross-board {label} refused for a fenced execution (ruling "
+            "t_5e200bf8): a dispatched/delegated worker may only COMMENT on another "
+            "board; route this mutation through the orchestrator/gateway lane"
+        )
+
     # Fast-fail for UX only; the durable trust boundary is in kanban_db, since children can
-    # import DB mutators directly.
-    if _is_delegated_child_cli_mutation(args):
+    # import DB mutators directly. The sanctioned comment is the one ruling-blessed
+    # exception; every same-board child denial is bit-identical to before.
+    if ruling != _XBOARD_ALLOW and _is_delegated_child_cli_mutation(args):
         return _err("kanban: delegate_task child contexts cannot mutate Kanban tasks via the CLI")
 
     # `boards …` manages board metadata and the current-board pointer itself, so it must ignore
@@ -174,7 +190,13 @@ def kanban_command(args: argparse.Namespace) -> int:
         if normed != kb.DEFAULT_BOARD and not kb.board_exists(normed):
             return _err(f"kanban: board {normed!r} does not exist. "
                         f"Create it with `hermes kanban boards create {normed}`.")
-        board_scope = kb.scoped_current_board(normed)
+        if ruling == _XBOARD_ALLOW:
+            # Sanctioned cross-board comment: the write targets the board the
+            # flag NAMES (scope suppresses the re-pin), under the DB-layer
+            # exemption for this single audited verb (ruling t_5e200bf8).
+            board_scope = _sanctioned_comment_scope(normed)
+        else:
+            board_scope = kb.scoped_current_board(normed)
 
     with board_scope:
         # `repair` dispatches BEFORE auto-init: on a corrupt DB init_db() itself raises
@@ -218,6 +240,101 @@ _DELEGATED_CHILD_DENIED_BOARD_ACTIONS: frozenset[str] = frozenset({
     "create", "new", "rm", "remove", "delete", "switch", "use", "rename",
     "set-default-workdir", "import",
 })
+
+# --- Cross-board ruling gate (t_5e200bf8 — Evan via vory, 2026-11-29) ---------
+#
+# A fenced execution (dispatcher worker via ``HERMES_KANBAN_TASK``, or a
+# delegated child/descendant via the marker — exactly the population
+# ``agent.delegation_context.explicit_board_intent_is_pinned`` recognizes) may
+# perform EXACTLY ONE cross-board write: an audited comment through
+# ``hermes kanban --board <other> comment <task> ...``. Everything else that
+# would mutate a sibling board refuses here, naming the ruling and the
+# orchestrator/gateway lane. Unfenced callers (orchestrator, gateway, operator
+# shell) are untouched. Reads keep resolving to the worker's pinned board —
+# this gate does not widen read scope. Enforcement lives in the CLI because the
+# env pins are advisory: ``env -u`` strips them, so the gate keys on the fence
+# predicate, never on pin presence.
+
+_XBOARD_ALLOW = "allow-comment"
+_XBOARD_REFUSE = "refuse"
+
+# Verbs that only read board state; the ruling changes nothing for them.
+_XBOARD_READ_ONLY_ACTIONS: frozenset[str] = frozenset({
+    "list", "ls", "show", "stats", "runs", "log", "context", "attachments",
+    "assignees", "notify-list", "diagnostics", "diag", "tail", "watch",
+})
+
+
+def _own_board_db_path() -> Path:
+    """The DB path the FENCED execution's own board resolves to (pin honored —
+    it is its own board there; when the pins were ``env -u``'d away this is the
+    ambient current board, which is just as foreign to the --board target)."""
+    pin = os.environ.get("HERMES_KANBAN_DB", "").strip()
+    if pin:
+        return Path(pin).expanduser().resolve()
+    return kb.kanban_db_path().resolve()
+
+
+def _targets_foreign_board(args: argparse.Namespace) -> bool:
+    """True when ``--board <slug>`` names a board whose DB differs from this
+    execution's own. Unset/invalid slugs are not cross-board intent (existing
+    resolution and per-handler validation handle those unchanged)."""
+    raw = getattr(args, "board", None)
+    if not raw:
+        return False
+    try:
+        normed = kb._normalize_board_slug(raw)
+    except ValueError:
+        return False
+    if normed is None:
+        return False
+    return kb.board_db_path_unpinned(normed) != _own_board_db_path()
+
+
+def _cross_board_ruling(args: argparse.Namespace) -> str:
+    """Classify ``args`` against the cross-board ruling.
+
+    Returns ``_XBOARD_ALLOW`` (sanctioned comment onto a foreign board),
+    ``_XBOARD_REFUSE`` (mutation aimed at a foreign board), or ``""`` (ruling
+    not engaged: unfenced execution, read, or same-board target).
+    """
+    from agent.delegation_context import explicit_board_intent_is_pinned
+
+    if not explicit_board_intent_is_pinned():
+        return ""
+    action = getattr(args, "kanban_action", None)
+    if action == "boards":
+        # The boards surface mutates board metadata / the current-board pointer
+        # directly; --board is ignored there, so the target is the slug arg.
+        sub = getattr(args, "boards_action", None) or "list"
+        if sub not in _DELEGATED_CHILD_DENIED_BOARD_ACTIONS:
+            return ""
+        if sub == "import":
+            # Target slug comes from the archive (or --as): unknowable here,
+            # and importing is a cross-board mutation — refuse fail-closed.
+            return _XBOARD_REFUSE
+        slug = getattr(args, "slug", None)
+        try:
+            normed = kb._normalize_board_slug(slug) if slug else None
+        except ValueError:
+            return ""  # malformed slug: let the boards handler print its error
+        if normed is None:
+            return ""
+        own = _own_board_db_path()
+        return "" if kb.board_db_path_unpinned(normed) == own else _XBOARD_REFUSE
+    if action in _XBOARD_READ_ONLY_ACTIONS:
+        return ""
+    if action == "comment":
+        return _XBOARD_ALLOW if _targets_foreign_board(args) else ""
+    return _XBOARD_REFUSE if _targets_foreign_board(args) else ""
+
+
+@contextlib.contextmanager
+def _sanctioned_comment_scope(slug: str):
+    """Route writes to board ``slug`` AND open the DB-layer exemption, for the
+    single ruling-sanctioned cross-board comment (t_5e200bf8)."""
+    with kb.sanctioned_cross_board_comment(), kb.scoped_current_board(slug):
+        yield
 
 
 def _is_delegated_child_cli_mutation(args: argparse.Namespace) -> bool:
