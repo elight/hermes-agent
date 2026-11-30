@@ -69,6 +69,67 @@ _RESPAWN_BLOCKER_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Stamps of transient host/admission deaths: the owner or host refused, lost, or
+# lost track of the attempt before the card's work ran — gateway boot, a
+# ``hermes update`` drain window, an unsettled execution, a mid-boot attach.
+# These are evidence about the *host*, never about the card, and never about
+# credentials: the 2026-11-20 restart wave stamped them into
+# ``last_failure_error`` and the auth regex read the result as a credentials
+# problem, holding every board's ready queue for 16+ ticks (t_fcc0463e defect 3;
+# the 2026-11-30 12-worker wave then died the same class into a limit-1 give_up,
+# t_62a6555f). The gateway owner never returns provider auth codes, so when an
+# admission stamp coexists with auth-flavoured captured output, the stamp wins.
+# Matched case-insensitively against the death text.
+_ADMISSION_DEATH_STAMPS = (
+    "gateway starting",
+    "gateway draining",
+    "update_paused",
+    "kanban owner silent",
+    "kanban owner refused",
+    "kanban execution unknown",
+    "owner admission settled",
+    "admission settled interrupted",
+    "managed worker lost",
+    "managed_worker_lost",
+    "managed_worker_failed",
+    "service_identity_unverified",
+    "missing_gateway_token",
+)
+
+
+def _is_admission_death(text: Optional[str]) -> bool:
+    """True when the death text carries a transient host/admission stamp.
+
+    Deliberately generous (plain-substring on the stamped phrases): the failure
+    mode we protect against is a fleet-wide ready-queue hold, so misreading
+    infra prose as infra is cheap and misreading infra as auth is not.
+    """
+    if not text:
+        return False
+    lowered = text.lower()
+    return any(stamp in lowered for stamp in _ADMISSION_DEATH_STAMPS)
+
+
+# A stale auth stamp must not hold a ready card forever: the stamp is evidence
+# about the attempt that produced it, and evidence goes stale. Once the run that
+# produced it is older than this, the guard allows one probe — if the wall is
+# still there the attempt restamps and the clock restarts; if it was a
+# mislabeled transient artifact the queue drains on its own (t_517e3b60).
+# ``HERMES_KANBAN_AUTH_BLOCKER_TTL_SECONDS`` overrides; <= 0 disables expiry
+# (legacy hold-forever behaviour).
+DEFAULT_AUTH_BLOCKER_TTL_SECONDS = 24 * 3600
+
+
+def _auth_blocker_ttl_seconds() -> int:
+    raw = os.environ.get("HERMES_KANBAN_AUTH_BLOCKER_TTL_SECONDS", "")
+    if not raw.strip():
+        return DEFAULT_AUTH_BLOCKER_TTL_SECONDS
+    try:
+        return int(raw)
+    except ValueError:
+        return DEFAULT_AUTH_BLOCKER_TTL_SECONDS
+
+
 # Within this window a completed run counts as "recent proof"; don't re-spawn.
 _RESPAWN_GUARD_SUCCESS_WINDOW = 3600  # 1 hour
 
@@ -138,7 +199,10 @@ class DispatchResult:
     """Task ids reclaimed for no heartbeat within ``dispatch_stale_timeout_seconds``."""
     respawn_guarded: list[tuple[str, str]] = field(default_factory=list)
     """``(task_id, reason)`` skipped by the respawn guard: ``"blocker_auth"``
-    (quota/auth error — also auto-blocked), ``"recent_success"`` (completed run
+    (quota/auth error — also auto-blocked; expires once the stamping run is
+    older than the auth-blocker TTL), ``"admission_cooldown"`` (transient
+    host/admission death — gateway boot/drain, lost execution — spaced by the
+    cooldown, never a credentials problem), ``"recent_success"`` (completed run
     within guard window), ``"active_pr"`` (GitHub PR URL in a recent comment)."""
     rate_limited: list[str] = field(default_factory=list)
     """Task ids whose workers bailed on a provider rate-limit / quota wall
@@ -1253,6 +1317,11 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
     auto_blocked: list[str] = []
     fp_counts: dict[str, int] = {}
     for _, _, _, dead in crash_details:
+        if dead.terminal_provider or _is_admission_death(dead.error_text):
+            # Host/admission deaths say nothing about the card and must not
+            # form a "systemic" fingerprint (the whole fleet dying in one
+            # update-drain window is one host event, t_62a6555f).
+            continue
         fp = _error_fingerprint(dead.error_text)
         fp_counts[fp] = fp_counts.get(fp, 0) + 1
     for tid, pid, claimer, dead in crash_details:
@@ -1301,6 +1370,26 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
                 end_run=False,
                 event_payload_extra={"pid": pid, "claimer": claimer, "terminal_provider": True},
             )
+        elif _is_admission_death(error_text):
+            # Transient host/admission death (gateway boot/drain, execution
+            # unknown, mid-boot attach): stamp the cause for the board, but it
+            # is an infrastructure event — no retry budget consumed, no breaker,
+            # no limit-1 give_up even when the whole fleet dies inside one
+            # drain window (t_62a6555f). check_respawn_guard spaces the retry as
+            # ``admission_cooldown`` and the card retries until the host
+            # recovers — same precedent as infrastructure spawn refusals
+            # (#114720). A terminal provider exit above still outranks this:
+            # an explicit credential/model rejection is real, whatever prose
+            # rode along.
+            _record_task_failure(
+                conn, tid,
+                error=error_text,
+                outcome="crashed",
+                release_claim=False,
+                end_run=False,
+                infrastructure=True,
+            )
+            continue
         else:
             is_systemic = fp_counts.get(_error_fingerprint(error_text), 0) >= 3
             extra = {"pid": pid, "claimer": claimer}
@@ -1566,8 +1655,13 @@ def check_respawn_guard(
     ``"rate_limit_cooldown"`` (latest run ``rate_limited`` within the cooldown;
     checked BEFORE ``blocker_auth`` because the requeue stamps a quota-flavored
     ``last_failure_error`` that would otherwise park the task forever — that
-    path never increments ``consecutive_failures``), ``"blocker_auth"``
-    (quota/auth pattern; the breaker still trips eventually), then for the
+    path never increments ``consecutive_failures``), ``"admission_cooldown"``
+    (death text carries a transient host/admission stamp — gateway boot/drain,
+    ``execution unknown``, mid-boot attach; spaced by the cooldown then
+    ALLOWED, and always wins over the auth regex because owner refusals are
+    never credentials problems), ``"blocker_auth"`` (quota/auth pattern; the
+    breaker still trips eventually; the stamp only holds while the run that
+    produced it is younger than the auth-blocker TTL), then for the
     ready lane only ``"recent_success"`` (completed run within the window, unless
     a re-queue event arrived after it — a deliberate re-run) and ``"active_pr"``
     (PR URL in a recent comment; re-spawning risks a duplicate PR — unless a
@@ -1615,13 +1709,34 @@ def check_respawn_guard(
         # (spaced by the cooldown) until quota returns or a real run supersedes it.
         return None
 
-    # 2. Quota / auth blocker: retrying immediately will not help.  A plain
+    # 2. Transient host/admission death (gateway boot/drain, lost execution,
+    #    mid-boot attach): space the retry like a cooldown, then ALLOW it —
+    #    and never fall through to the auth regex below. Captured worker output
+    #    rides in these stamps' error text and can legitimately contain
+    #    "auth"/"403" prose; the gateway owner itself never returns provider
+    #    auth codes (t_fcc0463e defect 3).
+    err = _kb._lossy_text(row["last_failure_error"])
+    if _is_admission_death(err):
+        if rl_cooldown > 0 and latest_run is not None:
+            ended_at = _kb._to_epoch(latest_run["ended_at"])
+            if ended_at is not None and (now - ended_at) < rl_cooldown:
+                return "admission_cooldown"
+        return None
+
+    # 3. Quota / auth blocker: retrying immediately will not help.  A plain
     # crash is different: its persisted error includes the worker's last
     # captured output, which is context rather than a diagnosis and may contain
-    # benign commands such as ``claude auth status`` (#117097).
-    err = _kb._lossy_text(row["last_failure_error"])
+    # benign commands such as ``claude auth status`` (#117097).  The stamp is
+    # only evidence while fresh: once the run that produced it is older than
+    # the auth-blocker TTL, allow one probe so a mislabeled artifact can never
+    # hold the ready queue forever (t_517e3b60).
     latest_outcome = latest_run["outcome"] if latest_run is not None else None
     if err and latest_outcome != "crashed" and not infrastructure and _RESPAWN_BLOCKER_RE.search(err):
+        ttl = _auth_blocker_ttl_seconds()
+        if ttl > 0 and latest_run is not None:
+            stamp_at = _kb._to_epoch(latest_run["ended_at"])
+            if stamp_at is not None and (now - stamp_at) > ttl:
+                return None
         return "blocker_auth"
 
     # Review-lane spawns stop here: a recent completed run and a fresh PR URL
@@ -2166,7 +2281,11 @@ def _dispatch_lane_task(
 
         # The host refused the spawn (no restart-safe scope) or the config backend could not serve
         # the profile: nothing about the card ran, so it must not spend its retry budget (#114720).
-        infrastructure = isinstance(exc, (RestartSafeScopeUnavailable, ProfileConfigUnavailable))
+        # Text admission refusals (mid-boot gateway attach: ``missing_gateway_token``,
+        # owner starting/draining) are the same class: the host was not ready,
+        # the card never ran (t_fcc0463e defect 3).
+        infrastructure = (isinstance(exc, (RestartSafeScopeUnavailable, ProfileConfigUnavailable))
+                          or _is_admission_death(str(exc)))
         if infrastructure:
             _kb._log.warning("kanban dispatcher: spawn of %s deferred, host cannot place the worker: %s", claimed.id, exc)
         if _record_task_failure(

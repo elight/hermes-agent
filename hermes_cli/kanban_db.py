@@ -3598,6 +3598,29 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
         return True
 
 
+def clear_failure_state(conn: sqlite3.Connection, task_id: str) -> bool:
+    """Clear a task's respawn-guard evidence: ``last_failure_error`` and
+    ``consecutive_failures`` — without touching its status.
+
+    A stale failure stamp (e.g. a restart artifact once mislabeled ``blocker_auth``)
+    holds a *ready* card back via ``check_respawn_guard`` even though the card was
+    never blocked, and :func:`unblock_task` only accepts ``blocked``/``scheduled``
+    rows — until now the only escape was DB surgery (t_517e3b60). The auth stamp
+    additionally self-expires via the respawn guard's TTL; this verb is the
+    deliberate, audited shortcut. Logged as a ``failure_cleared`` event.
+    """
+    with write_txn(conn):
+        cur = conn.execute(
+            "UPDATE tasks SET consecutive_failures = 0, last_failure_error = NULL "
+            "WHERE id = ?",
+            (task_id,),
+        )
+        if cur.rowcount != 1:
+            return False
+        _append_event(conn, task_id, "failure_cleared", None)
+        return True
+
+
 def reopen_review_task(conn: sqlite3.Connection, task_id: str) -> bool:
     """``review`` -> ``ready``/``todo`` so the implementer re-runs on the new
     comments; restores the implementer from the ``review_requested`` event.

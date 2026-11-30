@@ -536,7 +536,7 @@ def test_respawn_guard_ignores_auth_words_in_crashed_worker_output(kanban_home):
         conn.execute(
             "UPDATE task_runs SET outcome='spawn_failed', status='failed', ended_at=? "
             "WHERE id=?",
-            (5_000_000, spawn_run_id),
+            (int(time.time()) - 60, spawn_run_id),  # fresh stamp: inside the auth-blocker TTL
         )
         conn.execute(
             "UPDATE tasks SET status='ready', current_run_id=NULL, "
