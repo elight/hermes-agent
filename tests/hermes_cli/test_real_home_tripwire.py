@@ -216,6 +216,28 @@ def test_checkout_inside_a_guarded_root_is_not_hermes_state():
         guard.check(PROJECT_ROOT.parent / "config.yaml")
 
 
+def test_sealed_payload_manifest_probe_beside_the_checkout_is_not_refused():
+    """pm/environments.py::_payload_manifest asks on every start whether the running
+    checkout is a sealed payload's root: a read of ``manifest.json`` beside the
+    checkout and one level above it, with either failure reading as "not a payload".
+    A checkout under the real home (kanban workspaces, review worktrees on a running
+    Hermes host) would turn that swallowed probe into a test failure for any test
+    reaching build_subprocess_env; the read must not be refused. The exemption is
+    exactly the probe: writes to those paths and other names under them stay refused."""
+    from tests.home_io_guard import HomeIOGuard
+
+    guard = HomeIOGuard(lambda: [PROJECT_ROOT.parent])
+    guard.check(PROJECT_ROOT / "manifest.json")
+    guard.check(PROJECT_ROOT.parent / "manifest.json")
+    guard.check(PROJECT_ROOT.parent / "manifest.json", metadata=True)
+    with pytest.raises(AssertionError, match="REAL hermes home"):
+        guard.check(PROJECT_ROOT.parent / "manifest.json", destructive=True)
+    with pytest.raises(AssertionError, match="REAL hermes home"):
+        guard.check(PROJECT_ROOT.parent / "manifest.json.bak")
+    with pytest.raises(AssertionError, match="REAL hermes home"):
+        guard.check(PROJECT_ROOT.parent / "another" / "manifest.json")
+
+
 @pytest.mark.parametrize("kind", ["environments", "test-environment"])
 def test_pm_generation_dir_around_the_running_venv_is_the_interpreter(tmp_path, kind):
     """scripts/run_tests.sh runs ``<home>/installs/<key>/<kind>/<gen>/venv`` with HOME pointed at the
