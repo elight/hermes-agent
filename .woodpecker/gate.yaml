@@ -68,13 +68,21 @@ steps:
   # Every blocking lint check the repo defines: the static guards, the ratchet,
   # pinned ruff. It judges a diff, so the base must exist in the clone; CI
   # clones can be single-branch, hence the defensive fetch of main.
+  #
+  # PATH prepend is load-bearing, not decoration: scripts/check resolves its
+  # pinned ruff via PATH (`uvx ruff@...` fallback needs uv, also absent here),
+  # and a bare container has neither on PATH — measured in the first
+  # gate-shaped run of this step (llmbox, 2026-11-30: "code health needs ruff
+  # 0.15.22 ... found none"). deps already synced the pinned dev group into
+  # .venv; putting its bin on PATH is exactly what `activate` gives a dev, so
+  # the step runs the repo's own tools at the locked versions, no extra install.
   - name: check
     image: python:3.14-bookworm
     commands:
       - apt-get update -qq
       - apt-get install -y -qq --no-install-recommends ripgrep ca-certificates
       - git fetch --no-tags origin main
-      - .venv/bin/python scripts/check --base $(git merge-base HEAD origin/main)
+      - PATH="$PWD/.venv/bin:$PATH" .venv/bin/python scripts/check --base $(git merge-base HEAD origin/main)
 
   # The fast test lane: a MEASURED SUBSET of the suite, not a slice. Slices
   # of this suite each carry the slow tail (calibration: slice 1/40 was
