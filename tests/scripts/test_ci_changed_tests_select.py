@@ -85,7 +85,14 @@ def _repo(tmp_path: Path) -> tuple[Path, Path, Path]:
     (repo / "scripts" / "ci").mkdir(parents=True)
     _git(repo, "init", "-b", "main")
     (repo / "tests" / "one_test.py").write_text("", encoding="utf-8")
-    (repo / "tests" / "gone_test.py").write_text("", encoding="utf-8")
+    # Distinct content is load-bearing, not decoration. With two EMPTY
+    # files git rename-detection pairs the deletion with the added
+    # new_test.py as R100, so `git diff --name-only` never lists
+    # gone_test.py at all and the deletion assertion below passes
+    # vacuously — with or without the exists() filter. Keep this content
+    # unlike new_test.py's, and the plumbing test keeps its tripwire.
+    (repo / "tests" / "gone_test.py").write_text("# doomed distinct content\nx = 1\n",
+                                                 encoding="utf-8")
     lane = repo / "scripts" / "ci" / "lane.txt"
     lane.write_text("tests/one_test.py\n", encoding="utf-8")
     (repo / "scripts" / "ci" / "snap.json").write_text(
@@ -110,7 +117,10 @@ def _run(repo: Path, lane: Path, snap: Path, out: Path, *extra: str) -> tuple[in
 def test_changed_tests_reach_the_combined_list_and_deletions_do_not(tmp_path):
     repo, lane, snap = _repo(tmp_path)
     _git(repo, "checkout", "-b", "feature")
-    (repo / "tests" / "new_test.py").write_text("", encoding="utf-8")
+    # Must stay byte-unlike gone_test.py: see the rename-detection note in
+    # _repo(). Equal content would R100-pair them and hide the deletion.
+    (repo / "tests" / "new_test.py").write_text("# brand new file entirely\ny = 2\n",
+                                                encoding="utf-8")
     (repo / "tests" / "notes.md").write_text("", encoding="utf-8")
     (repo / "tests" / "one_test.py").write_text("# touched, already in lane\n",
                                                 encoding="utf-8")
