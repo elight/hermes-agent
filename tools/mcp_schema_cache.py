@@ -60,14 +60,23 @@ def get_cached_entry(server_name: str, fingerprint: str) -> Optional[dict]:
     """Return cached entry when fingerprint matches (and TTL holds), else None. ``tools/list``
     results may carry ``ttlMs`` (SEP-2549); an entry older than a recorded TTL is a miss so the
     next startup re-probes instead of serving a stale manifest forever. Entries without a TTL
-    never expire. ``cacheScope`` is irrelevant: this cache is per-user local disk."""
+    never expire. ``cacheScope`` is irrelevant: this cache is per-user local disk.
+
+    ``ttlMs: 0`` (SEP-2549 "immediately stale": client MAY re-fetch every time) is treated as
+    no-declared-TTL, NOT expired-on-write: the mcp SDK stamps 0 by default on every list result,
+    so honoring it literally would dead-letter the whole schema cache for servers that never
+    opted into caching, and force the every-restart stdio boot storm (t_6e9db496). The lazy
+    bootstrap this feeds is fingerprint-gated and re-lists tools when a session first connects.
+    Positive TTLs remain strict.
+    """
     with _cache_lock:
         entry = _load_all().get(server_name)
     if not isinstance(entry, dict) or entry.get("fingerprint") != fingerprint:
         return None
     ttl_ms = entry.get("ttl_ms")
     written_at = entry.get("written_at")
-    expired = (isinstance(ttl_ms, (int, float)) and isinstance(written_at, (int, float))
+    expired = (isinstance(ttl_ms, (int, float)) and ttl_ms > 0
+               and isinstance(written_at, (int, float))
                and (time.time() - written_at) * 1000.0 >= float(ttl_ms))
     return None if expired else entry
 
@@ -80,7 +89,8 @@ def write_cache_entry(server_name: str, fingerprint: str, *, tools: list[dict],
     entry = {"fingerprint": fingerprint, "tools": tools, "utility_tools": utility_tools or []}
     if isinstance(ttl_ms, (int, float)):
         entry["ttl_ms"] = ttl_ms
-        entry["written_at"] = time.time()
+        if ttl_ms > 0:  # 0 (SDK default stamp) never expires (see get_cached_entry); stamping
+            entry["written_at"] = time.time()  # written_at would churn the file every connect
     if cache_scope:
         entry["cache_scope"] = cache_scope
     with _cache_lock:

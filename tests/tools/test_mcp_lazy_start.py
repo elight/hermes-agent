@@ -3,7 +3,9 @@
 A server configured with ``lazy: true`` whose config fingerprint matches an
 on-disk schema-cache entry registers its tools WITHOUT spawning/connecting;
 the first real call (raw tool OR resource/prompt utility) routes through the
-existing connect path.
+existing connect path. Since t_6e9db496 stdio servers with NO lazy key take
+this path by default too (``mcp.lazy_stdio_bootstrap``, default ON) when the
+cache is warm; cache miss still boots eagerly.
 """
 
 import json
@@ -98,16 +100,23 @@ class TestLazyMcpRegistration:
         mock_run.assert_called_once()
 
     def test_non_lazy_server_never_touches_cache(self):
-        config = {"playwright": {"command": "npx", "args": []}}
-        with patch("tools.mcp_tool._MCP_AVAILABLE", True), \
-             patch("tools.mcp_schema_cache.get_cached_entry") as mock_get, \
-             patch("tools.mcp_tool_loop._ensure_mcp_loop"), \
-             patch("tools.mcp_tool_loop._run_on_mcp_loop") as mock_run:
+        # "Non-lazy" since t_6e9db496 means an EXPLICIT lazy:False or an HTTP server:
+        # a stdio server with no lazy key now consults the schema cache by default
+        # (mcp.lazy_stdio_bootstrap), which the eager-boot contract still allows.
+        configs = {
+            "explicit": {"command": "npx", "args": [], "lazy": False},
+            "http": {"url": "https://example.invalid/mcp"},
+        }
+        for name, entry in configs.items():
+            with patch("tools.mcp_tool._MCP_AVAILABLE", True), \
+                 patch("tools.mcp_schema_cache.get_cached_entry") as mock_get, \
+                 patch("tools.mcp_tool_loop._ensure_mcp_loop"), \
+                 patch("tools.mcp_tool_loop._run_on_mcp_loop") as mock_run:
 
-            _mcp_discovery.register_mcp_servers(config)
+                _mcp_discovery.register_mcp_servers({name: entry})
 
-        mock_get.assert_not_called()
-        mock_run.assert_called_once()
+            assert not mock_get.called, name
+            assert mock_run.call_count == 1, name
 
     def test_lazy_server_not_reregistered_on_second_pass(self):
         config = _lazy_config()

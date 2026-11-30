@@ -33,6 +33,21 @@ def test_entry_past_ttl_is_a_miss(monkeypatch):
     assert sc.get_cached_entry("srv", "fp") is None
 
 
+def test_zero_ttl_is_immediately_stale_not_forbidden(monkeypatch):
+    # SEP-2549: "ttlMs": 0 means the result is *immediately stale* — "client MAY re-fetch
+    # every time the result is needed" — NOT that reuse is forbidden. The mcp SDK stamps
+    # ttlMs=0 on EVERY list result by default, so it arrives even from servers that never
+    # opted into caching (this fleet's every entry, rea/karakeep included). Treating it as
+    # expired-on-write dead-letters the schema cache fleet-wide and forces the every-restart
+    # npm boot storm (t_6e9db496): warm boots hit nothing. Positive TTLs stay strict (above).
+    sc.write_cache_entry("srv", "fp", tools=[{"name": "t"}], ttl_ms=0)
+    real_time = time.time
+    monkeypatch.setattr(sc.time, "time", lambda: real_time() + 3_600_000.0)
+    entry = sc.get_cached_entry("srv", "fp")
+    assert entry is not None
+    assert entry["ttl_ms"] == 0
+
+
 def test_ttl_rewrite_advances_written_at():
     sc.write_cache_entry("srv", "fp", tools=[{"name": "t"}], ttl_ms=60_000)
     first = sc.get_cached_entry("srv", "fp")["written_at"]

@@ -185,6 +185,22 @@ async def _connect_server(name: str, config: dict) -> _core.MCPServerTask:
     return server
 
 
+_LAZY_RECONNECT_WAKE_CAP_SEC = 60.0
+
+
+def _lazy_reconnect_wait_seconds(server: _core.MCPServerTask) -> float:
+    """Wake budget for a tool call that wakes a recycled stdio server: floor at the historical
+    15 s, raised to the server's own ``connect_timeout`` when larger — a cold npm pair boot
+    measured 10.6-11.8 s and karakeep configures 180 s, so a fixed 15 s would fail the first
+    call after a reap — capped at 60 s so a wedged child cannot hold a turn open forever.
+    Garbage values fall back to the floor."""
+    try:
+        configured = float((getattr(server, "_config", None) or {}).get("connect_timeout"))
+    except (TypeError, ValueError):
+        configured = 0.0
+    return min(max(_core._RECYCLED_RECONNECT_TIMEOUT, configured), _LAZY_RECONNECT_WAKE_CAP_SEC)
+
+
 def _request_lazy_reconnect(server_name: str, server: _core.MCPServerTask) -> bool:
     """Wake a recycled stdio server and wait briefly for a fresh session."""
     loop = _loop._running_loop() if server._is_recycled_stdio() else None
@@ -197,8 +213,10 @@ def _request_lazy_reconnect(server_name: str, server: _core.MCPServerTask) -> bo
 
     loop.call_soon_threadsafe(_wake)
 
+    budget = _lazy_reconnect_wait_seconds(server)
+
     async def _await_ready() -> bool:
-        deadline = time.monotonic() + _core._RECYCLED_RECONNECT_TIMEOUT
+        deadline = time.monotonic() + budget
         while time.monotonic() < deadline:
             if server.session is not None and server._ready.is_set():
                 return True
@@ -206,19 +224,36 @@ def _request_lazy_reconnect(server_name: str, server: _core.MCPServerTask) -> bo
         return False
 
     try:
-        return bool(_loop._run_on_mcp_loop(_await_ready, timeout=_core._RECYCLED_RECONNECT_TIMEOUT))
+        # Outer timeout exceeds the inner deadline so the graceful False always wins the race.
+        return bool(_loop._run_on_mcp_loop(_await_ready, timeout=budget + 5.0))
     except Exception as exc:
         logger.warning("MCP server '%s': lazy reconnect after stdio recycle failed: %s", server_name, exc)
         return False
 
 
 def _resolve_server_lazy(name: str, config: dict) -> bool:
-    """True when ``mcp_servers.<name>.lazy`` defers connect to first tool use (default off).
+    """True when ``mcp_servers.<name>.lazy`` defers connect to first tool use.
 
-    Gated per-server by ``mcp_servers.<name>.lazy`` in config (default OFF), following the same per-server
+    Gated per-server by ``mcp_servers.<name>.lazy`` in config, following the same per-server
     key pattern as ``idle_timeout_seconds``. Design from #56832 (Vansh5632).
+
+    With NO explicit key, stdio servers fall back to ``mcp.lazy_stdio_bootstrap`` (default ON,
+    t_6e9db496): boot discovery booted every npm pair serially (42 × 10.6-11.8 s) just to read
+    tool lists that the per-profile schema cache already has. This only DEFERS the connect —
+    ``_register_lazy_from_cache`` still boots eagerly when the cache entry is missing/stale, and
+    HTTP servers never take the default (they spawn no child, so they cost neither processes nor
+    boot seconds). An explicit key, either way, always wins.
     """
-    return _parse_boolish(config.get("lazy", False), default=False)
+    if "lazy" in config:
+        return _parse_boolish(config.get("lazy"), default=False)
+    if "url" in config or "command" not in config:
+        return False
+    try:
+        from hermes_cli.config import load_config
+        raw = (load_config().get("mcp") or {}).get("lazy_stdio_bootstrap", True)
+    except Exception:
+        return True
+    return _parse_boolish(raw, default=True)
 
 
 def _note_connect_failure(name: str, exc: BaseException) -> str:

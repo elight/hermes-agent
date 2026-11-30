@@ -245,6 +245,65 @@ def shutdown_mcp_servers(*, scope: Optional[str] = None, names: Optional[set] = 
         _close_mcp_stderr_logs(scope=scope)
 
 
+def recycle_stdio_servers(*, reason: str = "boot_discovery_reap", wait_timeout: float = 10.0) -> int:
+    """Forced-recycle every connected stdio MCP server (the post-discovery reaper).
+
+    Boot discovery must spawn every configured stdio server to read its tool list
+    (each npm pair costs a 10.6-11.8 s node boot; 42 ran strictly sequentially in
+    the incident gateway). With no reaper those children then sit resident for the
+    life of the gateway — 13 leaked ``npm exec rea`` processes 2h16m post-boot —
+    holding fds and a slot each time a profile re-adopts them.
+
+    This is the reaper policy from t_37c21b98, reusing the idle/lifetime recycle
+    machinery exactly: latch a forced deadline on each stdio server with a live
+    session, and the existing lifecycle loop tears the transport down like any other
+    recycle — tools stay REGISTERED, the child dies, and the first real tool call
+    reconnects through the existing lazy-wake path. Deliberate properties:
+
+    * HTTP servers are untouched (no child to leak, no reason to churn the session).
+    * Servers already recycled/latched are skipped (idempotent per boot).
+    * An in-flight RPC is never cut: forced deadlines are hidden while ``_rpc_lock``
+      is held, so a busy server is reaped the moment it goes idle instead.
+
+    Returns the number of sessions observed to drop within ``wait_timeout``
+    (transport close may still be landing for the rest — same accounting as the
+    idle recycle path, which the fleet already trusts).
+    """
+    with _core._lock:
+        targets = [srv for srv in _core._servers.values()
+                   if srv.session is not None and not srv._is_http()
+                   and srv._recycled_reason is None and srv._force_recycle_reason is None]
+    if not targets:
+        return 0
+    for srv in targets:
+        srv._force_recycle_reason = reason
+        loop = _loop._running_loop()
+        try:
+            loop.call_soon_threadsafe(srv._recycle_request_event.set) if loop is not None else srv._recycle_request_event.set()
+        except RuntimeError:
+            # Loop died between the check and the call: nothing is consuming events
+            # anyway; the latch still fires on the next loop that runs the server.
+            pass
+    logger.info("MCP: forced stdio recycle requested for %d server(s) (%s): %s",
+                len(targets), reason, ", ".join(sorted(srv.name for srv in targets)))
+
+    dropped = 0
+    deadline = time.monotonic() + max(0.0, wait_timeout)
+    for srv in targets:
+        while srv.session is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.05, remaining))
+        if srv.session is None:
+            dropped += 1
+    if dropped < len(targets):
+        logger.warning("MCP: forced stdio recycle (%s): %d/%d sessions dropped within %.0fs "
+                       "(the rest are mid-RPC and land on their next idle beat)",
+                       reason, dropped, len(targets), wait_timeout)
+    return dropped
+
+
 def _take_reapable_pids(include_active: bool, server_name: Optional[str]) -> tuple[dict[int, str], dict[int, int], dict[int, int]]:
     """Pop the PIDs to reap (and their spawn-time pgids) out of the ledgers under the lock, so
     a future spawn can't collide with stale state. Returns ``(pid -> owner, pid -> pgid)``."""

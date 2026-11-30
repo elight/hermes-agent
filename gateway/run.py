@@ -1848,6 +1848,33 @@ def load_gateway_config_for_runner() -> "GatewayConfig":
     return scoped
 
 
+def _mcp_reap_after_discovery_enabled() -> bool:
+    """``mcp.reap_stdio_after_discovery`` (default ON, t_6e9db496): startup discovery must spawn
+    every configured stdio server to read its tool list (42 sequential npm boots of 10.6-11.8 s
+    in the incident gateway), and with no reaper those children sat resident for the life of the
+    process (13 leaked ``npm exec rea`` processes 2h16m post-boot). When ON, boot latches a
+    forced recycle on the connected stdio servers once discovery ends; tools stay registered and
+    the first real call reconnects lazily (reaper policy from t_37c21b98)."""
+    try:
+        from hermes_cli.config import load_config
+        raw = (load_config().get("mcp") or {}).get("reap_stdio_after_discovery", True)
+    except Exception:
+        return True
+    from tools.mcp_tool_common import _parse_boolish
+    return _parse_boolish(raw, default=True)
+
+
+async def _reap_mcp_stdio_after_discovery() -> None:
+    """Latch the forced stdio recycle and wait (off-loop) for the discovery-era children to
+    die. Executor thread: ``recycle_stdio_servers`` blocks on session-drop; the event loop it
+    wakes is the MCP loop, not this one."""
+    from tools.mcp_tool_lifecycle import recycle_stdio_servers
+    loop = asyncio.get_running_loop()
+    reaped = await loop.run_in_executor(None, copy_context().run, recycle_stdio_servers)
+    if reaped:
+        logger.info("MCP boot reap: recycled %d stdio server(s) after discovery", reaped)
+
+
 async def _discover_gateway_mcp_tools(config: object) -> None:
     """Run startup MCP discovery with interactive OAuth suppressed (unattended gateways cannot
     complete browser OAuth). Single-profile gateways keep the unscoped call; under multiplex, run
@@ -1861,6 +1888,8 @@ async def _discover_gateway_mcp_tools(config: object) -> None:
     with suppress_interactive_oauth():
         if not getattr(config, "multiplex_profiles", False):
             await loop.run_in_executor(None, copy_context().run, discover_mcp_tools)
+            if _mcp_reap_after_discovery_enabled():
+                await _reap_mcp_stdio_after_discovery()
             return
         lease_s = float(_mcp_core._MCP_DISCOVERY_PASS_MAX_SEC
                         + _mcp_core._MCP_DISCOVERY_LOCK_MAX_RETRIES * _mcp_core._MCP_DISCOVERY_LOCK_RETRY_DELAY_S)
@@ -1875,6 +1904,11 @@ async def _discover_gateway_mcp_tools(config: object) -> None:
                 logger.warning("MCP tool discovery failed for profile '%s' after %.2fs", profile_name, time.monotonic() - started, exc_info=True)
             else:
                 logger.info("MCP tool discovery finished for profile '%s' in %.2fs", profile_name, time.monotonic() - started)
+        # One reap after EVERY profile pass: cross-profile adoption must have had its chance to
+        # dedupe shared connections first, and a profile whose discovery failed must not strand
+        # the children the other profiles did connect (t_6e9db496).
+        if _mcp_reap_after_discovery_enabled():
+            await _reap_mcp_stdio_after_discovery()
 
 
 def _platform_has_bot_credential(platform: "Platform", platform_config: "PlatformConfig") -> bool:
