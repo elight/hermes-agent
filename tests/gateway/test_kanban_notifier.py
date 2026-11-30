@@ -1,5 +1,6 @@
 import asyncio
 
+import pytest
 
 from gateway.config import Platform
 from gateway.kanban_watchers_common import (
@@ -45,6 +46,12 @@ async def _run_one_notifier_tick(monkeypatch, runner):
     await runner._kanban_notifier_watcher(interval=1)
 
 
+def _no_deliverable(conn, tid):
+    """Fixture tasks produce no real artifact; the deliverable gate's sanctioned
+    exit (a standalone ``deliverable: none`` comment) exempts synthetic completions."""
+    kb.add_comment(conn, tid, "fixture", "deliverable: none")
+
+
 def _make_runner(adapter):
     runner = GatewayRunner.__new__(GatewayRunner)
     runner._running = True
@@ -60,6 +67,7 @@ def _create_completed_subscription(summary="done once"):
     conn = kbc.connect()
     try:
         tid = kb.create_task(conn, title="notify once", assignee="worker")
+        _no_deliverable(conn, tid)
         kbn.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="chat-1")
         kb.complete_task(conn, tid, summary=summary)
         return tid
@@ -110,6 +118,7 @@ def test_kanban_notifier_replays_telegram_dm_topic_delivery_metadata(tmp_path, m
                 "thread_id": "20197",
             },
         )
+        _no_deliverable(conn, tid)
         kb.complete_task(conn, tid, summary="done")
     finally:
         conn.close()
@@ -188,6 +197,7 @@ def test_non_dispatch_gateway_claims_only_its_profile_subscriptions(
             chat_id="default-chat",
             notifier_profile="default",
         )
+        _no_deliverable(conn, foreign_tid)
         kb.complete_task(conn, foreign_tid, summary="default done")
 
         owned_tid = kb.create_task(
@@ -200,6 +210,7 @@ def test_non_dispatch_gateway_claims_only_its_profile_subscriptions(
             chat_id="writer-chat",
             notifier_profile="writer",
         )
+        _no_deliverable(conn, owned_tid)
         kb.complete_task(conn, owned_tid, summary="writer done")
     finally:
         conn.close()
@@ -226,6 +237,7 @@ def test_legacy_subscription_requires_confirmed_dispatcher_lock_owner(
     conn = kbc.connect()
     try:
         task_id = kb.create_task(conn, title="legacy", assignee="worker")
+        _no_deliverable(conn, task_id)
         kbn.add_notify_sub(
             conn,
             task_id=task_id,
@@ -382,6 +394,7 @@ def test_notifier_subscription_survives_done_reopen_until_archive(
             notifier_profile="reviewer",
             delivery_mode="notify+wake",
         )
+        _no_deliverable(conn, tid)
         assert kb.complete_task(conn, tid, summary="first completion")
     finally:
         conn.close()
@@ -480,6 +493,7 @@ def test_notifier_wakeup_uses_subscription_chat_type(tmp_path, monkeypatch):
             chat_type="dm",
             delivery_mode="notify+wake",
         )
+        _no_deliverable(conn, tid)
         kb.complete_task(conn, tid, summary="done")
     finally:
         conn.close()
@@ -538,10 +552,12 @@ def test_kanban_notifier_isolates_per_subscription_failure(tmp_path, monkeypatch
     conn = kbc.connect()
     try:
         tid_bad = kb.create_task(conn, title="bad task", assignee="worker")
+        _no_deliverable(conn, tid_bad)
         kbn.add_notify_sub(conn, task_id=tid_bad, platform="telegram", chat_id="chat-bad")
         kb.complete_task(conn, tid_bad, summary="done")
 
         tid_good = kb.create_task(conn, title="good task", assignee="worker")
+        _no_deliverable(conn, tid_good)
         kbn.add_notify_sub(conn, task_id=tid_good, platform="telegram", chat_id="chat-good")
         kb.complete_task(conn, tid_good, summary="done")
     finally:
@@ -705,6 +721,7 @@ def _review_handoff_task(
             assignee="worker",
             session_id="agent:main:telegram:dm:chat-1",
         )
+        _no_deliverable(conn, tid)
         kbn.add_notify_sub(
             conn,
             task_id=tid,
@@ -796,3 +813,153 @@ def test_review_requested_does_not_wake_a_notify_only_subscription(
     assert adapter.handled == [], (
         "notify-only subscriptions must not be woken by a review handoff"
     )
+
+
+# --- wake refusals with a proven-gone destination (t_28f71c8e) ----------------
+#
+# Incident t_62a6555f: an orphaned local sub pointing at a deleted session
+# refused every notifier tick (8185 times in one boot) because
+# storage_unavailable was rewound forever. The destination's store decides:
+# row + local receipt both gone -> permanent -> unsubscribe. Anything that can
+# clear (drain, full queue, busy session, stale epoch) or a live destination
+# must keep rewinding and retrying.
+
+_GONE_SID = "local-9a2da7a80000000000000000000000000000000000000000000000000000"
+_TRANSIENT_WAKE_REASONS = ["runtime_draining", "queue_full", "session_busy", "stale_epoch"]
+
+
+def _completed_local_wake_task(chat_id=_GONE_SID):
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="wake destination", assignee="worker", session_id=chat_id)
+        _no_deliverable(conn, tid)
+        kbn.add_notify_sub(conn, task_id=tid, platform="local", chat_id=chat_id,
+                           delivery_mode="wake")
+        kb.complete_task(conn, tid, summary="done")
+        return tid
+    finally:
+        conn.close()
+
+
+def _subs_for(tid):
+    conn = kbc.connect()
+    try:
+        return [s for s in kbn.list_notify_subs(conn, tid)]
+    finally:
+        conn.close()
+
+
+def _wake_attempts_left(tid):
+    """Events still unseen by the sub — nonzero means the claim was rewound."""
+    conn = kbc.connect()
+    try:
+        _, events = kbn.unseen_events_for_sub(
+            conn, task_id=tid, platform="local", chat_id=_GONE_SID,
+            kinds=["completed", "blocked", "gave_up", "crashed", "timed_out"],
+        )
+        return len(events)
+    finally:
+        conn.close()
+
+
+def _store_home(tmp_path, monkeypatch, *, session_row=False):
+    """Real state.db under tmp_path as the wake's destination store."""
+    from persistence_assembly import open_persistence, profile_scope
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    handle = open_persistence(profile_scope(home=tmp_path), eager=True)
+    try:
+        if session_row:
+            from persistence.conversation.sessions import NewSession
+            handle.sessions.create(NewSession(session_id=_GONE_SID, source="local"))
+    finally:
+        handle.close()
+
+
+def _refusing_authority(monkeypatch, reason):
+    """The authority refuses every wake like a deleted local session does."""
+    from persistence.core.errors import AuthorityRefusal
+    calls = []
+
+    async def raiser(*args, **kwargs):
+        calls.append(reason)
+        raise AuthorityRefusal(reason)
+
+    monkeypatch.setattr("gateway.session_automation.admit_route_wake", raiser)
+    return calls
+
+
+def _local_wake_runner(adapter):
+    runner = _make_runner(adapter)
+    runner.adapters = {Platform.LOCAL: adapter}
+    # deliver_wake only consults the wake authority when the adapter is bound to a
+    # runner; without this the synthetic-event fallback would swallow the refusal.
+    adapter.gateway_runner = runner
+    return runner
+
+
+async def _run_notifier_tick(monkeypatch, runner):
+    await _run_one_notifier_tick(monkeypatch, runner)
+
+
+def test_notifier_unsubscribes_when_wake_destination_is_proven_gone(tmp_path, monkeypatch):
+    """Full chain: gone store + storage_unavailable -> permanent -> sub removed, bounded."""
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "gone-wake.db"))
+    kb.init_db()
+    tid = _completed_local_wake_task()
+    _store_home(tmp_path / "home", monkeypatch)  # row AND receipt absent
+    calls = _refusing_authority(monkeypatch, "storage_unavailable")
+
+    adapter = RecordingAdapter()
+    runner = _local_wake_runner(adapter)
+    asyncio.run(_run_notifier_tick(monkeypatch, runner))
+
+    assert calls == ["storage_unavailable"], "wake must be attempted once per tick"
+    assert _subs_for(tid) == [], "a proven-gone destination is terminal: unsubscribe, do not rewind"
+    assert adapter.handled == []
+
+    # Bounded: the second tick has nothing left to retry — the loop is dead.
+    runner._running = True
+    asyncio.run(_run_notifier_tick(monkeypatch, runner))
+    assert calls == ["storage_unavailable"], "no wake may be attempted after the sub is dropped"
+
+
+def test_notifier_rewinds_storage_unavailable_for_a_live_destination(tmp_path, monkeypatch):
+    """The same refusal against a destination the store still shows alive keeps retrying."""
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "live-wake.db"))
+    kb.init_db()
+    tid = _completed_local_wake_task()
+    _store_home(tmp_path / "home", monkeypatch, session_row=True)
+    calls = _refusing_authority(monkeypatch, "storage_unavailable")
+
+    adapter = RecordingAdapter()
+    runner = _local_wake_runner(adapter)
+    asyncio.run(_run_notifier_tick(monkeypatch, runner))
+
+    assert len(calls) == 1
+    assert _subs_for(tid), "a live destination may not be unsubscribed on a retryable refusal"
+    assert _wake_attempts_left(tid) == 1, "the claim must be rewound so the next tick retries"
+
+    runner._running = True
+    asyncio.run(_run_notifier_tick(monkeypatch, runner))
+    assert len(calls) == 2, "the rewound claim is retried on the next tick"
+    assert _subs_for(tid)
+
+
+@pytest.mark.parametrize("reason", _TRANSIENT_WAKE_REASONS)
+def test_notifier_rewinds_every_transient_refusal_even_when_the_store_is_gone(
+    tmp_path, monkeypatch, reason,
+):
+    """Permanence must not widen: runtime-state refusals retry whatever the store shows."""
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / f"transient-{reason}.db"))
+    kb.init_db()
+    tid = _completed_local_wake_task()
+    _store_home(tmp_path / "home", monkeypatch)  # destination looks gone...
+    calls = _refusing_authority(monkeypatch, reason)  # ...but the runtime refused for its own reason
+
+    adapter = RecordingAdapter()
+    runner = _local_wake_runner(adapter)
+    asyncio.run(_run_notifier_tick(monkeypatch, runner))
+
+    assert len(calls) == 1
+    assert _subs_for(tid), f"{reason} can clear — the subscription must survive it"
+    assert _wake_attempts_left(tid) == 1

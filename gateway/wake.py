@@ -47,16 +47,95 @@ def adapter_supports_push(adapter: Any) -> bool:
 PERMANENT_REFUSAL_REASONS = frozenset({'not_found', 'invalid_params'})
 
 
+# ``storage_unavailable`` is the one store-failure code that can name a destination deleted out
+# from under the wake (the authority raises it when the wake's local receipt is gone with its
+# session): it stays transient UNLESS ``destination_proven_gone`` shows the store agrees the
+# destination is gone for good.
+_GONE_PROVABLE_REASON = "storage_unavailable"
+
+
+def refusal_proven_permanent(reason: Optional[str], *, destination_gone: bool = False) -> bool:
+    """Classify one ``AuthorityRefusal.reason`` as a refusal that must never be retried.
+
+    ``PERMANENT_REFUSAL_REASONS`` are permanent by themselves; ``storage_unavailable`` joins them
+    only with ``destination_gone`` attesting the destination's store proved the session row AND
+    its local receipt absent (``destination_proven_gone`` below). Do not widen: the codes
+    naming runtime state (``runtime_draining``, ``queue_full``, ``session_busy``, ``stale_epoch``)
+    can clear even when the destination's store looks empty, and stay transient whatever the
+    proof shows; ``admission_conflict`` finds its owner late and is permanent only through the
+    watch-pin proof (``_watch_pin_gone``).
+    """
+    if reason in PERMANENT_REFUSAL_REASONS:
+        return True
+    return bool(destination_gone) and reason == _GONE_PROVABLE_REASON
+
+
+def destination_proven_gone(session_id: Any) -> bool:
+    """True when the ACTIVE scope's session store proves session ``session_id`` is permanently gone.
+
+    A deleted local session answers every wake with ``storage_unavailable`` (its local receipt is
+    gone with it, ``local_receipt`` refuses); in-memory liveness cannot tell that apart from a
+    momentary storage fault, so the store itself adjudicates: the ``sessions`` row AND the local
+    receipt (the ``state_meta`` key ``POLICY_PREFIX + <id>``) must both be absent. A live row says
+    the destination is still there; a surviving receipt beside a missing row means the delete
+    half-ran or storage is wedged — both retry. An unreadable or unbooted store proves nothing
+    (fail open toward retry, the bounded-rewind path). Callers run inside the destination
+    profile's runtime scope, so ``get_hermes_home()`` names the very store the authority refused
+    against. Shared rule with ``run_notifications``' watch-pin drain (t_28f71c8e, t_62a6555f).
+    """
+    if not session_id:
+        return False
+    try:
+        from pathlib import Path
+        from hermes_constants import get_hermes_home
+        from persistence_assembly import open_persistence_reader
+        from persistence.sqlite.conversation._store.local import POLICY_PREFIX
+        with open_persistence_reader(Path(get_hermes_home())) as store:
+            if store.sessions.get(str(session_id)) is not None:
+                return False  # destination row lives: a storage fault here can clear
+            return store.state_meta.get(POLICY_PREFIX + str(session_id)) is None
+    except Exception as exc:
+        logger.debug("wake: destination-gone proof unavailable for %s: %s", session_id, exc)
+        return False
+
+
+def _local_destination_id(source: Any) -> str:
+    """The raw session id a LOCAL push destination wakes, or ``""`` for any other route.
+
+    A LOCAL wake rides the live session's own row (``source.chat_id``), the id whose receipt the
+    authority refuses for a deleted session. Messaging routes have no store-owned destination
+    that gets deleted the way a local session is, so they are never proven gone here.
+    """
+    from gateway.config import Platform
+    if getattr(source, "platform", None) != Platform.LOCAL:
+        return ""
+    return str(getattr(source, "chat_id", "") or "")
+
+
+def _refusal_permanent_for_source(exc: Any, source: Any) -> bool:
+    """Whether one ``AuthorityRefusal`` from the push wake path is proven final for this destination.
+
+    Only the gone-provable code pays for a store read: ``storage_unavailable`` on a LOCAL
+    destination asks ``destination_proven_gone`` for the verdict; every other refusal is
+    classified from its code alone (``refusal_proven_permanent``)."""
+    gone = False
+    if getattr(exc, "reason", None) == _GONE_PROVABLE_REASON:
+        sid = _local_destination_id(source)
+        gone = bool(sid) and destination_proven_gone(sid)
+    return refusal_proven_permanent(getattr(exc, "reason", None), destination_gone=gone)
+
+
 class WakeNotAccepted(RuntimeError):
     """No adapter admission: retry without treating a healthy chat as dead. ``reason`` is the
     store's refusal code when the session authority refused it, ``runtime_draining`` when the
     adapter path refused it during a drain (None: the adapter did not accept);
     ``permanent`` is set once the refusal is proven final (``refusal_proven_permanent``)."""
 
-    def __init__(self, message: str = "internal wake not accepted by adapter", *, reason: Optional[str] = None):
+    def __init__(self, message: str = "internal wake not accepted by adapter", *, reason: Optional[str] = None,
+                 permanent: bool = False):
         super().__init__(message)
         self.reason = reason
-        self.permanent = False
+        self.permanent = permanent
 
 
 def session_owned_by_profile(config: Any, profile: Optional[str], session_id: Any) -> bool:
@@ -156,7 +235,8 @@ async def deliver_wake(adapter: Any, *, text: str, session_id: str = "", source:
                                           category | _local_receipt(source, display_text)):
                     return  # committed to the session FIFO: never interrupts the admitted turn
             except AuthorityRefusal as exc:
-                raise WakeNotAccepted(str(exc), reason=exc.reason) from exc
+                raise WakeNotAccepted(str(exc), reason=exc.reason,
+                                      permanent=_refusal_permanent_for_source(exc, source)) from exc
         synth_event = MessageEvent(text=text, message_type=MessageType.TEXT, source=source, internal=True,
                                    metadata={"notification_category": notification_category})
         await admit_internal_event(adapter, synth_event)
