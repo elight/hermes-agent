@@ -9,7 +9,7 @@ below. The test env exists so the ship rule has a real step 3: branch -> review
 
 | Thing | Where |
 |---|---|
-| Canonical clone | `/home/claude/work/hermes-agent` (shared; never a deploy target) |
+| Canonical clone | `/home/claude/repos/elight/hermes-agent` (shared; never a deploy target) |
 | Test checkout | `/home/claude/work/hermes-agent-test` — a git **worktree** of the canonical clone, detached at the deployed ref |
 | Systemd user unit | `hermes-test-serve.service`, versioned at `deploy/systemd/hermes-test-serve.service`; `deploy-test.sh` installs it |
 | Listener | `127.0.0.1:10119` — loopback only |
@@ -26,13 +26,20 @@ The test checkout is a worktree, not a clone, on purpose: a clone of this repo
 costs 2–5 GB and this VM's disk runs at 99%. A worktree shares the canonical
 clone's object store and costs only its working files.
 
+The canonical clone lives at `/home/claude/repos/elight/hermes-agent` per the
+one-clone storage ruling (Evan, 2026-11-28); the older
+`/home/claude/work/hermes-agent` path no longer exists, and the tooling's
+defaults were corrected to match (card t_01479b14). The test checkout predates
+the move and deliberately keeps its live path — it is the shared :10119 slot,
+and relocating it would be a live-ops migration, not a deploy.
+
 ### Never touch from anything in this program
 
 - `https://…:9119` and `hermes-serve.service` — production backend + dashboard (default profile).
 - `hermes-webui.service` (:9120).
 - `/home/claude/.hermes/config.yaml` and `~/.hermes/.env` — the default profile's config/secrets.
 - `/home/claude/.hermes/hermes-agent` — production's checkout. `deploy-test.sh` refuses it explicitly.
-- `/home/claude/work/hermes-agent` — the canonical clone's own checkout, shared by every
+- `/home/claude/repos/elight/hermes-agent` — the canonical clone's own checkout, shared by every
   worktree on the box. `deploy-test.sh` refuses it too; it only ever runs
   `git worktree add` there.
 
@@ -201,7 +208,7 @@ scripts/run-in-hermes-env python deploy/qa_gateway.py \
 systemctl --user status hermes-test-serve --no-pager     # active (running)
 curl -sw '%{http_code}\n' -o /dev/null http://127.0.0.1:10119/api/health   # 200
 curl -sk -o /dev/null -w '%{http_code}\n' https://llmbox.tail291e4.ts.net:10119/api/health  # 200
-git -C /home/claude/work/hermes-agent worktree list      # /home/claude/work/hermes-agent-test appears
+git -C /home/claude/repos/elight/hermes-agent worktree list  # /home/claude/work/hermes-agent-test appears
 deploy/deploy-test.sh && deploy/deploy-test.sh           # 0 twice, sha printed each time
 ```
 

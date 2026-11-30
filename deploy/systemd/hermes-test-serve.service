@@ -1,5 +1,5 @@
 [Unit]
-Description=Hermes TEST dashboard (worktree of ~/work/hermes-agent, profile hermes-test, :10119)
+Description=Hermes TEST dashboard (worktree of repos/elight/hermes-agent, profile hermes-test, :10119)
 Documentation=file:/home/claude/work/hermes-agent-test/deploy/RUNBOOK.md
 After=network-online.target
 Wants=network-online.target

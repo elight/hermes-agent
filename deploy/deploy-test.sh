@@ -2,7 +2,7 @@
 # ============================================================================
 # deploy-test.sh — deploy a ref to the TEST Hermes (the card's ship-rule step 3).
 #
-#   canonical clone : $CANON_DIR   (default /home/claude/work/hermes-agent)
+#   canonical clone : $CANON_DIR   (default /home/claude/repos/elight/hermes-agent)
 #   test checkout   : $REPO_DIR    (default /home/claude/work/hermes-agent-test)
 #                     — a git WORKTREE of the canonical clone, detached at the
 #                       deployed ref. Never a second clone: this repo's clone
@@ -57,7 +57,7 @@
 # ============================================================================
 set -euo pipefail
 
-CANON_DIR="${CANON_DIR:-/home/claude/work/hermes-agent}"
+CANON_DIR="${CANON_DIR:-/home/claude/repos/elight/hermes-agent}"   # one-clone storage ruling (Evan, 2026-11-28); /home/claude/work/hermes-agent is retired
 REPO_DIR="${REPO_DIR:-/home/claude/work/hermes-agent-test}"
 BRANCH="${BRANCH:-}"
 REF="${REF:-}"
