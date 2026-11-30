@@ -572,13 +572,17 @@ dev = [
 # environment, not the core runtime. Keep the Anthropic SDK at the same
 # reviewed version as the optional runtime extra above.
 # python-telegram-bot is likewise test-only: the *_ptb.py contract suites in
-# tests/plugins/ drive the real PTB Application/ConversationHandler (the
-# stand-in suites in tests/plugins/platforms/telegram/ need no extras). Keep
-# the same reviewed pin as the runtime `telegram` extra above; environments
+# tests/plugins/platforms/telegram/ drive the real PTB Application/ConversationHandler.
+# The stand-in suites need no PTB, but tests/fakes/platforms/telegram_standin.py
+# serves the Bot API over aiohttp, so aiohttp is pinned here as the stand-in's own
+# direct requirement: core carries it only for python >= 3.14, and without this pin
+# a test env would get it only transitively through PTB's [webhooks] extra. Keep the
+# same reviewed pins as the runtime `telegram`/`messaging` extras above; environments
 # without this group keep collecting those suites as clean skips.
 test = [
   "distlib==0.4.4; sys_platform == 'win32'",
   "anthropic==0.125.0",
+  "aiohttp==3.14.5",  # prior CVEs + GHSA-9xw5-w5jj-pvcg/GHSA-2g87-pp6c-29x5/GHSA-5wr8-gcqf-gqf3 family
   "python-telegram-bot[webhooks]==22.8",
 ]
 
