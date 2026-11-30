@@ -48,6 +48,13 @@ _INTERPRETER_PREFIXES = tuple({
 # resolve once at import, as before: they are fixed for the process lifetime.
 _normcase = os.path.normcase
 _INTERPRETER_PREFIX_STRS = tuple(_normcase(os.fspath(p)) for p in _INTERPRETER_PREFIXES)
+# A default install checks the repo out INSIDE the home (install.sh:
+# INSTALL_DIR=$HERMES_HOME/hermes-agent), which puts the payload manifest BESIDE the
+# checkout: pm.environments._payload_manifest probes root.parent/"manifest.json" whenever
+# hermes_bootstrap is imported, and by design reads an absent or foreign file as "not a
+# payload" (except OSError/ValueError). HomeIOGuard.check() exempts exactly this file for
+# reads whose realpath is itself; every other path under the home stays refused.
+_PAYLOAD_MANIFEST_PROBE = _normcase(os.fspath(Path(__file__).resolve().parent.parent.parent / "manifest.json"))
 
 
 def _within(path: str, prefix: str) -> bool:
@@ -120,6 +127,15 @@ class HomeIOGuard:
             for prefix in _INTERPRETER_PREFIX_STRS:
                 if _within(absolute, prefix) or (metadata and _contains(absolute, prefix)):
                     return
+            # The payload-manifest probe beside a default-install checkout (see
+            # _PAYLOAD_MANIFEST_PROBE): the open must reach the filesystem so a missing
+            # manifest fails as the missing-file OSError the probe handles — a refusal
+            # here would surface as an AssertionError the probe does not catch. Reads of
+            # the exact file only: writes stay refused (destructive opens never exempt),
+            # and a symlink planted at that name resolves elsewhere and stays refused.
+            if (not destructive and absolute == _PAYLOAD_MANIFEST_PROBE
+                    and _normcase(os.path.realpath(absolute)) == absolute):
+                return
             # Check the lexical path first: resolving must not probe a protected
             # tree merely to decide that the original path was forbidden.
             for root in roots:
