@@ -450,6 +450,59 @@ def _receipt_restart_phase_completed(receipt: dict) -> str | None:
     return str(post_sha) if post_sha else None
 
 
+#: Restart passes one armed obligation may spend before catch-up must stop re-killing the fleet:
+#: the update's own restart phase plus ONE catch-up pass (the legitimate stale-sibling/re-resume
+#: retry the override below exists for). 2026-11-20: with a dead-pid custody wedging every runtime
+#: off the checkout code, the completion tail's "gateways are still off the checkout code" override
+#: re-SIGTERMed the whole fleet on every launch — a ~26-minute restart loop on a condition no
+#: restart can cure. Past this budget the catch-up escalates loudly instead of restarting again:
+#: the bound announces itself (self-announcing doctrine), it never quiets down silently.
+FLEET_RESTART_MAX_PASSES = 2
+
+
+def _restart_passes_of(record: dict) -> int:
+    try:
+        return max(0, int(record.get("restart_passes", 0)))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _record_fleet_restart_pass() -> int:
+    """Count this fleet-restart pass in the armed host obligation; the count recorded (0 without one).
+
+    Never raises (record/amend are read-tolerant and merge under the record mutex). A pass with no
+    armed record is uncounted: nothing is bound because nothing is owed.
+    """
+    from hermes_cli import update_host_obligation
+    record = update_host_obligation.read_host_obligation()
+    if record is None:
+        return 0
+    passes = _restart_passes_of(record) + 1
+    update_host_obligation.amend_host_obligation(restart_passes=passes)
+    return passes
+
+
+def _fleet_restart_catchup_blocked() -> bool:
+    """True when the catch-up tail must NOT restart the fleet again: the armed obligation already
+    spent its pass budget and the fleet is STILL off the checkout code (that is precisely the
+    condition a further restart cannot cure). No record — no bound: a normal update's own restart
+    phase and the per-home breadcrumb fallback keep their existing behavior."""
+    from hermes_cli import update_host_obligation
+    record = update_host_obligation.read_host_obligation()
+    return record is not None and _restart_passes_of(record) >= FLEET_RESTART_MAX_PASSES
+
+
+def _announce_fleet_restart_suppressed() -> None:
+    """Say out loud that the automatic restart is being suppressed — a bound that hushes itself is
+    how the Nov 20 loop ran unnoticed for a day. Loud on stderr AND in the receipt follow-up."""
+    print("⚠ Automatic gateway restart SUPPRESSED: the owed restart already used its passes and the "
+          "fleet is still not serving the checked-out code. Restarting does not cure this condition — "
+          "inspect `hermes gateway status` and the gateway logs, then restart manually "
+          "(`hermes gateway restart`) once the cause is cleared.", file=sys.stderr)
+    logger.error("Fleet-restart catch-up suppressed after %d passes: another restart would not cure "
+                 "the fleet staying off the checkout code.", FLEET_RESTART_MAX_PASSES)
+
+
 def _pending_fleet_restart_needed(*, receipt: dict | None = None, pending_manual: list[dict] | None = None) -> bool:
     """Require identity-matched gateways at checkout HEAD for update catch-up."""
     from hermes_cli.update_cmd import _current_checkout_sha
@@ -1759,6 +1812,8 @@ def _restart_gateway_fleet_after_update(_pre_update_plan, gateway_mode: bool):
     from hermes_cli.update_stage import publish_stage
 
     publish_stage("Restarting Hermes services")  # also after a failed build: the code is committed
+    # Count this pass against the armed obligation's budget (_fleet_restart_catchup_blocked).
+    _record_fleet_restart_pass()
     # All bookkeeping is declared before the try so abort recovery and fleet reconciliation
     # can read it even if the phase raises early. ``pre_restart_gateway_pids`` stays empty
     # until we are about to stop/drain, so an early exception has nothing to fail closed on,

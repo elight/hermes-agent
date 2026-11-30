@@ -950,9 +950,172 @@ def read_live_update(*, path: Path | None = None, install_root: Path | str | Non
     return None
 
 
+#: A descriptor cannot be inherited from a process that started later than it. When EVERY observable
+#: non-CLOEXEC holder of the checkout lock started before the marker (minus this margin, which absorbs
+#: integer-second ``started_at`` truncation and clock slop), none of them can be the update's tree,
+#: and the ``held`` verdict is an orphaned descriptor, not a live completion (2026-11-20: an update's
+#: pass_fds descriptor — CLOEXEC cleared — survived a runtime's re-exec; the update died; the runtime
+#: kept the flock forever; the dead marker stayed ``held`` and the completion tail restarted the
+#: gateway fleet every launch, on a condition no restart can cure).
+ORPHAN_PROOF_MARGIN_SECONDS = 2.0
+
+#: How long a dead owner's marker may still be believed as ``held`` custody. An update's
+#: completion tree is bounded work (drain budget + build + dependency sync); a lock still held past
+#: this ceiling is an orphaned descriptor, not a completion. Ancestry cannot disprove every orphan
+#: — 2026-11-20's holder was a gateway systemd (not the update) started AFTER the marker — so
+#: expiry is the bound that always closes the wedge. The fleet-restart trigger is bounded
+#: separately (``FLEET_RESTART_MAX_PASSES``), so neither failure mode loops or wedges.
+UPDATE_CUSTODY_HELD_MAX_SECONDS = 6 * 60 * 60
+
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0o2000000)
+
+
+def _proc_start_wall(pid: int) -> float | None:
+    """Wall-clock start time of ``pid`` (now − uptime + starttime/HZ), None when unreadable."""
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as handle:
+            after_comm = handle.read().rsplit(b")", 1)[1].split()
+        with open("/proc/uptime", "rb") as handle:
+            uptime = float(handle.read().split()[0])
+        ticks = float(after_comm[19]) / float(os.sysconf("SC_CLK_TCK"))
+        return time.time() - uptime + ticks
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _lock_holder_evidence(dev: int, ino: int, horizon: float) -> list[int] | None:
+    """Proven-older (pre-``horizon``) non-CLOEXEC holder PIDs of ``dev/ino``; None when not provable.
+
+    The mechanical rule, sized so it WORKS on a real host instead of failing closed at the first
+    hardened daemon:
+
+    * A different UID is skipped outright — it cannot have opened this install's private lock file,
+      and the one path around that (a root wrapper running the update) keeps its own marker alive,
+      which is checked before this runs.
+    * Any same-UID process that started AT/AFTER the horizon — the only ones that could be the
+      update's tree, since nothing descends from a later start — disproves the proof no matter what
+      its fds show or whether its fd table is readable at all.
+    * Same-UID processes OLDER than the horizon cannot be the update's descendants. Their visible
+      non-CLOEXEC descriptors are the incident class (an fd that outlived its donor through an
+      exec); their INVISIBLE fd tables (non-dumpable daemons: ssh-agent, uv, op — EACCES even to
+      their own owner) are skipped, because an old daemon holding this lock is some other wedge,
+      bounded by :data:`UPDATE_CUSTODY_HELD_MAX_SECONDS`, not this update's completion.
+    * A process whose start time cannot be established fails the proof (``None``); one that merely
+      vanished mid-scan cannot be holding anything and is skipped.
+
+    Returns the (nonempty-checked by the caller) orphan candidates; ``None`` off Linux or whenever
+    the evidence is incomplete.
+    """
+    if sys.platform == "win32" or not os.path.isdir("/proc"):
+        return None
+    try:
+        pids = [name for name in os.listdir("/proc") if name.isdigit()]
+    except OSError:
+        return None
+    holders: list[int] = []
+    for pid in pids:
+        if int(pid) == os.getpid():
+            continue
+        try:
+            if os.stat(f"/proc/{pid}").st_uid != os.getuid():
+                continue  # cannot hold our lock; see rule above
+        except FileNotFoundError:
+            continue  # vanished mid-scan: holds nothing now
+        except OSError:
+            return None
+        start = _proc_start_wall(int(pid))
+        if start is None:
+            return None  # cannot place it in the ancestry: prove nothing
+        young = start >= horizon
+        fd_dir, info_dir = f"/proc/{pid}/fd", f"/proc/{pid}/fdinfo"
+        try:
+            for fd in os.listdir(fd_dir):
+                try:
+                    st = os.stat(f"{fd_dir}/{fd}")
+                except OSError:
+                    continue
+                if (st.st_dev, st.st_ino) != (dev, ino):
+                    continue
+                if young:
+                    return None  # a possible tree member holds the lock: not an orphan yet
+                try:
+                    flags = 0
+                    with open(f"{info_dir}/{fd}", encoding="ascii", errors="replace") as info:
+                        for line in info:
+                            if line.startswith("flags:"):
+                                flags = int(line.split()[1], 8)
+                except (OSError, ValueError, IndexError):
+                    return None  # cannot prove CLOEXEC state: partial scan
+                if not flags & _O_CLOEXEC:
+                    holders.append(int(pid))
+        except (ProcessLookupError, FileNotFoundError):
+            continue  # vanished mid-scan
+        except OSError:
+            if young:
+                return None  # invisible AND possibly the tree: proves nothing
+            continue  # invisible AND older than the update: cannot be its descendant
+    return holders
+
+
+def _orphan_lock_holders(install_root: Path | str | None, marker: _Marker) -> list[int] | None:
+    """PIDs when the held checkout lock is provably held ONLY by pre-update descriptors; else None.
+
+    The conservative direction holds everywhere: Windows, an unparsable start, a young or invisible
+    possible-tree process, a partial ``/proc``, or no candidates at all all answer ``None`` — which
+    is today's ``held``, subject to the :data:`UPDATE_CUSTODY_HELD_MAX_SECONDS` expiry below it.
+    """
+    if marker.started_at is None:
+        return None
+    try:
+        st = os.stat(checkout_lock_path(install_root))
+    except OSError:
+        return None
+    # A descriptor cannot be inherited from a process that started later than it, so a holder older
+    # than the marker (minus slop for the marker's integer-second started_at) cannot be the update's.
+    return _lock_holder_evidence(st.st_dev, st.st_ino,
+                                 float(marker.started_at) - ORPHAN_PROOF_MARGIN_SECONDS) or None
+
+
+def _announce_orphan_reclaim(path: Path, marker: _Marker, holders: list[int]) -> None:
+    """A reclaim is a loud event, never a quiet repair (self-announcing doctrine: suppression and
+    recovery announce themselves; a silent fix is how the Nov 20 loop hid for a day)."""
+    text = (
+        f"⚠ Update custody reclaimed: {path} (update pid {marker.pid}) is dead, yet the checkout "
+        f"lock was still refused as held. Every holder of a lock descriptor "
+        f"({', '.join(str(p) for p in sorted(set(holders)))}) started BEFORE the update, so none can "
+        f"be its tree: the descriptor was inherited across a re-exec and the stuck update is gone. "
+        f"The marker is removed and `hermes update` is admitted again. Restart the holding "
+        f"runtime(s) to drop the inherited descriptor: `hermes gateway restart`."
+    )
+    logger.error("%s", text)
+    print(text, file=sys.stderr)
+
+
+def _announce_expired_custody_reclaim(path: Path, marker: _Marker) -> None:
+    """The ancestry-proof sibling: loud, with the age on the record."""
+    text = (
+        f"⚠ Update custody expired: {path} (update pid {marker.pid}) has been dead with the checkout "
+        f"lock still held for {int(max(marker.age(), 0))}s — past the "
+        f"{UPDATE_CUSTODY_HELD_MAX_SECONDS}s ceiling on any completion the update could have left "
+        f"running. The lock's holder(s) are descriptors inherited across a re-exec (a restart "
+        f"loop cannot cure this; only dropping the inherited descriptor does). The marker is removed "
+        f"and `hermes update` is admitted again. Restart the runtimes once: `hermes gateway restart`."
+    )
+    logger.error("%s", text)
+    print(text, file=sys.stderr)
+
+
 def _reclaim_dead(path: Path, install_root: Path | str | None = None) -> str:
     """Remove a dead marker under the mutex: ``reclaimed`` | ``held`` (dead, but the checkout lock
-    is held, so it is kept) | ``live`` (a claim appeared) | ``absent`` | ``busy``."""
+    is plausibly held by the update's live completion, so it is kept) | ``live`` (a claim appeared)
+    | ``absent`` | ``busy``.
+
+    ``held`` survives only while the kernel lock's holder can still be the update's tree:
+    descriptors held ONLY by processes that predate the marker are proven orphans (a descriptor
+    cannot be inherited from a later process), and a held lock older than
+    :data:`UPDATE_CUSTODY_HELD_MAX_SECONDS` cannot be bounded completion work any more — both
+    reclaim the dead marker, loudly.
+    """
     try:
         with marker_mutex(path):
             current = _read_marker(path)
@@ -961,7 +1124,15 @@ def _reclaim_dead(path: Path, install_root: Path | str | None = None) -> str:
             if current.live_pid() is not None:
                 return "live"
             if checkout_lock_held(install_root):
-                return "held"
+                orphans = _orphan_lock_holders(install_root, current)
+                if orphans is not None:
+                    _announce_orphan_reclaim(path, current, orphans)
+                elif current.age() <= UPDATE_CUSTODY_HELD_MAX_SECONDS:
+                    # The kernel lock is held (or unreadable) plausibly by the update's tree (its
+                    # completion) and the claim is young enough to still BE that completion.
+                    return "held"
+                else:
+                    _announce_expired_custody_reclaim(path, current)
             with suppress(FileNotFoundError):
                 path.unlink()
             return "reclaimed"

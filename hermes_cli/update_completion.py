@@ -452,7 +452,16 @@ def _complete_selected(request: dict) -> bool:
     skip = update_cmd._fleet_restart_skip_reason(plan)
     if skip and update_cmd._pending_fleet_restart_needed():
         # A host already stamped "restarted" for this SHA whose fleet is still off the checkout
-        # (a stale sibling, a failed resume) gets the restart again instead of a dead end.
+        # (a stale sibling, a failed resume) gets the restart again instead of a dead end — but only
+        # within the obligation's pass budget. 2026-11-20: with the fleet wedged off the checkout by
+        # dead-pid custody, this override re-restarted every launch (a ~26-min gateway SIGTERM loop)
+        # on a condition a restart cannot cure. Past the budget: escalate loudly, never re-kill.
+        if update_cmd._fleet_restart_catchup_blocked():
+            update_cmd._announce_fleet_restart_suppressed()
+            record_skip("gateway_restart", "bounded: restart passes used up while the fleet stayed "
+                                           "off the checkout; investigate instead of restarting again")
+            record_stage("restart", "skipped")
+            return complete
         print(f"  → Gateway restart not skipped ({skip}): gateways are still off the checkout code.")
         skip = None
     if skip:
