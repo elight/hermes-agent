@@ -289,6 +289,7 @@ def test_reopening_parent_demotes_ready_child(client):
 def test_reopening_parent_retracts_review_and_blocks_approval(client):
     with kbc.connect() as conn:
         parent_id = kb.create_task(conn, title="parent", assignee="planner")
+        kb.add_comment(conn, parent_id, "worker", "deliverable: none")  # lifecycle scaffold ships nothing
         assert kb.complete_task(conn, parent_id, result="done")
         child_id = kb.create_task(
             conn,
@@ -304,6 +305,7 @@ def test_reopening_parent_retracts_review_and_blocks_approval(client):
         )
         implementation = kb.claim_task(conn, child_id)
         assert implementation is not None
+        kb.add_comment(conn, child_id, "worker", "deliverable: none")  # review scaffold ships nothing
         assert kb.request_review(
             conn,
             child_id,
@@ -357,6 +359,7 @@ def test_reopening_parent_retracts_review_and_blocks_approval(client):
 def test_reopening_parent_recursively_retracts_done_and_running_descendants(client):
     with kbc.connect() as conn:
         parent_id = kb.create_task(conn, title="root", assignee="planner")
+        kb.add_comment(conn, parent_id, "worker", "deliverable: none")  # lifecycle scaffold ships nothing
         assert kb.complete_task(conn, parent_id, result="done")
         child_id = kb.create_task(
             conn,
@@ -364,6 +367,7 @@ def test_reopening_parent_recursively_retracts_done_and_running_descendants(clie
             assignee="builder",
             parents=[parent_id],
         )
+        kb.add_comment(conn, child_id, "worker", "deliverable: none")  # lifecycle scaffold ships nothing
         assert kb.complete_task(conn, child_id, result="done")
         grandchild_id = kb.create_task(
             conn,
@@ -405,6 +409,7 @@ def test_reopening_parent_recursively_retracts_done_and_running_descendants(clie
 def test_dashboard_reclaim_of_active_review_preserves_review_phase(client):
     with kbc.connect() as conn:
         task_id = kb.create_task(conn, title="active review", assignee="reviewer")
+        kb.add_comment(conn, task_id, "worker", "deliverable: none")  # review scaffold ships nothing
         implementation = kb.claim_task(conn, task_id)
         assert implementation is not None
         assert kb.request_review(
@@ -844,6 +849,7 @@ def test_event_dict_includes_run_id(client):
     try:
         kb.claim_task(conn, tid)
         run_id = kb.latest_run(conn, tid).id
+        kb.add_comment(conn, tid, "worker", "deliverable: none")  # completion scaffold ships nothing
         kb.complete_task(conn, tid, summary="wss")
     finally:
         conn.close()
