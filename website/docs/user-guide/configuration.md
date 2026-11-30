@@ -2884,6 +2884,35 @@ container after `hermes update` restarts the backend) still counts toward the
 cap and still fences its own session id, but it no longer blocks claiming or
 releasing a different session.
 
+### Concurrency Budget (one intent, three derived caps)
+
+To express your whole-machine concurrency intent once instead of tuning three
+keys, use the top-level `concurrency:` block:
+
+```yaml
+concurrency:
+  budget: 4                     # ~how many concurrent workers this machine runs
+  # max_in_progress: 6          # override: kanban dispatcher running-task cap
+  # max_concurrent_children: 3  # override: parallel delegate_task children
+  # max_concurrent_sessions: 0  # override: chat surfaces (0/null = unlimited)
+```
+
+The caps are *derived* from the block but each stays enforced at its own
+point — the kanban dispatcher, session admission, and the delegation tool —
+because they consume different resources. `budget` maps 1:1 to the kanban
+dispatch cap and to `delegation.max_concurrent_children` (one spawned worker
+or child is exactly one budget unit); a chat surface is a cheap idle socket,
+so the session cap derives as `budget × 4` and is never the tight constraint.
+Precedence is uniform: block sub-key > `concurrency.budget` > that surface's
+legacy key/env/default. Anything inside the block beats anything outside it
+(the delegation env var included); a malformed value warns naming the exact
+key and is treated as absent, so a typo can never change a cap silently;
+`0`/`null` on a sub-key explicitly disables that cap. There is no shared
+cross-process counter — machine-level GPU/VRAM contention belongs at
+admission (gpud), not in config. Note delegation rejects at capacity rather
+than queueing: an over-budget `delegate_task` fan-out falls back to
+synchronous execution.
+
 Control whether shared chats keep one conversation per room or one conversation per participant:
 
 ```yaml

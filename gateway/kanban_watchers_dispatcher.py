@@ -43,8 +43,15 @@ class _DispatcherSettings:
     max_in_progress_per_profile: Optional[int]
 
 
-def _resolve_dispatcher_settings(kanban_cfg: dict, kb: Any) -> _DispatcherSettings:
-    """Parse and log the dispatcher settings in their established order."""
+def _resolve_dispatcher_settings(kanban_cfg: dict, kb: Any,
+                                 full_cfg: Any = None) -> _DispatcherSettings:
+    """Parse and log the dispatcher settings in their established order.
+
+    ``full_cfg`` is the whole config mapping: the ``concurrency:`` block
+    (sub-key or budget) overrides ``kanban.max_in_progress`` when it carries
+    a usable value; absent/malformed block leaves the legacy key in charge
+    (hermes_cli/concurrency_config.py).
+    """
     try:
         interval = float(kanban_cfg.get("dispatch_interval_seconds", 60) or 60)
     except (ValueError, TypeError):
@@ -58,9 +65,19 @@ def _resolve_dispatcher_settings(kanban_cfg: dict, kb: Any) -> _DispatcherSettin
         logger.info("kanban dispatcher: max_spawn=%s", max_spawn)
 
     # Cap simultaneously running tasks so slow workers don't pile up and time
-    # out. Explicit config wins; otherwise a memory-derived default (unbounded
-    # fan-out swap-thrashes small hosts), or None where total memory can't be read.
+    # out. Precedence (t_80b1723d): concurrency block (sub-key, else budget)
+    # > kanban.max_in_progress > memory-derived default (unbounded fan-out
+    # swap-thrashes small hosts), or None where total memory can't be read.
+    from hermes_cli.concurrency_config import derive_max_in_progress
     max_in_progress = _positive_int_setting(kanban_cfg, "max_in_progress")
+    _block_cap = derive_max_in_progress(full_cfg)
+    if _block_cap is not None:
+        if max_in_progress is not None and _block_cap != max_in_progress:
+            logger.info(
+                "kanban dispatcher: concurrency block max_in_progress=%d overrides "
+                "kanban.max_in_progress=%d", _block_cap, max_in_progress,
+            )
+        max_in_progress = _block_cap
     effective_max_in_progress = _kbd().resolve_max_in_progress(max_in_progress)
     if max_in_progress is None and effective_max_in_progress is not None:
         logger.info(

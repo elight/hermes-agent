@@ -96,3 +96,49 @@ def test_cli_max_flag_overrides_config_max_spawn(isolated_kanban_home, monkeypat
     )
 
 
+
+
+def test_cli_dispatch_concurrency_block_wins(isolated_kanban_home, monkeypatch):
+    """concurrency.max_in_progress beats kanban.max_in_progress; concurrency.budget
+    feeds the same cap when the sub-key is absent. Anything inside the
+    concurrency block beats anything outside it."""
+    from hermes_cli import kanban as kb_cli
+    from hermes_cli import kanban_db
+    from hermes_cli import kanban_db_dispatch as kbd
+
+    captured = {}
+    monkeypatch.setattr(
+        kbd, "dispatch_once",
+        lambda conn, **kw: (captured.update(kw), kanban_db.DispatchResult())[1],
+    )
+
+    # Sub-key overrides the legacy key.
+    monkeypatch.setattr("hermes_cli.config.load_config", lambda: {
+        "kanban": {"max_in_progress": 3, "max_spawn": 5},
+        "concurrency": {"budget": 9, "max_in_progress": 7},
+    })
+    kb_cli._cmd_dispatch(argparse.Namespace(dry_run=True, max=None, failure_limit=2, json=False))
+    assert captured.get("max_in_progress") == 7, (
+        f"concurrency.max_in_progress must override kanban.max_in_progress; got {captured.get('max_in_progress')!r}"
+    )
+    assert captured.get("max_spawn") == 5, "block must not disturb kanban.max_spawn"
+
+    # No sub-key: the single intent (budget) is the cap.
+    captured.clear()
+    monkeypatch.setattr("hermes_cli.config.load_config", lambda: {
+        "kanban": {"max_in_progress": 3},
+        "concurrency": {"budget": 2},
+    })
+    kb_cli._cmd_dispatch(argparse.Namespace(dry_run=True, max=None, failure_limit=2, json=False))
+    assert captured.get("max_in_progress") == 2, (
+        f"concurrency.budget must feed the dispatcher cap; got {captured.get('max_in_progress')!r}"
+    )
+
+    # Malformed block falls through to the legacy key unchanged.
+    captured.clear()
+    monkeypatch.setattr("hermes_cli.config.load_config", lambda: {
+        "kanban": {"max_in_progress": 3},
+        "concurrency": {"max_in_progress": "banana"},
+    })
+    kb_cli._cmd_dispatch(argparse.Namespace(dry_run=True, max=None, failure_limit=2, json=False))
+    assert captured.get("max_in_progress") == 3

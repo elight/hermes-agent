@@ -1071,6 +1071,27 @@ memory:
 # local runtime lease registry cannot be read or locked.
 max_concurrent_sessions: null
 
+# =============================================================================
+# Concurrency Budget (one intent, three derived caps)
+# =============================================================================
+# Optionally express your whole-machine concurrency intent ONCE. Each cap is
+# still enforced at its own point (kanban dispatcher, session admission, the
+# delegation tool) — they consume different resources and are deliberately
+# not one shared counter. concurrency.budget maps 1:1 to the kanban dispatch
+# cap and the delegation child cap (one spawned worker/child = one budget
+# unit); chat surfaces are cheap idle sockets, so the session cap is derived
+# as budget x 4. Precedence is uniform: block sub-key > concurrency.budget >
+# the surface's own legacy key/env/default. Anything inside the block beats
+# anything outside it (env vars for delegation included); a malformed value
+# warns naming the key and is treated as absent. 0/null on a sub-key inside
+# the block explicitly disables that cap. Note delegation REJECTS at capacity
+# (the fan-out runs synchronously); it does not queue.
+# concurrency:
+#   budget: 4                     # ~how many concurrent workers this machine runs
+#   # max_in_progress: 6          # override: kanban dispatcher running-task cap
+#   # max_concurrent_children: 3  # override: parallel delegate_task children
+#   # max_concurrent_sessions: 0  # override: chat surfaces (0/null = unlimited)
+
 # When true, group/channel chats use one session per participant when the platform
 # provides a user ID. This is the secure default and prevents users in the same
 # room from sharing context, interrupts, and token costs. Set false only if you
@@ -1943,6 +1964,7 @@ delegation:
   max_iterations: 250                         # Max tool-calling turns per child (default: 250)
   # max_concurrent_children: 10               # Max parallel child agents per batch (default: 10, floor: 1, no ceiling).
                                               # WARNING: values above 10 multiply API cost linearly.
+                                              # Overridden by the top-level concurrency: block (see above).
   # max_spawn_depth: 1                        # Delegation tree depth cap (floor: 1, no ceiling, default: 1 = flat).
                                               # Raise to 2 to allow workers to spawn their own subagents.
                                               # The runtime decides from depth which children may delegate.
