@@ -48,10 +48,15 @@ steps:
       # canonical uv across the gate and local provisioning, and a bad uv
       # release cannot silently change what --frozen accepts.
       - pip install -q uv==0.13.5
-      # keychain extra: the fast lane's vault tests import keyring at
-      # collection (tests/hermes_cli/test_vault_key_cli.py); upstream's test
-      # job installs the same extra (.github/workflows/tests.yml). It rides
-      # the one sync so the test step cannot need a second resolution.
+      # keychain extra: NOT a need of today's lane. No committed lane file
+      # imports keyring — tests/hermes_cli/test_vault_key_cli.py, the vault
+      # key CLI test, is in neither fast_lane_tests.txt nor the durations
+      # snapshot (measured 2026-11-29). It stays for two honest reasons:
+      # lane-regrow preparation (a future regeneration may admit vault
+      # tests, and their keyring import must not need a dependency change)
+      # and upstream parity (.github/workflows/tests.yml installs the same
+      # extras). It rides the one sync so the test step cannot need a
+      # second resolution.
       #
       # only-system: build the venv from the image's interpreter. Woodpecker
       # gives each step a fresh container sharing only the workspace; a venv
@@ -79,6 +84,16 @@ steps:
   # shape (python:3.14-bookworm, --cpus=12, -j 10): ~520 worker-s of tests,
   # a ~75 s wall with the observed 1.44 contention factor. The full suite
   # runs nightly: .woodpecker/tests-nightly.yaml.
+  #
+  # The committed lane is a fixed list, so it cannot see THIS change's own
+  # tests — a PR adding a test file, or editing one of the ~465 files
+  # outside the lane, would pass green with zero coverage of what it
+  # changed. Until the nightly is live (its server-side legs pend on llmbox),
+  # changed_tests_select.py adds every tests/**.py changed since the
+  # merge-base with main, capped at 20 additions with a lane-only fallback
+  # note; the lane keeps its own budget accounting inside that step, so the
+  # additions exemption cannot mask a lane overspend. Guards:
+  # tests/scripts/test_ci_changed_tests_select.py.
   - name: test
     image: python:3.14-bookworm
     commands:
@@ -89,6 +104,12 @@ steps:
       # shutil.which("uv") ("the worker contract requires real uv") and the
       # memory-admission test locks with uv. Pin the version pm stages.
       - pip install -q uv==0.13.5
+      # Lane + changed tests as ONE deduped list, and the two lists printed
+      # separately in this step's output. The merge-base needs history
+      # (clone step, depth 0) and main; the selector fetches main itself but
+      # best-effort — a flaky fetch must degrade to lane-only, never kill
+      # the step, so there is no bare `git fetch` command here.
+      - .venv/bin/python -m scripts.ci.changed_tests_select --out .gate_test_files.txt
       # Enter through the repo's own runner, never bare pytest: per-file
       # subprocess isolation IS the CI parity (tests/AGENTS.md). HERMES_PYTHON
       # reuses the deps step's venv so the runner does not re-exec under
@@ -96,4 +117,4 @@ steps:
       # into a container that dies with the step. Do NOT export
       # UV_PYTHON_PREFERENCE here: only-system belongs to the deps sync; in
       # the runner pm passes --managed-python and the two collide.
-      - HERMES_PYTHON="$PWD/.venv/bin/python" scripts/run_tests.sh --files-from scripts/ci/fast_lane_tests.txt -j 10 -q
+      - HERMES_PYTHON="$PWD/.venv/bin/python" scripts/run_tests.sh --files-from .gate_test_files.txt -j 10 -q

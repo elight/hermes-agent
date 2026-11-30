@@ -42,6 +42,7 @@ data/
 !apps/desktop/src/app/capabilities/connectors/data/
 .pytest_cache/
 test_durations.json
+.gate_test_files.txt
 .pytest-cache/
 tmp/
 temp_vision_images/
