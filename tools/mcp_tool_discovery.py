@@ -194,8 +194,9 @@ def _lazy_reconnect_wait_seconds(server: _core.MCPServerTask) -> float:
     measured 10.6-11.8 s and karakeep configures 180 s, so a fixed 15 s would fail the first
     call after a reap — capped at 60 s so a wedged child cannot hold a turn open forever.
     Garbage values fall back to the floor."""
+    raw_timeout = (getattr(server, "_config", None) or {}).get("connect_timeout")
     try:
-        configured = float((getattr(server, "_config", None) or {}).get("connect_timeout"))
+        configured = float(raw_timeout) if raw_timeout is not None else 0.0
     except (TypeError, ValueError):
         configured = 0.0
     return min(max(_core._RECYCLED_RECONNECT_TIMEOUT, configured), _LAZY_RECONNECT_WAKE_CAP_SEC)
@@ -445,10 +446,31 @@ def _select_new_servers(servers: dict[str, dict]) -> dict[str, dict]:
     return new_servers
 
 
+# t_6e9db496: restart_with_new_inputs must RE-CONNECT eagerly (its contract is
+# "returns only once reconnected"); a warm schema cache must not turn that pass
+# into a lazy registration. Restart is serialized under _RESTART_LOCK; a
+# concurrent ordinary discovery pass racing into eager mode is harmless (eager
+# is the pre-lazy behavior everywhere).
+_FORCE_EAGER_REGISTRATION = False
+
+
+@contextmanager
+def _forced_eager_registration():
+    global _FORCE_EAGER_REGISTRATION
+    previous = _FORCE_EAGER_REGISTRATION
+    _FORCE_EAGER_REGISTRATION = True
+    try:
+        yield
+    finally:
+        _FORCE_EAGER_REGISTRATION = previous
+
+
 def _register_lazy_from_cache(new_servers: dict[str, dict]) -> tuple[dict[str, dict], int, int]:
     """Register ``lazy: true`` servers from a valid schema-cache entry without connecting
     (missing/stale entry or failed registration -> eager). Returns (eager servers, lazy tool
     count, lazy server count)."""
+    if _FORCE_EAGER_REGISTRATION:
+        return dict(new_servers), 0, 0
     # A missing or stale cache entry falls back to the normal eager connect below (which write-through
     # refreshes the cache for next time). See #56832.
     eager_servers: dict[str, dict] = dict(new_servers)
@@ -842,7 +864,10 @@ def restart_mcp_servers_with_new_inputs(names: set[str]) -> list[str]:
             _registration._remove_server_scope(key, scope)
         for name in changed:
             _clear_connect_failure(name)
-        discover_mcp_tools()
+        # Reconnect eagerly: a warm schema cache must not make this pass lazy-register
+        # and return "restarted" with no live connection (t_6e9db496).
+        with _forced_eager_registration():
+            discover_mcp_tools()
         return changed
 
 
