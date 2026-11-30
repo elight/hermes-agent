@@ -74,6 +74,13 @@ Rules:
     and the system will route to the default_assignee.
   - Each child task body is what a fresh worker will read with no other
     context — be specific about goal, approach, and acceptance criteria.
+  - Repo work happens in a git worktree of the single canonical clone at
+    /home/claude/repos/<org>/<repo>. Child bodies must never tell a worker
+    to run a fresh clone (`git clone`, `gh repo clone`) or invent an
+    ad-hoc checkout path — name a branch of that clone instead. When the
+    parent task's instructions carry a fresh-clone or fixed-path rule
+    that conflicts with this, rewrite it into the worktree form; never
+    propagate the stale rule verbatim.
 
 When the task is genuinely a single unit of work (no useful decomposition),
 return:

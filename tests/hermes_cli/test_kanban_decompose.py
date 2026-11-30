@@ -250,3 +250,49 @@ def test_decompose_returns_false_when_task_not_triage(kanban_home):
     assert outcome.ok is False
 
 
+def test_decompose_prompt_carries_canonical_clone_worktree_rule(kanban_home):
+    """The decomposer copies the parent card's workspace instructions
+    verbatim, so a retired parent rule (a 2026-11-19 parent still said
+    "fresh clone ... gh repo clone elight/llmbox" after the house retired
+    it) propagated word-for-word into every child card (t_0aa2eb7f →
+    t_d0fb193d). The system prompt is the only line of defence on this
+    path, so the decompose call must actually send the canonical-clone
+    worktree rule to the LLM.
+
+    Contract test: the rule's presence is the contract. Asserts semantic
+    anchors (canonical clone path, worktree form, fresh-clone ban,
+    rewrite-don't-propagate) rather than whole sentences so the rule can
+    be legitimately reworded without breaking this test.
+    """
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="ship a feature", triage=True)
+
+    llm_payload = jsonlib.dumps({
+        "fanout": True,
+        "rationale": "test split",
+        "tasks": [{"title": "build", "body": "code it", "assignee": "engineer", "parents": []}],
+    })
+
+    patches = _patch_list_profiles(["orchestrator", "engineer"])
+    for p in patches:
+        p.start()
+    try:
+        with patch(
+            "agent.auxiliary_client.call_llm",
+            return_value=_fake_aux_response(llm_payload),
+        ) as mock_llm:
+            outcome = decomp.decompose_task(tid, author="me")
+    finally:
+        for p in patches:
+            p.stop()
+    assert outcome.ok, outcome.reason
+
+    messages = mock_llm.call_args.kwargs["messages"]
+    system = next(m["content"] for m in messages if m["role"] == "system")
+    lowered = system.lower()
+    assert "/home/claude/repos/<org>/<repo>" in system
+    assert "worktree" in lowered
+    assert "fresh clone" in lowered
+    assert "verbatim" in lowered
+
+
