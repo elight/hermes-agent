@@ -1262,7 +1262,7 @@ def test_live_tui_session_key_fails_open_to_original_key(monkeypatch):
     monkeypatch.setattr(persistence_assembly, "open_persistence", _boom)
     assert kt._live_tui_session_key("stale-key", "default") == "stale-key"
     assert kt._live_tui_session_key("stale-key", None) == "stale-key"
-    # An unresolvable profile also falls through to the default store path.
+    # An unresolvable profile fails open before any store is opened (round 2, defect 2).
     import hermes_cli.profiles as profiles_mod
     monkeypatch.setattr(profiles_mod, "profile_exists", lambda name: False)
     assert kt._live_tui_session_key("stale-key", "ghost-profile") == "stale-key"
@@ -1294,6 +1294,42 @@ def test_live_tui_session_key_default_profile_reads_default_root_store(worker_en
     token = set_hermes_home_override(routed)
     try:
         assert kt._live_tui_session_key(key, "default") == key
+    finally:
+        reset_hermes_home_override(token)
+
+
+def test_live_tui_session_key_unresolvable_profile_fails_open(worker_env, tmp_path, monkeypatch):
+    """t_aa2a1803 review round 2, defect 2: when the notifier profile name does not
+    resolve to a real profile, no named store exists to settle death against, and the
+    ambient store belongs to whichever process happens to run — a row missing there
+    proves nothing. The branch must fail open with the inherited key and never refuse
+    on the ambient store (PE probe case H: key live in the default-root store, ambient
+    home overridden to an openable EMPTY store, unknown profile name).
+    Red on 8c90f4a182: the ambient ``profile_scope()`` path opened the override's
+    empty store there and returned None."""
+    from hermes_cli import profiles as profiles_mod
+    from hermes_constants import (
+        get_default_hermes_root,
+        reset_hermes_home_override,
+        set_hermes_home_override,
+    )
+    from tests.fixtures.storage_seed import seed_session
+    from tools import kanban_tools as kt
+
+    key = "20261130_141934_live_parent"
+    seed_session(storage_handle(get_default_hermes_root()), key, "tui")  # live, "elsewhere"
+
+    ambient = tmp_path / "profiles" / "ghostbound"  # openable, EMPTY: not the notifier's store
+    ambient.mkdir(parents=True)
+    storage_handle(ambient)
+
+    monkeypatch.setattr(profiles_mod, "profile_exists", lambda name: False)
+
+    token = set_hermes_home_override(ambient)
+    try:
+        assert kt._live_tui_session_key(key, "ghost-profile") == key
+        # Same branch catches a missing (None) profile name: no name, no named store.
+        assert kt._live_tui_session_key(key, None) == key
     finally:
         reset_hermes_home_override(token)
 

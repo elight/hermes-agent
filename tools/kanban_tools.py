@@ -1186,8 +1186,10 @@ def _live_tui_session_key(session_key: str, profile: Optional[str]) -> Optional[
       let the caller skip the subscription.
 
     Fails OPEN (returns *session_key*) whenever liveness cannot be settled — store missing,
-    locked, unreadable, or any exception during the read — so a transient storage problem
-    never silently drops notifications for a live session.
+    locked, unreadable, any exception during the read, or no notifier profile name that
+    resolves to a real profile (the ambient store belongs to whoever runs the process; a
+    row missing there proves nothing) — so a transient storage problem never silently
+    drops notifications for a live session.
 
     The store is chosen by the notifier profile's NAME, never by the ambient home: a
     profile-routed subagent runs with its own home bound context-locally while its live
@@ -1203,18 +1205,20 @@ def _live_tui_session_key(session_key: str, profile: Optional[str]) -> Optional[
                 home = Path(get_profile_dir(profile))
         except Exception:
             home = None
+    if profile != "default" and home is None:
+        # No notifier store identified by name: the profile name is missing, or does
+        # not resolve to a real profile. The ambient home's store belongs to whichever
+        # process happens to run — a row missing THERE is not proof of death, and
+        # refusing a live parent's subscription on that miss fails it closed. This
+        # branch fails open with the inherited key and must never return None
+        # (t_aa2a1803 review round 2, defect 2 / PE probe case H).
+        return session_key
     try:
         from persistence_assembly import open_persistence, profile_scope
-        # "default" must reach the default root even when the process's own home is another
-        # profile's (profile_scope maps the name there; home=None would read the ambient,
-        # context-overridable home instead). An unknown/invalid profile name keeps the
-        # ambient path: no named store to settle death against.
-        if home is not None:
-            scope = profile_scope(home=home)
-        elif profile == "default":
-            scope = profile_scope(profile="default")
-        else:
-            scope = profile_scope()
+        # "default" must reach the default root even when the process's own home is
+        # another profile's (profile_scope maps the name there; home=... is used only
+        # for a named profile that exists and was validated by get_profile_dir).
+        scope = profile_scope(home=home) if home is not None else profile_scope(profile="default")
         persistence = open_persistence(scope)
         try:
             resolved = persistence.lineage.resolve_resume_target(session_key) or session_key
