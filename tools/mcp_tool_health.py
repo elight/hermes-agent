@@ -36,12 +36,22 @@ class MCPServerHealthMixin:
         self._recycled_reason = None
 
     def _stdio_recycle_deadlines(self):
-        """``[(deadline, reason), ...]`` for the lifetime/idle limits; empty for HTTP or while an RPC holds the lock."""
+        """``[(deadline, reason), ...]`` for the lifetime/idle limits and any forced
+        reap (deadline 0.0, first); empty for HTTP or while an RPC holds the lock.
+
+        A forced latch (``recycle_stdio_servers`` — the boot-discovery reaper) ranks
+        ahead of the configured deadlines so the reap reason, not "idle_timeout_seconds",
+        is what gets marked and logged; the RPC-lock hiding is kept deliberately: a
+        reap must never cut an in-flight tool call, it lands on the next idle beat.
+        """
         if self._is_http() or self._rpc_lock.locked():
             return []
+        forced = []
+        if self._force_recycle_reason is not None:
+            forced.append((0.0, self._force_recycle_reason))
         limits = ((self._lifecycle_started_at, self._max_lifetime_seconds, "max_lifetime_seconds"),
                   (self._last_tool_call_at, self._idle_timeout_seconds, "idle_timeout_seconds"))
-        return [(start + limit, reason) for start, limit, reason in limits if limit is not None]
+        return forced + [(start + limit, reason) for start, limit, reason in limits if limit is not None]
 
     def _stdio_recycle_reason(self, now: Optional[float] = None) -> Optional[str]:
         """The stdio recycle reason if idle/age limits have elapsed (lifetime wins), else None."""

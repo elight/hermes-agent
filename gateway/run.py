@@ -1854,11 +1854,10 @@ async def _discover_gateway_mcp_tools(config: object) -> None:
     once per served profile in its ``_profile_runtime_scope`` (#95518), renewing a startup-watchdog
     progress lease and logging start/end per profile (#160479)."""
     from hermes_startup_watchdog import report_startup_progress
-    from tools.mcp_oauth import suppress_interactive_oauth
     from tools.mcp_tool_common import _core as _mcp_core
-    from tools.mcp_tool_discovery import discover_mcp_tools
+    from tools.mcp_tool_discovery import discover_mcp_tools, unattended_discovery_scope
     loop = asyncio.get_running_loop()
-    with suppress_interactive_oauth():
+    async with unattended_discovery_scope():
         if not getattr(config, "multiplex_profiles", False):
             await loop.run_in_executor(None, copy_context().run, discover_mcp_tools)
             return

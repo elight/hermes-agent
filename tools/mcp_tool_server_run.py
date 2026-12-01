@@ -38,16 +38,24 @@ class MCPServerRunMixin:
                     pass
 
     def _event_waiters(self) -> tuple:
-        """Fresh ``(shutdown, reconnect)`` wait tasks; cancel them via ``_cancel_waiters``."""
+        """Fresh ``(shutdown, reconnect, recycle-request)`` wait tasks; cancel them via
+        ``_cancel_waiters``. The recycle-request waiter lets ``recycle_stdio_servers()``
+        wake a loop that is already parked with timeout=None (an idle proven stdio
+        session has no other deadline to wake it)."""
         return (asyncio.ensure_future(self._shutdown_event.wait()),
-                asyncio.ensure_future(self._reconnect_event.wait()))
+                asyncio.ensure_future(self._reconnect_event.wait()),
+                asyncio.ensure_future(self._recycle_request_event.wait()))
 
     def _recycle_if_due(self) -> bool:
-        """Latch a stdio idle/lifetime recycle when its deadline has passed."""
+        """Latch a stdio idle/lifetime/forced recycle when its deadline has passed, and
+        consume the forced latch — it must not survive into the NEXT session, where it
+        would reap the freshly re-connected child just as the wake paid for it."""
         recycle_reason = self._stdio_recycle_reason()
         if recycle_reason is None:
             return False
         self._mark_stdio_recycled(recycle_reason)
+        self._force_recycle_reason = None
+        self._recycle_request_event.clear()
         return True
 
     async def _wait_for_rpc_idle(self) -> None:
@@ -77,9 +85,9 @@ class MCPServerRunMixin:
         proof_at = None
         if keepalive_interval is None and not self._session_proven:
             proof_at = time.monotonic() + _core._DEFAULT_KEEPALIVE_INTERVAL
-        shutdown_task, reconnect_task = self._event_waiters()
+        shutdown_task, reconnect_task, recycle_task = self._event_waiters()
         rpc_idle_task = None
-        waiters = [shutdown_task, reconnect_task]
+        waiters = [shutdown_task, reconnect_task, recycle_task]
         try:
             while True:
                 if self._recycle_if_due():
@@ -97,11 +105,18 @@ class MCPServerRunMixin:
                     # now-visible deadline is evaluated instead of waiting forever. (For a stdio
                     # server with no limits the wake is a harmless extra iteration.)
                     rpc_idle_task = rpc_idle_task or asyncio.ensure_future(self._wait_for_rpc_idle())
-                waiters = [t for t in (shutdown_task, reconnect_task, rpc_idle_task) if t is not None]
+                waiters = [t for t in (shutdown_task, reconnect_task, recycle_task, rpc_idle_task) if t is not None]
                 done, _pending = await asyncio.wait(
                     waiters, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
                 if shutdown_task in done or reconnect_task in done:
                     break
+                if recycle_task is not None and recycle_task in done:
+                    if self._recycle_if_due():
+                        return "recycle"
+                    # Forced deadline hidden by an active RPC: stop re-waiting on the set
+                    # event (FIRST_COMPLETED would spin) — the rpc_idle_task branch above
+                    # wakes us the moment the lock releases, and the loop-top check fires.
+                    recycle_task = None
                 if rpc_idle_task in done:
                     rpc_idle_task = None
                     continue
@@ -157,12 +172,14 @@ class MCPServerRunMixin:
 
     async def _wait_for_reconnect_or_shutdown(self, timeout: Optional[float] = None) -> str:
         """Parked wait: ``"shutdown"``, ``"reconnect"`` (explicit request; event cleared first) or
-        ``"self-probe"`` (``timeout`` elapsed with neither). Shutdown wins a tie."""
-        shutdown_task, reconnect_task = self._event_waiters()
+        ``"self-probe"`` (``timeout`` elapsed with neither). Shutdown wins a tie. The recycle-
+        request event is NOT a wake reason here: a parked/dormant server has no session, and
+        ``recycle_stdio_servers`` only latches servers with a live session."""
+        shutdown_task, reconnect_task, recycle_task = self._event_waiters()
         try:
             await asyncio.wait({shutdown_task, reconnect_task}, return_when=asyncio.FIRST_COMPLETED, timeout=timeout)
         finally:
-            await self._cancel_waiters(shutdown_task, reconnect_task)
+            await self._cancel_waiters(shutdown_task, reconnect_task, recycle_task)
         if self._shutdown_event.is_set():
             return "shutdown"
         if not self._reconnect_event.is_set():

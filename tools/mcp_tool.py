@@ -485,6 +485,13 @@ class MCPServerTask(MCPServerRunMixin, MCPServerTransportMixin, MCPServerHealthM
         self._pending_call_callbacks: tuple = ()
         self._lifecycle_started_at = self._last_tool_call_at = time.monotonic()
         self._idle_timeout_seconds = self._max_lifetime_seconds = self._recycled_reason = None
+        # Forced-recycle latch (t_6e9db496): ``recycle_stdio_servers()`` sets the reason from
+        # outside the loop and wakes it via the event; the lifecycle loop turns it into the same
+        # "recycle" outcome as idle/lifetime (tools stay registered, child dies, first call
+        # reconnects) and clears both. Deadlines are hidden while an RPC holds the lock, so a
+        # forced reap never cuts an in-flight tool call.
+        self._force_recycle_reason: Optional[str] = None
+        self._recycle_request_event = asyncio.Event()
         # Handshake InitializeResult: the server's REAL advertised capabilities.
         # Captures the ``InitializeResult`` returned by ``await session.initialize()`` so downstream code
         # can inspect the server's real advertised capabilities (``.capabilities.resources``,
