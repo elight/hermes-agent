@@ -572,16 +572,97 @@ class Venv(StatePackage):
 
         ``skip_invalid_secondary`` is the update's contract: an unreadable secondary profile
         is left out (the caller reports it) instead of refusing the whole graph.
+
+        With shared generations enabled, a fresh (non-repair) install builds or reuses the
+        pool generation named by its content fingerprint; repairs build privately, because a
+        shared generation is immutable while other checkouts may be lazily importing it.
         """
+        from pm.generations import shared_generations_enabled
+
+        if not repair and shared_generations_enabled():
+            return self._apply_shared(extras, plugin_dirs=plugin_dirs, explicit=explicit,
+                                      skip_invalid_secondary=skip_invalid_secondary)
         import uuid
-        from pm.environments import install_state_dir, runtime_facts_path
+        from pm.environments import install_state_dir
+        generation = install_state_dir(self.project_root()) / "environments" / uuid.uuid4().hex
+        return self._build_into(generation, extras, plugin_dirs=plugin_dirs, repair=repair,
+                                explicit=explicit, skip_invalid_secondary=skip_invalid_secondary)
+
+    def _apply_shared(self, extras: list[str], *, plugin_dirs, explicit: bool,
+                      skip_invalid_secondary: bool) -> dict:
+        """Build or reuse ``installs/generations/<fingerprint>`` under the fingerprint's lock.
+
+        Published and passing this checkout's import probe: reuse, no bytes written. A crashed
+        builder's half-built tree: wiped and rebuilt (the lock is ours; nothing may lease an
+        unpublished generation). A published tree that fails the probe is wiped and rebuilt only
+        while nothing depends on it: the wipe refuses while another process leases the tree --
+        deleting it would yank files out from under a live worker -- and while any install's
+        facts select it, the same census reclaim honors; that case recovers via ``pm repair``,
+        which moves the install to a private generation instead.
+        """
+        from pm.environments import install_key, shared_generation_root
+        from pm.filesystem import long_root
+        from pm.generations import generation_lock, is_published
+
+        project = self.project_root()
+        fingerprint = self.expected_stamp(extras, plugin_dirs=plugin_dirs)
+        with generation_lock(fingerprint):
+            generation = shared_generation_root() / fingerprint
+            if is_published(generation):
+                reused = self._probe_shared_generation(generation, project)
+                if reused is not None:
+                    return reused
+            if generation.exists():
+                shutil.rmtree(long_root(generation), ignore_errors=True)
+            result = self._build_into(generation, extras, plugin_dirs=plugin_dirs, repair=False,
+                                      explicit=explicit, skip_invalid_secondary=skip_invalid_secondary,
+                                      fingerprint=fingerprint)
+            LOG.info("built shared dependency generation %s for %s", fingerprint[:16], install_key(project))
+            return result
+
+    def _probe_shared_generation(self, generation, project) -> dict | None:
+        """Reuse a published generation after validating it in *this* checkout's view, or
+        return ``None`` (after wiping it, when safe) to have the caller rebuild it."""
+        from pm.environments import venv_command
+        from pm.filesystem import long_root
+        from pm.native_build import source_build_environment
+        from pm.recovery import validate_environment
+
+        candidate, resolved_lock = generation / "venv", generation / "workspace" / "uv.lock"
+        try:
+            if not (candidate / "pyvenv.cfg").is_file() or not resolved_lock.is_file():
+                raise InstallError(self.name, "published shared generation is incomplete")
+            validate_environment(venv_command(project, candidate, ("-I",)),
+                                 env=source_build_environment(project), cwd=resolved_lock.parent)
+        except Exception as exc:
+            LOG.warning("shared dependency generation %s failed its probe (%s)", generation.name[:16], exc)
+            from hermes_cli.runtime_state import leases_held
+            from pm.generations import selected_pool_environments
+            if leases_held(generation):
+                raise InstallError(self.name, "the shared dependency generation is unhealthy while "
+                                              "another process still leases it; stop that process and retry")
+            if (generation / "venv").resolve() in selected_pool_environments():
+                # The same census the collector honors: facts select these bytes. Wiping them
+                # would rebuild in place under a recorded selection; recovery is pm repair,
+                # which moves the install to a private generation instead.
+                raise InstallError(self.name, "the shared dependency generation failed its probe "
+                                              "but recorded facts still select it; run 'hermes pm "
+                                              "repair' to move this install to a private build")
+            shutil.rmtree(long_root(generation), ignore_errors=True)
+            return None
+        LOG.info("reused shared dependency generation %s", generation.name[:16])
+        # Keys exactly as record_state takes them: _commit_selection splats this dict into it.
+        return {"environment": candidate, "resolved_lock": resolved_lock}
+
+    def _build_into(self, generation, extras: list[str], *, plugin_dirs, repair: bool, explicit: bool,
+                    skip_invalid_secondary: bool, fingerprint: str | None = None) -> dict:
+        from pm.environments import install_key, install_state_dir, runtime_facts_path, shared_generation_root
         from pm.environment import managed_environment  # noqa: TID251
         from pm.lock import Facts
         from pm.native_build import source_build_environment
         from pm.workspace import CORE_LOCK_RECORD, build_member_dirs, core_lock_upgrades, lock_and_sync
 
         project = self.project_root()
-        generation = install_state_dir(project) / "environments" / uuid.uuid4().hex
         candidate = generation / "venv"
         environment = managed_environment(candidate, env=source_build_environment(project),
                                           explicit=explicit or repair, output=sys.stderr)
@@ -604,8 +685,9 @@ class Venv(StatePackage):
                     raise InstallError(self.name, "recorded dependency paths are incomplete; refusing to drop plugins")
                 recorded = Path(prior["resolved_lock"]).resolve()
                 previous = Path(prior["environment"]).resolve().parent
-                generations = install_state_dir(project) / "environments"
-                if (previous.parent != generations.resolve() or recorded != previous / "workspace" / "uv.lock"
+                allowed = {(install_state_dir(project) / "environments").resolve(),
+                           shared_generation_root().resolve()}  # repair replays a shared lock, rebuilds privately
+                if (previous.parent not in allowed or recorded != previous / "workspace" / "uv.lock"
                         or not recorded.is_file()):
                     raise InstallError(self.name, "recorded dependency lock is missing; refusing to drop plugins")
                 replay = recorded.parent
@@ -621,11 +703,17 @@ class Venv(StatePackage):
                 # What core's lock held for this build: the next one moves only the pins core moves.
                 shutil.copyfile(project / "uv.lock", resolved_lock.with_name(CORE_LOCK_RECORD))
             environment.check(resolved_lock)
-            if repair:
+            if repair or fingerprint is not None:
                 from pm.environments import venv_command
                 from pm.recovery import validate_environment
                 validate_environment(venv_command(project, candidate, ("-I",)),
                                      env=dict(environment.env), cwd=resolved_lock.parent)
+                if fingerprint is not None:
+                    # The probe passed on the finished bytes: the marker is the completion,
+                    # written last and atomically. A rename would retarget the absolute paths
+                    # uv embedded (shebangs, the editable finder's MAPPING) into the void.
+                    from pm.generations import publish
+                    publish(generation, install_key(project))
         except BaseException:
             shutil.rmtree(long_root(generation), ignore_errors=True)
             raise
