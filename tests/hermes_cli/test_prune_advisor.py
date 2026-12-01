@@ -18,6 +18,8 @@ def home(tmp_path, monkeypatch):
     from tests.fixtures.storage_seed import seed_messages, seed_session
     h = tmp_path / "home"
     h.mkdir()
+    # The advisor now fires only for an EXPLICIT opt-out (auto_prune defaults to on).
+    (h / "config.yaml").write_text("sessions:\n  auto_prune: false\n", encoding="utf-8")
     monkeypatch.setenv("HERMES_HOME", str(h))
     with open_persistence(profile_scope(home=h)) as store:
         seed_session(store, "recent", "cli")
@@ -42,7 +44,9 @@ def test_asks_only_when_low_and_undecided_and_either_answer_ends_it(home, monkey
     for answer in (False, True):
         assert prune_advisor.decide(answer, home)
         assert (home / "config.yaml").read_text(encoding="utf-8-sig").count("auto_prune") == 1
-        assert prune_advisor.should_ask(home) is None  # an explicit key ends the question
+        # "off" settles the question by snoozing a week (the ask stays alive while the disk stays
+        # low); "on" settles it forever (the gate no longer fires).
+        assert prune_advisor.should_ask(home) is None
 
 
 def test_prompt_says_pruning_will_not_help_when_nothing_is_old_enough(home, monkeypatch):
@@ -64,7 +68,8 @@ def test_prompt_says_pruning_will_not_help_when_nothing_is_old_enough(home, monk
     # env-referenced 0 must not be described as the 90-day default.
     monkeypatch.setenv("KEEP_DAYS", "0")
     for value in ("0", '"0"', "${KEEP_DAYS}"):
-        (home / "config.yaml").write_text(f"sessions:\n  retention_days: {value}\n", encoding="utf-8")
+        (home / "config.yaml").write_text(
+            f"sessions:\n  auto_prune: false\n  retention_days: {value}\n", encoding="utf-8")
         assert prune_advisor.advise(home).retention_days == 0, value
 
 
@@ -72,6 +77,7 @@ def test_admin_managed_setting_is_never_asked_nor_overwritten(home, monkeypatch,
     """An administrator-pinned auto_prune is already decided: no prompt, and /autoprune off must
     not claim to have turned pruning off while the managed true still applies."""
     from hermes_cli import managed_scope
+    (home / "config.yaml").write_text("sessions: {}\n", encoding="utf-8")
     managed = tmp_path / "managed"
     managed.mkdir()
     (managed / "config.yaml").write_text("sessions:\n  auto_prune: true\n", encoding="utf-8")
@@ -148,6 +154,7 @@ def test_estimate_weights_by_stored_bytes_not_message_count(tmp_path, monkeypatc
     from tests.fixtures.storage_seed import seed_messages, seed_session
     h = tmp_path / "skewed"
     h.mkdir()
+    (h / "config.yaml").write_text("sessions:\n  auto_prune: false\n", encoding="utf-8")
     old = time.time() - 200 * 86400
     with open_persistence(profile_scope(home=h)) as store:
         for i in range(40):  # old: 40 x 20 tiny messages
