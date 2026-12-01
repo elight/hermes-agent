@@ -1222,6 +1222,12 @@ def create_task(
     )
     parents = tuple(p for p in parents if p)
     skills_list = _normalize_task_skills(skills)
+    if skills_list:
+        # Refuse a preload the assignee profile cannot resolve before the card exists:
+        # a spawn that loads NONE of the preloaded skills dies before turn one
+        # (kanban_skills_unavailable) and auto-blocks the card. See kanban_skill_guard.
+        from hermes_cli.kanban_skill_guard import validate_skill_preload
+        validate_skill_preload(skills_list, assignee, action="create")
 
     # Idempotency check BEFORE the write txn (no lock held); a concurrent-create
     # race may insert twice, the next lookup stabilises on the newest.
@@ -1456,6 +1462,19 @@ def list_tasks(
 def assign_task(conn: sqlite3.Connection, task_id: str, profile: Optional[str]) -> bool:
     """Assign/reassign; raises RuntimeError while the task is running under a claim."""
     profile = _canonical_assignee(profile)
+    if profile:
+        # Moving a card onto a profile that cannot load its skill preload re-arms the
+        # spawn crash create_task now refuses (hermes_cli.kanban_skill_guard). Checked
+        # outside the txn so a refusal (ValueError) leaves the row untouched.
+        pre = conn.execute("SELECT skills FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if pre and pre["skills"]:
+            try:
+                skills_now = json.loads(pre["skills"])
+            except (TypeError, ValueError):
+                skills_now = None
+            if skills_now:
+                from hermes_cli.kanban_skill_guard import validate_skill_preload
+                validate_skill_preload(skills_now, profile, action="assign")
     with write_txn(conn):
         row = conn.execute(
             "SELECT status, claim_lock, assignee FROM tasks WHERE id = ?", (task_id,)
