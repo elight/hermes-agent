@@ -1268,6 +1268,36 @@ def test_live_tui_session_key_fails_open_to_original_key(monkeypatch):
     assert kt._live_tui_session_key("stale-key", "ghost-profile") == "stale-key"
 
 
+def test_live_tui_session_key_default_profile_reads_default_root_store(worker_env, tmp_path):
+    """t_aa2a1803 review round 1, defect 1: a profile-routed subagent runs with its own
+    home bound context-locally while its live parent's notifier profile is "default".
+    The store must be resolved from the notifier profile's NAME (default root), never
+    from the ambient home: rows missing from ANOTHER profile's openable store are not
+    proof of death, and refusing there fails a live session closed — the parent silently
+    loses every kanban notification. Red on 8e649e65 (ambient-home resolution returns
+    None here)."""
+    from hermes_constants import (
+        get_default_hermes_root,
+        reset_hermes_home_override,
+        set_hermes_home_override,
+    )
+    from tests.fixtures.storage_seed import seed_session
+    from tools import kanban_tools as kt
+
+    key = "20261130_141934_live_parent"
+    seed_session(storage_handle(get_default_hermes_root()), key, "tui")
+
+    routed = tmp_path / "profiles" / "teamx"  # the subagent's bound home: openable, empty
+    routed.mkdir(parents=True)
+    storage_handle(routed)
+
+    token = set_hermes_home_override(routed)
+    try:
+        assert kt._live_tui_session_key(key, "default") == key
+    finally:
+        reset_hermes_home_override(token)
+
+
 def test_live_tui_session_key_returns_none_for_deleted_session(worker_env):
     """t_aa2a1803: the inherited HERMES_SESSION_KEY can name a session whose row was deleted
     (the gateway's retired legacy TUI identity). An OPENABLE store that has no row for the key

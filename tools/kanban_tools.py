@@ -1188,6 +1188,11 @@ def _live_tui_session_key(session_key: str, profile: Optional[str]) -> Optional[
     Fails OPEN (returns *session_key*) whenever liveness cannot be settled — store missing,
     locked, unreadable, or any exception during the read — so a transient storage problem
     never silently drops notifications for a live session.
+
+    The store is chosen by the notifier profile's NAME, never by the ambient home: a
+    profile-routed subagent runs with its own home bound context-locally while its live
+    parent's notifier profile is e.g. "default", and rows missing from that OTHER profile's
+    openable store are not proof of death (t_aa2a1803 review round 1, defect 1).
     """
     home = None
     if profile and profile != "default":
@@ -1200,7 +1205,17 @@ def _live_tui_session_key(session_key: str, profile: Optional[str]) -> Optional[
             home = None
     try:
         from persistence_assembly import open_persistence, profile_scope
-        persistence = open_persistence(profile_scope(home=home))
+        # "default" must reach the default root even when the process's own home is another
+        # profile's (profile_scope maps the name there; home=None would read the ambient,
+        # context-overridable home instead). An unknown/invalid profile name keeps the
+        # ambient path: no named store to settle death against.
+        if home is not None:
+            scope = profile_scope(home=home)
+        elif profile == "default":
+            scope = profile_scope(profile="default")
+        else:
+            scope = profile_scope()
+        persistence = open_persistence(scope)
         try:
             resolved = persistence.lineage.resolve_resume_target(session_key) or session_key
             if persistence.sessions.get(resolved) is not None:
