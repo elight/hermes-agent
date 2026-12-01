@@ -592,11 +592,13 @@ class Venv(StatePackage):
                       skip_invalid_secondary: bool) -> dict:
         """Build or reuse ``installs/generations/<fingerprint>`` under the fingerprint's lock.
 
-        Published and passing this checkout's import probe: reuse, no bytes written. Broken
-        under a good marker, or a crashed builder's half-built tree: wiped and rebuilt (the
-        lock is ours; nothing may lease an unpublished generation). The probe-failure wipe
-        refuses while another process leases the tree -- deleting it would yank files out
-        from under a live worker, the exact failure sharing must never reintroduce.
+        Published and passing this checkout's import probe: reuse, no bytes written. A crashed
+        builder's half-built tree: wiped and rebuilt (the lock is ours; nothing may lease an
+        unpublished generation). A published tree that fails the probe is wiped and rebuilt only
+        while nothing depends on it: the wipe refuses while another process leases the tree --
+        deleting it would yank files out from under a live worker -- and while any install's
+        facts select it, the same census reclaim honors; that case recovers via ``pm repair``,
+        which moves the install to a private generation instead.
         """
         from pm.environments import install_key, shared_generation_root
         from pm.filesystem import long_root
@@ -631,13 +633,21 @@ class Venv(StatePackage):
             if not (candidate / "pyvenv.cfg").is_file() or not resolved_lock.is_file():
                 raise InstallError(self.name, "published shared generation is incomplete")
             validate_environment(venv_command(project, candidate, ("-I",)),
-                                 env=dict(source_build_environment(project)), cwd=resolved_lock.parent)
+                                 env=source_build_environment(project), cwd=resolved_lock.parent)
         except Exception as exc:
             LOG.warning("shared dependency generation %s failed its probe (%s)", generation.name[:16], exc)
             from hermes_cli.runtime_state import leases_held
+            from pm.generations import selected_pool_environments
             if leases_held(generation):
                 raise InstallError(self.name, "the shared dependency generation is unhealthy while "
                                               "another process still leases it; stop that process and retry")
+            if (generation / "venv").resolve() in selected_pool_environments():
+                # The same census the collector honors: facts select these bytes. Wiping them
+                # would rebuild in place under a recorded selection; recovery is pm repair,
+                # which moves the install to a private generation instead.
+                raise InstallError(self.name, "the shared dependency generation failed its probe "
+                                              "but recorded facts still select it; run 'hermes pm "
+                                              "repair' to move this install to a private build")
             shutil.rmtree(long_root(generation), ignore_errors=True)
             return None
         LOG.info("reused shared dependency generation %s", generation.name[:16])

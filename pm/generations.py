@@ -110,12 +110,14 @@ def publish(generation: Path, builder: str) -> None:
     os.replace(temporary, marker)
 
 
-def _selected_pool_environments() -> set[Path]:
+def selected_pool_environments() -> set[Path]:
     """Every environment any install's facts select, resolved.
 
     The pool belongs to the data root, not to a checkout; a checkout that borrowed the root's
     pool keeps its own facts under its own state dir, and the sweep of those facts is what
-    protects a pool generation from reclaim.
+    protects a pool generation from reclaim -- and from any destructive rebuild, which would
+    rewrite bytes a recorded selection still points at. Shared with the reuse probe for exactly
+    that reason: never destroy what another install selected.
     """
     selected = set()
     for facts in installs_root().glob("*/facts.json"):
@@ -161,7 +163,7 @@ def collect_shared_generations(*, min_age_seconds: float = 86400) -> list[Path]:
     pool = shared_generation_root()
     if not pool.is_dir():
         return []
-    selected = _selected_pool_environments()
+    selected = selected_pool_environments()
     removed = []
     for generation in sorted(p for p in pool.iterdir() if p.is_dir() and not p.is_symlink()):
         if generation.name == "locks":

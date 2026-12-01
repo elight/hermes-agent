@@ -86,7 +86,9 @@ def fake_build(monkeypatch):
     monkeypatch.setattr("pm.environment.managed_environment", fake_managed_environment)
     monkeypatch.setattr("pm.workspace.lock_and_sync", fake_lock_and_sync)
     monkeypatch.setattr("pm.recovery.validate_environment", fake_validate)
-    monkeypatch.setattr("pm.native_build.source_build_environment", lambda root: {})
+    # source_build_environment is deliberately NOT faked: it returns None on every host that
+    # is not win32-arm64, and the probe must survive that None (dict(None) crashed the probe
+    # on Linux and wiped shared generations in place -- review round 1, finding 1).
     monkeypatch.setattr("pm.plugins_state.enabled_plugins_ordered", lambda **kwargs: [])
     monkeypatch.setattr("pm.workspace.build_member_dirs", lambda extras, python=None: [])
     return calls
@@ -188,6 +190,28 @@ def test_published_generation_failing_the_probe_is_rebuilt(home, fake_build):
     assert len(fake_build["sync"]) == 2                # the second build replaced the broken bytes
     assert result.get("reused") is not True
     assert is_published(generation)
+
+
+def test_probe_failure_under_selection_refuses_the_wipe(home, fake_build):
+    """Review round 1, finding 3: a probe failure must not wipe what facts still select.
+
+    Here no facts select anything, which is why the test above may rebuild in place. With a
+    recorded selection the destructive arm is refused -- rebuilding under it would rewrite
+    bytes another install chose -- and recovery is ``pm repair`` (which builds privately).
+    """
+    from pm.package import InstallError
+
+    a, _ = home
+    environment = Path(Venv(a).apply([])["environment"])
+    generation = environment.parent
+    runtime_facts_path(a).parent.mkdir(parents=True, exist_ok=True)
+    runtime_facts_path(a).write_text(
+        json.dumps({"packages": {"venv": {"environment": str(environment)}}}), encoding="utf-8")
+    (generation / "workspace" / ".fail-validate").touch()
+    with pytest.raises(InstallError, match="pm repair"):
+        Venv(a).apply([])
+    assert is_published(generation)      # bytes untouched: neither wiped nor rebuilt
+    assert len(fake_build["sync"]) == 1
 
 
 # ---------------------------------------------------------------- selection / repair
