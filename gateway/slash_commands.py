@@ -136,13 +136,21 @@ def _spawn_detached_update(hermes_cmd, output_path, exit_code_path) -> None:
     update must replace it), redirects both outputs to one file and writes the exit code."""
     import shutil
     import subprocess
+    # `hermes update` carries THIS gateway's profile by its HERMES_HOME export — the
+    # trusted-pin contract unit files and wrappers have (#22502). Strip our own session
+    # markers first: residue of this gateway's session bridge makes the CLI startup gate
+    # read the env as inherited and scrub the pin, so /update on a named standalone
+    # profile would update the DEFAULT install instead of the one it serves (t_2e83bf2b).
+    from hermes_cli._startup_fast import strip_inherited_session_env
+    child_env = strip_inherited_session_env(dict(os.environ))
     if sys.platform == "win32":
         from hermes_cli._subprocess_compat import windows_detach_popen_kwargs
         subprocess.Popen(
             [sys.executable, "-c", _WINDOWS_UPDATE_HELPER, str(output_path), str(exit_code_path),
              sys.executable, "-m", "hermes_cli.main", "update", "--gateway"],
             # detached-spawn: ok — /update runs `hermes update`, which must outlive the gateway it restarts
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **windows_detach_popen_kwargs())
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=child_env,
+            **windows_detach_popen_kwargs())
         return
     hermes_cmd_str = " ".join(shlex.quote(part) for part in hermes_cmd)
     update_cmd = (
@@ -158,7 +166,8 @@ def _spawn_detached_update(hermes_cmd, output_path, exit_code_path) -> None:
     setsid_bin = shutil.which("setsid")
     argv = [setsid_bin, "bash", "-c", update_cmd] if setsid_bin else ["bash", "-c", update_cmd]
     # detached-spawn: ok — /update runs `hermes update`, which must outlive the gateway it restarts
-    subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     env=child_env, start_new_session=True)
 
 
 def _home_thread_from_source(source) -> Optional[str]:

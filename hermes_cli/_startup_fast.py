@@ -26,11 +26,16 @@ from __future__ import annotations
 
 import os
 import sys
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import MutableMapping  # annotation-only; fast-start budget intact
 
 __all__ = [
     "active_profile_may_override_home",
     "container_mode_may_be_active",
     "ensure_project_root_on_path",
+    "exported_profile_home_is_pinned",
     "is_container_startup_environment",
     "is_desktop_ssh_backend_argv",
     "is_global_fast_version_argv",
@@ -39,6 +44,8 @@ __all__ = [
     "project_root_str",
     "read_install_method",
     "read_openai_version",
+    "scrub_inherited_profile_export",
+    "strip_inherited_session_env",
     "try_fast_version",
 ]
 
@@ -82,6 +89,86 @@ def normalize_hermes_home_env() -> None:
     expanded = os.path.expanduser(os.path.expandvars(raw.strip()))
     if expanded != raw:
         os.environ["HERMES_HOME"] = expanded
+
+
+# Env names a LIVE Hermes session or worker run sets on itself and every command it
+# spawns (session identity bridged by gateway.session_context, Kanban worker pins,
+# delegation context). A systemd unit, wrapper script, or operator shell never names
+# them; gateway_runtime_start.DAEMON_STRIPPED_ENV refuses to donate the same class to a
+# daemon for exactly the reason below: "a Kanban worker's or terminal's pins would
+# retarget every later session's board, cwd and source."
+_INHERITED_SESSION_ENV_VARS = (
+    "HERMES_SESSION_ID",
+    "HERMES_GATEWAY_SESSION",
+    "HERMES_KANBAN_TASK",
+    "HERMES_DELEGATED_CHILD_CONTEXT",
+    "HERMES_CRON_SESSION",
+)
+_INHERITED_SESSION_RESIDUE_VARS = ("HERMES_HOME", "HERMES_PROFILE", "HERMES_PROFILE_NAME")
+
+
+def session_env_is_inherited() -> bool:
+    """True when this process env was exported by a live Hermes session/worker run."""
+    return any(os.environ.get(name) for name in _INHERITED_SESSION_ENV_VARS)
+
+
+def _exported_home_is_profile_pin() -> bool:
+    """True when ``HERMES_HOME`` points at ``<root>/profiles/<name>``."""
+    home = os.environ.get("HERMES_HOME", "")
+    return bool(home) and os.path.basename(os.path.dirname(home)) == "profiles"
+
+
+def exported_profile_home_is_pinned() -> bool:
+    """Pure query: is ``HERMES_HOME`` a deliberate per-process pin on a profile dir?
+
+    True when it points at ``<root>/profiles/<name>`` and nothing proves the value was
+    merely INHERITED. Unit files, wrapper scripts, and internal Hermes-to-Hermes
+    relaunches (the detached ``/restart`` watcher, the ``/update`` helper — see
+    ``strip_inherited_session_env``) carry a profile home through an env with no session
+    residue, and that pin stays trusted (#22502). A live session's exported home is not
+    a pin: ``exported_profile_home_is_pinned`` reports False there and the caller runs
+    ``scrub_inherited_profile_export()`` to drop the residue.
+    """
+    return _exported_home_is_profile_pin() and not session_env_is_inherited()
+
+
+def scrub_inherited_profile_export() -> None:
+    """Command: drop a launching session's profile export from this process's env.
+
+    Self-gating — acts only when ``HERMES_HOME`` is profile-shaped AND a session marker
+    proves the value was inherited. A Hermes session exports its own profile home into
+    every command it runs (``tools.environments.local`` bridges it on purpose), so a
+    plain ``hermes`` typed inside another profile's session used to hit the trusted-pin
+    branch and silently adopt the LAUNCHING profile — config reads, state, and skill
+    writes landing in someone else's tree (a nine-profile skill sweep ran the
+    default-profile card as ``principal-engineer`` and rewrote 18 of its files). With a
+    marker present the exported home is residue, not a selector: scrub it along with the
+    launching run's identity pins (a mislabelled author is the same bug wearing a name
+    tag), so the run resolves the default profile's own tree — ``-p`` is the only
+    selector. The markers themselves STAY: they are the run's own identity, and they
+    keep every grandchild resolving the same way this run did.
+    """
+    if _exported_home_is_profile_pin() and session_env_is_inherited():
+        for name in _INHERITED_SESSION_RESIDUE_VARS:
+            os.environ.pop(name, None)
+
+
+def strip_inherited_session_env(env: MutableMapping[str, str]) -> MutableMapping[str, str]:
+    """Command for internal spawn sites: drop the session/worker markers from a child env.
+
+    Hermes-to-Hermes relaunches that carry their profile deliberately through
+    ``HERMES_HOME`` (the detached ``/restart`` watcher, the ``/update`` helper) ride the
+    same contract unit files and wrapper scripts have always had (#22502): a marker-free
+    profile home is a trusted pin. The markers in the launching gateway's own env are
+    residue of ITS session bridge — left in the child env, the CLI startup gate would
+    read the whole env as inherited, scrub the pin, and retarget the relaunch at the
+    default profile (the ``/restart`` watcher restarting the wrong gateway). The respawn
+    keeps ``HERMES_PROFILE``/``HERMES_PROFILE_NAME``: identity travels with an
+    intentional pin. Returns the same dict, for chaining.
+    """
+    for name in _INHERITED_SESSION_ENV_VARS:
+        env.pop(name, None)
+    return env
 
 
 def _realpath_or_self(path: str) -> str:
