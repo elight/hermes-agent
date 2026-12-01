@@ -873,11 +873,44 @@ class GatewayBusySessionMixin:
     def _BUSY_DEMOTED_TAIL(self) -> str:
         return t("gateway.busy.demoted_tail")
 
+    @staticmethod
+    def _busy_ack_destination_label(event: MessageEvent, destination: Optional[str]) -> str:
+        """Human-legible name of the busy session a steer/redirect landed in, for the ack.
+
+        t_531eb6b0: destination-less "Steered into current run" was misread by ops in a
+        multi-bot room as the claimed card worker's run. Prefers the adapter-resolved chat
+        name with the platform (``ALERTS · matrix``), falls back to the session key minus its
+        always-``agent`` namespace (which also names the profile under multiplexing). Returns
+        ``""`` when neither is readable — the ack then stays exactly the old unqualified text;
+        missing metadata never raises and never leaks a placeholder.
+        """
+        source = getattr(event, "source", None)
+        platform = getattr(getattr(source, "platform", None), "value", None) or ""
+        chat_name = str(getattr(source, "chat_name", "") or "")
+        if chat_name:
+            label = f"{chat_name} · {platform}" if platform else chat_name
+        elif destination:
+            label = destination.removeprefix("agent:")
+        else:
+            return ""
+        # One ack bubble stays readable even with an opaque id or long key.
+        return label if len(label) <= 72 else f"{label[:71]}…"
+
     def _compose_busy_ack_message(
         self, event: MessageEvent, now: float, _busy_state, running_agent: Any, *,
         is_steer_mode: bool, is_queue_mode: bool, is_redirect_mode: bool,
         demoted_for_subagents: bool, demoted_for_compression: bool,
+        destination: Optional[str] = None,
     ) -> str:
+        """Compose the busy ack bubble: localized head/detail/tail, plus the one-time steering hint.
+
+        ``destination`` is the session key of the busy session a steer/redirect lands in; those
+        heads gain a qualifier naming it (t_531eb6b0). Queue/interrupt acks take none — "Queued
+        for the next turn" / "Interrupting current task" already describe the disposition. The
+        existing head/tail keys stay byte-identical; the qualifier is one separate catalog key
+        appended after the head, so other locales keep their heads and only the qualifier falls
+        back to English.
+        """
         from gateway.run import (
             _AGENT_PENDING_SENTINEL, _hermes_home, _load_gateway_config, _platform_config_key
         )
@@ -927,6 +960,11 @@ class GatewayBusySessionMixin:
             head, tail = t("gateway.busy.queued_head"), t("gateway.busy.queued_tail")
         else:
             head, tail = t("gateway.busy.interrupting_head"), t("gateway.busy.interrupting_tail")
+        if (is_steer_mode or is_redirect_mode) and (
+            destination_label := self._busy_ack_destination_label(event, destination)
+        ):
+            # Name the session the steer landed in ("current run" alone misled ops, t_531eb6b0).
+            head = f"{head}{t('gateway.busy.ack_destination', destination=destination_label)}"
         message = t("gateway.busy.ack", head=head, detail=status_detail, tail=tail)
 
         # One-time onboarding hint about the queue/interrupt knob (flag persisted to config.yaml).
@@ -1062,6 +1100,7 @@ class GatewayBusySessionMixin:
             is_queue_mode=is_queue_mode, is_redirect_mode=is_redirect_mode,
             demoted_for_subagents=_steer.demoted_for_subagents,
             demoted_for_compression=_steer.demoted_for_compression,
+            destination=session_key,
         )
         await self._send_busy_ack_reply(event, adapter, message)
 
