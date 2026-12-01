@@ -20,28 +20,6 @@ def all_assignees_spawnable(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _reset_sigchld_between_tests():
-    """Hand the inherited SIGCHLD disposition back after every test.
-
-    ``kanban_worker_client.run`` installs a process-wide child reaper (its children must
-    not zombie for the run's hours-long life). Tests exercise ``run`` in-process; without
-    this restore the handler would outlive the test and steal the exited children of
-    every later test in the same pytest process — including ``reap_worker_zombies``' own
-    tests, whose ``waitpid(-1)`` would come back ``ECHILD``.
-    """
-    import signal
-
-    if not hasattr(signal, "SIGCHLD"):
-        yield
-        return
-    inherited = signal.getsignal(signal.SIGCHLD)
-    try:
-        yield
-    finally:
-        signal.signal(signal.SIGCHLD, inherited)
-
-
-@pytest.fixture(autouse=True)
 def _suppress_concurrent_hermes_gate(request, monkeypatch):
     """Default ``_detect_concurrent_hermes_instances`` to ``[]`` for every test.
 

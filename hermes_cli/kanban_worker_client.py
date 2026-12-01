@@ -11,7 +11,6 @@ import asyncio
 from dataclasses import dataclass
 import os
 from pathlib import Path
-import signal
 import sys
 import time
 from typing import Optional
@@ -48,7 +47,7 @@ class _Claim:
 
 
 def _install_child_reaper():
-    """Reap any child this process spawns; never leave one a zombie for the run's whole length.
+    """Start custody reaping before this run can spawn anything.
 
     The dispatcher's sweep (``reap_worker_zombies``) reaps the children of the dispatcher's
     own process, never ours. Our children come from the paths every client shares: e.g.
@@ -58,28 +57,16 @@ def _install_child_reaper():
     zombie until this process exits: ``kill -9`` cannot clear a zombie, only our ``wait()``
     can, and a run lives for hours (hermes-vm, 2026-12-01: one ``Zs`` for 66+ minutes).
 
-    Discarding the exit status is safe here: no path in this process spawns a child it
-    later waits on. An ``ensure`` poll that races this reaper still sees the same verdict
-    (only an exited child is ever reaped); it reads ``returncode`` 0 instead of the daemon's
-    own code, while the stdio-log tail the failure report quotes stays untouched.
+    Reaping is pid-scoped custody (``hermes_cli.child_reaper``), never ``waitpid(-1)`` or
+    a signal handler: a process-wide drain collects children a concurrent
+    ``subprocess.run`` is still waiting on, and CPython reports the stolen child
+    (``ECHILD``) as ``returncode 0`` — a failed ``systemctl``/``launchctl`` probe would
+    read as a success (measured 996/1000 wrong codes). The spawn sites hand their child
+    to custody themselves; this call only guarantees the poller is live before the first
+    dial rather than after the first adoption.
     """
-    if not hasattr(signal, "SIGCHLD"):
-        return  # Windows: no POSIX child table entries to reap.
-
-    def _reap(signum, frame):
-        # One SIGCHLD can cover several exits; drain until the kernel says none is left.
-        while True:
-            try:
-                pid, _status = os.waitpid(-1, os.WNOHANG)
-            except ChildProcessError:  # no children at all
-                return
-            if pid == 0:  # children exist, none has exited
-                return
-
-    signal.signal(signal.SIGCHLD, _reap)
-    # Children that died before this install signalled the previous disposition (SIG_DFL,
-    # which discards SIGCHLD): no pending signal will arrive, so the install sweeps itself.
-    _reap(0, None)
+    from hermes_cli import child_reaper
+    child_reaper.start()
 
 
 async def run(params, board_db):
