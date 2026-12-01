@@ -321,6 +321,25 @@ def _is_profile_home(home: Path) -> bool:
     return home.parent.name == "profiles"
 
 
+_BOARD_FENCE_ENV = ("HERMES_KANBAN_DB", "HERMES_KANBAN_TASK", "HERMES_DELEGATED_CHILD_CONTEXT")
+
+
+def active_board_fence() -> list[str]:
+    """Dispatcher-fence vars set in THIS terminal, pinning board resolution.
+
+    ``kanban_db._explicit_board_intent_pinned()`` (via
+    ``agent.delegation_context``) treats a dispatched worker
+    (``HERMES_KANBAN_TASK``) or delegated child (``HERMES_DELEGATED_CHILD_CONTEXT``)
+    as machine intent: ``_board_path`` (kanban_db.py:553-556) then makes the
+    ``HERMES_KANBAN_DB`` pin OUTRANK an explicit ``--board``. A C4 reclaim
+    argv run from such a terminal mutates the PINNED board, not the scanned
+    one (round-2 measurement: --board catsdb resolved to
+    island-of-misfit-cards). The fence vars must never be stripped from the
+    child env — they ARE the board isolation.
+    """
+    return [name for name in _BOARD_FENCE_ENV if os.environ.get(name, "").strip()]
+
+
 def shared_home(home: Path) -> Path:
     """The fleet root: profile homes are <shared>/profiles/<name>."""
     return home.parent.parent if _is_profile_home(home) else home
@@ -335,8 +354,11 @@ def iter_kanban_dbs(home: Path) -> list[dict]:
 
     ``hermes kanban --board <slug>`` resolves ``default`` to
     ``<root>/kanban.db`` and any other slug to
-    ``<root>/kanban/boards/<slug>/kanban.db`` (kanban_db._board_path; an
-    explicit ``--board`` also outranks the HERMES_KANBAN_DB pin). A row whose
+    ``<root>/kanban/boards/<slug>/kanban.db`` (kanban_db._board_path; OUTSIDE
+    the dispatcher fence an explicit ``--board`` outranks the
+    HERMES_KANBAN_DB pin, INSIDE it the pin wins — check_c4 holds reclaims
+    when :func:`active_board_fence` is non-empty rather than trusting the
+    slug here). A row whose
     board is None is therefore UNADDRESSABLE and C4 refuses to reclaim it: an
     argv without ``--board`` falls through to get_current_board() and silently
     targets whatever board is current (measured 2026-12-01: current ==
@@ -418,19 +440,84 @@ def cron_fires_in(expr: str, start: datetime, end: datetime) -> bool:
     return False
 
 
-def _cron_zone(tzname) -> ZoneInfo | None:
-    """ZoneInfo for a job's declared timezone; None for absent/UTC/bogus names."""
-    if not tzname or tzname in ("UTC", "Etc/UTC"):
-        return None
+def _zoneinfo_or_utc(tzname: str):
+    """ZoneInfo for a resolved zone name; unknown names assess as UTC.
+
+    Never None and never a drop: an unresolvable zone must not make a job
+    invisible (round-1 rule, kept for the inherited chain).
+    """
     try:
-        return ZoneInfo(str(tzname))
+        return ZoneInfo(tzname)
     except Exception:
-        return None
+        return ZoneInfo("UTC")
 
 
-def missed_cron_jobs(jobs_payload: dict, death: datetime, restart: datetime) -> list[str]:
-    """Job ids whose schedule should have fired inside [death, restart]."""
+def configured_timezone_name(config_path: Path) -> str:
+    """The profile's own config.yaml ``timezone:`` read through Hermes' seam.
+
+    Same backend ``hermes_time._resolve_timezone_name`` uses
+    (``hermes_cli.config_backend.read_config_doc``); when the backend cannot
+    be imported the CONSUMER parser (``hermes_yaml``, C5's oracle) reads the
+    bytes. No answer at all returns ``""`` and the caller falls to the next
+    chain link — a missing answer must never silently mean UTC-by-default.
+    """
+    doc = None
+    try:
+        from hermes_cli.config_backend import config_exists, read_config_doc
+        if config_exists(config_path):
+            doc = read_config_doc(config_path)
+    except Exception:
+        doc = None
+    if doc is None:
+        load = consumer_yaml_load()
+        if load is None or not config_path.is_file():  # config-reader: ok — consumer fallback when the config backend is unimportable; recovery one-shot, never a weaker parser
+            return ""
+        try:
+            doc = load(config_path.read_text(encoding="utf-8"))  # config-reader: ok — hermes_yaml (the ruamel-backed consumer), same fallback as above
+        except Exception:
+            return ""
+    if isinstance(doc, dict):
+        tz = doc.get("timezone", "")
+        if isinstance(tz, str) and tz.strip():
+            return tz.strip()
+    return ""
+
+
+def _profile_schedule_zone(profile_config: Path | None):
+    """Where Hermes schedules jobs that declare no timezone of their own.
+
+    Mirrors cron/jobs.py:1243 (``zone = job_zone or get_timezone() or
+    base_time.tzinfo``) with hermes_time._resolve_timezone_name's order:
+    ``HERMES_TIMEZONE`` first, then THIS payload's own profile ``config.yaml``
+    ``timezone:``, then server local. Resolved PER PAYLOAD — profiles run
+    different zones, and a process-wide read mis-slotted every other-profile
+    no-tz job (round-2 finding A: 6 of 96 live profile-inherit cases).
+    """
+    name = os.environ.get("HERMES_TIMEZONE", "").strip()
+    if not name:
+        config = profile_config if profile_config is not None else get_hermes_home() / "config.yaml"
+        name = configured_timezone_name(config)
+    if name:
+        return _zoneinfo_or_utc(name)
+    local = datetime.now().astimezone().tzinfo
+    return local if local is not None else ZoneInfo("UTC")
+
+
+def missed_cron_jobs(jobs_payload: dict, death: datetime, restart: datetime,
+                     profile_config: Path | None = None) -> list[str]:
+    """Job ids whose schedule should have fired inside [death, restart].
+
+    Hermes evaluates each cron job in a zone resolved per job (declared
+    ``timezone``, else the profile's effective zone — see
+    :func:`_profile_schedule_zone`); comparing the UTC outage window against
+    the wrong wall clock FALSE-PASSED / FALSE-MISSED real jobs (round-1:
+    declared-tz; round-2: profile-inherit). ``profile_config`` is the
+    ``config.yaml`` of the profile OWNING this jobs.json payload; omitting
+    it resolves against the process home (an operator running the tool by
+    hand). Unknown zone names assess as UTC, never dropped.
+    """
     missed: list[str] = []
+    profile_zone = None  # lazy: only payloads holding a no-tz cron job pay the config read
     for job in (jobs_payload or {}).get("jobs", []):
         if not job.get("enabled", True):
             continue
@@ -438,15 +525,15 @@ def missed_cron_jobs(jobs_payload: dict, death: datetime, restart: datetime) -> 
         kind = sched.get("kind")
         last_run = _iso(job.get("last_run_at") or "")
         if kind == "cron" and sched.get("expr"):
-            # Hermes' scheduler (cron/jobs.py) evaluates the expression with
-            # croniter in the job's DECLARED timezone; comparing the UTC
-            # outage window against local wall-clock fields FALSE-PASSED
-            # declared-tz jobs (round-1 differential: 3 of 10). Unknown zone
-            # names fall back to UTC — assessed conservatively, never dropped.
-            lo, hi = death, restart
-            zone = _cron_zone(job.get("timezone"))
-            if zone is not None and death.tzinfo and restart.tzinfo:
-                lo, hi = death.astimezone(zone), restart.astimezone(zone)
+            tzname = str(job.get("timezone") or "").strip()
+            if tzname:
+                zone = _zoneinfo_or_utc(tzname)
+            else:
+                if profile_zone is None:
+                    profile_zone = _profile_schedule_zone(profile_config)
+                zone = profile_zone
+            lo, hi = (death.astimezone(zone), restart.astimezone(zone)) \
+                if (death.tzinfo and restart.tzinfo) else (death, restart)
             if cron_fires_in(sched["expr"], lo, hi):
                 missed.append(str(job.get("id")))
         elif kind == "interval" and last_run is not None:
@@ -574,6 +661,20 @@ def check_c4_stale_claims(ctx: Context) -> CheckResult:
         return CheckResult("C4", "REPORT", "cannot read board DB(s): " + "; ".join(unreadable)[:400])
     if not stuck:
         return CheckResult("C4", "PASS", "no stale running claims with dead workers")
+    fence = active_board_fence()
+    if fence:
+        # Round-2 finding B: inside the dispatcher fence --board does NOT
+        # outrank the HERMES_KANBAN_DB pin (kanban_db._board_path:553-556),
+        # so every reclaim argv here would mutate the PINNED board instead of
+        # the DB the row was scanned from. Hold them all and tell the human
+        # where to run them; stripping the fence vars from the child env is
+        # forbidden — that fence is the board isolation itself.
+        return CheckResult("C4", "REPORT",
+                           f"{len(stuck)} stale claim(s) held: board fence active "
+                           f"({', '.join(fence)}), so --board is overruled by the pin "
+                           f"here — run the reclaims from an operator shell: "
+                           f"{[(item['task'], item['board']) for item in stuck]}"[:400],
+                           {"stuck": stuck, "fence": fence})
     held = [item for item in stuck if not item["board"]]
     if not ctx.mutates("C4", gated=False):
         note = f"; {len(held)} unaddressable by slug (would be held)" if held else ""
@@ -735,13 +836,18 @@ def check_c9_webhook_health(ctx: Context) -> CheckResult:
 def check_c10_missed_cron(ctx: Context) -> CheckResult:
     if ctx.death_ts is None or ctx.gateway["start_ts"] is None:
         return CheckResult("C10", "SKIP", "no death/restart window to scan")
-    payloads = [(ctx.home / "cron" / "jobs.json", "default")]
-    payloads += [(path, path.parent.parent.parent.name)
+    payloads = [(ctx.home / "cron" / "jobs.json", "default", ctx.home / "config.yaml")]
+    # Label = the PROFILE name (round-2 finding C: parent.parent.parent.name
+    # is the literal 'profiles' for profiles/<name>/cron/jobs.json), and each
+    # payload carries ITS OWN config.yaml so the inherited zone is the right
+    # profile's (round-2 finding A: profiles run different zones).
+    payloads += [(path, path.parent.parent.name, path.parent.parent / "config.yaml")
                  for path in sorted(profiles_root(ctx.home).glob("*/cron/jobs.json"))]
     missed: list[str] = []
-    for path, owner in payloads:
+    for path, owner, profile_cfg in payloads:
         try:
-            ids = missed_cron_jobs(json.loads(path.read_text()), ctx.death_ts, ctx.gateway["start_ts"])
+            ids = missed_cron_jobs(json.loads(path.read_text()), ctx.death_ts,
+                                   ctx.gateway["start_ts"], profile_config=profile_cfg)
         except (OSError, ValueError):
             continue
         missed += [f"{owner}:{job_id}" for job_id in ids]

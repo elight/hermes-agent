@@ -81,6 +81,21 @@ def _ctx(tmp_path, mode="dry-run", start_ts=RESTART, **overrides):
     return gcc.Context(**fields)
 
 
+@pytest.fixture(autouse=True)
+def _hermetic_dispatch_env(monkeypatch):
+    """Scrub dispatcher/task-terminal env so tests see an operator shell.
+
+    Workers run with HERMES_KANBAN_DB/HERMES_KANBAN_TASK/
+    HERMES_DELEGATED_CHILD_CONTEXT and HERMES_TIMEZONE/HERMES_HOME set (the
+    round-2 reviewer box does too). C4's fence check and C10's effective-zone
+    chain read os.environ, so without this the suite's outcome would depend on
+    where pytest is invoked. Tests opt back in with monkeypatch.setenv.
+    """
+    for var in ("HERMES_KANBAN_DB", "HERMES_KANBAN_TASK", "HERMES_DELEGATED_CHILD_CONTEXT",
+                "HERMES_TIMEZONE", "HERMES_HOME"):
+        monkeypatch.delenv(var, raising=False)
+
+
 def _systemctl_stdout(start_ts=RESTART, pid=3748900):
     # Key=Value lines, deliberately in the order systemd really echoed them on
     # the live box (NRestarts first, despite query order): parsing must be by
@@ -393,6 +408,49 @@ class TestStaleClaims:
         assert gcc.check_c4_stale_claims(ctx).status == "PASS"
 
 
+# -- C4 board fence (round-2 finding B) -------------------------------------------
+
+
+class TestC4BoardFence:
+    """Inside the dispatcher fence, --board does NOT outrank the pin.
+
+    kanban_db._board_path:553-556 (round-2 measurement): with
+    HERMES_KANBAN_DB set, _explicit_board_intent_pinned() makes the pin win
+    over an explicit --board, so a reclaim from any dispatched/delegated
+    terminal hits the PINNED board (measured: --board catsdb resolved to
+    island-of-misfit-cards). The tool must hold every reclaim and REPORT
+    "run from an operator shell"; stripping the fence vars from the child
+    env is forbidden — that is what protects dispatched workers.
+    """
+
+    def _home_with_stuck_row(self, tmp_path):
+        home = tmp_path / ".hermes"
+        _make_board(home / "kanban.db", [("t1", 999999, "running")])
+        return home
+
+    @pytest.mark.parametrize("var", ["HERMES_KANBAN_DB", "HERMES_KANBAN_TASK",
+                                     "HERMES_DELEGATED_CHILD_CONTEXT"])
+    def test_fence_env_holds_every_reclaim_and_reports(self, tmp_path, monkeypatch, var):
+        home = self._home_with_stuck_row(tmp_path)
+        monkeypatch.setenv(var, "/home/pinned/kanban.db")
+        run = FakeRun()
+        ctx = _ctx(tmp_path, mode="run", home=home, run=run, pid_alive=lambda pid: False)
+        result = gcc.check_c4_stale_claims(ctx)
+        assert result.status == "REPORT"
+        assert not [call for call in run.calls if "reclaim" in call]
+        assert var in result.detail and "operator shell" in result.detail
+
+    def test_operator_shell_reclaims_after_fence_scrub(self, tmp_path):
+        # The autouse fixture scrubbed every fence var: an operator shell must
+        # still reclaim normally (the hold is conditional, not blanket).
+        home = self._home_with_stuck_row(tmp_path)
+        run = FakeRun()
+        ctx = _ctx(tmp_path, mode="run", home=home, run=run, pid_alive=lambda pid: False)
+        result = gcc.check_c4_stale_claims(ctx)
+        assert result.status == "FIXED"
+        assert [call for call in run.calls if "reclaim" in call]
+
+
 # -- C10 missed cron during the outage -------------------------------------------
 
 
@@ -481,6 +539,102 @@ class TestMissedCronTimezones:
         death = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
         restart = datetime(2026, 12, 1, 9, 5, tzinfo=UTC)
         assert gcc.missed_cron_jobs(_jobs(job), death, restart) == ["j_bad"]
+
+
+class TestC10EffectiveZone:
+    """Round-2 finding A: jobs WITHOUT a declared timezone run in the
+    profile's zone, not UTC. Hermes: cron/jobs.py:1243
+    `zone = job_zone or get_timezone() or base_time.tzinfo`, and
+    get_timezone() = HERMES_TIMEZONE env, else the profile's own config.yaml
+    `timezone:` (hermes_time.py:83-107). Reading no-tz as UTC shifted every
+    profile-inherit line by the profile offset (reviewer differential: 6 of
+    96 profile-inherit cases, declared 0 of 40).
+    """
+
+    NY_1300Z_WINDOW = (datetime(2026, 12, 1, 13, 0, tzinfo=UTC),
+                       datetime(2026, 12, 1, 13, 30, tzinfo=UTC))
+
+    def _cfg(self, tmp_path, text):
+        cfg = tmp_path / "config.yaml"
+        cfg.write_text(text)
+        return cfg
+
+    def test_no_tz_job_in_new_york_profile_fires_on_new_york_clock(self, tmp_path):
+        # 2026-12-01 is EST (UTC-5): 08:00 local == 13:00 UTC.
+        job = {"id": "j8", "enabled": True, "schedule": {"kind": "cron", "expr": "0 8 * * *"}}
+        cfg = self._cfg(tmp_path, "timezone: America/New_York\n")
+        assert gcc.missed_cron_jobs(_jobs(job), *self.NY_1300Z_WINDOW,
+                                    profile_config=cfg) == ["j8"]
+
+    def test_no_tz_job_outside_local_wall_clock_is_not_missed(self, tmp_path):
+        # 04:00 EST == 09:00 UTC — outside a 13:00-16:00 UTC window. This is
+        # the reviewer's 94d4ab304205 FALSE-PASS shape.
+        job = {"id": "j4", "enabled": True, "schedule": {"kind": "cron", "expr": "0 4 * * *"}}
+        cfg = self._cfg(tmp_path, "timezone: America/New_York\n")
+        win = (datetime(2026, 12, 1, 13, 0, tzinfo=UTC), datetime(2026, 12, 1, 16, 0, tzinfo=UTC))
+        assert gcc.missed_cron_jobs(_jobs(job), *win, profile_config=cfg) == []
+
+    def test_env_timezone_outranks_profile_config(self, tmp_path, monkeypatch):
+        # get_timezone() checks HERMES_TIMEZONE before the config file.
+        monkeypatch.setenv("HERMES_TIMEZONE", "UTC")
+        job = {"id": "j8", "enabled": True, "schedule": {"kind": "cron", "expr": "0 8 * * *"}}
+        cfg = self._cfg(tmp_path, "timezone: America/New_York\n")
+        assert gcc.missed_cron_jobs(_jobs(job), *self.NY_1300Z_WINDOW,
+                                    profile_config=cfg) == []  # 08:00 UTC, not 13:00Z
+
+    def test_declared_job_timezone_outranks_env(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_TIMEZONE", "UTC")
+        job = {"id": "j8", "enabled": True, "timezone": "America/New_York",
+               "schedule": {"kind": "cron", "expr": "0 8 * * *"}}
+        assert gcc.missed_cron_jobs(_jobs(job), *self.NY_1300Z_WINDOW) == ["j8"]
+
+    def test_three_arg_call_uses_env_zone(self, tmp_path, monkeypatch):
+        # The reviewer harness seam: missed_cron_jobs(payload, lo, hi) with no
+        # config path — the process profile's effective zone must still apply.
+        monkeypatch.setenv("HERMES_TIMEZONE", "America/New_York")
+        job = {"id": "j8", "enabled": True, "schedule": {"kind": "cron", "expr": "0 8 * * *"}}
+        assert gcc.missed_cron_jobs(_jobs(job), *self.NY_1300Z_WINDOW) == ["j8"]
+
+    def test_three_arg_call_falls_back_to_process_home_config(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "proc-home"))
+        (tmp_path / "proc-home").mkdir()
+        (tmp_path / "proc-home" / "config.yaml").write_text("timezone: Asia/Kolkata\n")
+        # 18:30 IST == 13:00 UTC.
+        job = {"id": "j13", "enabled": True, "schedule": {"kind": "cron", "expr": "30 18 * * *"}}
+        assert gcc.missed_cron_jobs(_jobs(job), *self.NY_1300Z_WINDOW) == ["j13"]
+
+    def test_unparseable_profile_config_falls_back_never_drops_job(self, tmp_path):
+        # A broken config must not silently change a job's fate to 'dropped':
+        # the job is still assessed (chain falls through to server local).
+        job = {"id": "jc", "enabled": True, "schedule": {"kind": "cron", "expr": "* * * * *"}}
+        cfg = self._cfg(tmp_path, "timezone: [\n")
+        assert gcc.missed_cron_jobs(_jobs(job), *self.NY_1300Z_WINDOW, profile_config=cfg) == ["jc"]
+
+
+class TestC10PayloadWiring:
+    def test_owner_label_is_profile_name_and_zone_is_per_payload(self, tmp_path):
+        # Round-2 finding C: label was path.parent.parent.parent.name, which
+        # for profiles/<name>/cron/jobs.json is 'profiles'. And round-2
+        # finding A applied per payload: profiles can have DIFFERENT zones.
+        hermes = tmp_path / ".hermes"
+        ny = hermes / "profiles" / "newyork"
+        (ny / "cron").mkdir(parents=True)
+        (ny / "cron" / "jobs.json").write_text(json.dumps({"jobs": [
+            {"id": "j8", "enabled": True, "schedule": {"kind": "cron", "expr": "0 8 * * *"}}]}))
+        (ny / "config.yaml").write_text("timezone: America/New_York\n")
+        ut = hermes / "profiles" / "zoneless"
+        (ut / "cron").mkdir(parents=True)
+        (ut / "cron" / "jobs.json").write_text(json.dumps({"jobs": [
+            {"id": "j23", "enabled": True, "schedule": {"kind": "cron", "expr": "23 * * * *"}}]}))
+        (ut / "config.yaml").write_text("timezone: UTC\n")
+        ctx = _ctx(tmp_path, mode="dry-run",
+                   death_ts=datetime(2026, 12, 1, 13, 0, tzinfo=UTC),
+                   start_ts=datetime(2026, 12, 1, 13, 30, tzinfo=UTC))
+        result = gcc.check_c10_missed_cron(ctx)
+        assert result.status == "REPORT"
+        assert "newyork:j8" in result.detail    # 08:00 EST == 13:00Z — inside window
+        assert "zoneless:j23" in result.detail  # 13:23 UTC — inside window
+        assert "profiles:" not in result.detail
 
 
 # -- exit codes / idempotence / freshness ----------------------------------------
