@@ -735,6 +735,11 @@ class MatrixAdapter(BasePlatformAdapter):
         # If non-empty, bot ONLY responds in these rooms (whitelist); DMs exempt.
         self._allowed_rooms: set[str] = _extra_csv_set(config, "allowed_rooms", "MATRIX_ALLOWED_ROOMS")
         self._allow_room_mentions: bool = _env_truthy("MATRIX_ALLOW_ROOM_MENTIONS", "false")
+        # Inbound complement: a room-wide @room (MSC3952 m.mentions.room) counts as a mention of
+        # this bot. Default on — that is standard @room semantics — but a multi-bot room can turn
+        # every room-wide ping into N simultaneous answers, so it is switchable per profile.
+        self._room_mention_wake: bool = self._extra_truthy(
+            config, "room_mention_wake", "MATRIX_ROOM_MENTION_WAKE", "true")
         # Bare-handle mention resolution: per-room member cache (MSC3952 mentions need full MXIDs).
         self._bare_mention_members: dict[str, dict[str, float | dict[str, list[str]]]] = {}
         self._bare_mention_members_ttl_seconds = _env_number(
@@ -1335,6 +1340,7 @@ class MatrixAdapter(BasePlatformAdapter):
                 "ignored_user_pattern_count": len(self._ignored_user_patterns),
                 "require_mention": self._require_mention, "free_response_room_count": len(self._free_rooms),
                 "allow_room_mentions": self._allow_room_mentions, "process_notices": self._process_notices,
+                "room_mention_wake": self._room_mention_wake,
                 "allow_public_rooms": _env_truthy("MATRIX_ALLOW_PUBLIC_ROOMS")},
             "media": {"max_media_bytes": self._max_media_bytes}}
 
@@ -2936,10 +2942,17 @@ class MatrixAdapter(BasePlatformAdapter):
         return not body.startswith("/") and not self._content_mentions_bot(body, content)
 
     def _content_mentions_bot(self, body: str, content: dict) -> bool:
-        """``_is_bot_mentioned`` fed from an event's content (MSC3952 ``m.mentions`` is authoritative)."""
+        """``_is_bot_mentioned`` fed from an event's content (MSC3952 ``m.mentions`` is
+        authoritative). With ``room_mention_wake`` on (default), a room-wide ``@room``
+        (``m.mentions.room == true``) counts too — the flag means "address this message to
+        everyone in the room". With it off the room flag is ignored, as before; send-side
+        ``allow_room_mentions`` is unrelated."""
         mentions = content.get("m.mentions") or {}
-        return self._is_bot_mentioned(
-            body, content.get("formatted_body"), mentions.get("user_ids") if isinstance(mentions, dict) else None)
+        if not isinstance(mentions, dict):
+            mentions = {}
+        if self._room_mention_wake and mentions.get("room") is True:
+            return True
+        return self._is_bot_mentioned(body, content.get("formatted_body"), mentions.get("user_ids"))
 
     def _user_localpart(self) -> str:
         """``@bot:server`` -> ``bot``; empty when the user ID has no server part."""
@@ -3201,6 +3214,7 @@ def interactive_setup() -> None:
 
 _YAML_BRIDGE = (  # (yaml key, env var, kind) for apply_yaml_bridge
     ("require_mention", "MATRIX_REQUIRE_MENTION", "lower"), ("process_notices", "MATRIX_PROCESS_NOTICES", "lower"),
+    ("room_mention_wake", "MATRIX_ROOM_MENTION_WAKE", "lower"),
     ("session_scope", "MATRIX_SESSION_SCOPE", "lower"), ("auto_thread", "MATRIX_AUTO_THREAD", "lower"),
     ("dm_mention_threads", "MATRIX_DM_MENTION_THREADS", "lower"),
     ("allowed_users", "MATRIX_ALLOWED_USERS", "csv"), ("free_response_rooms", "MATRIX_FREE_RESPONSE_ROOMS", "csv"),
