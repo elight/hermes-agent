@@ -1,0 +1,4 @@
+[
+ {"__REALTIME_TIMESTAMP": "1796103000000000", "SYSLOG_IDENTIFIER": "hermes", "PRIORITY": "6", "_SYSTEMD_USER_UNIT": "hermes-gateway.service", "MESSAGE": "2026-12-01 05:30:00,000 INFO gateway.run: adapter matrix connected"},
+ {"__REALTIME_TIMESTAMP": "1796103005000000", "SYSLOG_IDENTIFIER": "hermes", "PRIORITY": "4", "_SYSTEMD_USER_UNIT": "hermes-gateway.service", "MESSAGE": "2026-12-01 05:30:05,000 WARNING gateway.run: slow reply took 4.1s"}
+]
