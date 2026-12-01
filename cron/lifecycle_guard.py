@@ -310,6 +310,20 @@ _PIPE_TO_INTERPRETER = re.compile(
 # is executed by the SHELL before the tool ever reads it, so masking is refused for it.
 _DATA_VALUE_FLAGS = frozenset({"--body", "--body-file", "--message", "--title", "--reason", "--summary"})
 
+# Command words whose ``_DATA_VALUE_FLAGS`` values are DATA, never re-parsed as shell. An
+# ALLOWLIST, deliberately tiny (round-1 review, kanban t_b87b9a60): a DENYLIST of execution
+# markers cannot cover the space of argv re-parsers (`eval x --body "; <cmd>"`, `bash -c "$1"
+# --title <cmd>`, `ssh host true --body "; <cmd>"`, `watch`, `time`, `env`, `nohup eval`,
+# `echo … > f.sh; bash f.sh` all execute the "value" — 13 shapes measured 2026-12-01). Only a
+# whitelist answers "which commands provably STORE the value?". The pair is (resolved command
+# word, required first operand); an empty operand set means the command word alone qualifies.
+# Unlisted words keep flag values VISIBLE: fail closed to the plain regex verdict.
+_DATA_FLAG_VALUE_COMMANDS = frozenset({
+    ("hermes", "kanban"),  # card title/body/reason/summary are stored text
+    ("gh", "issue"), ("gh", "pr"), ("gh", "api"),  # GitHub bodies are stored text
+    ("git", "commit"), ("git", "tag"),  # message becomes the commit/tag object payload
+})
+
 # Bytes sniffed before reading a referenced file in full (see _BINARY_MAGICS).
 _BINARY_SNIFF_BYTES = 4096
 
@@ -763,11 +777,13 @@ def contains_launchctl_submit_command(command: str) -> bool:
 
 def _mask_data_flag_values(segment: list[str]) -> list[str]:
     """Replace prose-flag values (``--body '…'``, ``--title=…``) in one tokenized segment with
-    ``arg``, keeping the flag token visible. A ``--flag=value`` inline form masks only the value;
-    a separate value is masked only when it is not itself an option (a missing value must not
-    swallow the next flag). A value carrying an execution marker stays visible: ``--body "$(…)"``
-    is executed by the shell before the tool ever sees the value. A bare ``--`` ends flag masking
-    for the segment: after it, tokens are operands whose meaning this guard cannot know."""
+    ``arg``, keeping the flag token visible. Callers must first gate on
+    ``_segment_stores_flag_values_as_data``: under a non-allowlisted command word the same values
+    may be shell source and must stay visible. A ``--flag=value`` inline form masks only the
+    value; a separate value is masked only when it is not itself an option (a missing value must
+    not swallow the next flag). A value carrying an execution marker stays visible: ``--body
+    "$(…)"`` is executed by the shell before the tool ever sees the value. A bare ``--`` ends flag
+    masking for the segment: after it, tokens are operands whose meaning this guard cannot know."""
     masked: list[str] = []
     position = 0
     end_of_options = False
@@ -799,17 +815,34 @@ def _mask_data_flag_values(segment: list[str]) -> list[str]:
     return masked
 
 
+def _segment_stores_flag_values_as_data(segment: list[str]) -> bool:
+    """True when the segment's EXECUTED command is on the data-CLI allowlist. The command word is
+    resolved with ``_executed_command_index`` (env assignments and wrappers like ``sudo``/``env``/
+    ``nohup`` peeled) so a wrapper cannot hide an ``eval``/``sh -c`` that would re-execute the
+    flag value; the discriminating operand must sit immediately after the command word."""
+    index = _executed_command_index(segment)
+    if index is None:
+        return False
+    command = _executable_name(segment[index]).lower()
+    following = segment[index + 1 : index + 2]
+    operand = following[0].lower() if following and not following[0].startswith("-") else ""
+    return (command, operand) in _DATA_FLAG_VALUE_COMMANDS
+
+
 def _mask_data_arguments(text: str) -> str:
     """Replace data arguments with a neutral placeholder.
 
     The regex cannot tell an EXECUTED lifecycle command from the same characters as *data*: every
     argument of a ``_DATA_SINK_EXECUTABLES`` segment (a grep pattern, a SQL literal) becomes
     ``arg``, and prose values of ``_DATA_VALUE_FLAGS`` (a kanban ``--body``, a commit
-    ``--message``) mask the same way. A match that survives is a real command. Strictly
-    fail-closed: masking is skipped when the line pipes into a shell/interpreter, an argument or
-    flag value carries an execution marker, a quoted value spans lines (shlex rejects the line),
-    or the line cannot be tokenized. Masking can only ALLOW what the plain regex would block,
-    never block more.
+    ``--message``) mask the same way — but ONLY under a command word on the
+    ``_DATA_FLAG_VALUE_COMMANDS`` allowlist, because ``eval``/``bash -c``/``ssh``/``watch`` and
+    friends execute the very same argv. A match that survives is a real command. Strictly
+    fail-closed: masking is skipped when the segment's executed command is not an allowlisted
+    data CLI, when the line pipes into a shell/interpreter, when an argument or flag value carries
+    an execution marker, when a quoted value spans lines (shlex rejects the line), or when the
+    line cannot be tokenized. Masking can only ALLOW what the plain regex would block, never
+    block more.
     """
     lines_out: list[str] = []
     changed = False
@@ -837,6 +870,9 @@ def _mask_data_arguments(text: str) -> str:
                     rebuilt.extend(segment[: index + 1])
                     rebuilt.extend("arg" for _ in arguments)
                     continue
+            if not _segment_stores_flag_values_as_data(segment):
+                rebuilt.extend(segment)
+                continue
             masked_segment = _mask_data_flag_values(segment)
             changed = changed or masked_segment != segment
             rebuilt.extend(masked_segment)
@@ -858,13 +894,16 @@ def contains_executed_gateway_lifecycle_command(text: str) -> bool:
 
     Public data-exemption entry point: identical to ``contains_gateway_lifecycle_command``
     except that matches living purely inside provably-inert data text (a data-sink argument —
-    SQL literal, grep pattern — or a ``--body``-style prose flag value) do not fire. Every
-    surface that decides whether to BLOCK or PROMPT a terminal command or code cell must call
-    this, not the raw-text scan, or read-only data commands carrying post-mortem prose get
-    refused while the hard block underneath passes them (precision loss, one layer out of
-    agreement with the other). Fail-closed against laundering: execution markers, shell/pipe
-    consumers, untokenizable and multi-line quoted text all disable masking, so a masked verdict
-    can only ALLOW what the raw scan blocks — never the reverse.
+    SQL literal, grep pattern — or a ``--body``-style prose flag value of an allowlisted data
+    CLI, see ``_DATA_FLAG_VALUE_COMMANDS``) do not fire. Every surface that decides whether to
+    BLOCK or PROMPT a terminal command or code cell must call this, not the raw-text scan, or
+    read-only data commands carrying post-mortem prose get refused while the hard block
+    underneath passes them (precision loss, one layer out of agreement with the other).
+    Fail-closed against laundering: a non-allowlisted command word, an execution marker, a
+    shell/pipe consumer, untokenizable and multi-line quoted text all disable masking, so a
+    masked verdict can only ALLOW what the raw scan blocks — never the reverse. Documented
+    limit: data text quoting the LITERAL executed command form still passes this exemption;
+    sibling approval patterns keep such commands refused end-to-end (kanban t_b87b9a60).
     """
     return _lifecycle_command_scan_with_data_exemption(text)
 

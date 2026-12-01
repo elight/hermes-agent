@@ -11,6 +11,19 @@ The commands EXECUTED nothing lethal: the pair lived in non-executed argv. The g
 executed argv from data text (``contains_executed_gateway_lifecycle_command``) on every
 block/prompt surface, while every genuinely executable shape stays blocked.
 
+Data-argv masking is an ALLOWLIST of command words (``hermes kanban``, ``gh issue/pr/api``,
+``git commit``/``git tag`` — see ``_DATA_FLAG_VALUE_COMMANDS``): only those CLIs are known to
+store ``--body``-style values as data. Under every other command word (``eval``, ``bash -c``,
+``sh -c``, ``ssh``, ``su -c``, ``watch``, ``time``, ``env``, ``nohup``, ``echo``/``printf``) the
+value is left visible, because those re-parse or transport their argv and WOULD execute it.
+
+DOCUMENTED LIMIT (not fixed here): a ``--body``/``--message``/SQL literal quoting the LITERAL
+executed form verbatim (the normal shape of a post-mortem card) still passes this guard's data
+exemption, but stays REFUSED end-to-end by sibling approval patterns that match lifecycle text
+anywhere in the command (no adjacency, no branch D/E token pair needed). Extending the data
+exemption to those sibling patterns is out of this card's scope; ``TestDocumentedLimits`` pins
+the current asymmetry so any change is loud.
+
 Scan-safety: trigger strings are assembled at runtime from fragments, because this very file is
 a referenced script of the pytest command and the guard scans referenced scripts line-wise — a
 literal command-shaped pair here would make the test run refuse itself (that is the blast-radius
@@ -22,6 +35,7 @@ from tools.approval import detect_dangerous_command
 from cron.lifecycle_guard import (
     contains_executed_gateway_lifecycle_command,
     contains_gateway_lifecycle_command,
+    scan_gateway_lifecycle,
 )
 
 # Fragments: no single source line above the assembly site may hold the executed pair.
@@ -31,6 +45,9 @@ KILLER = "p" + "kill"                 # procps name killer
 ENUM = "pg" + "rep"                   # name enumerator
 PY = "py" + "thon3"                   # host interpreter image
 RESTART = "res" + "tart"
+CTL = "system" + "ctl"                # process manager word
+SPLICE = f"{CTL} --user {RESTART} {UNIT}"  # executed lifecycle form, assembled (scan-safe)
+SPLICE_PLAIN = f"{CTL} {RESTART} {UNIT}"   # same form, no --user (sibling-pattern trigger shape)
 GW_CMD = "hermes gate" + "way " + RESTART
 PROSE = f"a {KQ} of the {UNIT} left cgroup debris"  # branch D order: kill -> hermes -> gateway
 
@@ -63,6 +80,36 @@ EXEC_COMMANDS = (
     ("short-form -m (documented limit)", f"git commit -m \"{PROSE}\""),
     ("positional comment text (documented limit)", f"hermes kanban comment t \"a {KQ} of the {UNIT}\""),
     ("abbreviated flag (documented limit)", f"hermes kanban create t --bod \"{PROSE}\""),
+    # --- round-1 review: every shape where a shell re-parser EXECUTES the flag value. The
+    # data-argv allowlist resolves the command word through wrappers, so none of these words
+    # (eval/ssh/su/bash/sh/watch/env/time/nohup/echo/printf) may mask their flag values.
+    # Proven executable on the box 2026-12-01 08:25 UTC: harmless payloads under eval/bash -c
+    # printed their marker (e.g. `eval true --body "; echo <marker>"` ran the echo).
+    ("eval executes the --body tail", f"eval x --body \"; {SPLICE}\""),
+    ("eval executes --body && tail", f"eval true --body \"&& {SPLICE}\""),
+    ("eval executes --body= inline", f"eval true --body=\";{SPLICE}\""),
+    ("ssh runs the tail on the remote", f"ssh localhost true --body \"; {SPLICE}\""),
+    ("su -c wrapper executes the tail", f"su claude -c true --body \"; {SPLICE}\""),
+    ("sudo eval executes the --body tail", f"sudo eval true --body \"; {SPLICE}\""),
+    ("bash -c '$1' executes --title", f"bash -c \"$1\" --title \"{SPLICE}\""),
+    ("sh -c '$0' executes --message", f"sh -c '$0' --message \"{SPLICE}\""),
+    ("watch sh-c's its argv", f"watch --title \"{SPLICE}\""),
+    ("env re-parses the command word", f"env --body \"{SPLICE}\""),
+    ("time executes the tail", f"time --message \"; {SPLICE}\""),
+    ("nohup eval executes the tail", f"nohup eval true --summary \"; {SPLICE}\" &"),
+    ("printf output into command substitution", f"$(printf %s --body \"{SPLICE}\")"),
+    ("echo --body into a file, then run it", f"echo --body \"{SPLICE}\" > ./x.sh; bash ./x.sh"),
+)
+
+# A --body/SQL literal quoting the LITERAL executed form: this guard's data exemption masks it
+# (contains_executed is False), but sibling approval patterns match the lifecycle text anywhere
+# and keep the command REFUSED end-to-end. Pinned so relaxing a sibling pattern without
+# extending the exemption loudly fails here. See module docstring DOCUMENTED LIMIT.
+DOCUMENTED_LIMITS = (
+    ("kanban --body quotes the executed form", f"hermes kanban create --title t --body '{SPLICE_PLAIN} killed agents'"),
+    ("kanban --body= quotes the executed form", f"hermes kanban create --body=\"{SPLICE_PLAIN} was the trigger\""),
+    ("gh pr comment --body quotes it", f"gh pr comment 1 --body \"ran {SPLICE_PLAIN}\""),
+    ("SQL literal quotes it", f"sqlite3 -readonly /x/kanban.db \"select 1 where b like '%{SPLICE_PLAIN}%'\""),
 )
 
 
@@ -96,6 +143,32 @@ class TestExecutedCommandsStayBlocked:
         for label, cmd in EXEC_COMMANDS:
             dangerous, _, _ = detect_dangerous_command(cmd)
             assert dangerous is True, label
+
+    def test_executed_shapes_are_unsafe_at_the_walk_entry(self, tmp_path):
+        """Round-1 defect: the non-bypassable hard block is ``scan_gateway_lifecycle`` (called by
+        ``tools/terminal_tool_guards.py``) and executed shapes passed THAT entry while only the
+        convenience helper was asserted. Every EXEC_COMMANDS shape must block here too."""
+        for label, cmd in EXEC_COMMANDS:
+            unsafe, _ = scan_gateway_lifecycle(cmd, cwd=str(tmp_path))
+            assert unsafe is True, f"walk entry passed an executed shape: {label}"
+
+
+class TestDocumentedLimits:
+    """A --body/SQL literal quoting the literal executed form verbatim stays REFUSED end-to-end
+    by sibling approval patterns. Fail-safe direction (blocks, never allows); see module
+    docstring DOCUMENTED LIMIT."""
+
+    def test_literal_executed_form_in_data_text_stays_refused(self):
+        for label, cmd in DOCUMENTED_LIMITS:
+            dangerous, _, _ = detect_dangerous_command(cmd)
+            assert dangerous is True, label
+
+    def test_this_guard_exempts_the_literal_form_by_design(self):
+        """Pins the asymmetry itself: the data exemption masks this text, the sibling patterns do
+        the refusing. If a sibling pattern is ever relaxed, THIS test is the tripwire that forces
+        revisiting the exemption before the post-mortem-card shape opens up."""
+        for label, cmd in DOCUMENTED_LIMITS:
+            assert contains_executed_gateway_lifecycle_command(cmd) is False, label
 
 
 class TestMaskingIsOneDirectional:
