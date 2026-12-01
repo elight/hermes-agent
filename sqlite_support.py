@@ -787,9 +787,44 @@ def apply_database_pragmas(conn: sqlite3.Connection, *, db_label: str = "state.d
             continue
         with contextlib.suppress(sqlite3.OperationalError):
             conn.execute(f"PRAGMA {pragma_name}={value}")
+    # auto_vacuum is not a sizing knob and not durability. Openers apply it BEFORE the WAL pragma (the first
+    # header write freezes the file's mode); applying it here still carries the setting on connections whose
+    # file is not yet header-written, and is the documented no-op it always was afterwards.
+    apply_auto_vacuum_pragma(conn, db_label=db_label)
     # Last: sizing pragmas cannot change durability (see _apply_synchronous_pragma).
     if (raw_synchronous := cfg_get(cfg, "database", "synchronous", default=None)) is not None:
         _apply_synchronous_pragma(conn, raw_synchronous, db_label=db_label)
+
+
+def apply_auto_vacuum_pragma(conn: sqlite3.Connection, *, db_label: str = "state.db") -> None:
+    """Carry the configured auto-vacuum setting on the connection (default INCREMENTAL). MUST run before the
+    first header write of the connection's session — ``PRAGMA journal_mode`` writes the header, and SQLite
+    applies the auto-vacuum setting only at that first write (measured: WAL-then-AV births a mode-0 file).
+
+    Why this default: a full VACUUM is refused while any sibling connection holds the store (it rewrites every
+    page through the WAL and then TRUNCATE-checkpoints, retiring the WAL generation a live gateway writer
+    holds), so on a multiplexed box the ONLY way maintenance can hand pages back after a bulk delete is
+    ``PRAGMA incremental_vacuum`` — which needs the file to be INCREMENTAL. SQLite semantics honoured here:
+    the PRAGMA lands a new file born incremental; on an existing mode-0 file it is a documented no-op until
+    that file's next full VACUUM rewrites the header (the one-time conversion, opportunistic, no dedicated
+    window). FULL is refused: it auto-rewrites the file at every transaction close, which retires WAL
+    generations sibling connections hold — the exact hazard the holder gate exists to prevent."""
+    try:
+        from hermes_cli.config import cfg_get, load_config_readonly  # local: avoids a circular import
+        raw_mode = cfg_get(load_config_readonly(), "database", "auto_vacuum", default="incremental")
+    except Exception:
+        raw_mode = "incremental"
+    mode = str(raw_mode).strip().lower() if raw_mode is not None else "incremental"
+    if mode == "full":
+        logger.warning("%s: database.auto_vacuum='full' is not supported (FULL rewrites the file at every "
+                       "transaction close, retiring the WAL generation sibling connections hold); treated as "
+                       "'none'", db_label)
+        return
+    if mode == "incremental":
+        with contextlib.suppress(sqlite3.Error):
+            conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
+    elif mode not in ("none", ""):
+        logger.warning("%s: ignoring database.auto_vacuum=%r (expected 'none' or 'incremental')", db_label, raw_mode)
 
 
 def _version_tuple(parts: Iterable[object]) -> tuple[int, int, int]:
@@ -837,6 +872,9 @@ def open_db(
     try:
         conn.row_factory = row_factory
         conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
+        # Before WAL (see apply_auto_vacuum_pragma): the journal_mode pragma writes the header and the
+        # auto-vacuum setting only lands at the first header write.
+        apply_auto_vacuum_pragma(conn, db_label=db_label)
         if wal:
             for attempt in range(wal_lock_retries):
                 try:

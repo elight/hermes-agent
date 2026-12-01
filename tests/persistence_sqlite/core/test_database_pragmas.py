@@ -1,5 +1,7 @@
 """The SQLite connection setup the backend's StoreHolder applies: the journal-mode probe in ``apply_wal_with_fallback``, ``sqlite_support.apply_database_pragmas`` honouring the ``database`` config section, and the configured pragmas reaching the holder's writer, reader and read-only connections."""
 
+import logging
+
 import pytest
 
 import sqlite_support
@@ -204,6 +206,82 @@ class TestApplyDatabasePragmas:
                 for name in ("cache_size", "mmap_size", "temp_store")
             }
             assert after == before
+        finally:
+            conn.close()
+
+
+class TestAutoVacuumPragma:
+    """``database.auto_vacuum``: new files are born INCREMENTAL so maintenance can reclaim pages online
+    while other connections hold the store (a full VACUUM is holder-blocked on a multiplexed gateway).
+    Setting the PRAGMA on an EXISTING mode-0 file is a documented SQLite no-op — the conversion is that
+    file's next full VACUUM; FULL mode itself is refused because it rewrites the file at every transaction
+    close, retiring WAL generations a sibling holds."""
+
+    @staticmethod
+    def _patch_cfg(monkeypatch, cfg):
+        monkeypatch.setattr("hermes_cli.config.load_config_readonly", lambda: cfg)
+
+    def test_fresh_file_is_born_incremental_by_default(self, tmp_path, monkeypatch):
+        import sqlite3
+        from sqlite_support import apply_database_pragmas
+
+        conn = sqlite3.connect(str(tmp_path / "born.db"))
+        try:
+            self._patch_cfg(monkeypatch, {})
+            apply_database_pragmas(conn, db_label="test.db")
+            conn.execute("CREATE TABLE t (x)")
+            assert conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 2
+        finally:
+            conn.close()
+
+    def test_existing_none_file_stays_none_until_a_full_vacuum(self, tmp_path, monkeypatch):
+        import sqlite3
+        from sqlite_support import apply_database_pragmas
+
+        path = str(tmp_path / "legacy.db")
+        seed = sqlite3.connect(path)
+        try:
+            seed.execute("CREATE TABLE t (x)")
+            seed.execute("INSERT INTO t VALUES (1)")
+        finally:
+            seed.commit()
+            seed.close()
+        conn = sqlite3.connect(path)
+        try:
+            self._patch_cfg(monkeypatch, {})
+            apply_database_pragmas(conn, db_label="test.db")
+            conn.execute("CREATE TABLE t2 (x)")
+            assert conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 0
+        finally:
+            conn.close()
+
+    def test_explicit_none_is_honored(self, tmp_path, monkeypatch):
+        import sqlite3
+        from sqlite_support import apply_database_pragmas
+
+        conn = sqlite3.connect(str(tmp_path / "off.db"))
+        try:
+            self._patch_cfg(monkeypatch, {"database": {"auto_vacuum": "none"}})
+            apply_database_pragmas(conn, db_label="test.db")
+            conn.execute("CREATE TABLE t (x)")
+            assert conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 0
+        finally:
+            conn.close()
+
+    def test_full_is_refused_with_a_warning(self, tmp_path, monkeypatch, caplog):
+        import sqlite3
+        import sqlite_support
+        from sqlite_support import apply_database_pragmas
+
+        conn = sqlite3.connect(str(tmp_path / "full.db"))
+        try:
+            self._patch_cfg(monkeypatch, {"database": {"auto_vacuum": "full"}})
+            with caplog.at_level(logging.WARNING, logger=sqlite_support.__name__):
+                apply_database_pragmas(conn, db_label="test.db")
+            conn.execute("CREATE TABLE t (x)")
+            assert conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 0
+            assert any("auto_vacuum" in r.getMessage() and "full" in r.getMessage().lower()
+                       for r in caplog.records)
         finally:
             conn.close()
 
