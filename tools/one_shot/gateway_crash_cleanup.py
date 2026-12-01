@@ -48,7 +48,7 @@ import sys
 import time
 import urllib.request
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, UTC
 from enum import Enum
 from pathlib import Path
 from typing import Callable
@@ -56,7 +56,7 @@ from typing import Callable
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
-from hermes_constants import get_hermes_home  # noqa: E402  (repo module is stdlib-only; HX001)
+from hermes_constants import get_hermes_home
 
 EXIT_OK = 0
 EXIT_NOTHING = 10
@@ -66,6 +66,8 @@ EXIT_ERROR = 30
 KANBAN_WORKER_ARGV = "hermes_cli.kanban_worker_client"
 WEBHOOK_HEALTH_URL = "http://127.0.0.1:8644/health"
 WAL_REPORT_BYTES = 256 * 1024 * 1024
+# Above this, C8 degrades to open+schema readability (see check_c8 docstring).
+C8_SIZE_LIMIT_BYTES = 256 * 1024 * 1024
 SCRATCH_REPORT_BYTES = 100 * 1024 * 1024
 SPAM_THRESHOLD = 60
 DISK_FREE_REPORT_PCT = 10.0
@@ -92,6 +94,7 @@ def subprocess_run(argv: list[str], timeout: float = 30.0) -> subprocess.Complet
     """The single seam for every external observation/mutation. Tests inject a fake."""
     return subprocess.run(
         argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL,
+        check=False,  # every caller branches on returncode; a failing probe is data, not a crash
     )
 
 
@@ -106,7 +109,7 @@ def message_text(entry: dict) -> str:
 def parse_realtime_ts(entry: dict) -> datetime | None:
     raw = entry.get("__REALTIME_TIMESTAMP")
     try:
-        return datetime.fromtimestamp(int(raw) / 1_000_000, tz=timezone.utc)
+        return datetime.fromtimestamp(int(raw) / 1_000_000, tz=UTC)
     except (TypeError, ValueError):
         return None
 
@@ -147,7 +150,7 @@ def classify_journal_events(events: list[tuple[datetime | None, str]]) -> tuple[
 
 def _iso(value: str) -> datetime | None:
     try:
-        return datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        return datetime.fromisoformat(value.strip())
     except (TypeError, ValueError):
         return None
 
@@ -191,7 +194,7 @@ def _parse_systemd_ts(value: str) -> datetime | None:
     if value in ("", "N/A", "N"):
         return None
     try:
-        parsed = datetime.strptime(value, "%a %Y-%m-%d %H:%M:%S %Z").replace(tzinfo=timezone.utc)
+        parsed = datetime.strptime(value, "%a %Y-%m-%d %H:%M:%S %Z").replace(tzinfo=UTC)
     except ValueError:
         return _iso(value)
     return parsed
@@ -544,15 +547,18 @@ def check_c5_profile_configs(ctx: Context) -> CheckResult:
         return CheckResult("C5", "SKIP", "no YAML parser reachable; cannot assess configs")
 
     def ok(path: Path) -> bool:
-        verdict = ctx.yaml_parses(path.read_text())
+        # config-reader: ok — C5 must see RAW bytes: the defect is unparseable YAML,
+        # which a parsing config backend cannot surface; stdlib-only recovery one-shot.
+        verdict = ctx.yaml_parses(path.read_text(encoding="utf-8"))
         return bool(verdict) if verdict is not None else True
 
     broken: list[str] = []
     repaired: list[str] = []
     for path in config_paths:
-        if not path.is_file() or ok(path):
+        if not path.is_file() or ok(path):  # config-reader: ok — raw recovery scan, see note above
             continue
-        candidate = repair_curly_prefix(path.read_text(), lambda body: ctx.yaml_parses(body) is True)
+        candidate = repair_curly_prefix(path.read_text(encoding="utf-8"),  # config-reader: ok — same raw scan
+                                        lambda body: ctx.yaml_parses(body) is True)
         if candidate is None:
             broken.append(str(path))
         elif ctx.mutates("C5", gated=False):
@@ -624,6 +630,7 @@ def check_c8_db_integrity(ctx: Context) -> CheckResult:
     targets += [entry["db"] for entry in iter_kanban_dbs(ctx.home)]
     targets += sorted(profiles_root(ctx.home).glob("*/state.db"))
     problems: list[str] = []
+    large: list[str] = []
     seen: set[str] = set()
     for path in targets:
         if not path.is_file() or str(path) in seen:
@@ -632,18 +639,31 @@ def check_c8_db_integrity(ctx: Context) -> CheckResult:
         verdict = "not ok"
         try:
             con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-            verdict = str(con.execute("PRAGMA quick_check").fetchone()[0])
-            con.close()
+            if path.stat().st_size > C8_SIZE_LIMIT_BYTES:
+                # 'PRAGMA quick_check(N)' bounds ERRORS, not scan cost: a full
+                # quick_check of a multi-GB live DB is minutes of I/O storming
+                # the running gateway. For oversized DBs verify open + schema
+                # readability (catches bad headers/truncation) and say so.
+                con.execute("select count(*) from sqlite_master").fetchone()
+                con.close()
+                verdict = "ok"
+                large.append(f"{path} ({path.stat().st_size // (1024 * 1024)} MiB: schema-only)")
+            else:
+                verdict = str(con.execute("PRAGMA quick_check").fetchone()[0])
+                con.close()
         except sqlite3.Error as exc:
             verdict = f"unreadable: {exc}"
-        if verdict != "ok":
+        if not verdict.startswith("ok"):
             problems.append(f"{path}: {verdict}")
         wal = Path(str(path) + "-wal")
         if wal.exists() and wal.stat().st_size > WAL_REPORT_BYTES:
             problems.append(f"{wal}: uncheckpointed WAL {wal.stat().st_size // (1024*1024)} MiB (not checkpointed; live DB)")
     if problems:
         return CheckResult("C8", "REPORT", "; ".join(problems)[:500], {"problems": problems})
-    return CheckResult("C8", "PASS", f"quick_check ok on {len(seen)} database(s)")
+    detail = f"quick_check ok on {len(seen)} database(s)"
+    if large:
+        detail += f"; schema-only (>{C8_SIZE_LIMIT_BYTES // (1024 * 1024)} MiB): {large}"
+    return CheckResult("C8", "PASS", detail, {"schema_only_large": large})
 
 
 def check_c9_webhook_health(ctx: Context) -> CheckResult:
@@ -764,7 +784,7 @@ def main(argv: list[str] | None = None, run: Callable = subprocess_run,
     mode = "detect" if args.detect_only else "run" if args.run else "dry-run"
     only = frozenset(token.strip().upper() for token in args.only.split(",") if token.strip())
     home = home or Path(get_hermes_home())
-    now = now or datetime.now(timezone.utc)
+    now = now or datetime.now(UTC)
     state_dir = home / "state"
     incident: dict = {}
     results: list[CheckResult] = []

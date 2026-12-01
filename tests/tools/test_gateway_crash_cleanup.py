@@ -19,8 +19,10 @@ import json
 import sqlite3
 import subprocess
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, UTC
 from pathlib import Path
+
+import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _MODULE_PATH = _REPO_ROOT / "tools" / "one_shot" / "gateway_crash_cleanup.py"
@@ -34,9 +36,9 @@ gcc = importlib.util.module_from_spec(_spec)
 sys.modules.setdefault("gateway_crash_cleanup", gcc)
 _spec.loader.exec_module(gcc)
 
-NOW = datetime(2026, 12, 1, 5, 45, 0, tzinfo=timezone.utc)
-DEATH = datetime(2026, 12, 1, 5, 33, 58, tzinfo=timezone.utc)
-RESTART = datetime(2026, 12, 1, 5, 34, 15, tzinfo=timezone.utc)
+NOW = datetime(2026, 12, 1, 5, 45, 0, tzinfo=UTC)
+DEATH = datetime(2026, 12, 1, 5, 33, 58, tzinfo=UTC)
+RESTART = datetime(2026, 12, 1, 5, 34, 15, tzinfo=UTC)
 EST = timezone(timedelta(hours=-5))
 DEATH_LOCAL = datetime(2026, 12, 1, 5, 33, 58, tzinfo=EST)
 RESTART_LOCAL = datetime(2026, 12, 1, 5, 34, 15, tzinfo=EST)
@@ -158,8 +160,10 @@ class TestGatewayState:
         # systemd echoed NRestarts FIRST on the live box even though the query
         # asked for ExecMainStartTimestamp first; positional parsing misbound
         # the restart counter as the start timestamp and the tool went blind.
+        seen: list[list[str]] = []
+
         def fake_run(argv, timeout=30):
-            fake_run.argv = argv
+            seen.append(list(argv))
             return subprocess.CompletedProcess(argv, 0, _systemctl_stdout(), "")
 
         state = gcc.query_gateway_state(fake_run, "hermes-gateway")
@@ -167,11 +171,10 @@ class TestGatewayState:
         assert state["pid"] == 3748900
         assert state["n_restarts"] == 12
         assert state["active"] == "active"
-        assert "--value" not in fake_run.argv
+        assert "--value" not in seen[0]
 
     def test_empty_output_is_unavailable_not_silently_blind(self):
-        import pytest as _pytest
-        with _pytest.raises(gcc.SystemdUnavailable):
+        with pytest.raises(gcc.SystemdUnavailable):
             gcc.query_gateway_state(lambda argv, timeout=30: subprocess.CompletedProcess(argv, 0, "", ""),
                                     "hermes-gateway")
 
@@ -298,6 +301,37 @@ def _jobs(*jobs):
     return {"jobs": list(jobs)}
 
 
+class TestDbIntegrity:
+    def test_small_db_gets_full_quick_check_and_corruption_is_reported(self, tmp_path):
+        home = tmp_path / ".hermes"
+        home.mkdir()
+        good = home / "kanban.db"
+        _make_board(good, [("t1", 1, "done")])
+        ctx = _ctx(tmp_path, home=home)
+        assert gcc.check_c8_db_integrity(ctx).status == "PASS"
+        good.write_bytes(good.read_bytes()[:64] + b"\xff" * 4096)
+        assert gcc.check_c8_db_integrity(ctx).status == "REPORT"
+
+    def test_oversized_db_is_readability_checked_not_full_scanned(self, tmp_path, monkeypatch):
+        # A full quick_check on multi-GB live DBs storms the gateway with I/O;
+        # above the cap the check must only verify open + schema readability.
+        home = tmp_path / ".hermes"
+        home.mkdir()
+        big = home / "state.db"
+        _make_board(big, [("t1", 1, "done")])
+        monkeypatch.setattr(gcc, "C8_SIZE_LIMIT_BYTES", 16)  # any real db is 'huge'
+        result = gcc.check_c8_db_integrity(_ctx(tmp_path, home=home))
+        assert result.status == "PASS"
+        assert "schema-only" in result.detail
+
+    def test_header_garbage_is_reported_even_when_oversized(self, tmp_path, monkeypatch):
+        home = tmp_path / ".hermes"
+        home.mkdir()
+        (home / "state.db").write_bytes(b"not a database" * 100)
+        monkeypatch.setattr(gcc, "C8_SIZE_LIMIT_BYTES", 16)
+        assert gcc.check_c8_db_integrity(_ctx(tmp_path, home=home)).status == "REPORT"
+
+
 class TestMissedCron:
     def test_cron_interval_and_once_jobs_in_the_window_are_missed(self):
         payload = _jobs(
@@ -316,13 +350,13 @@ class TestMissedCron:
             {"j_cron", "j_interval", "j_once"}
 
     def test_croniter_subset_handles_step_range_and_dow(self):
-        monday_0500 = datetime(2026, 11, 30, 5, 0, tzinfo=timezone.utc)
-        monday_0502 = datetime(2026, 11, 30, 5, 2, tzinfo=timezone.utc)
+        monday_0500 = datetime(2026, 11, 30, 5, 0, tzinfo=UTC)
+        monday_0502 = datetime(2026, 11, 30, 5, 2, tzinfo=UTC)
         assert gcc.cron_fires_in("0 5 * * 1", monday_0500, monday_0500)       # Monday
         assert not gcc.cron_fires_in("0 5 * * 2", monday_0500, monday_0502)
         assert gcc.cron_fires_in("*/1 * * * *", monday_0500, monday_0502)
-        assert gcc.cron_fires_in("0 5 * * 7", datetime(2026, 11, 29, 5, 0, tzinfo=timezone.utc),
-                                 datetime(2026, 11, 29, 5, 0, tzinfo=timezone.utc))  # Sunday as 7
+        assert gcc.cron_fires_in("0 5 * * 7", datetime(2026, 11, 29, 5, 0, tzinfo=UTC),
+                                 datetime(2026, 11, 29, 5, 0, tzinfo=UTC))  # Sunday as 7
         assert not gcc.cron_fires_in("bogus", monday_0500, monday_0502)
 
 
