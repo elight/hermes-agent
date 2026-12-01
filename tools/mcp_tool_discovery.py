@@ -9,9 +9,10 @@ import asyncio
 import logging
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import copy_context
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import AsyncIterator, Dict, List, Optional, Set, Tuple
 from tools.mcp_tool_common import _core, _parse_boolish, mcp_server_enabled
 from tools import mcp_tool_config as _config
 from tools import mcp_tool_errors as _errors
@@ -253,8 +254,52 @@ def _resolve_server_lazy(name: str, config: dict) -> bool:
         from hermes_cli.config import load_config
         raw = (load_config().get("mcp") or {}).get("lazy_stdio_bootstrap", True)
     except Exception:
+        logger.debug("MCP lazy-config read failed; defaulting stdio bootstrap to lazy", exc_info=True)
         return True
     return _parse_boolish(raw, default=True)
+
+
+def reap_stdio_after_discovery_enabled() -> bool:
+    """``mcp.reap_stdio_after_discovery`` (default ON, t_6e9db496): startup discovery must spawn
+    every configured stdio server to read its tool list (42 sequential npm boots of 10.6-11.8 s
+    in the incident gateway), and with no reaper those children sat resident for the life of the
+    process (13 leaked ``npm exec rea`` processes 2h16m post-boot). When ON, boot latches a
+    forced recycle on the connected stdio servers once discovery ends; tools stay registered and
+    the first real call reconnects lazily (reaper policy from t_37c21b98)."""
+    try:
+        from hermes_cli.config import load_config
+        raw = (load_config().get("mcp") or {}).get("reap_stdio_after_discovery", True)
+    except Exception:
+        logger.debug("MCP reap-config read failed; defaulting the boot reap ON", exc_info=True)
+        return True
+    return _parse_boolish(raw, default=True)
+
+
+async def reap_stdio_after_discovery() -> None:
+    """Latch the forced stdio recycle and wait (off-loop) for the discovery-era children to
+    die. Executor thread: ``recycle_stdio_servers`` blocks on session-drop; the event loop it
+    wakes is the MCP loop, not this one."""
+    if not reap_stdio_after_discovery_enabled():
+        return
+    loop = asyncio.get_running_loop()
+    reaped = await loop.run_in_executor(None, copy_context().run, _lifecycle.recycle_stdio_servers)
+    if reaped:
+        logger.info("MCP boot reap: recycled %d stdio server(s) after discovery", reaped)
+
+
+@asynccontextmanager
+async def unattended_discovery_scope() -> AsyncIterator[None]:
+    """Boot-discovery scope for unattended processes: interactive OAuth stays suppressed for the
+    whole pass, and on exit — single-profile early return, multiplex tail after EVERY profile
+    pass (cross-profile adoption has then deduped shared connections and a profile whose pass
+    failed cannot strand children the others did connect), or a raise mid-pass — the
+    discovery-era stdio children are recycled (t_6e9db496)."""
+    from tools.mcp_oauth import suppress_interactive_oauth
+    try:
+        with suppress_interactive_oauth():
+            yield
+    finally:
+        await reap_stdio_after_discovery()
 
 
 def _note_connect_failure(name: str, exc: BaseException) -> str:

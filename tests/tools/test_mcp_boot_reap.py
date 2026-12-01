@@ -267,13 +267,13 @@ class TestGatewayBootReapWiring:
         if discover_side_effect is not None:
             _discover = discover_side_effect(calls)
 
-        async def _reap():
-            calls.append("reap")
-
         cfg = SimpleNamespace(multiplex_profiles=multiplex)
+        # Stub only the outermost seam (recycle_stdio_servers): the real scope and the real
+        # config gate run, so the config toggle is exercised, not mocked away.
         with patch("tools.mcp_tool_discovery.discover_mcp_tools", side_effect=_discover), \
-             patch("gateway.run._mcp_reap_after_discovery_enabled", return_value=reap_enabled), \
-             patch("gateway.run._reap_mcp_stdio_after_discovery", new=_reap), \
+             patch("tools.mcp_tool_discovery.reap_stdio_after_discovery_enabled", return_value=reap_enabled), \
+             patch("tools.mcp_tool_lifecycle.recycle_stdio_servers",
+                   side_effect=lambda *a, **k: (calls.append("reap"), 0)[1]), \
              patch("gateway.run._multiplex_profile_homes", return_value=list(profiles)), \
              patch("gateway.run._profile_runtime_scope", side_effect=lambda home: nullcontext()), \
              patch("hermes_startup_watchdog.report_startup_progress"), \
