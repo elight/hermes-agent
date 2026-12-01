@@ -19,6 +19,7 @@ import json
 import sqlite3
 import subprocess
 import sys
+import time
 from datetime import datetime, timedelta, timezone, UTC
 from pathlib import Path
 
@@ -94,6 +95,22 @@ def _hermetic_dispatch_env(monkeypatch):
     for var in ("HERMES_KANBAN_DB", "HERMES_KANBAN_TASK", "HERMES_DELEGATED_CHILD_CONTEXT",
                 "HERMES_TIMEZONE", "HERMES_HOME"):
         monkeypatch.delenv(var, raising=False)
+
+
+@pytest.fixture
+def local_zone_utc(monkeypatch):
+    """Pin 'server local' to UTC so zone-fallback tests are box-independent.
+
+    ``datetime.now().astimezone().tzinfo`` reads the C timezone; TZ+tzset
+    pins it, and teardown re-tzsets after monkeypatch restores the env.
+    """
+    monkeypatch.setenv("TZ", "UTC")
+    if hasattr(time, "tzset"):
+        time.tzset()
+    yield
+    monkeypatch.undo()
+    if hasattr(time, "tzset"):
+        time.tzset()
 
 
 def _systemctl_stdout(start_ts=RESTART, pid=3748900):
@@ -574,13 +591,67 @@ class TestC10EffectiveZone:
         win = (datetime(2026, 12, 1, 13, 0, tzinfo=UTC), datetime(2026, 12, 1, 16, 0, tzinfo=UTC))
         assert gcc.missed_cron_jobs(_jobs(job), *win, profile_config=cfg) == []
 
-    def test_env_timezone_outranks_profile_config(self, tmp_path, monkeypatch):
-        # get_timezone() checks HERMES_TIMEZONE before the config file.
+    def test_env_timezone_outranks_config_for_launch_home(self, tmp_path, monkeypatch,
+                                                          local_zone_utc):
+        # HERMES_TIMEZONE still speaks for the process's OWN (launch) home:
+        # env wins over that home's config.yaml (hermes_time order).
+        proc = tmp_path / "proc-home"
+        proc.mkdir()
+        (proc / "config.yaml").write_text("timezone: America/New_York\n")
+        monkeypatch.setenv("HERMES_HOME", str(proc))
         monkeypatch.setenv("HERMES_TIMEZONE", "UTC")
         job = {"id": "j8", "enabled": True, "schedule": {"kind": "cron", "expr": "0 8 * * *"}}
-        cfg = self._cfg(tmp_path, "timezone: America/New_York\n")
         assert gcc.missed_cron_jobs(_jobs(job), *self.NY_1300Z_WINDOW,
-                                    profile_config=cfg) == []  # 08:00 UTC, not 13:00Z
+                                    profile_config=proc / "config.yaml") == []  # 08:00 UTC, not 13:00Z
+
+    def test_env_timezone_never_leaks_into_routed_profile(self, tmp_path, monkeypatch,
+                                                          local_zone_utc):
+        # Round-3 finding A2: a routed profile's fire runs under multiplex
+        # semantics (cron/plugin_api._home_scope -> routed_profile_fire), and
+        # hermes_time._env_timezone returns "" there — HERMES_TIMEZONE holds
+        # only the DEFAULT profile's value. Reviewer's one-input probe:
+        # env=America/New_York + profile config WITHOUT a timezone key +
+        # no-tz '0 9 * * *' + 13:00-16:00Z window -> []. The leak FALSE-MISSED
+        # it (09:00 NY == 14:00Z); the true zone is server-local (09:00Z,
+        # outside). r3-env-leak.py: 6 of 12 profile homes mismatched.
+        routed = tmp_path / "profiles" / "zoneless"
+        routed.mkdir(parents=True)
+        cfg = routed / "config.yaml"
+        cfg.write_text("# no timezone key\n")
+        monkeypatch.setenv("HERMES_TIMEZONE", "America/New_York")
+        job = {"id": "probe", "enabled": True, "schedule": {"kind": "cron", "expr": "0 9 * * *"}}
+        assert gcc.missed_cron_jobs(_jobs(job),
+                                    datetime(2026, 12, 1, 13, 0, tzinfo=UTC),
+                                    datetime(2026, 12, 1, 16, 0, tzinfo=UTC),
+                                    profile_config=cfg) == []
+
+    def test_routed_profile_zone_is_server_local_under_env(self, tmp_path, monkeypatch,
+                                                           local_zone_utc):
+        # Unit seam (what r3-env-leak.py drives per home): zoneless profile
+        # config + env set -> the resolved zone equals SERVER LOCAL, never
+        # the env zone.
+        routed = tmp_path / "profiles" / "guard-reviewer"
+        routed.mkdir(parents=True)
+        cfg = routed / "config.yaml"
+        cfg.write_text("# no timezone key\n")
+        monkeypatch.setenv("HERMES_TIMEZONE", "America/New_York")
+        zone = gcc._profile_schedule_zone(cfg)
+        ref = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+        assert ref.astimezone(zone).strftime("%H:%M") == "12:00"  # local pinned UTC, not 07:00 NY
+
+    def test_profile_config_timezone_wins_over_env_for_routed_profile(self, tmp_path, monkeypatch,
+                                                                      local_zone_utc):
+        # For a routed profile its own config is the FIRST link (env never
+        # consulted), so a declared profile zone is never shadowed.
+        routed = tmp_path / "profiles" / "tokyo"
+        routed.mkdir(parents=True)
+        cfg = routed / "config.yaml"
+        cfg.write_text("timezone: Asia/Tokyo\n")
+        monkeypatch.setenv("HERMES_TIMEZONE", "America/New_York")
+        # 22:00 JST == 13:00 UTC — fires inside the 13:00-13:30Z window.
+        job = {"id": "j22", "enabled": True, "schedule": {"kind": "cron", "expr": "0 22 * * *"}}
+        assert gcc.missed_cron_jobs(_jobs(job), *self.NY_1300Z_WINDOW,
+                                    profile_config=cfg) == ["j22"]
 
     def test_declared_job_timezone_outranks_env(self, tmp_path, monkeypatch):
         monkeypatch.setenv("HERMES_TIMEZONE", "UTC")
@@ -635,6 +706,31 @@ class TestC10PayloadWiring:
         assert "newyork:j8" in result.detail    # 08:00 EST == 13:00Z — inside window
         assert "zoneless:j23" in result.detail  # 13:23 UTC — inside window
         assert "profiles:" not in result.detail
+
+    def test_env_zone_applies_to_launch_home_payload_only(self, tmp_path, monkeypatch,
+                                                          local_zone_utc):
+        # Round-3 finding A2 at the check_c10 wiring: HERMES_TIMEZONE may
+        # resolve the LAUNCH HOME's own no-tz jobs but must never reach a
+        # profiles/<p> payload. Same job/expression/window under both homes;
+        # only the launch-home one lives in 09:00 EST == 14:00Z.
+        hermes = tmp_path / ".hermes"
+        (hermes / "cron").mkdir(parents=True)
+        (hermes / "config.yaml").write_text("# no timezone key\n")
+        (hermes / "cron" / "jobs.json").write_text(json.dumps({"jobs": [
+            {"id": "r9", "enabled": True, "schedule": {"kind": "cron", "expr": "0 9 * * *"}}]}))
+        zl = hermes / "profiles" / "zoneless"
+        (zl / "cron").mkdir(parents=True)
+        (zl / "config.yaml").write_text("# no timezone key\n")
+        (zl / "cron" / "jobs.json").write_text(json.dumps({"jobs": [
+            {"id": "p9", "enabled": True, "schedule": {"kind": "cron", "expr": "0 9 * * *"}}]}))
+        monkeypatch.setenv("HERMES_HOME", str(hermes))
+        monkeypatch.setenv("HERMES_TIMEZONE", "America/New_York")
+        ctx = _ctx(tmp_path, mode="dry-run",
+                   death_ts=datetime(2026, 12, 1, 13, 0, tzinfo=UTC),
+                   start_ts=datetime(2026, 12, 1, 16, 0, tzinfo=UTC))
+        result = gcc.check_c10_missed_cron(ctx)
+        assert "default:r9" in result.detail       # launch home: env NY -> 14:00Z, in window
+        assert "zoneless:p9" not in result.detail  # routed: server-local 09:00Z, outside
 
 
 # -- exit codes / idempotence / freshness ----------------------------------------

@@ -483,17 +483,46 @@ def configured_timezone_name(config_path: Path) -> str:
     return ""
 
 
+def _env_timezone_may_speak(profile_config: Path | None) -> bool:
+    """Does ``HERMES_TIMEZONE`` speak for the payload owning ``profile_config``?
+
+    Hermes: a fire for a profile OTHER than the process's own runs under
+    multiplex semantics (``cron/plugin_api._home_scope`` →
+    ``routed_profile_fire``), and ``hermes_time._env_timezone`` (:67-75)
+    then returns "" — the env var holds only the launch/default profile's
+    value and NEVER speaks for a routed profile (round-3 finding A2: it
+    leaked NY into 6 of 12 profile homes that have no ``timezone:`` key).
+    ``profile_config=None`` means "the process's own home" (an operator
+    running the tool by hand), which is the launch home by definition.
+    Home identity compares through Hermes' own ``hermes_home_key`` seam.
+    """
+    if profile_config is None:
+        return True
+    payload_home = Path(profile_config).parent
+    try:
+        from hermes_constants import get_hermes_home as _ghh, hermes_home_key
+        return hermes_home_key(payload_home) == hermes_home_key(_ghh())
+    except Exception:
+        # hermes_constants unreachable: compare against the process home
+        # directly (never via a name the failed import may not have bound).
+        return payload_home == Path(os.environ.get("HERMES_HOME", "") or (Path.home() / ".hermes")).expanduser()
+
+
 def _profile_schedule_zone(profile_config: Path | None):
     """Where Hermes schedules jobs that declare no timezone of their own.
 
     Mirrors cron/jobs.py:1243 (``zone = job_zone or get_timezone() or
-    base_time.tzinfo``) with hermes_time._resolve_timezone_name's order:
-    ``HERMES_TIMEZONE`` first, then THIS payload's own profile ``config.yaml``
-    ``timezone:``, then server local. Resolved PER PAYLOAD — profiles run
-    different zones, and a process-wide read mis-slotted every other-profile
-    no-tz job (round-2 finding A: 6 of 96 live profile-inherit cases).
+    base_time.tzinfo``) with hermes_time's order, corrected for routing:
+    ``HERMES_TIMEZONE`` FIRST but only for the launch home's own payload
+    (:func:`_env_timezone_may_speak`) — routed profiles go straight to their
+    own ``config.yaml`` ``timezone:`` — then server local. Resolved PER
+    PAYLOAD — profiles run different zones, and a process-wide read
+    mis-slotted every other-profile no-tz job (round-2 finding A: 6 of 96
+    live profile-inherit cases; round-3 finding A2: env leaked past it).
     """
-    name = os.environ.get("HERMES_TIMEZONE", "").strip()
+    name = ""
+    if _env_timezone_may_speak(profile_config):
+        name = os.environ.get("HERMES_TIMEZONE", "").strip()
     if not name:
         config = profile_config if profile_config is not None else get_hermes_home() / "config.yaml"
         name = configured_timezone_name(config)
@@ -512,9 +541,11 @@ def missed_cron_jobs(jobs_payload: dict, death: datetime, restart: datetime,
     :func:`_profile_schedule_zone`); comparing the UTC outage window against
     the wrong wall clock FALSE-PASSED / FALSE-MISSED real jobs (round-1:
     declared-tz; round-2: profile-inherit). ``profile_config`` is the
-    ``config.yaml`` of the profile OWNING this jobs.json payload; omitting
-    it resolves against the process home (an operator running the tool by
-    hand). Unknown zone names assess as UTC, never dropped.
+    ``config.yaml`` of the profile OWNING this jobs.json payload;
+    ``HERMES_TIMEZONE`` is consulted only when that config belongs to the
+    process's launch home (or is omitted) — a routed profile never inherits
+    the env zone (round-3 finding A2). Unknown zone names assess as UTC,
+    never dropped.
     """
     missed: list[str] = []
     profile_zone = None  # lazy: only payloads holding a no-tz cron job pay the config read
