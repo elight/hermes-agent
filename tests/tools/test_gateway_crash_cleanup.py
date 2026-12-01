@@ -241,6 +241,82 @@ class TestCurlyRepair:
         assert gcc.check_c5_profile_configs(ctx).status == "SKIP"
 
 
+# -- YAML seam: the oracle must be the config's CONSUMER (round-1 finding) --------
+
+
+class TestYamlSeam:
+    def test_seam_validates_with_the_consumer_never_pyyaml(self, monkeypatch):
+        # Round-1 differential: PyYAML validates a duplicate-key document the
+        # consumer (hermes_yaml, DuplicateKeyError) rejects — a PyYAML-oracled
+        # '{}}' repair reports FIXED on bytes Hermes still cannot read.
+        seen: list[str] = []
+
+        class FakeHermesYaml:
+            @staticmethod
+            def safe_load(text):
+                seen.append("hermes_yaml")
+                raise ValueError("consumer rejects duplicate keys")
+
+        class FakePyYaml:
+            @staticmethod
+            def safe_load(text):
+                seen.append("yaml")
+
+        monkeypatch.setitem(sys.modules, "hermes_yaml", FakeHermesYaml)
+        monkeypatch.setitem(sys.modules, "yaml", FakePyYaml)
+        assert gcc.yaml_parses_or_none("x: 1\nx: 2\n") is False
+        assert seen == ["hermes_yaml"]
+
+    def test_seam_skips_when_consumer_unreachable_even_if_pyyaml_present(self, monkeypatch):
+        class FakePyYaml:
+            @staticmethod
+            def safe_load(text):
+                pass  # PyYAML would happily accept the duplicate-key doc
+
+        monkeypatch.setitem(sys.modules, "hermes_yaml", None)  # import -> ImportError
+        monkeypatch.setitem(sys.modules, "yaml", FakePyYaml)
+        # No weaker-oracle fallback: None (SKIP), never True.
+        assert gcc.yaml_parses_or_none("x: 1\nx: 2\n") is None
+
+    def test_real_consumer_rejects_duplicate_keys(self):
+        if gcc.yaml_parses_or_none("x: 1") is None:
+            pytest.skip("hermes_yaml seam unreachable on this interpreter")
+        assert gcc.yaml_parses_or_none("x: 1\n") is True
+        assert gcc.yaml_parses_or_none("x: 1\nx: 2\n") is False
+
+
+class TestC5ConsumerOracle:
+    """Round-1 finding via the DEFAULT seam (the real hermes_yaml when this
+    interpreter can import it; skipped otherwise): a '{}}' file whose remainder
+    the consumer rejects must be REPORTed, never written."""
+
+    def _home_cfg(self, tmp_path, body):
+        home = tmp_path / ".hermes"
+        (home / "profiles" / "pecm").mkdir(parents=True)
+        cfg = home / "profiles" / "pecm" / "config.yaml"
+        cfg.write_text(body)
+        return home, cfg
+
+    def test_duplicate_key_remainder_is_reported_never_written(self, tmp_path):
+        if gcc.yaml_parses_or_none("x: 1") is None:
+            pytest.skip("hermes_yaml seam unreachable on this interpreter")
+        body = "{}\nx: 1\nx: 2\n"  # reviewer harness 'duplicate-key' shape (FALSE_REPAIR=1)
+        home, cfg = self._home_cfg(tmp_path, body)
+        ctx = _ctx(tmp_path, mode="run", home=home, yaml_parses=gcc.yaml_parses_or_none)
+        result = gcc.check_c5_profile_configs(ctx)
+        assert result.status == "REPORT"
+        assert cfg.read_text() == body  # untouched — no silent corruption
+
+    def test_clean_curly_defect_repairs_under_the_real_consumer(self, tmp_path):
+        if gcc.yaml_parses_or_none("x: 1") is None:
+            pytest.skip("hermes_yaml seam unreachable on this interpreter")
+        home, cfg = self._home_cfg(tmp_path, "{}\nmodel:\n  default: flashnext\n")
+        ctx = _ctx(tmp_path, mode="run", home=home, yaml_parses=gcc.yaml_parses_or_none)
+        result = gcc.check_c5_profile_configs(ctx)
+        assert result.status == "FIXED"
+        assert cfg.read_text() == "model:\n  default: flashnext\n"
+
+
 # -- C4 stale kanban claims -----------------------------------------------------
 
 
@@ -274,7 +350,7 @@ class TestStaleClaims:
         assert "t1" in result.detail and "t4" in result.detail
         assert run.calls == []
 
-    def test_run_reclaims_each_stale_claim_with_the_right_board(self, tmp_path):
+    def test_run_reclaims_each_stale_claim_with_an_explicit_board(self, tmp_path):
         home = self._home_with_boards(tmp_path)
         run = FakeRun()
         ctx = _ctx(tmp_path, mode="run", home=home, run=run, pid_alive=lambda pid: pid == 4242)
@@ -282,10 +358,33 @@ class TestStaleClaims:
         assert result.status == "FIXED"
         reclaimed = [call for call in run.calls if "reclaim" in call]
         assert len(reclaimed) == 2
+        # Round-1 finding: a reclaim argv without --board resolves through
+        # get_current_board(), silently targeting whatever board is CURRENT —
+        # not the DB the row was scanned from. Every reclaim must name the
+        # slug that resolves to its own file (shared kanban.db == 'default',
+        # per kanban_db.kanban_db_path).
+        for call in reclaimed:
+            assert "--board" in call
         default_call = next(call for call in reclaimed if "t1" in call)
-        assert "--board" not in default_call and "--reason" in default_call
+        assert default_call[default_call.index("--board") + 1] == "default"
+        assert "--reason" in default_call
         board_call = next(call for call in reclaimed if "t4" in call)
         assert board_call[board_call.index("--board") + 1] == "b1"
+
+    def test_db_without_a_board_slug_is_held_never_misreclaimed(self, tmp_path):
+        # '--board default' resolves to <root>/kanban.db, so it does NOT
+        # address the legacy boards/default/kanban.db husk. A row that no slug
+        # resolves to must be held (REPORT), never reclaimed via the current
+        # board.
+        home = tmp_path / ".hermes"
+        _make_board(home / "kanban" / "boards" / "default" / "kanban.db",
+                    [("t9", 999997, "running")])
+        run = FakeRun()
+        ctx = _ctx(tmp_path, mode="run", home=home, run=run, pid_alive=lambda pid: False)
+        result = gcc.check_c4_stale_claims(ctx)
+        assert result.status == "REPORT"
+        assert all("reclaim" not in call for call in run.calls)
+        assert "t9" in result.detail
 
     def test_healthy_board_passes(self, tmp_path):
         home = tmp_path / ".hermes"
@@ -358,6 +457,30 @@ class TestMissedCron:
         assert gcc.cron_fires_in("0 5 * * 7", datetime(2026, 11, 29, 5, 0, tzinfo=UTC),
                                  datetime(2026, 11, 29, 5, 0, tzinfo=UTC))  # Sunday as 7
         assert not gcc.cron_fires_in("bogus", monday_0500, monday_0502)
+
+
+class TestMissedCronTimezones:
+    # Round-1 finding: Hermes evaluates each cron job in the job's DECLARED
+    # timezone (cron/jobs.py uses croniter in job['timezone']); the minute-walk
+    # in UTC FALSE-PASSED 3 of 10 declared-tz jobs on the live box.
+
+    def test_declared_timezone_job_is_assessed_in_local_wall_clock(self):
+        # 2026-12-01 is EST (UTC-5): 09:00 local == 14:00 UTC.
+        ny_job = {"id": "j_ny", "enabled": True, "timezone": "America/New_York",
+                  "schedule": {"kind": "cron", "expr": "0 9 * * *"}}
+        utc_job = {"id": "j_utc", "enabled": True, "timezone": "UTC",
+                   "schedule": {"kind": "cron", "expr": "0 9 * * *"}}
+        payload = _jobs(ny_job, utc_job)
+        death = datetime(2026, 12, 1, 14, 0, tzinfo=UTC)
+        restart = datetime(2026, 12, 1, 15, 0, tzinfo=UTC)
+        assert gcc.missed_cron_jobs(payload, death, restart) == ["j_ny"]
+
+    def test_unknown_timezone_falls_back_to_utc_and_is_never_dropped(self):
+        job = {"id": "j_bad", "enabled": True, "timezone": "Mars/Olympus_Mons",
+               "schedule": {"kind": "cron", "expr": "0 9 * * *"}}
+        death = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
+        restart = datetime(2026, 12, 1, 9, 5, tzinfo=UTC)
+        assert gcc.missed_cron_jobs(_jobs(job), death, restart) == ["j_bad"]
 
 
 # -- exit codes / idempotence / freshness ----------------------------------------

@@ -33,7 +33,8 @@ State files (the only paths this tool writes, besides --report):
   <HERMES_HOME>/state/gateway-crash-cleanup.last.json   idempotence key
   <HERMES_HOME>/state/gateway-crash-cleanup.log.jsonl   append-only history
 
-Stdlib only; the single repo import (hermes_constants) is itself stdlib-only.
+Stdlib plus two repo imports: hermes_constants (stdlib-only) and hermes_yaml
+(the ruamel-backed parser Hermes actually reads configs with — C5's oracle).
 """
 from __future__ import annotations
 
@@ -52,6 +53,7 @@ from datetime import datetime, timedelta, timezone, UTC
 from enum import Enum
 from pathlib import Path
 from typing import Callable
+from zoneinfo import ZoneInfo
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
@@ -262,19 +264,34 @@ def repair_curly_prefix(text: str, yaml_parses: Callable[[str], bool]) -> str | 
     return remainder
 
 
-def yaml_parses_or_none(text: str) -> bool | None:
-    """True/False if a YAML parser is reachable in this interpreter, None if not.
+def consumer_yaml_load() -> Callable[[str], object] | None:
+    """The repo's ``hermes_yaml.safe_load`` — the parser that will actually
+    read these configs — or None when this interpreter cannot import it.
 
-    The tool is stdlib-only; PyYAML is used opportunistically because Hermes'
-    own config files are YAML and the interpreter running this checkout tool
-    almost always has it. Without it C5 skips rather than guesses.
+    PyYAML is deliberately NOT a fallback. The round-1 differential (reviewer
+    harness, 22 shapes, 2026-12-01) measured PyYAML accepting a duplicate-key
+    document the consumer rejects with DuplicateKeyError: a PyYAML-oracled
+    '{}}' repair reported FIXED on bytes Hermes still could not read. A weaker
+    parser must not vouch for the consumer's files.
     """
     try:
-        import yaml
+        import hermes_yaml  # repo root (sys.path inserted above); ruamel-backed
     except ImportError:
         return None
+    return hermes_yaml.safe_load
+
+
+def yaml_parses_or_none(text: str) -> bool | None:
+    """True/False per the CONSUMER's parser; None when it is unreachable.
+
+    None makes C5 skip loudly: guessing with a weaker oracle is how silent
+    config corruption ships.
+    """
+    load = consumer_yaml_load()
+    if load is None:
+        return None
     try:
-        yaml.safe_load(text)
+        load(text)
         return True
     except Exception:
         return False
@@ -314,13 +331,25 @@ def profiles_root(home: Path) -> Path:
 
 
 def iter_kanban_dbs(home: Path) -> list[dict]:
-    """Every board DB with the board slug needed to reclaim against it."""
+    """Every board DB with the CLI board slug that EXACTLY addresses it.
+
+    ``hermes kanban --board <slug>`` resolves ``default`` to
+    ``<root>/kanban.db`` and any other slug to
+    ``<root>/kanban/boards/<slug>/kanban.db`` (kanban_db._board_path; an
+    explicit ``--board`` also outranks the HERMES_KANBAN_DB pin). A row whose
+    board is None is therefore UNADDRESSABLE and C4 refuses to reclaim it: an
+    argv without ``--board`` falls through to get_current_board() and silently
+    targets whatever board is current (measured 2026-12-01: current ==
+    island-of-misfit-cards, NOT the shared DB). The legacy ``boards/default/``
+    husk is not what the ``default`` slug resolves to, so it maps to None.
+    """
     shared = shared_home(home)
     found: list[dict] = []
     if (shared / "kanban.db").exists():
-        found.append({"db": shared / "kanban.db", "board": None, "home": shared})
+        found.append({"db": shared / "kanban.db", "board": "default", "home": shared})
     for db in sorted((shared / "kanban" / "boards").glob("*/kanban.db")):
-        found.append({"db": db, "board": db.parent.name, "home": shared})
+        slug = db.parent.name
+        found.append({"db": db, "board": None if slug == "default" else slug, "home": shared})
     return found
 
 
@@ -389,6 +418,16 @@ def cron_fires_in(expr: str, start: datetime, end: datetime) -> bool:
     return False
 
 
+def _cron_zone(tzname) -> ZoneInfo | None:
+    """ZoneInfo for a job's declared timezone; None for absent/UTC/bogus names."""
+    if not tzname or tzname in ("UTC", "Etc/UTC"):
+        return None
+    try:
+        return ZoneInfo(str(tzname))
+    except Exception:
+        return None
+
+
 def missed_cron_jobs(jobs_payload: dict, death: datetime, restart: datetime) -> list[str]:
     """Job ids whose schedule should have fired inside [death, restart]."""
     missed: list[str] = []
@@ -399,7 +438,16 @@ def missed_cron_jobs(jobs_payload: dict, death: datetime, restart: datetime) -> 
         kind = sched.get("kind")
         last_run = _iso(job.get("last_run_at") or "")
         if kind == "cron" and sched.get("expr"):
-            if cron_fires_in(sched["expr"], death, restart):
+            # Hermes' scheduler (cron/jobs.py) evaluates the expression with
+            # croniter in the job's DECLARED timezone; comparing the UTC
+            # outage window against local wall-clock fields FALSE-PASSED
+            # declared-tz jobs (round-1 differential: 3 of 10). Unknown zone
+            # names fall back to UTC — assessed conservatively, never dropped.
+            lo, hi = death, restart
+            zone = _cron_zone(job.get("timezone"))
+            if zone is not None and death.tzinfo and restart.tzinfo:
+                lo, hi = death.astimezone(zone), restart.astimezone(zone)
+            if cron_fires_in(sched["expr"], lo, hi):
                 missed.append(str(job.get("id")))
         elif kind == "interval" and last_run is not None:
             due = last_run + timedelta(minutes=int(sched.get("minutes") or 0))
@@ -526,17 +574,25 @@ def check_c4_stale_claims(ctx: Context) -> CheckResult:
         return CheckResult("C4", "REPORT", "cannot read board DB(s): " + "; ".join(unreadable)[:400])
     if not stuck:
         return CheckResult("C4", "PASS", "no stale running claims with dead workers")
+    held = [item for item in stuck if not item["board"]]
     if not ctx.mutates("C4", gated=False):
+        note = f"; {len(held)} unaddressable by slug (would be held)" if held else ""
         return CheckResult("C4", "SKIP", f"dry-run: would reclaim {len(stuck)} claim(s): "
-                                         f"{[item['task'] for item in stuck]}", {"stuck": stuck})
+                                         f"{[item['task'] for item in stuck]}{note}", {"stuck": stuck})
     reclaimed = 0
     for item in stuck:
-        argv = ["hermes", "kanban"]
-        if item["board"]:
-            argv += ["--board", item["board"]]
-        argv += ["reclaim", item["task"], "--reason", "gateway-crash-cleanup"]
+        if not item["board"]:
+            continue  # never let --board fall through to the CURRENT board's DB
+        argv = ["hermes", "kanban", "--board", item["board"],
+                "reclaim", item["task"], "--reason", "gateway-crash-cleanup"]
         env_proc = ctx.run(argv, timeout=60)
         reclaimed += 1 if env_proc.returncode == 0 else 0
+    if held:
+        return CheckResult("C4", "REPORT",
+                           f"reclaimed {reclaimed}/{len(stuck) - len(held)} addressable claim(s); held "
+                           f"{len(held)} in DBs no board slug resolves to (human needed): "
+                           f"{[(item['task'], str(item['db'])) for item in held]}"[:400],
+                           {"stuck": stuck, "held": [item["task"] for item in held]})
     status = "FIXED" if reclaimed == len(stuck) else "REPORT"
     return CheckResult("C4", status, f"reclaimed {reclaimed}/{len(stuck)} stale claim(s)", {"stuck": stuck})
 
@@ -544,7 +600,8 @@ def check_c4_stale_claims(ctx: Context) -> CheckResult:
 def check_c5_profile_configs(ctx: Context) -> CheckResult:
     config_paths = [ctx.home / "config.yaml"] + sorted(profiles_root(ctx.home).glob("*/config.yaml"))
     if ctx.yaml_parses("x: 1") is None:
-        return CheckResult("C5", "SKIP", "no YAML parser reachable; cannot assess configs")
+        return CheckResult("C5", "SKIP", "hermes_yaml (the config consumer) unreachable in this "
+                                         "interpreter; refusing weaker-parser assessment")
 
     def ok(path: Path) -> bool:
         # RAW byte scan by design; markers below are per-call escapes accepted by the guard.
