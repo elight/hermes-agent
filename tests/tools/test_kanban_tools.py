@@ -1143,8 +1143,11 @@ def test_create_subscribes_tui_session_via_session_key(monkeypatch, worker_env):
     """TUI / desktop sessions don't have a platform/chat_id (single
     local channel), but the parent process exports HERMES_SESSION_KEY.
     We should still auto-subscribe, with platform='tui' and
-    chat_id=<key>."""
+    chat_id=<key>. The key names a live session: its ``sessions`` row exists."""
+    from hermes_constants import get_hermes_home
+    from tests.fixtures.storage_seed import seed_session
     from tools import kanban_tools as kt
+    seed_session(storage_handle(get_hermes_home()), "tui-session-abc", "tui")
     monkeypatch.delenv("HERMES_SESSION_PLATFORM", raising=False)
     monkeypatch.delenv("HERMES_SESSION_CHAT_ID", raising=False)
     monkeypatch.delenv("HERMES_SESSION_THREAD_ID", raising=False)
@@ -1263,6 +1266,43 @@ def test_live_tui_session_key_fails_open_to_original_key(monkeypatch):
     import hermes_cli.profiles as profiles_mod
     monkeypatch.setattr(profiles_mod, "profile_exists", lambda name: False)
     assert kt._live_tui_session_key("stale-key", "ghost-profile") == "stale-key"
+
+
+def test_live_tui_session_key_returns_none_for_deleted_session(worker_env):
+    """t_aa2a1803: the inherited HERMES_SESSION_KEY can name a session whose row was deleted
+    (the gateway's retired legacy TUI identity). An OPENABLE store that has no row for the key
+    or its resolved tip is positive proof of death: return None so the caller refuses the
+    subscription, never echo the dead key."""
+    from hermes_constants import get_hermes_home
+    from tools import kanban_tools as kt
+
+    storage_handle(get_hermes_home())  # openable store, no sessions row anywhere
+    assert kt._live_tui_session_key("20261006_231643_d06939", "default") is None
+
+
+def test_create_refuses_tui_subscription_under_dead_chat_id(monkeypatch, worker_env):
+    """t_aa2a1803 leak: a dispatched worker inherited the gateway's retired legacy TUI key
+    (a deleted session id). kanban_create must report ``subscribed=False`` and write NO row —
+    a tui sub whose chat_id names no live session can never be polled, and every create
+    through that identity minted another dead row the notifier rescans forever."""
+    from hermes_constants import get_hermes_home
+    from tools import kanban_tools as kt
+
+    storage_handle(get_hermes_home())  # openable but empty: the dead key names no row
+    monkeypatch.delenv("HERMES_SESSION_PLATFORM", raising=False)
+    monkeypatch.delenv("HERMES_SESSION_CHAT_ID", raising=False)
+    monkeypatch.setenv("HERMES_SESSION_KEY", "20261006_231643_d06939")
+    monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
+    monkeypatch.setenv("HERMES_PROFILE", "default")
+
+    out = kt._handle_create({
+        "title": "ghost sub refused",
+        "assignee": "peer",
+    })
+    d = json.loads(out)
+    assert d["ok"] is True
+    assert d["subscribed"] is False, d
+    assert _list_subs_for_task(d["task_id"]) == []
 
 
 def test_create_respects_auto_subscribe_on_create_false(monkeypatch, worker_env, tmp_path):
