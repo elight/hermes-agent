@@ -712,7 +712,88 @@ def _export_markdown_single(store, args, export_one, output_dir, lineage_is_logi
 
 # -- delete / prune / archive -------------------------------------------------
 
+def _read_delete_ids(from_file: str):
+    """Session ids listed in *from_file* ('-' = stdin), one per line; blank and '#' lines ignored,
+    order preserved, duplicates collapsed. Returns None (after printing) when the source is unreadable."""
+    if from_file == "-":
+        text = sys.stdin.read()
+    else:
+        path = Path(from_file).expanduser()
+        if not path.is_file():
+            print(f"Error: --from-file '{from_file}' is not a file.")
+            return None
+        text = path.read_text(encoding="utf-8")
+    ids, seen = [], set()
+    for line in text.splitlines():
+        raw = line.strip()
+        if not raw or raw.startswith("#") or raw in seen:
+            continue
+        seen.add(raw)
+        ids.append(raw)
+    return ids
+
+
+def _cmd_delete_from_file(args, persistence) -> int | None:
+    """Bulk `delete --from-file`: resolve every listed id, delete them in ONE delete_many
+    transaction (ghost resolution + live-lease guards included), report deleted / kept / unresolved.
+
+    The single-id path pays a full process boot per invocation (~26 s/session measured; 1698
+    sessions ~ 12 h). delete_many took the same 1698 in 40 s with the same guards, so this is the
+    only sane bulk surface for scripts and cron wrappers.
+    """
+    ids = _read_delete_ids(args.from_file)
+    if ids is None:
+        return 2
+    if not ids:
+        print("No session ids listed (--from-file is empty after blank/# lines).")
+        return 1
+    if not args.yes:
+        refused = _confirm_or_exit_code(f"Delete {len(ids)} listed session(s) and all their messages? [y/N] ",
+                                        declined="Aborted.")
+        if refused is not None:
+            return refused
+    resolved, unresolved = [], set()
+    for raw in ids:
+        # delete_many skips unknown ids SILENTLY — resolving first is what turns a typo into a
+        # report instead of a phantom success.
+        found = persistence.sessions.resolve_id(raw)
+        if found is None:
+            unresolved.add(raw)
+        elif found not in resolved:
+            resolved.append(found)
+    if not resolved:
+        print("No listed id resolves to a session in this store. Nothing deleted.")
+        for raw in sorted(unresolved)[:15]:
+            print(f"  not found: {raw}")
+        return 1
+    outcome = persistence.sessions.delete_many(resolved, skip_guarded=True, media_root=_media_root())
+    from session_retention import after_sessions_removed
+    if outcome.removed_ids:  # the delete ran: its post-commit work follows
+        after_sessions_removed(persistence, persistence.scope.profile_dir, outcome.removed_ids,
+                               reason="delete",
+                               primary=resolved[0] if len(resolved) == 1 else None,
+                               sessions_dir=_sessions_dir())
+    print(f"Deleted {outcome.deleted} session(s)"
+          + (f" from {len(resolved)} resolved id(s)" if outcome.deleted != len(resolved) else "") + ".")
+    if outcome.skipped_guarded:
+        n = len(outcome.skipped_guarded)
+        noun = "session" if n == 1 else "sessions"
+        print(f"{n} {noun} held by a live lease or guard {'was' if n == 1 else 'were'} kept.")
+    if unresolved:
+        noun = "id" if len(unresolved) == 1 else "ids"
+        sample = ", ".join(sorted(unresolved)[:5])
+        print(f"{len(unresolved)} {noun} not found (skipped, never guessed): {sample}")
+
+
 def _cmd_delete(args, *, persistence=None):
+    if getattr(args, "from_file", None):
+        if args.session_id:
+            print("Give either one session id or --from-file, not both.")
+            return 2
+        return _cmd_delete_from_file(args, persistence)
+    if not args.session_id:
+        print("Usage: hermes sessions delete <id> | hermes sessions delete --from-file PATH ('-' = stdin)")
+        return 2
     resolved_session_id = persistence.sessions.resolve_id(args.session_id)
     if not resolved_session_id:
         return _not_found(args.session_id)
