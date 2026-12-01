@@ -812,7 +812,7 @@ def apply_auto_vacuum_pragma(conn: sqlite3.Connection, *, db_label: str = "state
     try:
         from hermes_cli.config import cfg_get, load_config_readonly  # local: avoids a circular import
         raw_mode = cfg_get(load_config_readonly(), "database", "auto_vacuum", default="incremental")
-    except Exception:
+    except Exception:  # health: allow BLE001 -- config read failure degrades to the default; store open must never abort
         raw_mode = "incremental"
     mode = str(raw_mode).strip().lower() if raw_mode is not None else "incremental"
     if mode == "full":

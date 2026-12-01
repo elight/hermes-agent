@@ -722,7 +722,7 @@ def _read_delete_ids(from_file: str):
         if not path.is_file():
             print(f"Error: --from-file '{from_file}' is not a file.")
             return None
-        text = path.read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8-sig")
     ids, seen = [], set()
     for line in text.splitlines():
         raw = line.strip()

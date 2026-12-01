@@ -2218,12 +2218,9 @@ DEFAULT_CONFIG = {
         # Open, pinned, or mid-turn sessions are never deleted; stale automation sessions whose
         # process died are *closed*, then get a full retention window before removal.
         # ON by default: an unbounded state.db is the top disk failure mode on busy installs
-        # (one active writer measured ~55 MB/h). Set auto_prune: false to keep every ended session;
-        # while it is on, the low-disk prompt never fires (there is nothing left to ask).
+        # (one active writer measured ~55 MB/h). Set auto_prune: false to keep every ended session.
         "auto_prune": True,
-        # Inactive days of ended-session history to keep (= `hermes sessions prune`). 30 covers the
-        # measured message-mass tail on busy fleets (nearly everything is <30 days old); high-volume
-        # fleets pin lower (14). Raise it on personal installs that want more history.
+        # Inactive days of ended-session history to keep; measured fleet mass is <30 d (pin 14).
         "retention_days": 30,
         # Auto-archive (soft-hide, never delete) sessions with no activity for auto_archive_days,
         # once per min_interval_hours. Pinned sessions are exempt.
@@ -2241,15 +2238,6 @@ DEFAULT_CONFIG = {
         # Minimum hours between auto-maintenance runs (tracked in state.db state_meta, shared across
         # processes).
         "min_interval_hours": 24,
-        # Byte budget for state.db (null = off). When the store exceeds it, the housekeeping pass
-        # exports the OLDEST closed sessions older than budget_grace_days to JSONL in
-        # budget_archive_dir, verifies the archive, and only then deletes them (lease-guarded bulk
-        # delete; pinned rows are never candidates). NO archive_dir means NO deletion — the refusal
-        # logs at WARNING. Sizing: personal ~2-3 GB; busy multi-agent fleets 2 GB per secondary
-        # profile, 3 GB for the main one. The age window alone cannot bound size (~55 MB/h writer).
-        "max_bytes": None,
-        "budget_archive_dir": None,
-        "budget_grace_days": 14,
 
         # Notice about the compact FTS layout (reclaims ~60%+ of state.db). OPT-IN: legacy indexes
         # stay until `hermes sessions optimize-storage` runs, since the rebuild is disk-heavy on

@@ -180,6 +180,85 @@ def _seconds_since(now: float, raw) -> Optional[float]:
         return None
 
 
+def _reclaim_after_prune(store, admin: StoreAdmin, result: dict[str, Any], *, now: float,
+                         min_vacuum_freelist_ratio: float) -> None:
+    """VACUUM / online-reclaim decision tree for a prune that freed rows (mutates *result*).
+
+    The exclusive full rewrite is automatic only while no other holder exists. While holders
+    exist: an INCREMENTAL file hands its tail pages back online; a mode-none file at
+    ``RECLAIM_DEFER_ALERT_RATIO`` or above warns loudly (one-time conversion via
+    ``hermes sessions vacuum``). Reclaim/VACUUM failures never spoil the prune result.
+    """
+    result["freelist_ratio"] = ratio = admin.freelist_ratio()
+    # The ratio gate runs BEFORE the holder scan: on a 30+ process box the holder scan is
+    # a full psutil walk. Skip only when NEITHER arm has anything to win: a full VACUUM
+    # needs the ratio above its (injectable) threshold, and online reclaim needs the
+    # 15% floor — between the floors an INCREMENTAL file can still hand tail pages back.
+    if ratio is not None and ratio <= min_vacuum_freelist_ratio and ratio < ONLINE_RECLAIM_MIN_FREELIST_RATIO:
+        logger.debug("state.db auto-maintenance: skipping VACUUM, only "
+                     "%.1f%% of pages reclaimable (threshold %.0f%%)",
+                     ratio * 100.0, min_vacuum_freelist_ratio * 100.0)
+    else:
+        # VACUUM retires the store generation another writer still holds, which every agent
+        # then refuses turns in: automatic maintenance only ever SKIPS while a holder exists.
+        holders = admin.vacuum_blockers()
+        if holders:
+            result["vacuum_skipped_holders"] = len(holders)
+            logger.debug(
+                "state.db auto-maintenance: skipping VACUUM, %d other process(es) hold the "
+                "store or a WAL sidecar (%s)",
+                len(holders), ", ".join(f"{pid}:{target}" for pid, target in holders[:3]))
+            # Online reclaim arm. A full VACUUM needs the store to ourselves, but an INCREMENTAL
+            # file can hand its tail pages back RIGHT NOW: PRAGMA incremental_vacuum only moves
+            # pages at/after the trusted-page mark, holds the write lock per page batch, and —
+            # unlike the full rewrite — never issues the TRUNCATE checkpoint that retires the WAL
+            # generation sibling writers hold. This is what makes shrinkage possible on a live
+            # multiplexed gateway, where the holder gate above otherwise means VACUUM never runs.
+            if ratio is not None and ratio >= ONLINE_RECLAIM_MIN_FREELIST_RATIO:
+                mode = admin.auto_vacuum_mode()
+                if mode == "incremental":
+                    try:
+                        reclaimed = admin.incremental_reclaim()
+                    except Exception as exc:  # health: allow BLE001 -- a reclaim hiccup leaves the prune result standing
+                        reclaimed = None
+                        logger.warning("Incremental reclaim on state.db failed: %s (pages stay reserved for "
+                                       "in-place reuse: growth stops, size does not shrink)", exc)
+                    if reclaimed is None and "reclaim_pages" not in result:
+                        logger.warning("Incremental reclaim on state.db reported no progress; pages stay "
+                                       "reserved for in-place reuse")
+                    elif reclaimed is not None and reclaimed > 0:
+                        result["reclaim_pages"] = reclaimed
+                        logger.info("state.db online reclaim: reclaimed %d free page(s) while %d process(es) "
+                                    "hold the store", reclaimed, len(holders))
+                elif ratio >= RECLAIM_DEFER_ALERT_RATIO:
+                    # auto_vacuum=none (a file born before conversion): stranding until the one-time
+                    # full-VACUUM conversion, and holders block that conversion. Silent unbounded
+                    # growth is the worst outcome — say so, loudly, with the operator's next step.
+                    result["reclaim_deferred"] = True
+                    logger.warning(
+                        "state.db reclaim DEFERRED: %.1f%% of pages are free but the file is "
+                        "auto_vacuum=none and %d process(es) hold the store, so VACUUM cannot run. "
+                        "Pages are reused in place: growth will stop, size will not shrink. "
+                        "Schedule a quiet window for `hermes sessions vacuum` — it converts the file "
+                        "to incremental auto-vacuum once, and online reclaim works from then on.",
+                        ratio * 100.0, len(holders))
+        else:
+            if ratio is not None and ratio <= min_vacuum_freelist_ratio:
+                logger.debug("state.db auto-maintenance: skipping VACUUM, only "
+                             "%.1f%% of pages reclaimable (threshold %.0f%%)",
+                             ratio * 100.0, min_vacuum_freelist_ratio * 100.0)
+            else:
+                try:
+                    # VACUUM rewrites every page with ~zero CPU: renew the lease here so
+                    # a multi-minute rewrite on a large store never outlives the clamp.
+                    report_startup_progress(900.0, phase="state_db_auto_vacuum")
+                    admin.vacuum()
+                    result["vacuumed"] = True
+                    store.state_meta.set("last_vacuum", str(now))
+                except Exception as exc:  # health: allow BLE001 -- a failed VACUUM leaves the prune result standing
+                    logger.warning("state.db VACUUM failed: %s", exc)
+
+
 def run_auto_prune_and_vacuum(
     store, admin: StoreAdmin | AdminUnsupported | None, *, store_home, media_root: str, retention_days: int = 30, min_interval_hours: int = 24, vacuum: bool = True,
     sessions_dir: Optional[Path] = None, min_vacuum_interval_days: int = 30,
@@ -235,74 +314,8 @@ def run_auto_prune_and_vacuum(
         since_vacuum = _seconds_since(now, store.state_meta.get("last_vacuum"))
         vacuum_due = since_vacuum is None or since_vacuum >= min_vacuum_interval_days * 86400
         if admin is not None and vacuum and pruned > 0 and vacuum_due:
-            result["freelist_ratio"] = ratio = admin.freelist_ratio()
-            # The ratio gate runs BEFORE the holder scan: on a 30+ process box the holder scan is
-            # a full psutil walk. Skip only when NEITHER arm has anything to win: a full VACUUM
-            # needs the ratio above its (injectable) threshold, and online reclaim needs the
-            # 15% floor — between the floors an INCREMENTAL file can still hand tail pages back.
-            if ratio is not None and ratio <= min_vacuum_freelist_ratio and ratio < ONLINE_RECLAIM_MIN_FREELIST_RATIO:
-                logger.debug("state.db auto-maintenance: skipping VACUUM, only "
-                             "%.1f%% of pages reclaimable (threshold %.0f%%)",
-                             ratio * 100.0, min_vacuum_freelist_ratio * 100.0)
-            else:
-                # VACUUM retires the store generation another writer still holds, which every agent
-                # then refuses turns in: automatic maintenance only ever SKIPS while a holder exists.
-                holders = admin.vacuum_blockers()
-                if holders:
-                    result["vacuum_skipped_holders"] = len(holders)
-                    logger.debug(
-                        "state.db auto-maintenance: skipping VACUUM, %d other process(es) hold the "
-                        "store or a WAL sidecar (%s)",
-                        len(holders), ", ".join(f"{pid}:{target}" for pid, target in holders[:3]))
-                    # Online reclaim arm. A full VACUUM needs the store to ourselves, but an INCREMENTAL
-                    # file can hand its tail pages back RIGHT NOW: PRAGMA incremental_vacuum only moves
-                    # pages at/after the trusted-page mark, holds the write lock per page batch, and —
-                    # unlike the full rewrite — never issues the TRUNCATE checkpoint that retires the WAL
-                    # generation sibling writers hold. This is what makes shrinkage possible on a live
-                    # multiplexed gateway, where the holder gate above otherwise means VACUUM never runs.
-                    if ratio is not None and ratio >= ONLINE_RECLAIM_MIN_FREELIST_RATIO:
-                        mode = admin.auto_vacuum_mode()
-                        if mode == "incremental":
-                            try:
-                                reclaimed = admin.incremental_reclaim()
-                            except Exception as exc:  # health: allow BLE001 -- a reclaim hiccup leaves the prune result standing
-                                reclaimed = None
-                                logger.warning("Incremental reclaim on state.db failed: %s (pages stay reserved for "
-                                               "in-place reuse: growth stops, size does not shrink)", exc)
-                            if reclaimed is None and "reclaim_pages" not in result:
-                                logger.warning("Incremental reclaim on state.db reported no progress; pages stay "
-                                               "reserved for in-place reuse")
-                            elif reclaimed is not None and reclaimed > 0:
-                                result["reclaim_pages"] = reclaimed
-                                logger.info("state.db online reclaim: reclaimed %d free page(s) while %d process(es) "
-                                            "hold the store", reclaimed, len(holders))
-                        elif ratio >= RECLAIM_DEFER_ALERT_RATIO:
-                            # auto_vacuum=none (a file born before conversion): stranding until the one-time
-                            # full-VACUUM conversion, and holders block that conversion. Silent unbounded
-                            # growth is the worst outcome — say so, loudly, with the operator's next step.
-                            result["reclaim_deferred"] = True
-                            logger.warning(
-                                "state.db reclaim DEFERRED: %.1f%% of pages are free but the file is "
-                                "auto_vacuum=none and %d process(es) hold the store, so VACUUM cannot run. "
-                                "Pages are reused in place: growth will stop, size will not shrink. "
-                                "Schedule a quiet window for `hermes sessions vacuum` — it converts the file "
-                                "to incremental auto-vacuum once, and online reclaim works from then on.",
-                                ratio * 100.0, len(holders))
-                else:
-                    if ratio is not None and ratio <= min_vacuum_freelist_ratio:
-                        logger.debug("state.db auto-maintenance: skipping VACUUM, only "
-                                     "%.1f%% of pages reclaimable (threshold %.0f%%)",
-                                     ratio * 100.0, min_vacuum_freelist_ratio * 100.0)
-                    else:
-                        try:
-                            # VACUUM rewrites every page with ~zero CPU: renew the lease here so
-                            # a multi-minute rewrite on a large store never outlives the clamp.
-                            report_startup_progress(900.0, phase="state_db_auto_vacuum")
-                            admin.vacuum()
-                            result["vacuumed"] = True
-                            store.state_meta.set("last_vacuum", str(now))
-                        except Exception as exc:  # health: allow BLE001 -- a failed VACUUM leaves the prune result standing
-                            logger.warning("state.db VACUUM failed: %s", exc)
+            _reclaim_after_prune(store, admin, result, now=now,
+                                 min_vacuum_freelist_ratio=min_vacuum_freelist_ratio)
         # Record even when pruned == 0 so the throttle holds.
         store.state_meta.set("last_auto_prune", str(now))
         if closed or pruned > 0:
@@ -317,6 +330,37 @@ def run_auto_prune_and_vacuum(
         if maintenance_lock is not None:
             admin.release_auto_maintenance_lock(maintenance_lock)
     return result
+
+
+def run_housekeeping_from_config(store, sess_cfg: dict[str, Any], *, scope, store_home,
+                                 media_root: str, sessions_dir: Optional[Path] = None) -> dict[str, Any]:
+    """Config-gated sessions housekeeping, shared by the gateway tick and any caller holding an open store.
+
+    Age-based prune (+VACUUM/online reclaim) first, then the byte budget -- prune may already
+    bring the store under ``max_bytes``, and if it does not, only the oldest closed sessions
+    past the grace window are budget candidates. ``auto_prune`` defaults ON (bounded history
+    is the fleet-safe posture); the budget runs whenever ``max_bytes`` is set, archive-first.
+    The physical admin handle is opened only when one of the two passes needs it.
+    """
+    from persistence_assembly import open_store_admin  # local: matches the gateway's lazy-import style
+    auto_prune = bool(sess_cfg.get("auto_prune", True))
+    budget = sess_cfg.get("max_bytes")
+    admin = open_store_admin(scope, read_only=False) if (auto_prune or budget) else None
+    out: dict[str, Any] = {}
+    if auto_prune:
+        out["prune"] = run_auto_prune_and_vacuum(
+            store, admin, store_home=store_home, media_root=media_root,
+            retention_days=int(sess_cfg.get("retention_days", 30)),
+            min_interval_hours=int(sess_cfg.get("min_interval_hours", 24)),
+            min_vacuum_interval_days=int(sess_cfg.get("min_vacuum_interval_days", 30)),
+            vacuum=bool(sess_cfg.get("vacuum_after_prune", True)), sessions_dir=sessions_dir)
+    if budget:
+        out["budget"] = run_session_budget(
+            store, admin, max_bytes=int(budget),
+            archive_dir=sess_cfg.get("budget_archive_dir"),
+            grace_days=int(sess_cfg.get("budget_grace_days", 14)),
+            store_home=store_home, media_root=media_root, sessions_dir=sessions_dir)
+    return out
 
 
 def run_session_budget(
