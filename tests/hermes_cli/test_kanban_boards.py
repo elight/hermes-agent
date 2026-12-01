@@ -102,8 +102,9 @@ class TestPathResolution:
 
     def test_env_var_db_override_still_wins(self, fresh_home, tmp_path, monkeypatch):
         """``HERMES_KANBAN_DB`` pins the file regardless of ``board=`` arg for every
-        execution the dispatcher fences (the 5ec6baa multi-boards isolation: workers
-        physically cannot see other boards): its dispatched workers (``HERMES_KANBAN_TASK``)
+        execution the dispatcher fences (the pins are board scoping — cross-board
+        ENFORCEMENT is the CLI gate per ruling t_5e200bf8, the pin itself is
+        advisory): its dispatched workers (``HERMES_KANBAN_TASK``)
         and delegated children / descendants (``HERMES_DELEGATED_CHILD_CONTEXT``). An
         explicit board that outranked the pin would also escape
         ``kanban_path_is_fenced``, which checks the pinned path / fenced root. Outside

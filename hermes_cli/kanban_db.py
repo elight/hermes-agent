@@ -1,12 +1,15 @@
 """SQLite-backed Kanban board shared across profiles (the cross-profile coordination primitive).
 
 Lives under the shared Hermes root: ``default`` board DB at ``<root>/kanban.db`` (pre-boards
-back-compat), other boards at ``<root>/kanban/boards/<slug>/``; a worker on one board never sees
-another. Board resolution: ``board=`` arg > ``HERMES_KANBAN_BOARD`` > ``HERMES_KANBAN_DB`` (pins the
-file path) > ``<root>/kanban/current`` > ``default`` — but only for unfenced callers; the dispatcher
-injects these into workers, and dispatched workers (``HERMES_KANBAN_TASK``), delegated children and
-board-enumerating machine flows (gateway notifier/watcher/dispatcher, ``pin_first_board_resolution``)
-always resolve through the pin, so workers physically cannot see other boards.
+back-compat), other boards at ``<root>/kanban/boards/<slug>/``. Board resolution: ``board=`` arg >
+``HERMES_KANBAN_BOARD`` > ``HERMES_KANBAN_DB`` (pins the file path) > ``<root>/kanban/current`` >
+``default`` — but fenced executions (dispatched workers ``HERMES_KANBAN_TASK``, delegated children,
+board-enumerating machine flows in ``pin_first_board_resolution``) always resolve through the pin.
+The pins are board *scoping*, NOT the isolation: ``env -u`` strips them, so cross-board ENFORCEMENT
+lives in the CLI gate ``hermes_cli.kanban._cross_board_ruling`` (Evan's ruling ``t_5e200bf8``,
+2026-11-29): a fenced execution may COMMENT on a sibling board through the audited ``add_comment``
+path and every other cross-board mutation is refused there (raw ``sqlite3`` access to a sibling DB
+is a named, out-of-scope residual).
 Concurrency: WAL + ``BEGIN IMMEDIATE`` + compare-and-swap on ``tasks.status``/``claim_lock`` —
 SQLite serializes writers so one claimer wins, losers see zero rows (no retries, no distributed
 locks). Schema: tasks, task_links, task_comments, task_events, task_runs, attachments, notify subs.
@@ -145,7 +148,14 @@ def _assert_not_delegated_child_mutation(path: str | Path | None = None) -> None
     user and board-metadata mutator fails closed before touching durable state.
     *path* is the board DB / metadata root being mutated; ``None`` means the
     lineage's own board (``kanban_home()``).
+
+    Sole exemption: the CLI cross-board ruling gate's sanctioned comment scope
+    (:func:`sanctioned_cross_board_comment`), which the gate opens only around
+    ``hermes kanban --board <other> comment ...`` (ruling t_5e200bf8). Raw
+    SQLite access bypassing the CLI remains a named residual of this policy.
     """
+    if _SANCTIONED_CROSS_BOARD_COMMENT.get():
+        return
     from agent.delegation_context import kanban_path_is_fenced
 
     if kanban_path_is_fenced(kanban_home() if path is None else path):
@@ -370,6 +380,43 @@ def scoped_current_board(slug: str):
         _CURRENT_BOARD_OVERRIDE.reset(token)
 
 
+# --- Sanctioned cross-board comment (ruling t_5e200bf8, Evan via vory, 2026-11-29) ---
+#
+# A fenced execution (dispatcher worker / delegated child or descendant) may
+# write EXACTLY ONE thing onto a sibling board: a comment through the audited
+# add_comment path, invoked as `hermes kanban --board <slug> comment ...`.
+# Enforcement lives in the CLI gate (hermes_cli.kanban._cross_board_ruling),
+# because the env pins are advisory scoping — `env -u` strips them (proven by
+# qa run 2832). This contextvar is the scope that context opens: it lets the
+# explicit --board target resolve to the board it NAMES (instead of being
+# re-pinned onto the worker's own board) and lets the single comment write
+# pass the DB-layer child fence. The gate opens it ONLY for the comment verb;
+# nothing else may run inside it.
+_SANCTIONED_CROSS_BOARD_COMMENT: ContextVar[bool] = ContextVar(
+    "hermes_kanban_sanctioned_cross_board_comment", default=False,
+)
+
+
+@contextlib.contextmanager
+def sanctioned_cross_board_comment():
+    """Open the ruling's single sanctioned cross-board write for this context.
+
+    Entry is owned exclusively by the CLI cross-board ruling gate, which
+    reaches it only for ``hermes kanban --board <other> comment <task> ...``
+    from a fenced execution. Within it the write must stay a single audited
+    comment row (+ its ``commented`` event): no lifecycle side effects."""
+    token = _SANCTIONED_CROSS_BOARD_COMMENT.set(True)
+    try:
+        yield
+    finally:
+        _SANCTIONED_CROSS_BOARD_COMMENT.reset(token)
+
+
+def in_sanctioned_cross_board_comment() -> bool:
+    """True while the sanctioned cross-board comment scope is open."""
+    return _SANCTIONED_CROSS_BOARD_COMMENT.get()
+
+
 # Slug = directory name: strict enough to stop traversal / separators, loose
 # enough for kebab-case. Display names (spaces, emoji) live in board.json.
 _BOARD_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9\-_]{0,63}$")
@@ -499,6 +546,13 @@ def board_exists(board: Optional[str] = None) -> bool:
     return _dir_holds_board(board_dir(slug))
 
 
+def board_db_path_unpinned(board: Optional[str] = None) -> Path:
+    """Resolved DB path for *board* ignoring every ``HERMES_KANBAN_*`` pin —
+    used by the cross-board ruling gate to compare a named target against the
+    execution's own board. Not for routing real writes."""
+    return _board_path(None, board, ("kanban.db",), "kanban.db").resolve()
+
+
 
 
 def _explicit_board_slug(board: Optional[str]) -> Optional[str]:
@@ -527,11 +581,16 @@ def _explicit_board_intent_pinned() -> bool:
     True for machine flows wrapped in :func:`pin_first_board_resolution` and
     for every execution the dispatcher fences: its own workers (they carry
     ``HERMES_KANBAN_TASK``) and delegated children / descendants (the
-    ``HERMES_DELEGATED_CHILD_CONTEXT`` marker). The pins ARE the "workers
-    physically cannot see other boards" isolation (5ec6baa), and
-    ``agent.delegation_context.kanban_path_is_fenced`` checks the pinned path /
-    fenced root — an explicit board that resolved elsewhere would also escape
-    that fence."""
+    ``HERMES_DELEGATED_CHILD_CONTEXT`` marker). The pins are board *scoping*,
+    not authorization — a worker can ``env -u`` them — so cross-board ENFORCEMENT
+    lives in the CLI gate :func:`hermes_cli.kanban._cross_board_ruling`, which
+    implements Evan's ruling ``t_5e200bf8`` (2026-11-29): a fenced execution may
+    only COMMENT cross-board, everything else is refused at the gate and
+    re-resolves onto its own board here. Sole exception: inside
+    :func:`sanctioned_cross_board_comment` (opened by that gate for the comment
+    verb only) the explicit target resolves to the board it names."""
+    if _SANCTIONED_CROSS_BOARD_COMMENT.get():
+        return False
     if _PIN_FIRST_BOARD_RESOLUTION.get():
         return True
     from agent.delegation_context import explicit_board_intent_is_pinned
