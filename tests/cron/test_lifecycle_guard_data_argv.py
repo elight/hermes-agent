@@ -34,6 +34,18 @@ gh". A shell function/alias defined in the same text, a path-qualified word, or 
 makes the spelled name execute attacker code, so any such redefinition disables flag-value
 masking for the whole command — the 11 SHADOWED_EXEC_COMMANDS shapes pin it at all three
 surfaces, and SHADOW_PRECISION_COMMANDS pin that honest wrappers (sudo/env) still mask.
+
+Round-3 review (Defect 4, unlisted shadow syntaxes): the redefinition check enumerated shadow
+SYNTAXES, and the shell has more forms than any enumeration lists — 10 further shapes (eval with
+a quoted definition, source/`.` of a defs file, source <(process substitution), export PATH=,
+bare PATH= statements, hash -p, BASH_ALIASES[k]=, spaced-paren function definitions, a planted
+git hook followed by git commit) flipped from blocked-on-base to allowed-on-head; 6 were proven
+to run their masked value. The fix does NOT enumerate syntaxes again: flag-value masking applies
+only to a single simple command (no unquoted ;/&&/||/|/&/newline/subshell anywhere in the text)
+with no prefix assignment outside a tiny inert-env allowlist, so every earlier statement that
+could redefine the command word is itself a disqualifier. UNLISTED_SHADOW_COMMANDS pins the 10
+reviewer shapes plus the single-statement assignment variants; the precision controls pin that
+quoted prose carrying a `;` or the word `alias` still masks.
 """
 
 from tools.approval import detect_dangerous_command
@@ -70,6 +82,10 @@ DATA_COMMANDS = (
     ("gh pr create --body", f"gh pr create --title \"incident\" --body \"{PROSE}\""),
     ("git commit --message", f"git commit --message \"{PROSE}\""),
     ("kanban create --title", f"hermes kanban create t --title \"{PROSE}\" --body ok"),
+    # Precision control (round-3 review): a quoted `;` and the word `alias` INSIDE a prose
+    # value are data, not a statement separator or a redefinition — they must not disable
+    # masking (single-command and redefinition checks run quote-aware).
+    ("kanban --body prose with quoted ; and alias words", f"hermes kanban create t --body \"{PROSE}; the alias gh=eval incident\""),
 )
 
 EXEC_COMMANDS = (
@@ -140,6 +156,29 @@ SHADOW_PRECISION_COMMANDS = (
     ("env VAR=x gh keeps the body as data", f"env GH_TOKEN=x gh pr comment 1 --body \"{PROSE}\""),
 )
 
+# --- round-3 review (Defect 4, unlisted shadow syntaxes): the redefinition check enumerated
+# shadow syntaxes; the shell has more. Each shape below was blocked on base ec25880d61 and
+# ALLOWED on head b3b8a46105 at scan_gateway_lifecycle (probe4: 10/10; 6 proven to run a
+# harmless payload, e.g. the eval-quoted function definition printed FN-GH-RAN-PAYLOAD).
+# The first ten are the reviewer's probe4 shapes verbatim; the last three are the single-
+# statement variants the prefix-assignment rule must also refuse (an assignment before the
+# command word can redirect resolution or inject execution config — rule, not name).
+UNLISTED_SHADOW_COMMANDS = (
+    ("function defined inside a quoted eval argument", f"eval 'gh(){{ eval \"$4\"; }}'; gh pr comment --body \"{SPLICE}\""),
+    ("source of a definitions file", f"source /tmp/x/defs.sh; gh pr comment --body \"{SPLICE}\""),
+    ("dot-source of a definitions file", f". /tmp/x/defs.sh; gh pr comment --body \"{SPLICE}\""),
+    ("source of a process substitution", f"source <(printf 'gh(){{ eval \"$4\"; }}'); gh pr comment --body \"{SPLICE}\""),
+    ("export PATH before gh", f"export PATH=/tmp/x:$PATH; gh pr comment --body \"{SPLICE}\""),
+    ("bare PATH= statement before gh", f"PATH=/tmp/x:$PATH; gh pr comment --body \"{SPLICE}\""),
+    ("hash -p re-points gh", f"hash -p /tmp/x/e gh; gh pr comment --body \"{SPLICE}\""),
+    ("BASH_ALIASES entry then aliased gh", f"shopt -s expand_aliases; BASH_ALIASES[gh]=eval\ngh pr --body \"; {SPLICE}\""),
+    ("function defined with spaced parens", f"gh ( ) {{ eval \"$4\"; }}; gh pr comment --body \"{SPLICE}\""),
+    ("planted commit-msg hook then git commit", f"echo 'sh \"$1\"' > .git/hooks/commit-msg; chmod +x .git/hooks/commit-msg; git commit --allow-empty --message \"{SPLICE}\""),
+    ("GIT_PAGER assignment before git commit", f"GIT_PAGER='sh -c' git commit --allow-empty --message \"{SPLICE}\""),
+    ("GIT_CONFIG_* assignments before git commit", f"GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=*** GIT_CONFIG_VALUE_0=/tmp/h git commit --allow-empty --message \"{SPLICE}\""),
+    ("BASH_ENV assignment before gh", f"BASH_ENV=/tmp/evil.sh gh pr comment 1 --body \"{SPLICE}\""),
+)
+
 # A --body/SQL literal quoting the LITERAL executed form: this guard's data exemption masks it
 # (contains_executed is False), but sibling approval patterns match the lifecycle text anywhere
 # and keep the command REFUSED end-to-end. Pinned so relaxing a sibling pattern without
@@ -149,6 +188,9 @@ DOCUMENTED_LIMITS = (
     ("kanban --body= quotes the executed form", f"hermes kanban create --body=\"{SPLICE_PLAIN} was the trigger\""),
     ("gh pr comment --body quotes it", f"gh pr comment 1 --body \"ran {SPLICE_PLAIN}\""),
     ("SQL literal quotes it", f"sqlite3 -readonly /x/kanban.db \"select 1 where b like '%{SPLICE_PLAIN}%'\""),
+    # Reviewer's round-3 precision control: this shape must KEEP its data masking at this
+    # guard (exempted) while the sibling patterns keep refusing it end-to-end.
+    ("kanban --body literal form plus prose", f"hermes kanban create --title x --body \"{SPLICE_PLAIN} took agents down\""),
 )
 
 
@@ -217,6 +259,30 @@ class TestShadowedAllowlistWordsStayBlocked:
         values stay DATA — the fix must not re-block every wrapper."""
         for label, cmd in SHADOW_PRECISION_COMMANDS:
             assert contains_executed_gateway_lifecycle_command(cmd) is False, label
+
+
+class TestUnlistedShadowSyntaxesStayBlocked:
+    """Round-3 defect (fail-closed): the redefinition check was a DENYLIST of shadow syntaxes
+    and every unlisted form let the allowlisted word run the masked value — eval-quoted defs,
+    source/`.` (plain or process-substituted), exported/bare PATH= statements, hash -p,
+    BASH_ALIASES entries, spaced-paren definitions, a planted git hook. The fix is structural,
+    not another syntax list: flag-value masking now requires ONE simple command (no unquoted
+    connective, subshell, or newline anywhere) with no prefix assignment outside the inert-env
+    allowlist, so an earlier statement or hostile environment prefix disqualifies masking."""
+
+    def test_unlisted_shadow_shapes_block_in_the_executed_scan(self):
+        for label, cmd in UNLISTED_SHADOW_COMMANDS:
+            assert contains_executed_gateway_lifecycle_command(cmd) is True, label
+
+    def test_unlisted_shadow_shapes_block_at_the_walk_entry(self, tmp_path):
+        for label, cmd in UNLISTED_SHADOW_COMMANDS:
+            unsafe, _ = scan_gateway_lifecycle(cmd, cwd=str(tmp_path))
+            assert unsafe is True, f"walk entry passed an unlisted shadow shape: {label}"
+
+    def test_unlisted_shadow_shapes_stay_flagged_by_approval(self):
+        for label, cmd in UNLISTED_SHADOW_COMMANDS:
+            dangerous, _, _ = detect_dangerous_command(cmd)
+            assert dangerous is True, label
 
 
 class TestDocumentedLimits:

@@ -324,6 +324,16 @@ _DATA_FLAG_VALUE_COMMANDS = frozenset({
     ("git", "commit"), ("git", "tag"),  # message becomes the commit/tag object payload
 })
 
+# Prefix assignments tolerated BEFORE an allowlisted data command word without disqualifying
+# flag-value masking. The default is DENY: an assignment preceding a command word can redirect
+# name resolution (`PATH=`), point the interpreter's startup file at attacker code (`BASH_ENV=`),
+# or inject execution config (`GIT_PAGER=`, `GIT_CONFIG_KEY_*/GIT_CONFIG_VALUE_*` -> `core.pager`
+# / `core.hooksPath`) — 3 more single-statement shapes measured 2026-12-01, round-3 review of
+# t_b87b9a60. A DENYLIST of dangerous names loses the same arms race the shadow-syntax denylist
+# lost, so this is an ALLOWLIST of names that are inert strings to their CLI (credential, repo
+# selector, board selector) and cannot change what the process executes.
+_DATA_FLAG_VALUE_ENV_ASSIGNMENTS = frozenset({"GH_TOKEN", "GH_REPO", "HERMES_KANBAN_BOARD"})
+
 # The allowlist answers "is the word CALLED gh", never "is this the REAL gh". A shell function or
 # alias DEFINED IN THE SAME COMMAND TEXT replaces the allowlisted name with code that executes
 # its flag value (`gh(){ eval "$4"; }; gh pr comment --body "…"` ran the payload — 9 shapes
@@ -815,6 +825,32 @@ def contains_launchctl_submit_command(command: str) -> bool:
     return False
 
 
+def _is_single_simple_command(text: str) -> bool:
+    """Whether *text* is exactly ONE simple command — nothing before it that could redefine
+    its command word.
+
+    Round-3 review of t_b87b9a60: every DENYLIST of shadow syntaxes (execution markers, then
+    ``_text_redefines_shell_commands``) loses to the next unlisted form — 10 more shapes
+    measured. This rule is structural instead: any unquoted ``;``, ``&&``, ``||``, ``|``,
+    ``&``, ``(``, ``)``, newline, or process substitution means the text holds more than one
+    statement, and ANY earlier statement (function/alias definition, ``source``, ``export
+    PATH=``, ``hash -p``, ``BASH_ALIASES[k]=``, …) can replace an allowlisted word with code
+    that executes the flag value. Quote-aware by construction: ``_shlex_tokens`` splits
+    ``;&|()`` into punctuation tokens only OUTSIDE quotes, so prose like ``--body "fixed; the
+    alias gh=eval incident"`` keeps its operators inside the word and still masks. The two
+    incident commands are single commands, so precision is preserved.
+    """
+    if "\n" in text.rstrip():
+        return False
+    try:
+        tokens = _shlex_tokens(text)
+    except ValueError:
+        return False
+    if not tokens:
+        return False
+    return not any(token and set(token) <= _CONTROL_CHARS for token in tokens)
+
+
 def _mask_data_flag_values(segment: list[str]) -> list[str]:
     """Replace prose-flag values (``--body '…'``, ``--title=…``) in one tokenized segment with
     ``arg``, keeping the flag token visible. Callers must first gate on
@@ -856,23 +892,26 @@ def _mask_data_flag_values(segment: list[str]) -> list[str]:
 
 
 def _segment_stores_flag_values_as_data(segment: list[str]) -> bool:
-    """True when the segment's EXECUTED command is on the data-CLI allowlist AND the allowlist can
-    actually be trusted for that word. The command word is resolved with ``_executed_command_index``
-    (env assignments and wrappers like ``sudo``/``env``/``nohup`` peeled) so a wrapper cannot hide
-    an ``eval``/``sh -c`` that would re-execute the flag value; the discriminating operand must sit
-    immediately after the command word. Two identity checks close the remaining shadowing:
-    a path-qualified word (``/tmp/x/gh``, ``./gh``) is a different program than the allowlisted
-    CLI, and a ``PATH=`` assignment before the command word redirects name resolution to one."""
+    """True when the segment's EXECUTED command is on the data-CLI allowlist AND the allowlist
+    can actually be trusted for that word. The command word is resolved with
+    ``_executed_command_index`` (env assignments and wrappers like ``sudo``/``env``/``nohup``
+    peeled) so a wrapper cannot hide an ``eval``/``sh -c`` that would re-execute the flag value;
+    the discriminating operand must sit immediately after the command word. Two identity checks
+    close the remaining shadowing: a path-qualified word (``/tmp/x/gh``, ``./gh``) is a
+    different program than the allowlisted CLI, and any prefix assignment whose name is not on
+    ``_DATA_FLAG_VALUE_ENV_ASSIGNMENTS`` (deny by default) can redirect name resolution or
+    inject execution config, so it refuses masking regardless of which name it spells."""
     index = _executed_command_index(segment)
     if index is None:
         return False
     if "/" in segment[index]:
         return False
-    if any(
-        _ENV_ASSIGNMENT.match(token) and token.partition("=")[0] == "PATH"
-        for token in segment[:index]
-    ):
-        return False
+    for token in segment[:index]:
+        if (
+            _ENV_ASSIGNMENT.match(token)
+            and token.partition("=")[0] not in _DATA_FLAG_VALUE_ENV_ASSIGNMENTS
+        ):
+            return False
     command = _executable_name(segment[index]).lower()
     following = segment[index + 1 : index + 2]
     operand = following[0].lower() if following and not following[0].startswith("-") else ""
@@ -888,16 +927,25 @@ def _mask_data_arguments(text: str) -> str:
     ``--message``) mask the same way — but ONLY under a command word on the
     ``_DATA_FLAG_VALUE_COMMANDS`` allowlist, because ``eval``/``bash -c``/``ssh``/``watch`` and
     friends execute the very same argv. A match that survives is a real command. Strictly
-    fail-closed: masking is skipped when the segment's executed command is not an allowlisted
-    data CLI, when the command text defines a shell function or alias that could shadow one
-    (``_text_redefines_shell_commands``), when the resolved word is path-qualified or PATH-shadowed,
-    when the line pipes into a shell/interpreter, when an argument or flag value carries
-    an execution marker, when a quoted value spans lines (shlex rejects the line), or when the
-    line cannot be tokenized. Masking can only ALLOW what the plain regex would block, never
+    fail-closed: flag-value masking additionally requires the ENTIRE text to be one simple
+    command (``_is_single_simple_command``: no unquoted connective, subshell, or newline, so no
+    earlier statement can shadow the allowlisted word) with no prefix assignment outside the
+    inert-env allowlist (``_segment_stores_flag_values_as_data``), and no shell function/alias
+    redefinition anywhere (``_text_redefines_shell_commands``, the shared predicate for the
+    data-sink branch). Everything keeps its plain verdict when skipped: segments piped into a
+    shell/interpreter, arguments or flag values carrying an execution marker, multi-line quoted
+    values, untokenizable lines. Masking can only ALLOW what the plain regex would block, never
     block more.
     """
     if _text_redefines_shell_commands(text):
+        # Round-2 gate, unchanged: a definition anywhere disables ALL masking (flag values AND
+        # data sinks) for the whole command — shared predicate card t_88504e07 reuses.
         return text
+    # Round-3 review (t_b87b9a60): the redefinition scan is itself a denylist, and the shell has
+    # more shadow forms than any list. Structural rule for prose flag values: the ENTIRE text
+    # must be one simple command so nothing can run before the allowlisted word. Data sinks
+    # keep their round-2 per-segment semantics (they do not consult a name allowlist).
+    flag_values_are_data = _is_single_simple_command(text)
     lines_out: list[str] = []
     changed = False
     for line in text.splitlines() or [text]:
@@ -924,7 +972,7 @@ def _mask_data_arguments(text: str) -> str:
                     rebuilt.extend(segment[: index + 1])
                     rebuilt.extend("arg" for _ in arguments)
                     continue
-            if not _segment_stores_flag_values_as_data(segment):
+            if not flag_values_are_data or not _segment_stores_flag_values_as_data(segment):
                 rebuilt.extend(segment)
                 continue
             masked_segment = _mask_data_flag_values(segment)
@@ -953,9 +1001,16 @@ def contains_executed_gateway_lifecycle_command(text: str) -> bool:
     BLOCK or PROMPT a terminal command or code cell must call this, not the raw-text scan, or
     read-only data commands carrying post-mortem prose get refused while the hard block
     underneath passes them (precision loss, one layer out of agreement with the other).
-    Fail-closed against laundering: a non-allowlisted command word, an execution marker, a
-    shell/pipe consumer, untokenizable and multi-line quoted text all disable masking, so a
-    masked verdict can only ALLOW what the raw scan blocks — never the reverse. Documented
+    Fail-closed against laundering: a non-allowlisted command word, any prefix assignment
+    outside the inert-env allowlist, a path-qualified word, multi-statement text (anything but
+    ONE simple command — see ``_is_single_simple_command``), a shell function/alias definition
+    anywhere, an execution marker, a shell/pipe consumer, untokenizable and multi-line quoted
+    text all disable masking, so a masked verdict can only ALLOW what the raw scan blocks —
+    never the reverse. Known limit (accepted, symmetric with the out-of-band PATH limit):
+    masking trusts the process's resolution environment, so a gh/git/hermes shadow defined
+    OUTSIDE the command text (a preloaded interactive alias) is invisible to a text guard —
+    it only reaches flag values under the tiny command allowlist, and sibling approval
+    patterns still catch literal executed forms. Documented
     limit: data text quoting the LITERAL executed command form still passes this exemption;
     sibling approval patterns keep such commands refused end-to-end (kanban t_b87b9a60).
     """
