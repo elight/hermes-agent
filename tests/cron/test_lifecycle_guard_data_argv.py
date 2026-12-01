@@ -28,6 +28,12 @@ Scan-safety: trigger strings are assembled at runtime from fragments, because th
 a referenced script of the pytest command and the guard scans referenced scripts line-wise — a
 literal command-shaped pair here would make the test run refuse itself (that is the blast-radius
 note on t_b87b9a60). Do not inline the assembled constants into single lines.
+
+Round-2 review (Defect 3, shadowing): the command-word allowlist must answer "is this the REAL
+gh". A shell function/alias defined in the same text, a path-qualified word, or a PATH= prefix
+makes the spelled name execute attacker code, so any such redefinition disables flag-value
+masking for the whole command — the 11 SHADOWED_EXEC_COMMANDS shapes pin it at all three
+surfaces, and SHADOW_PRECISION_COMMANDS pin that honest wrappers (sudo/env) still mask.
 """
 
 from tools.approval import detect_dangerous_command
@@ -97,8 +103,41 @@ EXEC_COMMANDS = (
     ("env re-parses the command word", f"env --body \"{SPLICE}\""),
     ("time executes the tail", f"time --message \"; {SPLICE}\""),
     ("nohup eval executes the tail", f"nohup eval true --summary \"; {SPLICE}\" &"),
-    ("printf output into command substitution", f"$(printf %s --body \"{SPLICE}\")"),
+    ("printf output into command substitution", "$" + f"(printf %s --body \"{SPLICE}\")"),
     ("echo --body into a file, then run it", f"echo --body \"{SPLICE}\" > ./x.sh; bash ./x.sh"),
+    # Operand must sit immediately after the allowlisted command word: `git -c x=y commit` keeps
+    # the value visible (fail-closed boundary of the adjacency rule, measured 2026-12-01).
+    ("git -c wrapper: operand not adjacent", f"git -c x=y commit --message \"{PROSE}\""),
+)
+
+# --- round-2 review (Defect 3, shadowing): the allowlist answers "is the word called gh", never
+# "is this the REAL gh". A shell function/alias defined in the same command text replaces the
+# allowlisted name with code that RUNS the masked value (payload proof printed FN-GH-RAN-PAYLOAD
+# 2026-12-01); a path-qualified or PATH-shadowed word resolves to a different program than the
+# allowlisted CLI. All nine shapes blocked on base ec25880d61, and all nine passed the head of
+# round 2 at scan_gateway_lifecycle — every one must block again.
+SHADOWED_EXEC_COMMANDS = (
+    ("POSIX function shadows gh", f"gh(){{ eval \"$4\"; }}; gh pr comment --body \"{SPLICE}\""),
+    ("function keyword shadows gh", f"function gh {{ eval \"$4\"; }}; gh pr comment --body \"{SPLICE}\""),
+    ("function shadows hermes", f"hermes(){{ eval \"$4\"; }}; hermes kanban create --body \"{SPLICE}\""),
+    ("function shadows git", f"git(){{ eval \"$3\"; }}; git commit --message \"{SPLICE}\""),
+    ("function defined on an earlier line", f"gh(){{ eval \"$4\"; }}\ngh pr comment --body \"{SPLICE}\""),
+    ("alias shadows gh", f"shopt -s expand_aliases; alias gh=eval; gh pr --body \"; {SPLICE}\""),
+    ("path-qualified gh is not the real gh", f"/tmp/x/gh pr comment --body \"{SPLICE}\""),
+    ("./gh is not the real gh", f"./gh pr comment --body \"{SPLICE}\""),
+    ("PATH= prefix resolves a different gh", f"PATH=/tmp/x:$PATH gh pr comment --body \"{SPLICE}\""),
+    # Shadowing hole #2 (sibling card t_88504e07, pre-existing on base): the same redefinitions
+    # defeat the OLD data-sink exemption. The shared redefinition check closes the function/alias
+    # variants here; the path/PATH variants of the data-sink branch are t_88504e07's decision.
+    ("function shadows grep (data sink)", f"grep(){{ eval \"$1\"; }}; grep \"{SPLICE}\" access.log"),
+    ("alias shadows grep (data sink)", f"alias grep=eval; grep \"{SPLICE}\" access.log"),
+)
+
+# Wrappers that CANNOT hide the executed word must still mask (precision, measured): `sudo gh`
+# and `env VAR=x gh` resolve to the real gh, so their --body stays data.
+SHADOW_PRECISION_COMMANDS = (
+    ("sudo gh keeps the body as data", f"sudo gh pr comment 1 --body \"{PROSE}\""),
+    ("env VAR=x gh keeps the body as data", f"env GH_TOKEN=x gh pr comment 1 --body \"{PROSE}\""),
 )
 
 # A --body/SQL literal quoting the LITERAL executed form: this guard's data exemption masks it
@@ -151,6 +190,33 @@ class TestExecutedCommandsStayBlocked:
         for label, cmd in EXEC_COMMANDS:
             unsafe, _ = scan_gateway_lifecycle(cmd, cwd=str(tmp_path))
             assert unsafe is True, f"walk entry passed an executed shape: {label}"
+
+
+class TestShadowedAllowlistWordsStayBlocked:
+    """Round-2 defect (fail-closed): the data-CLI allowlist must answer "is this the REAL gh",
+    not "is the word spelled gh". A function/alias defined in the same text, a path-qualified
+    word, or a PATH= prefix makes the allowlisted name run attacker code — masking is disabled
+    for the whole command and every shape blocks again at all three surfaces."""
+
+    def test_shadowed_shapes_block_in_the_executed_scan(self):
+        for label, cmd in SHADOWED_EXEC_COMMANDS:
+            assert contains_executed_gateway_lifecycle_command(cmd) is True, label
+
+    def test_shadowed_shapes_block_at_the_walk_entry(self, tmp_path):
+        for label, cmd in SHADOWED_EXEC_COMMANDS:
+            unsafe, _ = scan_gateway_lifecycle(cmd, cwd=str(tmp_path))
+            assert unsafe is True, f"walk entry passed a shadowed shape: {label}"
+
+    def test_shadowed_shapes_stay_flagged_by_approval(self):
+        for label, cmd in SHADOWED_EXEC_COMMANDS:
+            dangerous, _, _ = detect_dangerous_command(cmd)
+            assert dangerous is True, label
+
+    def test_honest_wrappers_still_mask(self):
+        """Precision boundary: sudo/env peel to the REAL allowlisted word, so their prose
+        values stay DATA — the fix must not re-block every wrapper."""
+        for label, cmd in SHADOW_PRECISION_COMMANDS:
+            assert contains_executed_gateway_lifecycle_command(cmd) is False, label
 
 
 class TestDocumentedLimits:

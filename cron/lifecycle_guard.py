@@ -324,6 +324,46 @@ _DATA_FLAG_VALUE_COMMANDS = frozenset({
     ("git", "commit"), ("git", "tag"),  # message becomes the commit/tag object payload
 })
 
+# The allowlist answers "is the word CALLED gh", never "is this the REAL gh". A shell function or
+# alias DEFINED IN THE SAME COMMAND TEXT replaces the allowlisted name with code that executes
+# its flag value (`gh(){ eval "$4"; }; gh pr comment --body "…"` ran the payload — 9 shapes
+# measured 2026-12-01, round-2 review of t_b87b9a60). Any function/alias definition anywhere in
+# the command therefore disables data masking for the WHOLE command — including for the older
+# data-sink masking, which has the identical shadowing hole (`alias grep=eval; grep "…"`).
+# Detection runs on shlex tokens at command position, so prose inside quotes
+# (`--body "the alias gh=eval incident"`) does not trip it; a line that fails to tokenize is
+# scanned with a raw-text fallback, because such a line is never masked and could define the
+# shadow that a later masked line calls.
+_FUNCTION_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_RAW_SHELL_REDEFINITION = re.compile(
+    r"(?:^|[\s;&|({])(?:[A-Za-z_][A-Za-z0-9_]*\s*\(\s*\)"
+    r"|function\s+[A-Za-z_]|alias\s+[A-Za-z_][A-Za-z0-9_]*=)"
+)
+
+
+def _text_redefines_shell_commands(text: str) -> bool:
+    """Whether *text* defines a shell function (``name() {…}``, ``function name {…}``) or alias
+    (``alias name=…``) that could replace an allowlisted command word with executed code.
+    Fail-closed by construction: a hit disables ALL data masking for the command, so the plain
+    regex verdict applies to every segment."""
+    for line in text.splitlines() or [text]:
+        try:
+            tokens = _shlex_tokens(line)
+        except ValueError:
+            if _RAW_SHELL_REDEFINITION.search(line):
+                return True
+            continue
+        for index, token in enumerate(tokens):
+            if index and set(tokens[index - 1]) > _CONTROL_CHARS:
+                continue  # not command position: a value or operand, not a definition
+            if token in {"function", "alias"}:
+                return True
+            # shlex merges punctuation runs, so the POSIX definition is `name`, `()`, `{`.
+            if _FUNCTION_NAME.match(token) and tokens[index + 1 : index + 2] == ["()"]:
+                return True
+    return False
+
+
 # Bytes sniffed before reading a referenced file in full (see _BINARY_MAGICS).
 _BINARY_SNIFF_BYTES = 4096
 
@@ -816,12 +856,22 @@ def _mask_data_flag_values(segment: list[str]) -> list[str]:
 
 
 def _segment_stores_flag_values_as_data(segment: list[str]) -> bool:
-    """True when the segment's EXECUTED command is on the data-CLI allowlist. The command word is
-    resolved with ``_executed_command_index`` (env assignments and wrappers like ``sudo``/``env``/
-    ``nohup`` peeled) so a wrapper cannot hide an ``eval``/``sh -c`` that would re-execute the
-    flag value; the discriminating operand must sit immediately after the command word."""
+    """True when the segment's EXECUTED command is on the data-CLI allowlist AND the allowlist can
+    actually be trusted for that word. The command word is resolved with ``_executed_command_index``
+    (env assignments and wrappers like ``sudo``/``env``/``nohup`` peeled) so a wrapper cannot hide
+    an ``eval``/``sh -c`` that would re-execute the flag value; the discriminating operand must sit
+    immediately after the command word. Two identity checks close the remaining shadowing:
+    a path-qualified word (``/tmp/x/gh``, ``./gh``) is a different program than the allowlisted
+    CLI, and a ``PATH=`` assignment before the command word redirects name resolution to one."""
     index = _executed_command_index(segment)
     if index is None:
+        return False
+    if "/" in segment[index]:
+        return False
+    if any(
+        _ENV_ASSIGNMENT.match(token) and token.partition("=")[0] == "PATH"
+        for token in segment[:index]
+    ):
         return False
     command = _executable_name(segment[index]).lower()
     following = segment[index + 1 : index + 2]
@@ -839,11 +889,15 @@ def _mask_data_arguments(text: str) -> str:
     ``_DATA_FLAG_VALUE_COMMANDS`` allowlist, because ``eval``/``bash -c``/``ssh``/``watch`` and
     friends execute the very same argv. A match that survives is a real command. Strictly
     fail-closed: masking is skipped when the segment's executed command is not an allowlisted
-    data CLI, when the line pipes into a shell/interpreter, when an argument or flag value carries
+    data CLI, when the command text defines a shell function or alias that could shadow one
+    (``_text_redefines_shell_commands``), when the resolved word is path-qualified or PATH-shadowed,
+    when the line pipes into a shell/interpreter, when an argument or flag value carries
     an execution marker, when a quoted value spans lines (shlex rejects the line), or when the
     line cannot be tokenized. Masking can only ALLOW what the plain regex would block, never
     block more.
     """
+    if _text_redefines_shell_commands(text):
+        return text
     lines_out: list[str] = []
     changed = False
     for line in text.splitlines() or [text]:
