@@ -547,9 +547,8 @@ def check_c5_profile_configs(ctx: Context) -> CheckResult:
         return CheckResult("C5", "SKIP", "no YAML parser reachable; cannot assess configs")
 
     def ok(path: Path) -> bool:
-        # config-reader: ok — C5 must see RAW bytes: the defect is unparseable YAML,
-        # which a parsing config backend cannot surface; stdlib-only recovery one-shot.
-        verdict = ctx.yaml_parses(path.read_text(encoding="utf-8"))
+        # RAW byte scan by design; markers below are per-call escapes accepted by the guard.
+        verdict = ctx.yaml_parses(path.read_text(encoding="utf-8"))  # config-reader: ok — defect is unparseable YAML, invisible to a parsing backend; recovery one-shot
         return bool(verdict) if verdict is not None else True
 
     broken: list[str] = []
