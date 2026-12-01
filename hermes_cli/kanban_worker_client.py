@@ -11,6 +11,7 @@ import asyncio
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import signal
 import sys
 import time
 from typing import Optional
@@ -46,6 +47,41 @@ class _Claim:
         return time.monotonic() - self.answered
 
 
+def _install_child_reaper():
+    """Reap any child this process spawns; never leave one a zombie for the run's whole length.
+
+    The dispatcher's sweep (``reap_worker_zombies``) reaps the children of the dispatcher's
+    own process, never ours. Our children come from the paths every client shares: e.g.
+    ``ensure_gateway_runtime`` starting an unmanaged gateway (``spawn_unmanaged_gateway`` —
+    detached, and with ``--idle-exit`` designed to end itself long after the client that
+    started it stopped watching). A fire-and-forget child that dies mid-run then stays a
+    zombie until this process exits: ``kill -9`` cannot clear a zombie, only our ``wait()``
+    can, and a run lives for hours (hermes-vm, 2026-12-01: one ``Zs`` for 66+ minutes).
+
+    Discarding the exit status is safe here: no path in this process spawns a child it
+    later waits on. An ``ensure`` poll that races this reaper still sees the same verdict
+    (only an exited child is ever reaped); it reads ``returncode`` 0 instead of the daemon's
+    own code, while the stdio-log tail the failure report quotes stays untouched.
+    """
+    if not hasattr(signal, "SIGCHLD"):
+        return  # Windows: no POSIX child table entries to reap.
+
+    def _reap(signum, frame):
+        # One SIGCHLD can cover several exits; drain until the kernel says none is left.
+        while True:
+            try:
+                pid, _status = os.waitpid(-1, os.WNOHANG)
+            except ChildProcessError:  # no children at all
+                return
+            if pid == 0:  # children exist, none has exited
+                return
+
+    signal.signal(signal.SIGCHLD, _reap)
+    # Children that died before this install signalled the previous disposition (SIG_DFL,
+    # which discards SIGCHLD): no pending signal will arrive, so the install sweeps itself.
+    _reap(0, None)
+
+
 async def run(params, board_db):
     from agent.retry_utils import jittered_backoff
     from hermes_cli.gateway_client import connect_gateway, GatewayClientError, outside_restart_wait
@@ -53,6 +89,9 @@ async def run(params, board_db):
     from websockets.exceptions import WebSocketException
     if os.environ.get('HERMES_TUI_GATEWAY_URL'):
         raise GatewayClientError('Kanban requires the assigned local profile owner')
+    # Before the first dial: connecting is exactly where a client can spawn (a gateway
+    # runtime start), so the reaper must outlive its earliest possible child.
+    _install_child_reaper()
     # A lost socket is not a lost attempt, and exiting here would let ``_watch_submitter`` end the
     # owner's in-flight turn, so the next connection resumes whatever the last one reached. The
     # wait is bounded from the owner's last answer: an owner that keeps answering keeps the
