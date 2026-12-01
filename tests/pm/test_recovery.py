@@ -159,7 +159,7 @@ def test_repair_restores_recorded_plugin_dependencies_without_config(tmp_path, m
     assert config.read_bytes() == config_before
 
 
-def test_uncertain_profile_selection_skips_sync_but_not_admission_or_recorded_repair(tmp_path, monkeypatch, recovery_graph, caplog):
+def test_uncertain_profile_selection_publishes_skipping_the_broken_home(tmp_path, monkeypatch, recovery_graph, caplog):
     from pm import paths
     from hermes_cli.plugins_admission import AdmissionRefused, admit_plugin_set_change
     from pm.environments import install_state_dir, selected_venv, site_packages
@@ -213,15 +213,25 @@ def test_uncertain_profile_selection_skips_sync_but_not_admission_or_recorded_re
     )
     assert result.stdout.strip() == "1.0"
     assert Path(Facts(paths.runtime_facts_path()).get("venv")["resolved_lock"]).read_bytes() == old_lock
-    with pytest.raises(ValueError, match="config.yaml"):
-        engine.sync_venv(explicit=True)
+    # The incident rule: a broken SECONDARY profile must not refuse a publish. It is skipped
+    # with a loud warning, and its RECORDED member survives into the replacement graph.
+    facts_before_publish = paths.runtime_facts_path().read_bytes()
+    engine.sync_venv(explicit=True)
+    assert "Skipping broken secondary profile" in caplog.text
     assert str(sibling_config) in caplog.text
-    assert selected_venv(core) == repaired
+    published = selected_venv(core)
+    assert published != repaired
+    assert paths.runtime_facts_path().read_bytes() != facts_before_publish
+    fact = Facts(paths.runtime_facts_path()).get("venv") or {}
+    workspace = Path(fact["resolved_lock"]).parent
+    assert "worker-deps" in (workspace / "pyproject.toml").read_text(), \
+        "the skipped home's recorded member must not be silently evicted"
     result = subprocess.run(
-        [str(repaired / ("Scripts/python.exe" if os.name == "nt" else "bin/python")),
-         "-I", "-c", "import core_dep; print(core_dep.__version__)"],
+        [str(published / ("Scripts/python.exe" if os.name == "nt" else "bin/python")),
+         "-I", "-c", "import core_dep, plugin_dep; print(core_dep.__version__, plugin_dep.__version__)"],
         cwd=tmp_path, capture_output=True, text=True, check=True, timeout=30,
     )
-    assert result.stdout.strip() == "1.0"
+    assert result.stdout.strip() == "1.0 1.0"
+    assert engine.venv_is_current(project_root=core) is True  # stable: the skip does not loop
     assert active_config.read_bytes() == before_config
     assert sibling_config.read_bytes() == damaged_config
