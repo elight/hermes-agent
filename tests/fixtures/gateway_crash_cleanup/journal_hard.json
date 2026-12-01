@@ -1,0 +1,114 @@
+[
+ {
+  "_SYSTEMD_USER_UNIT": "hermes-gateway.service",
+  "SYSLOG_IDENTIFIER": "hermes",
+  "PRIORITY": "4",
+  "__REALTIME_TIMESTAMP": "1796103230130744",
+  "MESSAGE": "2026-12-01 05:33:50,126 WARNING tools.terminal_scope: terminal policy unavailable: cannot parse /home/user/.hermes/profiles/example/config.yaml: expected '<document start>', but found ('<block mapping start>',)   in \"<unicode string>\", line 2, column 1:     model:     ^ (line: 2)"
+ },
+ {
+  "_SYSTEMD_USER_UNIT": "hermes-gateway.service",
+  "SYSLOG_IDENTIFIER": "hermes",
+  "PRIORITY": "4",
+  "__REALTIME_TIMESTAMP": "1796103230202409",
+  "MESSAGE": "2026-12-01 05:33:50,197 WARNING tools.terminal_scope: terminal policy unavailable: cannot parse /home/user/.hermes/profiles/example2/config.yaml: expected '<document start>', but found ('<block mapping start>',)   in \"<unicode string>\", line 2, column 1:     model:     ^ (line: 2)"
+ },
+ {
+  "_SYSTEMD_USER_UNIT": "hermes-gateway.service",
+  "SYSLOG_IDENTIFIER": "hermes",
+  "PRIORITY": "4",
+  "__REALTIME_TIMESTAMP": "1796103232413236",
+  "MESSAGE": "2026-12-01 05:33:52,409 WARNING tools.terminal_scope: terminal policy unavailable: cannot parse /home/user/.hermes/profiles/example/config.yaml: expected '<document start>', but found ('<block mapping start>',)   in \"<unicode string>\", line 2, column 1:     model:     ^ (line: 2)"
+ },
+ {
+  "_SYSTEMD_USER_UNIT": "hermes-gateway.service",
+  "SYSLOG_IDENTIFIER": "hermes",
+  "PRIORITY": "4",
+  "__REALTIME_TIMESTAMP": "1796103232476333",
+  "MESSAGE": "2026-12-01 05:33:52,468 WARNING tools.terminal_scope: terminal policy unavailable: cannot parse /home/user/.hermes/profiles/example2/config.yaml: expected '<document start>', but found ('<block mapping start>',)   in \"<unicode string>\", line 2, column 1:     model:     ^ (line: 2)"
+ },
+ {
+  "_SYSTEMD_USER_UNIT": "init.scope",
+  "SYSLOG_IDENTIFIER": "systemd",
+  "PRIORITY": "4",
+  "__REALTIME_TIMESTAMP": "1796103238905939",
+  "MESSAGE": "hermes-gateway.service: Main process exited, code=killed, status=9/KILL"
+ },
+ {
+  "_SYSTEMD_USER_UNIT": "init.scope",
+  "SYSLOG_IDENTIFIER": "systemd",
+  "PRIORITY": "5",
+  "__REALTIME_TIMESTAMP": "1796103238906802",
+  "MESSAGE": "hermes-gateway.service: Killing process 3748917 (node-MainThread) with signal SIGKILL."
+ },
+ {
+  "_SYSTEMD_USER_UNIT": "init.scope",
+  "SYSLOG_IDENTIFIER": "systemd",
+  "PRIORITY": "5",
+  "__REALTIME_TIMESTAMP": "1796103238906959",
+  "MESSAGE": "hermes-gateway.service: Killing process 3748923 (sh) with signal SIGKILL."
+ },
+ {
+  "_SYSTEMD_USER_UNIT": "init.scope",
+  "SYSLOG_IDENTIFIER": "systemd",
+  "PRIORITY": "5",
+  "__REALTIME_TIMESTAMP": "1796103238907063",
+  "MESSAGE": "hermes-gateway.service: Killing process 3748979 (node-MainThread) with signal SIGKILL."
+ },
+ {
+  "_SYSTEMD_USER_UNIT": "init.scope",
+  "SYSLOG_IDENTIFIER": "systemd",
+  "PRIORITY": "5",
+  "__REALTIME_TIMESTAMP": "1796103238907217",
+  "MESSAGE": "hermes-gateway.service: Killing process 3749107 (node-MainThread) with signal SIGKILL."
+ },
+ {
+  "_SYSTEMD_USER_UNIT": "init.scope",
+  "SYSLOG_IDENTIFIER": "systemd",
+  "PRIORITY": "5",
+  "__REALTIME_TIMESTAMP": "1796103238907350",
+  "MESSAGE": "hermes-gateway.service: Killing process 3749148 (node-MainThread) with signal SIGKILL."
+ },
+ {
+  "_SYSTEMD_USER_UNIT": "init.scope",
+  "SYSLOG_IDENTIFIER": "systemd",
+  "PRIORITY": "5",
+  "__REALTIME_TIMESTAMP": "1796103238907433",
+  "MESSAGE": "hermes-gateway.service: Killing process 3749189 (node-MainThread) with signal SIGKILL."
+ },
+ {
+  "_SYSTEMD_USER_UNIT": "init.scope",
+  "SYSLOG_IDENTIFIER": "systemd",
+  "PRIORITY": "5",
+  "__REALTIME_TIMESTAMP": "1796103238907515",
+  "MESSAGE": "hermes-gateway.service: Killing process 3749239 (node-MainThread) with signal SIGKILL."
+ },
+ {
+  "_SYSTEMD_USER_UNIT": "init.scope",
+  "SYSLOG_IDENTIFIER": "systemd",
+  "PRIORITY": "5",
+  "__REALTIME_TIMESTAMP": "1796103238907636",
+  "MESSAGE": "hermes-gateway.service: Killing process 3749388 (node-MainThread) with signal SIGKILL."
+ },
+ {
+  "_SYSTEMD_USER_UNIT": "init.scope",
+  "SYSLOG_IDENTIFIER": "systemd",
+  "PRIORITY": "5",
+  "__REALTIME_TIMESTAMP": "1796103238907746",
+  "MESSAGE": "hermes-gateway.service: Killing process 3749439 (npm exec rea-ag) with signal SIGKILL."
+ },
+ {
+  "_SYSTEMD_USER_UNIT": "init.scope",
+  "SYSLOG_IDENTIFIER": "systemd",
+  "PRIORITY": "5",
+  "__REALTIME_TIMESTAMP": "1796103238907892",
+  "MESSAGE": "hermes-gateway.service: Killing process 3749452 (sh) with signal SIGKILL."
+ },
+ {
+  "_SYSTEMD_USER_UNIT": "init.scope",
+  "SYSLOG_IDENTIFIER": "systemd",
+  "PRIORITY": "6",
+  "__REALTIME_TIMESTAMP": "1796103255517050",
+  "MESSAGE": "hermes-gateway.service: Scheduled restart job, restart counter is at 12."
+ }
+]

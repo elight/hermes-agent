@@ -1,0 +1,379 @@
+"""Behavioural tests for the gateway-crash cleanup tool.
+
+Incident reference: ``hermes-gateway.service`` was SIGKILLed with a large
+blast of absorbed children (systemd logged ~60 ``Killing process ... with
+signal SIGKILL`` lines); the fixtures under
+``tests/fixtures/gateway_crash_cleanup/`` are a trimmed, de-identified copy
+of the real ``journalctl --user -u hermes-gateway`` crash window plus
+synthetic graceful/OOM/no-death counterparts.
+
+Everything is hermetic: external observation goes through an injected fake
+``run`` callable, YAML validation through a fake parser, pid liveness through
+a fake predicate, and every filesystem touch lands in ``tmp_path``. No test
+touches systemd, the journal, the webhook listener, or ``~/.hermes/``.
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import sqlite3
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_MODULE_PATH = _REPO_ROOT / "tools" / "one_shot" / "gateway_crash_cleanup.py"
+_FIXTURES = _REPO_ROOT / "tests" / "fixtures" / "gateway_crash_cleanup"
+
+_spec = importlib.util.spec_from_file_location("gateway_crash_cleanup", _MODULE_PATH)
+assert _spec is not None and _spec.loader is not None
+gcc = importlib.util.module_from_spec(_spec)
+# Register before exec: PEP 563 deferred annotations in the dataclasses below
+# resolve through sys.modules[__name__].
+sys.modules.setdefault("gateway_crash_cleanup", gcc)
+_spec.loader.exec_module(gcc)
+
+NOW = datetime(2026, 12, 1, 5, 45, 0, tzinfo=timezone.utc)
+DEATH = datetime(2026, 12, 1, 5, 33, 58, tzinfo=timezone.utc)
+RESTART = datetime(2026, 12, 1, 5, 34, 15, tzinfo=timezone.utc)
+EST = timezone(timedelta(hours=-5))
+DEATH_LOCAL = datetime(2026, 12, 1, 5, 33, 58, tzinfo=EST)
+RESTART_LOCAL = datetime(2026, 12, 1, 5, 34, 15, tzinfo=EST)
+
+
+class FakeRun:
+    """Injected replacement for subprocess.run keyed on substring of the argv."""
+
+    def __init__(self, replies=None, default=("", 0)):
+        self.calls = []
+        self.replies = replies or {}
+        self.default = default
+
+    def __call__(self, argv, timeout=30):
+        joined = " ".join(str(part) for part in argv)
+        self.calls.append([str(part) for part in argv])
+        for needle, (stdout, returncode) in self.replies.items():
+            if needle in joined:
+                return subprocess.CompletedProcess(argv, returncode, stdout, "")
+        return subprocess.CompletedProcess(argv, self.default[1], self.default[0], "")
+
+
+def _events(name: str):
+    entries = json.loads((_FIXTURES / name).read_text())
+    return [(gcc.parse_realtime_ts(entry), gcc.message_text(entry)) for entry in entries]
+
+
+def _gateway(start_ts=RESTART, pid=3748900, n_restarts=12):
+    return {"start_ts": start_ts, "start_raw": start_ts.strftime("%a %Y-%m-%d %H:%M:%S UTC"),
+            "pid": pid, "n_restarts": n_restarts, "active": "active"}
+
+
+def _ctx(tmp_path, mode="dry-run", start_ts=RESTART, **overrides):
+    fields = dict(mode=mode, only=frozenset(), run=FakeRun(), home=tmp_path / ".hermes",
+                  now=NOW, gateway=_gateway(start_ts=start_ts), death_ts=DEATH,
+                  incident={"class": "hard", "key": "3748900:x", "blast": 60},
+                  yaml_parses=lambda text: True, pid_alive=lambda pid: True,
+                  health_fetch=lambda url: {"status": "ok"})
+    fields.update(overrides)
+    return gcc.Context(**fields)
+
+
+def _systemctl_stdout(start_ts=RESTART, pid=3748900):
+    # Key=Value lines, deliberately in the order systemd really echoed them on
+    # the live box (NRestarts first, despite query order): parsing must be by
+    # property name, never by position.
+    return (f"NRestarts=12\n"
+            f"ExecMainStartTimestamp={start_ts.strftime('%a %Y-%m-%d %H:%M:%S UTC')}\n"
+            f"ExecMainPID={pid}\n"
+            f"ActiveState=active\n")
+
+
+def _journal_stdout(name: str):
+    entries = json.loads((_FIXTURES / name).read_text())
+    return "".join(json.dumps(entry) + "\n" for entry in entries)
+
+
+# -- C1 classification --------------------------------------------------------
+
+
+class TestClassifier:
+    def test_real_hard_capture_classifies_hard_with_blast_count(self):
+        events = _events("journal_hard.json")
+        kill_lines = sum(1 for _, message in events if "Killing process" in message)
+        assert kill_lines >= 10  # fixture preserves the real blast ordering
+        death_class, blast, death_ts = gcc.classify_journal_events(events)
+        assert death_class is gcc.DeathClass.HARD
+        assert blast == kill_lines  # every SIGKILL line follows the fatal exit marker
+        assert death_ts is not None and death_ts < RESTART
+
+    def test_graceful_stop_and_restart_is_not_an_incident(self):
+        death_class, blast, death_ts = gcc.classify_journal_events(_events("journal_graceful.json"))
+        assert death_class is gcc.DeathClass.GRACEFUL
+        assert (blast, death_ts) == (0, None)
+
+    def test_oom_result_outranks_hard_markers(self):
+        # Same 'status=9/KILL' text as a hard kill; the oom-kill result reclassifies.
+        death_class, _blast, _ts = gcc.classify_journal_events(_events("journal_oom.json"))
+        assert death_class is gcc.DeathClass.OOM
+
+    def test_healthy_journal_is_nothing(self):
+        death_class, _blast, _ts = gcc.classify_journal_events(_events("journal_none.json"))
+        assert death_class is gcc.DeathClass.NOTHING
+
+    def test_hard_wins_over_graceful_markers_in_same_window(self):
+        events = [
+            (None, "hermes-gateway.service: Scheduled restart job, restart counter is at 3."),
+            (None, "hermes-gateway.service: Main process exited, code=killed, status=9/KILL"),
+            (None, "hermes-gateway.service: Killing process 4242 (python3) with signal SIGKILL."),
+        ]
+        death_class, blast, _ts = gcc.classify_journal_events(events)
+        assert (death_class, blast) == (gcc.DeathClass.HARD, 1)
+
+    def test_abort_and_dump_variants_count_as_hard(self):
+        for marker in ("Main process exited, code=killed, status=6/ABRT",
+                       "Main process exited, code=dumped, status=11/SEGV"):
+            death_class, _blast, _ts = gcc.classify_journal_events([(None, marker)])
+            assert death_class is gcc.DeathClass.HARD, marker
+
+    def test_later_hard_kill_wins_over_earlier_oom(self):
+        # Regression: the incident box logged an oom-kill AND a manual SIGKILL
+        # within one lookback window. The LAST death marker classifies; an
+        # earlier OOM must not swallow the newer hard kill (both present 2026-12-01).
+        events = [
+            (None, "hermes-gateway.service: Main process exited, code=killed, status=9/KILL"),
+            (None, "hermes-gateway.service: Failed with result 'oom-kill'."),
+            (None, "hermes-gateway.service: Main process exited, code=killed, status=9/KILL"),
+            (None, "hermes-gateway.service: Killing process 3748923 (sh) with signal SIGKILL."),
+        ]
+        death_class, blast, _ts = gcc.classify_journal_events(events)
+        assert (death_class, blast) == (gcc.DeathClass.HARD, 1)
+
+
+# -- systemctl state parsing ------------------------------------------------------
+
+
+class TestGatewayState:
+    def test_properties_bind_by_name_not_position(self):
+        # systemd echoed NRestarts FIRST on the live box even though the query
+        # asked for ExecMainStartTimestamp first; positional parsing misbound
+        # the restart counter as the start timestamp and the tool went blind.
+        def fake_run(argv, timeout=30):
+            fake_run.argv = argv
+            return subprocess.CompletedProcess(argv, 0, _systemctl_stdout(), "")
+
+        state = gcc.query_gateway_state(fake_run, "hermes-gateway")
+        assert state["start_ts"] == RESTART
+        assert state["pid"] == 3748900
+        assert state["n_restarts"] == 12
+        assert state["active"] == "active"
+        assert "--value" not in fake_run.argv
+
+    def test_empty_output_is_unavailable_not_silently_blind(self):
+        import pytest as _pytest
+        with _pytest.raises(gcc.SystemdUnavailable):
+            gcc.query_gateway_state(lambda argv, timeout=30: subprocess.CompletedProcess(argv, 0, "", ""),
+                                    "hermes-gateway")
+
+
+# -- C5 broken-config repair ----------------------------------------------------
+
+
+# Fake YAML validator: the real defect ('{}' line then mappings) and anything
+# with an unclosed flow '[' are 'unparseable'; everything else parses.
+def _fake_yaml(text: str):
+    stripped = text.strip()
+    if not stripped:
+        return False
+    if stripped.splitlines()[0] == "{}":
+        return False
+    return "[" not in text
+
+
+class TestCurlyRepair:
+    def test_strips_the_exact_empty_mapping_prefix(self):
+        text = "{}\nmodel:\n  default: flashnext\n"
+        assert gcc.repair_curly_prefix(text, lambda body: body.startswith("model")) == \
+            "model:\n  default: flashnext\n"
+
+    def test_leaves_other_defects_to_a_card(self):
+        assert gcc.repair_curly_prefix("model: [broken\n", lambda body: True) is None
+        # remainder still broken -> refuse
+        assert gcc.repair_curly_prefix("{}\nmodel: [\n", lambda body: "[" not in body) is None
+        # nothing after the prefix -> refuse
+        assert gcc.repair_curly_prefix("{}\n", lambda body: True) is None
+
+    def test_c5_run_repairs_curly_defect_and_reports_the_rest(self, tmp_path):
+        home = tmp_path / ".hermes"
+        (home / "profiles" / "pecm").mkdir(parents=True)
+        (home / "profiles" / "broken").mkdir(parents=True)
+        (home / "profiles" / "good").mkdir(parents=True)
+        broken_yaml = home / "profiles" / "pecm" / "config.yaml"
+        broken_yaml.write_text("{}\nmodel:\n  default: flashnext\n")
+        hopeless_yaml = home / "profiles" / "broken" / "config.yaml"
+        hopeless_yaml.write_text("model: [\n")
+        good_yaml = home / "profiles" / "good" / "config.yaml"
+        good_yaml.write_text("model:\n  default: ok\n")
+        ctx = _ctx(tmp_path, mode="run", yaml_parses=_fake_yaml, home=home)
+        result = gcc.check_c5_profile_configs(ctx)
+        assert result.status == "FIXED"
+        assert broken_yaml.read_text() == "model:\n  default: flashnext\n"
+        assert hopeless_yaml.read_text() == "model: [\n"  # untouched — card, not repair
+        assert good_yaml.read_text() == "model:\n  default: ok\n"
+        assert "broken" in result.detail and "pecm" in result.detail
+
+    def test_c5_dry_run_previews_without_touching(self, tmp_path):
+        home = tmp_path / ".hermes"
+        (home / "profiles" / "pecm").mkdir(parents=True)
+        broken_yaml = home / "profiles" / "pecm" / "config.yaml"
+        broken_yaml.write_text("{}\nmodel:\n  default: flashnext\n")
+        ctx = _ctx(tmp_path, mode="dry-run", yaml_parses=_fake_yaml, home=home)
+        result = gcc.check_c5_profile_configs(ctx)
+        assert result.status == "REPORT"
+        assert "dry-run" in result.detail
+        assert broken_yaml.read_text() == "{}\nmodel:\n  default: flashnext\n"
+
+    def test_c5_skips_without_a_yaml_parser(self, tmp_path):
+        ctx = _ctx(tmp_path, yaml_parses=lambda text: None)
+        assert gcc.check_c5_profile_configs(ctx).status == "SKIP"
+
+
+# -- C4 stale kanban claims -----------------------------------------------------
+
+
+def _make_board(path: Path, rows):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(path)
+    con.execute("create table task_runs (task_id text, worker_pid integer, status text)")
+    con.executemany("insert into task_runs values (?, ?, ?)", rows)
+    con.commit()
+    con.close()
+
+
+class TestStaleClaims:
+    def test_selection_keeps_only_dead_worker_pids(self):
+        rows = [("t1", 999999), ("t2", 4242), ("t3", None)]
+        assert gcc.select_stuck_task_runs(rows, lambda pid: pid == 4242) == [("t1", 999999)]
+
+    def _home_with_boards(self, tmp_path):
+        home = tmp_path / ".hermes"
+        _make_board(home / "kanban.db", [("t1", 999999, "running"), ("t2", 4242, "running"),
+                                         ("t3", None, "done")])
+        _make_board(home / "kanban" / "boards" / "b1" / "kanban.db", [("t4", 999998, "running")])
+        return home
+
+    def test_dry_run_previews_reclaims_without_running_anything(self, tmp_path):
+        home = self._home_with_boards(tmp_path)
+        run = FakeRun()
+        ctx = _ctx(tmp_path, mode="dry-run", home=home, run=run, pid_alive=lambda pid: pid == 4242)
+        result = gcc.check_c4_stale_claims(ctx)
+        assert result.status == "SKIP"
+        assert "t1" in result.detail and "t4" in result.detail
+        assert run.calls == []
+
+    def test_run_reclaims_each_stale_claim_with_the_right_board(self, tmp_path):
+        home = self._home_with_boards(tmp_path)
+        run = FakeRun()
+        ctx = _ctx(tmp_path, mode="run", home=home, run=run, pid_alive=lambda pid: pid == 4242)
+        result = gcc.check_c4_stale_claims(ctx)
+        assert result.status == "FIXED"
+        reclaimed = [call for call in run.calls if "reclaim" in call]
+        assert len(reclaimed) == 2
+        default_call = next(call for call in reclaimed if "t1" in call)
+        assert "--board" not in default_call and "--reason" in default_call
+        board_call = next(call for call in reclaimed if "t4" in call)
+        assert board_call[board_call.index("--board") + 1] == "b1"
+
+    def test_healthy_board_passes(self, tmp_path):
+        home = tmp_path / ".hermes"
+        _make_board(home / "kanban.db", [("t2", 4242, "running")])
+        ctx = _ctx(tmp_path, home=home, pid_alive=lambda pid: True)
+        assert gcc.check_c4_stale_claims(ctx).status == "PASS"
+
+
+# -- C10 missed cron during the outage -------------------------------------------
+
+
+def _jobs(*jobs):
+    return {"jobs": list(jobs)}
+
+
+class TestMissedCron:
+    def test_cron_interval_and_once_jobs_in_the_window_are_missed(self):
+        payload = _jobs(
+            {"id": "j_cron", "enabled": True, "schedule": {"kind": "cron", "expr": "* * * * *"}},
+            {"id": "j_quiet", "enabled": True, "schedule": {"kind": "cron", "expr": "0 12 * * 5"}},
+            {"id": "j_interval", "enabled": True, "last_run_at": "2026-12-01T04:34:00-05:00",
+             "schedule": {"kind": "interval", "minutes": 60}},
+            {"id": "j_late_interval", "enabled": True, "last_run_at": "2026-12-01T05:00:00-05:00",
+             "schedule": {"kind": "interval", "minutes": 60}},
+            {"id": "j_once", "enabled": True, "schedule": {"kind": "once", "run_at": "2026-12-01T05:34:00-05:00"}},
+            {"id": "j_once_done", "enabled": True, "last_run_at": "2026-12-01T05:34:10-05:00",
+             "schedule": {"kind": "once", "run_at": "2026-12-01T05:34:00-05:00"}},
+            {"id": "j_off", "enabled": False, "schedule": {"kind": "cron", "expr": "* * * * *"}},
+        )
+        assert set(gcc.missed_cron_jobs(payload, DEATH_LOCAL, RESTART_LOCAL)) == \
+            {"j_cron", "j_interval", "j_once"}
+
+    def test_croniter_subset_handles_step_range_and_dow(self):
+        monday_0500 = datetime(2026, 11, 30, 5, 0, tzinfo=timezone.utc)
+        monday_0502 = datetime(2026, 11, 30, 5, 2, tzinfo=timezone.utc)
+        assert gcc.cron_fires_in("0 5 * * 1", monday_0500, monday_0500)       # Monday
+        assert not gcc.cron_fires_in("0 5 * * 2", monday_0500, monday_0502)
+        assert gcc.cron_fires_in("*/1 * * * *", monday_0500, monday_0502)
+        assert gcc.cron_fires_in("0 5 * * 7", datetime(2026, 11, 29, 5, 0, tzinfo=timezone.utc),
+                                 datetime(2026, 11, 29, 5, 0, tzinfo=timezone.utc))  # Sunday as 7
+        assert not gcc.cron_fires_in("bogus", monday_0500, monday_0502)
+
+
+# -- exit codes / idempotence / freshness ----------------------------------------
+
+
+class TestMainExitCodes:
+    def _fake(self, journal="journal_hard.json", start_ts=RESTART):
+        return FakeRun(replies={
+            "systemctl --user show": (_systemctl_stdout(start_ts), 0),
+            "journalctl": (_journal_stdout(journal), 0),
+        })
+
+    def test_fresh_hard_kill_stops_at_the_freshness_gate(self, tmp_path):
+        # Incident hours old (> --max-age-min): nothing is acted on, exit 10.
+        rc = gcc.main(["--dry-run"], run=self._fake(), now=RESTART.replace(hour=12), home=tmp_path)
+        assert rc == gcc.EXIT_NOTHING
+        assert not (tmp_path / "state").exists()
+
+    def test_detect_only_reports_fresh_and_exits_zero(self, tmp_path):
+        rc = gcc.main(["--detect-only"], run=self._fake(), now=RESTART, home=tmp_path)
+        assert rc == gcc.EXIT_OK
+
+    def test_detect_only_of_stale_incident_exits_ten(self, tmp_path):
+        # Restart at 05:34, "now" 06:35 -> 61 min old, above --max-age-min 30.
+        rc = gcc.main(["--detect-only", "--max-age-min", "30"],
+                      run=self._fake(), now=RESTART.replace(hour=6, minute=35), home=tmp_path)
+        assert rc == gcc.EXIT_NOTHING
+
+    def test_already_handled_incident_is_skipped(self, tmp_path):
+        gcc.save_last_record(tmp_path / "state",
+                             {"key": gcc.idempotence_key(3748900, RESTART.strftime("%a %Y-%m-%d %H:%M:%S UTC")),
+                              "handled_at": NOW.isoformat()})
+        rc = gcc.main(["--dry-run"], run=self._fake(), now=RESTART, home=tmp_path)
+        assert rc == gcc.EXIT_NOTHING
+
+    def test_graceful_death_exits_ten_before_any_check(self, tmp_path):
+        run = self._fake(journal="journal_graceful.json")
+        rc = gcc.main(["--dry-run"], run=run, now=RESTART, home=tmp_path)
+        assert rc == gcc.EXIT_NOTHING
+        assert all("journalctl" in " ".join(call) or "systemctl" in " ".join(call) for call in run.calls)
+
+    def test_oom_death_writes_report_and_exits_twenty(self, tmp_path):
+        report = tmp_path / "out.json"
+        rc = gcc.main(["--dry-run", "--report", str(report)],
+                      run=self._fake(journal="journal_oom.json"), now=RESTART, home=tmp_path)
+        assert rc == gcc.EXIT_REPORTS
+        payload = json.loads(report.read_text())
+        assert payload["incident"]["class"] == "oom"
+        assert (tmp_path / "state" / "gateway-crash-cleanup.log.jsonl").exists()
+
+    def test_missing_unit_exits_error(self, tmp_path):
+        rc = gcc.main(["--dry-run"], run=FakeRun(), now=RESTART, home=tmp_path)
+        assert rc == gcc.EXIT_ERROR
