@@ -144,6 +144,11 @@ class DispatchResult:
     """Task ids whose workers bailed on a provider rate-limit / quota wall
     (EX_TEMPFAIL sentinel exit) and were released to ``ready`` WITHOUT counting
     a failure — a long quota window must never trip the circuit breaker."""
+    healed: list[str] = field(default_factory=list)
+    """Task ids the healer (card t_4765f873) engaged this tick: crash-parked
+    cards scheduled or retried on the backoff ladder, cards failed after the
+    last rung, budget cards routed to their creator, and members of a shared-
+    failure group opened or released. Dry-run ticks report intent here too."""
     skipped_locked: bool = False
     """True when another process held the board's dispatch lock: this tick did
     no DB writes; the lock holder is making progress on the same board."""
@@ -2351,6 +2356,17 @@ def _dispatch_once_locked(
     # Timeliness is half the deliverable gate: warn (Loki token review_stale)
     # about review cards waiting past threshold with no reviewer activity.
     warn_stale_reviews(conn)
+    # Healer pass (card t_4765f873): re-drive crash-blocked cards on the
+    # retry ladder, open/release shared-failure incidents, route
+    # budget-exhausted cards — plain code, no model. Runs BEFORE the spawn
+    # budget check (retries must fire on a saturated board too), inside the
+    # tick's single-writer lock, and must never take the tick down with it.
+    try:
+        from hermes_cli import kanban_db_healer as _healer
+        _heal = _healer.heal_board(conn, board=board, dry_run=dry_run)
+        result.healed = _heal.report_ids()
+    except Exception:
+        _kb._log.exception("kanban healer pass failed; tick continues")
     may_spawn, spawn_budget = _tick_spawn_budget(
         conn, result, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board,
     )

@@ -981,6 +981,37 @@ CREATE INDEX IF NOT EXISTS idx_runs_task             ON task_runs(task_id, start
 CREATE INDEX IF NOT EXISTS idx_runs_status           ON task_runs(status);
 CREATE INDEX IF NOT EXISTS idx_attachments_task      ON task_attachments(task_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_notify_task           ON kanban_notify_subs(task_id);
+
+-- Kanban healer (card t_4765f873): durable retry state for crash-blocked
+-- cards, one row per card the healer is tracking. Phases: waiting (ladder
+-- armed, fires at next_retry_at), exhausted (last allowed retry fired; the
+-- next park fails the card), failed (terminal until a human unblocks),
+-- paused (an open shared-failure incident owns the card), budget (commented
+-- + routed to the creator; never retried). Lives here, not in memory, so a
+-- gateway restart loses nothing.
+CREATE TABLE IF NOT EXISTS healer_task_state (
+    task_id        TEXT PRIMARY KEY,
+    fingerprint    TEXT NOT NULL,
+    phase          TEXT NOT NULL,
+    attempts       INTEGER NOT NULL DEFAULT 0,
+    delay_s        REAL NOT NULL DEFAULT 0,
+    next_retry_at  REAL,
+    last_action_at REAL NOT NULL,
+    updated_at     REAL NOT NULL
+);
+
+-- One row per shared-failure incident: fingerprint -> the single problem
+-- card that pauses its members. released_at NULL means open: members join
+-- the incident instead of climbing the per-card ladder. Closing the problem
+-- card releases the crash-parked members together.
+CREATE TABLE IF NOT EXISTS healer_groups (
+    fingerprint     TEXT PRIMARY KEY,
+    board           TEXT,
+    problem_task_id TEXT NOT NULL,
+    opened_at       REAL NOT NULL,
+    released_at     REAL,
+    members         TEXT NOT NULL
+);
 """
 
 
