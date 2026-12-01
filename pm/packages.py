@@ -570,8 +570,10 @@ class Venv(StatePackage):
               skip_invalid_secondary: bool = False) -> dict:
         """Prepare one complete environment; the caller commits its selection.
 
-        ``skip_invalid_secondary`` is the update's contract: an unreadable secondary profile
-        is left out (the caller reports it) instead of refusing the whole graph.
+        ``skip_invalid_secondary`` is the update's contract: it evicts an unreadable
+        secondary profile's plugins and reports them itself. A plain publish skips that
+        profile too, but preserves its RECORDED members into the replacement graph; an
+        unreadable secondary home never refuses the graph, only a broken DEFAULT does.
         """
         import uuid
         from pm.environments import install_state_dir, runtime_facts_path
@@ -585,12 +587,18 @@ class Venv(StatePackage):
         candidate = generation / "venv"
         environment = managed_environment(candidate, env=source_build_environment(project),
                                           explicit=explicit or repair, output=sys.stderr)
+        broken: list[Path] = []
         if not repair:
-            # Inspection may skip a broken secondary profile, but publishing a replacement
-            # graph must not silently evict its recorded members (including passed candidates).
-            # An update does evict them, loudly: it must not fail on another profile's config.
-            from pm.plugins_state import enabled_plugins_ordered
-            enabled_plugins_ordered(skip_invalid_secondary=skip_invalid_secondary)
+            # Inspection may skip a broken secondary profile, and publishing must not refuse
+            # on one either: only the DEFAULT home's unreadable own selection refuses. What a
+            # replacement graph must not do is silently evict what a skipped home recorded —
+            # those members are unioned back from the prior graph below. An update declares
+            # it evicts them itself (loudly, receipted), so nothing is preserved for it.
+            from pm.plugins_state import broken_secondary_homes, enabled_plugins_ordered
+
+            enabled_plugins_ordered(skip_invalid_secondary=True)
+            if not skip_invalid_secondary:
+                broken = broken_secondary_homes()
         members = [] if repair else (build_member_dirs(extras, environment.python) if plugin_dirs is None
                                      else plugin_dirs)
         try:
@@ -598,6 +606,16 @@ class Venv(StatePackage):
             (generation / ".lease-managed").touch()
             environment.create()
             prior = Facts(runtime_facts_path(project), strict=repair).get("venv") or {}
+            if broken:
+                from pm.workspace import preserved_broken_members
+
+                recorded_lock = prior.get("resolved_lock")
+                if isinstance(recorded_lock, str) and recorded_lock:
+                    members = preserved_broken_members(members, broken, workspace=Path(recorded_lock).parent)
+                else:
+                    LOG.warning("Publishing without the unreadable secondary profiles %s; nothing is "
+                                "recorded yet, so their plugins join no graph",
+                                ", ".join(str(home) for home in broken))
             replay = None
             if repair and ("environment" in prior or "resolved_lock" in prior):
                 if not all(isinstance(prior.get(key), str) and prior[key] for key in ("environment", "resolved_lock")):
