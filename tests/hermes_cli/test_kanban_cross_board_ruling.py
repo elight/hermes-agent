@@ -304,6 +304,27 @@ def test_env_strip_plus_current_pointer_boards_mutation_refuses(
 
 
 @pytest.mark.parametrize("shape", ["task", "marker"])
+def test_env_strip_own_slug_also_refuses_accepted_trade(run_cli, boards, monkeypatch, shape, capsys):
+    """Fail-closed consequence, INTENTIONAL (round-1 review, PR #72): with the
+    DB pin stripped, own-board identity is unknowable, so even a named *own*
+    slug cannot be verified as same-board — mutations refuse. The sanctioned
+    comment leg is unaffected (it is allowed for any explicit target). Do not
+    "fix" this by re-trusting the ambient pointer: that is exactly the
+    fail-open a security gate must avoid."""
+    _fence(boards, monkeypatch, shape)
+    for key in _PIN_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+
+    before = _snapshot(OWN, boards["own_task"])
+    rc = run_cli("--board", OWN, "complete", boards["own_task"])
+    err = capsys.readouterr().err
+    assert rc != 0 and "t_5e200bf8" in err, (
+        f"unverifiable own-board identity must fail closed: rc={rc} err={err!r}"
+    )
+    assert _snapshot(OWN, boards["own_task"]) == before
+
+
+@pytest.mark.parametrize("shape", ["task", "marker"])
 def test_env_strip_pins_still_allows_the_comment_leg(run_cli, boards, monkeypatch, shape):
     """Symmetry: pins stripped, the sanctioned comment still works (the ruling
     retires the env-stripping requirement — both with and without pins)."""
