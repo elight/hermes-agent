@@ -556,3 +556,49 @@ def test_dry_run_on_legacy_board_without_healer_tables_changes_nothing(conn):
         "SELECT name FROM sqlite_master WHERE type='table'")}
     assert "healer_task_state" not in names
     assert "healer_groups" not in names
+
+
+# ---------------------------------------------------------------------------
+# CLI surface: `hermes kanban heal --all-boards` (the manual entry point)
+# ---------------------------------------------------------------------------
+
+def test_cli_heal_all_boards_beats_the_worker_env_pin(
+        healer_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression found by the 2026-12-01 live dry run: ``HERMES_KANBAN_DB``
+    (injected into every dispatched worker) OUTRANKS an explicit ``board=``
+    argument for machine flows, so a handler that resolved each board via
+    ``connect(board=slug)`` scanned the worker's own pinned board once per
+    board name and every other board never. The handler must pass an
+    explicit ``db_path`` per board, which outranks the pin."""
+    import argparse
+    import contextlib
+    import io
+
+    from hermes_cli import kanban_ops
+
+    # Park one card on the default board and one on a second board, BEFORE
+    # the pin exists (board creation itself must not be pinned).
+    with kbc.connect() as default_conn:
+        t_default = new_task(default_conn, title="crash on the default board")
+        crash_park(default_conn, t_default, ERR_WORKER_LOST)
+    kb.create_board("alpha")
+    with kbc.connect(board="alpha") as alpha_conn:
+        t_alpha = new_task(alpha_conn, title="crash on the alpha board")
+        crash_park(alpha_conn, t_alpha, ERR_WORKER_LOST)
+
+    # Act as a dispatched worker: the env pin points at the DEFAULT board db.
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(healer_home / "kanban.db"))
+
+    ns = argparse.Namespace(all_boards=True, dry_run=True, json=False)
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = kanban_ops._cmd_heal(ns)
+    out = buf.getvalue()
+
+    assert rc == 0
+    assert "board=alpha" in out, f"alpha board not scanned: {out!r}"
+    # The alpha section must report ALPHA's card. Under the pin bug the alpha
+    # scan silently read the pinned default db instead, so t_alpha never
+    # appeared anywhere in the output.
+    assert t_alpha in out, f"alpha's parked card not reported: {out!r}"
+    assert out.index("board=alpha") < out.index(t_alpha)

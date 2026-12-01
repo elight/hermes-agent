@@ -171,21 +171,23 @@ def _cmd_heal(args: argparse.Namespace) -> int:
 
     if getattr(args, "all_boards", False):
         from hermes_cli import kanban_db_boards
-        targets = [str(m.get("slug") or "default")
+        targets = [str(m.get("slug") or kb.DEFAULT_BOARD)
                    for m in kanban_db_boards.list_boards(include_archived=False)]
     else:
-        path = kb.current_board_path()
-        # Board dbs live at boards/<slug>/kanban.db; the legacy default sits
-        # outside that layout and reports as "default".
-        parts = path.parts
-        targets = [parts[parts.index("boards") + 1]
-                   if "boards" in parts else "default"]
+        targets = [kb.get_current_board() or kb.DEFAULT_BOARD]
 
     rows = []
     rc = 0
     for slug in targets:
+        # Resolve an explicit db_path per board. An explicit ``board=`` alone
+        # is NOT enough: ``HERMES_KANBAN_DB`` (injected into every dispatched
+        # worker) outranks the board argument for machine flows, so an agent
+        # running ``heal --all-boards`` would silently re-scan its own board
+        # once per board name. An explicit path outranks the pin.
+        db_path = (kb.kanban_home() / "kanban.db" if slug == kb.DEFAULT_BOARD
+                   else kb.board_dir(slug) / "kanban.db")
         try:
-            with kbc.connect_closing(board=slug) as conn:
+            with kbc.connect_closing(db_path=db_path) as conn:
                 res = heal.heal_board(conn, board=slug,
                                       dry_run=bool(args.dry_run))
         except sqlite3.OperationalError as exc:
