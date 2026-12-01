@@ -15,7 +15,10 @@ Policy under test (decided; enforcement lives in the CLI, not in env vars):
 The env pins are advisory (``env -u`` strips them — qa run 2832 proved it), so
 refusals must be keyed on the FENCE predicate, not on pin presence: stripping
 ``HERMES_KANBAN_DB`` / ``HERMES_KANBAN_BOARD`` must never turn a refused
-mutation into an allowed one.
+mutation into an allowed one. When the strips leave own-board identity
+unknowable, the gate FAILS CLOSED — every explicit ``--board`` mutation counts
+as foreign, including when the ambient ``<root>/kanban/current`` pointer names
+the target (round-1 review, PR #72).
 """
 
 from __future__ import annotations
@@ -225,6 +228,79 @@ def test_env_strip_pins_cannot_unblock_refused_mutation(
     assert rc != 0, "stripping the board pins must not make a cross-board mutation legal"
     assert "t_5e200bf8" in err
     assert _snapshot(OTHER, boards["other_task"]) == before
+
+
+# --- Round-1 review (PR #72): the gate must fail closed when the ambient
+# ``<root>/kanban/current`` pointer points AT the target board. Deriving
+# own-board identity from the pointer (the old kanban_db_path() fallback) let a
+# TASK-fenced worker that env-stripped the pins create tasks on whatever board
+# the operator last `boards switch`ed to, and left a BLOCKED comment + event on
+# the sibling before the older scope check refused.
+
+CURRENT_POINTER_CASES = {
+    "create": lambda b: ("create", "should-never-exist"),
+    "complete": lambda b: ("complete", b["other_task"]),
+    "block": lambda b: ("block", b["other_task"], "cross"),
+}
+
+
+@pytest.mark.parametrize("shape", ["task", "marker"])
+@pytest.mark.parametrize("case", list(CURRENT_POINTER_CASES))
+def test_env_strip_plus_current_pointer_on_target_still_refuses(
+    run_cli, boards, monkeypatch, shape, case, capsys
+):
+    """Pins stripped AND the ambient current pointer names the target: the
+    refusal must not depend on the pointer — own-board identity is unknowable
+    without the DB pin, so every explicit --board mutation is foreign."""
+    # Pointer moved BEFORE the fence: writing it inside the marker fence is
+    # itself a fenced mutation and the DB layer refuses it.
+    kb.set_current_board(OTHER)
+    _fence(boards, monkeypatch, shape)
+    for key in _PIN_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    # Guard: this test is only meaningful if the ambient pointer really names
+    # the target (that was the round-1 fail-open trigger).
+    assert kb.current_board_path().exists() and kb.get_current_board() == OTHER
+
+    before = _snapshot(OTHER, boards["other_task"])
+    before_count = _rows(OTHER, "SELECT COUNT(*) FROM tasks")[0][0]
+    rc = run_cli("--board", OTHER, *CURRENT_POINTER_CASES[case](boards))
+    err = capsys.readouterr().err
+
+    assert rc != 0, (
+        f"env-stripped + current==target must NOT make cross-board {case} legal"
+    )
+    assert "t_5e200bf8" in err, f"refusal must name the ruling: {err!r}"
+    assert "orchestrator" in err and "gateway" in err, (
+        f"refusal must name the orchestrator/gateway lane: {err!r}"
+    )
+    # No partial write: the block verb used to land a BLOCKED comment + event
+    # on the sibling BEFORE the older scope check refused.
+    assert _snapshot(OTHER, boards["other_task"]) == before, (
+        f"refused {case} must leave sibling comments/events byte-identical"
+    )
+    assert _rows(OTHER, "SELECT COUNT(*) FROM tasks")[0][0] == before_count, (
+        f"refused {case} must not add rows to the sibling board"
+    )
+
+
+@pytest.mark.parametrize("shape", ["task", "marker"])
+def test_env_strip_plus_current_pointer_boards_mutation_refuses(
+    run_cli, boards, monkeypatch, shape, capsys
+):
+    """Same fail-closed shape on the boards surface: with the pin gone and the
+    ambient current pointer on OTHER, a pointer mutation cannot be proven
+    same-board and must refuse naming the ruling."""
+    kb.set_current_board(OTHER)
+    _fence(boards, monkeypatch, shape)
+    for key in _PIN_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+
+    rc = run_cli("boards", "switch", OTHER)
+    err = capsys.readouterr().err
+    assert rc != 0 and "t_5e200bf8" in err, (
+        f"unverifiable boards switch must fail closed: rc={rc} err={err!r}"
+    )
 
 
 @pytest.mark.parametrize("shape", ["task", "marker"])

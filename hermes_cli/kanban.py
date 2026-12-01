@@ -253,7 +253,9 @@ _DELEGATED_CHILD_DENIED_BOARD_ACTIONS: frozenset[str] = frozenset({
 # shell) are untouched. Reads keep resolving to the worker's pinned board —
 # this gate does not widen read scope. Enforcement lives in the CLI because the
 # env pins are advisory: ``env -u`` strips them, so the gate keys on the fence
-# predicate, never on pin presence.
+# predicate, never on pin presence — and when the strips leave own-board
+# identity unknowable (no ``HERMES_KANBAN_DB``), the gate FAILS CLOSED and every
+# explicit ``--board`` mutation counts as foreign (round-1 review, PR #72).
 
 _XBOARD_ALLOW = "allow-comment"
 _XBOARD_REFUSE = "refuse"
@@ -265,20 +267,32 @@ _XBOARD_READ_ONLY_ACTIONS: frozenset[str] = frozenset({
 })
 
 
-def _own_board_db_path() -> Path:
-    """The DB path the FENCED execution's own board resolves to (pin honored —
-    it is its own board there; when the pins were ``env -u``'d away this is the
-    ambient current board, which is just as foreign to the --board target)."""
+def _own_board_db_path() -> Optional[Path]:
+    """The DB path of the FENCED execution's own board, or ``None`` when that
+    identity is unknowable (``HERMES_KANBAN_DB`` pin absent).
+
+    Deliberately NOT a fallback to ``kanban_db_path()``: without the pin that
+    resolver follows the ambient ``<root>/kanban/current`` pointer, which an
+    operator's ``boards switch`` moves underneath the worker. Deriving own-board
+    identity from state the fenced caller can (indirectly) steer is fail-open —
+    a worker that ``env -u``'d the pins could make any target look like its own
+    board (review round 1 on PR #72). A security gate fails closed when its
+    identity input is missing: ``None`` callers treat every explicit ``--board``
+    mutation as foreign.
+    """
     pin = os.environ.get("HERMES_KANBAN_DB", "").strip()
-    if pin:
-        return Path(pin).expanduser().resolve()
-    return kb.kanban_db_path().resolve()
+    if not pin:
+        return None
+    return Path(pin).expanduser().resolve()
 
 
 def _targets_foreign_board(args: argparse.Namespace) -> bool:
     """True when ``--board <slug>`` names a board whose DB differs from this
-    execution's own. Unset/invalid slugs are not cross-board intent (existing
-    resolution and per-handler validation handle those unchanged)."""
+    execution's own — and, failing closed, whenever the own-board identity is
+    unknown (DB pin absent): an unverifiable target counts as foreign, so
+    ``env -u`` of the pins cannot turn a refused mutation into an allowed one.
+    Unset/invalid slugs are not cross-board intent (existing resolution and
+    per-handler validation handle those unchanged)."""
     raw = getattr(args, "board", None)
     if not raw:
         return False
@@ -288,7 +302,10 @@ def _targets_foreign_board(args: argparse.Namespace) -> bool:
         return False
     if normed is None:
         return False
-    return kb.board_db_path_unpinned(normed) != _own_board_db_path()
+    own = _own_board_db_path()
+    if own is None:
+        return True
+    return kb.board_db_path_unpinned(normed) != own
 
 
 def _cross_board_ruling(args: argparse.Namespace) -> str:
@@ -321,6 +338,11 @@ def _cross_board_ruling(args: argparse.Namespace) -> str:
         if normed is None:
             return ""
         own = _own_board_db_path()
+        # Fail closed: with no DB pin the boards mutation cannot be verified as
+        # same-board, so it targets "a board other than the worker's pinned
+        # one" as far as this gate can tell (ruling t_5e200bf8, round 1).
+        if own is None:
+            return _XBOARD_REFUSE
         return "" if kb.board_db_path_unpinned(normed) == own else _XBOARD_REFUSE
     if action in _XBOARD_READ_ONLY_ACTIONS:
         return ""

@@ -1,12 +1,15 @@
 """SQLite-backed Kanban board shared across profiles (the cross-profile coordination primitive).
 
 Lives under the shared Hermes root: ``default`` board DB at ``<root>/kanban.db`` (pre-boards
-back-compat), other boards at ``<root>/kanban/boards/<slug>/``; a worker on one board never sees
-another. Board resolution: ``board=`` arg > ``HERMES_KANBAN_BOARD`` > ``HERMES_KANBAN_DB`` (pins the
-file path) > ``<root>/kanban/current`` > ``default`` — but only for unfenced callers; the dispatcher
-injects these into workers, and dispatched workers (``HERMES_KANBAN_TASK``), delegated children and
-board-enumerating machine flows (gateway notifier/watcher/dispatcher, ``pin_first_board_resolution``)
-always resolve through the pin, so workers physically cannot see other boards.
+back-compat), other boards at ``<root>/kanban/boards/<slug>/``. Board resolution: ``board=`` arg >
+``HERMES_KANBAN_BOARD`` > ``HERMES_KANBAN_DB`` (pins the file path) > ``<root>/kanban/current`` >
+``default`` — but fenced executions (dispatched workers ``HERMES_KANBAN_TASK``, delegated children,
+board-enumerating machine flows in ``pin_first_board_resolution``) always resolve through the pin.
+The pins are board *scoping*, NOT the isolation: ``env -u`` strips them, so cross-board ENFORCEMENT
+lives in the CLI gate ``hermes_cli.kanban._cross_board_ruling`` (Evan's ruling ``t_5e200bf8``,
+2026-11-29): a fenced execution may COMMENT on a sibling board through the audited ``add_comment``
+path and every other cross-board mutation is refused there (raw ``sqlite3`` access to a sibling DB
+is a named, out-of-scope residual).
 Concurrency: WAL + ``BEGIN IMMEDIATE`` + compare-and-swap on ``tasks.status``/``claim_lock`` —
 SQLite serializes writers so one claimer wins, losers see zero rows (no retries, no distributed
 locks). Schema: tasks, task_links, task_comments, task_events, task_runs, attachments, notify subs.
