@@ -10,9 +10,10 @@ child nobody waits on is a zombie its parent carries for its whole life — a
 The one rule: reap only children this registry holds. A ``waitpid(-1)`` — or a SIGCHLD
 handler that drains it — collects children a concurrent ``subprocess.run`` is still
 waiting on, and CPython maps that stolen child (``ECHILD``) to ``returncode 0``: a
-failed ``systemctl``/``launchctl`` probe then reads as a success (measured 978/1000 and
-996/1000 wrong codes, PR #76 review). So this module never calls ``waitpid`` with a pid
-it does not hold and never installs a signal handler. Reaping is ``Popen.poll()`` on the
+failed ``systemctl``/``launchctl`` probe then reads as a success (978/1000 wrong codes in
+the review's probe; 990/1000 reproduced by this repo's regression test at head 6444377).
+So this module never calls ``waitpid`` with a pid it does not
+hold and never installs a signal handler. Reaping is ``Popen.poll()`` on the
 held object: it waits only that one pid, and caches the status on the object, so any
 other holder of the same Popen (``ensure``'s readiness loop, a test's ``wait``) reads
 the same true exit code.

@@ -61,9 +61,10 @@ def _install_child_reaper():
     a signal handler: a process-wide drain collects children a concurrent
     ``subprocess.run`` is still waiting on, and CPython reports the stolen child
     (``ECHILD``) as ``returncode 0`` — a failed ``systemctl``/``launchctl`` probe would
-    read as a success (measured 996/1000 wrong codes). The spawn sites hand their child
-    to custody themselves; this call only guarantees the poller is live before the first
-    dial rather than after the first adoption.
+    read as a success (978/1000 wrong codes measured in the PR #76 review; 990/1000
+    reproduced by the regression test here at head 6444377). The spawn sites hand their
+    child to custody themselves; this call only guarantees the poller is live before the
+    first dial rather than after the first adoption.
     """
     from hermes_cli import child_reaper
     child_reaper.start()
