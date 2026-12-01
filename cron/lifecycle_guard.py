@@ -302,6 +302,14 @@ _PIPE_TO_INTERPRETER = re.compile(
     r"\|\s*&?\s*(?:sudo\s+)?(?:sh|bash|dash|ksh|zsh|xargs|eval|source)\b"
 )
 
+# CLI flags whose values are prose stored as DATA (kanban card bodies, GitHub bodies, commit
+# messages, block reasons). No mainstream CLI executes a value passed under one of these names,
+# so the same characters as an executed lifecycle command inside them are inert. Deliberately
+# long-option-only (no short forms: letters collide with exec-capable flags, e.g. mysql `-e`)
+# and no abbreviations (an unlisted `--bod` stays visible). A value carrying an execution marker
+# is executed by the SHELL before the tool ever reads it, so masking is refused for it.
+_DATA_VALUE_FLAGS = frozenset({"--body", "--body-file", "--message", "--title", "--reason", "--summary"})
+
 # Bytes sniffed before reading a referenced file in full (see _BINARY_MAGICS).
 _BINARY_SNIFF_BYTES = 4096
 
@@ -753,14 +761,55 @@ def contains_launchctl_submit_command(command: str) -> bool:
     return False
 
 
-def _mask_data_sink_arguments(text: str) -> str:
-    """Replace data-sink executables' arguments with a neutral placeholder.
+def _mask_data_flag_values(segment: list[str]) -> list[str]:
+    """Replace prose-flag values (``--body '…'``, ``--title=…``) in one tokenized segment with
+    ``arg``, keeping the flag token visible. A ``--flag=value`` inline form masks only the value;
+    a separate value is masked only when it is not itself an option (a missing value must not
+    swallow the next flag). A value carrying an execution marker stays visible: ``--body "$(…)"``
+    is executed by the shell before the tool ever sees the value. A bare ``--`` ends flag masking
+    for the segment: after it, tokens are operands whose meaning this guard cannot know."""
+    masked: list[str] = []
+    position = 0
+    end_of_options = False
+    while position < len(segment):
+        token = segment[position]
+        if token == "--":
+            end_of_options = True
+            masked.append(token)
+            position += 1
+            continue
+        flag, separator, inline_value = token.partition("=")
+        if end_of_options or flag not in _DATA_VALUE_FLAGS:
+            masked.append(token)
+            position += 1
+            continue
+        if separator:
+            unsafe = any(marker in inline_value for marker in _UNSAFE_DATA_ARG_MARKERS)
+            masked.append(token if unsafe else f"{flag}=arg")
+            position += 1
+            continue
+        if position + 1 < len(segment) and not segment[position + 1].startswith("-"):
+            value = segment[position + 1]
+            unsafe = any(marker in value for marker in _UNSAFE_DATA_ARG_MARKERS)
+            masked.extend((token, value) if unsafe else (token, "arg"))
+            position += 2
+            continue
+        masked.append(token)
+        position += 1
+    return masked
 
-    The regex cannot tell an EXECUTED lifecycle command from the same characters as *data* (a grep
-    pattern, a SQL literal): every argument of a ``_DATA_SINK_EXECUTABLES`` segment becomes ``arg``
-    and a match that survives is a real command. Strictly fail-closed: masking is skipped when the
-    line pipes into a shell/interpreter, any argument carries an execution marker, or the line
-    cannot be tokenized. Masking can only ALLOW what the plain regex would block, never block more.
+
+def _mask_data_arguments(text: str) -> str:
+    """Replace data arguments with a neutral placeholder.
+
+    The regex cannot tell an EXECUTED lifecycle command from the same characters as *data*: every
+    argument of a ``_DATA_SINK_EXECUTABLES`` segment (a grep pattern, a SQL literal) becomes
+    ``arg``, and prose values of ``_DATA_VALUE_FLAGS`` (a kanban ``--body``, a commit
+    ``--message``) mask the same way. A match that survives is a real command. Strictly
+    fail-closed: masking is skipped when the line pipes into a shell/interpreter, an argument or
+    flag value carries an execution marker, a quoted value spans lines (shlex rejects the line),
+    or the line cannot be tokenized. Masking can only ALLOW what the plain regex would block,
+    never block more.
     """
     lines_out: list[str] = []
     changed = False
@@ -788,18 +837,36 @@ def _mask_data_sink_arguments(text: str) -> str:
                     rebuilt.extend(segment[: index + 1])
                     rebuilt.extend("arg" for _ in arguments)
                     continue
-            rebuilt.extend(segment)
+            masked_segment = _mask_data_flag_values(segment)
+            changed = changed or masked_segment != segment
+            rebuilt.extend(masked_segment)
         lines_out.append(" ".join(rebuilt))
     return "\n".join(lines_out) if changed else text
 
 
 def _lifecycle_command_scan_with_data_exemption(text: str) -> bool:
     """Lifecycle scan exempting matches inside data arguments: cheap regex first (no-match pays
-    nothing), then re-scan with data-sink arguments masked; only a surviving match blocks."""
+    nothing), then re-scan with data arguments masked; only a surviving match blocks."""
     if not contains_gateway_lifecycle_command(text):
         return False
     normalized = _SHELL_LINE_CONTINUATION.sub(" ", text)
-    return contains_gateway_lifecycle_command(_mask_data_sink_arguments(normalized))
+    return contains_gateway_lifecycle_command(_mask_data_arguments(normalized))
+
+
+def contains_executed_gateway_lifecycle_command(text: str) -> bool:
+    """Whether *text* contains a gateway lifecycle command the shell EXECUTES.
+
+    Public data-exemption entry point: identical to ``contains_gateway_lifecycle_command``
+    except that matches living purely inside provably-inert data text (a data-sink argument —
+    SQL literal, grep pattern — or a ``--body``-style prose flag value) do not fire. Every
+    surface that decides whether to BLOCK or PROMPT a terminal command or code cell must call
+    this, not the raw-text scan, or read-only data commands carrying post-mortem prose get
+    refused while the hard block underneath passes them (precision loss, one layer out of
+    agreement with the other). Fail-closed against laundering: execution markers, shell/pipe
+    consumers, untokenizable and multi-line quoted text all disable masking, so a masked verdict
+    can only ALLOW what the raw scan blocks — never the reverse.
+    """
+    return _lifecycle_command_scan_with_data_exemption(text)
 
 
 # Shell syntax words that may precede the executed command in a `;`/`&&`-split segment
