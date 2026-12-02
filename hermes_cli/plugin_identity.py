@@ -30,9 +30,13 @@ from typing import Any, Iterator, Optional
 _FOREIGN_HARNESS_MANIFEST_DIRS = frozenset({
     ".claude-plugin", ".codex-plugin", ".cursor-plugin", ".devin-plugin", ".kimi-plugin",
 })
-# An installer's staging copy beside the plugins it replaces (``plugins_cmd_install``): read as a category, it
-# would answer to the plugin's own name mid-install.
-_STAGING_PREFIXES = (".install-", ".update-")
+# An installer's staging copy beside the plugins it replaces (``plugins_cmd_install``,
+# ``plugins_transaction``, ``plugins_cmd_catalog``'s repin preview): read as a category, it would
+# answer to the plugin's own name mid-install — and a preview clone carries the real manifest, so
+# an unskipped ``.repin-preview-`` dir is discovered as a ghost plugin, not just dead disk.
+# Shared with the reaper (``plugins_staging``) and the clone ignore (``profiles``) so the three
+# never drift apart on which names are staging.
+STAGING_PREFIXES = (".install-", ".update-", ".repin-preview-")
 
 
 def is_skipped_plugin_dir(name: str) -> bool:
@@ -40,7 +44,7 @@ def is_skipped_plugin_dir(name: str) -> bool:
     __MACOSX__, …) can raise PermissionError when walked and take down every later tool call
     (#86996); foreign-harness dirs hold another tool's manifest convention; staging dirs are transient."""
     return ((name.startswith("__") and name.endswith("__")) or name in _FOREIGN_HARNESS_MANIFEST_DIRS
-            or name.startswith(_STAGING_PREFIXES))
+            or name.startswith(STAGING_PREFIXES))
 
 
 def tree_key(prefix: str, dir_name: str, manifest_name: str) -> str:

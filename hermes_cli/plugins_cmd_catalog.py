@@ -14,10 +14,10 @@ import os
 import shutil
 import stat
 import sys
-import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, NamedTuple, Optional
 
+from hermes_cli import plugins_staging
 from hermes_cli.plugin_catalog import (
     CATALOG_TIERS, PluginCatalogEntry, RemovedEntry, cached_removed_entries, entry_capability_summary, filter_entries,
     find_catalog_entry_for_user, find_removed, get_live_catalog_entry, load_catalog_live, match_removed,
@@ -695,7 +695,7 @@ def repin_catalog_plugin(
     # The catalog pin is immutable. Preview it before PM begins publication so a widened surface can
     # be declined without touching the live tree or writing a backup; update_plugin clones the same pin
     # again and owns validation, dependency preparation, metadata and code publication as one handoff.
-    with tempfile.TemporaryDirectory(prefix=".repin-preview-", dir=_plugins_dir()) as preview_tmp:
+    with plugins_staging.staging_directory(".repin-preview-", _plugins_dir()) as preview_tmp:
         preview_root = Path(preview_tmp) / "plugin"
         git_url, subdir = _resolve_git_url(entry.install_identifier)
         _clone_plugin_repo(preview_root, git_url, entry.sha)
