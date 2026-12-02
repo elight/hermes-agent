@@ -332,6 +332,13 @@ _SPECS = [
         _reason("Optional reason/note — recorded as a comment before unblocking. Quote multi-word reasons."),
         _TASK_IDS,
     ], help="Return blocked/scheduled tasks to ready, or todo while parents remain open"),
+    _cmd("heal", [
+        _arg("--dry-run", action="store_true",
+             help="Print what the healer would do; change nothing on the board"),
+        _arg("--all-boards", action="store_true",
+             help="Sweep every non-archived board, not just the current one"),
+        _json_flag(),
+    ], help="One healer pass: retry crash-blocked cards on the backoff ladder, open/release shared-failure incidents, route budget-exhausted cards"),
     _cmd("request-review", [
         _TASK_ID,
         _arg("--summary", help="What was implemented and how it was verified — shown to the reviewer."),

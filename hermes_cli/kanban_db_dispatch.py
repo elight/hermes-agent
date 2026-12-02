@@ -144,6 +144,7 @@ class DispatchResult:
     """Task ids whose workers bailed on a provider rate-limit / quota wall
     (EX_TEMPFAIL sentinel exit) and were released to ``ready`` WITHOUT counting
     a failure — a long quota window must never trip the circuit breaker."""
+    healed: list[str] = field(default_factory=list)  # task ids the healer (t_4765f873) engaged this tick; dry-run ticks report intent here too
     skipped_locked: bool = False
     """True when another process held the board's dispatch lock: this tick did
     no DB writes; the lock holder is making progress on the same board."""
@@ -2348,9 +2349,11 @@ def _dispatch_once_locked(
         conn, result, stale_timeout_seconds=stale_timeout_seconds,
         failure_limit=failure_limit, reconcile_orphans=reconcile_orphans, board=board,
     )
-    # Timeliness is half the deliverable gate: warn (Loki token review_stale)
-    # about review cards waiting past threshold with no reviewer activity.
+    # Timeliness is half the deliverable gate: warn (Loki token review_stale) about review cards waiting past threshold with no reviewer activity.
     warn_stale_reviews(conn)
+    # Healer pass (t_4765f873): runs before the spawn budget so retries fire on a saturated board; run_healer_pass can never take this tick down.
+    from hermes_cli import kanban_db_healer  # per-tick lazy import (stale-binding incident): the healer is never bound at module scope
+    kanban_db_healer.run_healer_pass(conn, board=board, dry_run=dry_run, result=result)
     may_spawn, spawn_budget = _tick_spawn_budget(
         conn, result, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board,
     )
@@ -2365,10 +2368,7 @@ def _dispatch_once_locked(
     # Resolved BEFORE the review reservation so the reservation can see which
     # review rows the lane loop would refuse this tick.
     per_profile_cap = max_in_progress_per_profile if (
-        # Per-profile concurrency cap (#21582): when set, track how many workers each assignee already has
-        # in flight, and refuse to spawn when this would push that assignee past the cap. Prevents fan-out
-        # workloads from melting a single profile's local model / API quota / browser pool while leaving
-        # other profiles idle.
+        # Per-profile concurrency cap (#21582): count each assignee's in-flight workers and refuse spawns past the cap — fan-out must not melt one profile's model/API quota/browser pool while other profiles idle.
         isinstance(max_in_progress_per_profile, int)
         and max_in_progress_per_profile > 0
     ) else None
