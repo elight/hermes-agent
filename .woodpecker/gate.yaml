@@ -21,19 +21,24 @@ when:
 labels:
   role: fast
 
-steps:
-  # The default Woodpecker clone is `--depth=1 --filter=tree:0`. That is fine
-  # for lint-only gates, but scripts/check JUDGES A DIFF against a merge-base
-  # with main, and a shallow treeless clone has no common ancestor to find.
-  # Naming a step `clone` replaces the built-in one; depth 0 + no partial
-  # filter = the real history (~1.3 GiB, ~6.5 min from this box to GitHub —
-  # the clone is the gate's wall-clock floor).
-  - name: clone
+# Woodpecker replaces its built-in clone only through this top-level `clone:`
+# section. A STEP named `clone` is just another step: build 1 ran the built-in
+# clone (which plugin-git forces to `--depth=1 --filter=tree:0` because its
+# `partial` flag defaults to true) plus the named step, and scripts/check then
+# found no merge-base — a shallow treeless clone has no common ancestor to
+# diff against. Both settings below must stay explicit: `partial: false` alone
+# still honors whatever depth is passed, and `depth: 0` alone is overridden
+# back to 1 by partial clone (plugin-git 2.11.0, defaults.go). The check step
+# verifies the history before judging, so a clone-config regression fails loudly
+# instead of quietly gating nothing.
+clone:
+  git:
     image: woodpeckerci/plugin-git:2.11.0
     settings:
       depth: 0
       partial: false
 
+steps:
   # uv.lock is the dependency contract. `--frozen` is the constraint that CI
   # never rewrites it: a stale lock fails the build instead of fixing itself.
   # dev+test groups are explicit because `[tool.uv] default-groups = []` —
@@ -56,12 +61,20 @@ steps:
       - UV_PYTHON_PREFERENCE=only-system uv sync --frozen --group dev --group test
 
   # Every blocking lint check the repo defines: the static guards, the ratchet,
-  # pinned ruff. It judges a diff, so the base must exist in the clone; CI
-  # clones can be single-branch, hence the defensive fetch of main.
+  # pinned ruff. They all judge a DIFF against a base, and a diff judged against
+  # an empty base is nothing judged at all — so the base is computed into a
+  # variable and an empty one kills the step with its reason, instead of handing
+  # scripts/check an argument list with a hole in it (build 1 died that way).
   - name: check
     image: python:3.14-bookworm
     commands:
       - apt-get update -qq
       - apt-get install -y -qq --no-install-recommends ripgrep ca-certificates
+      # Do not trust the clone to have stayed full: if the repo arrives shallow
+      # (clone-config drift), drop the partial-clone filter and unshallow here.
+      # A gate that quietly runs on nothing is worse than a slow red step.
+      - 'if [ "$(git rev-parse --is-shallow-repository)" = true ]; then git config --unset-all remote.origin.partialclonefilter || true; git config --unset-all remote.origin.promisor || true; git fetch --unshallow origin; fi'
+      # Even a full clone can be single-branch: main's tip may be no local ref.
       - git fetch --no-tags origin main
-      - .venv/bin/python scripts/check --base $(git merge-base HEAD origin/main)
+      - 'base="$(git merge-base HEAD origin/main || true)"; if [ -z "$base" ]; then echo "FATAL: git merge-base HEAD origin/main returned nothing: this clone has no shared history between HEAD and main, so a diff-based gate would judge nothing. Check the clone: section still says depth 0 and partial false." >&2; exit 1; fi; echo "judging the diff against base $base"'
+      - .venv/bin/python scripts/check --base "$base"
