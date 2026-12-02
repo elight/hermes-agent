@@ -73,10 +73,21 @@ steps:
       - apt-get update -qq
       - apt-get install -y -qq --no-install-recommends ripgrep ca-certificates
       # Do not trust the clone to have stayed full: if the repo arrives shallow
-      # (clone-config drift), drop the partial-clone filter and unshallow here.
-      # A gate that quietly runs on nothing is worse than a slow red step.
-      - 'if [ "$(git rev-parse --is-shallow-repository)" = true ]; then git config --unset-all remote.origin.partialclonefilter || true; git config --unset-all remote.origin.promisor || true; git fetch --unshallow origin; fi'
+      # (clone-config drift), try to recover the history here — but do not trust
+      # the recovery: on a MULTI-branch shallow clone of this repo GitHub answers
+      # unshallow with a broken pack, deterministically (reproduced 2026-12-02 on
+      # two hosts, gits 2.43/2.47, incl. --refetch and --deepen: "pack has 92854
+      # unresolved deltas"). A single-branch shallow clone (what a plain
+      # `git clone --depth 1 -b <branch>` makes) does recover. So a failed
+      # unshallow warns here, and the base guard below does the aborting, with
+      # its reason. A gate that quietly runs on nothing is worse than a red step.
+      - 'if [ "$(git rev-parse --is-shallow-repository)" = true ]; then echo "WARN: repo arrived shallow (clone: config drift?) — attempting history recovery" >&2; git config --unset-all remote.origin.partialclonefilter || true; git config --unset-all remote.origin.promisor || true; git fetch --unshallow origin || echo "WARN: history recovery failed; aborting below unless a merge-base exists" >&2; fi'
       # Even a full clone can be single-branch: main's tip may be no local ref.
-      - git fetch --no-tags origin main
-      - 'base="$(git merge-base HEAD origin/main || true)"; if [ -z "$base" ]; then echo "FATAL: git merge-base HEAD origin/main returned nothing: this clone has no shared history between HEAD and main, so a diff-based gate would judge nothing. Check the clone: section still says depth 0 and partial false." >&2; exit 1; fi; echo "judging the diff against base $base"'
+      # Fetch with an explicit refspec: a plain `git fetch origin main` only
+      # creates the remote-tracking ref opportunistically, and only when the
+      # fetched ref matches the configured refspec — a shallow CLI clone is
+      # single-branch and lacks it, leaving just FETCH_HEAD. Never depend on
+      # that subtlety in the gate.
+      - git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+      - 'base="$(git merge-base HEAD origin/main || true)"; if [ -z "$base" ]; then echo "FATAL: git merge-base HEAD origin/main returned nothing: this clone has no usable history shared with main (shallow clone whose recovery failed, or unrelated history), so a diff-based gate would judge nothing. Check the clone: section still says depth 0 and partial false." >&2; exit 1; fi; echo "judging the diff against base $base"'
       - .venv/bin/python scripts/check --base "$base"
