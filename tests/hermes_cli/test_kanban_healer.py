@@ -12,6 +12,7 @@ is proven against the real population, not invented samples.
 from __future__ import annotations
 
 import logging
+import time
 from pathlib import Path
 
 import pytest
@@ -78,6 +79,20 @@ def conn(healer_home: Path):
         connection.close()
 
 
+def _close_run_releasing_claim(conn, task_id: str, outcome: str, **kw):
+    """Close the active run through the kernel's own ``_end_run``, then
+    release the claim lock — on a real crash/complete the worker path that
+    closes the run also releases the claim (``detect_crashed_workers``
+    reclaims before parking); ``_end_run`` alone leaves ``claim_lock`` set,
+    which would make a later re-claim CAS fail for harness reasons."""
+    run_id = kb._end_run(conn, task_id, outcome=outcome, **kw)
+    conn.execute(
+        "UPDATE tasks SET claim_lock = NULL, claim_expires = NULL WHERE id = ?",
+        (task_id,),
+    )
+    return run_id
+
+
 def crash_park(conn, task_id: str, error: str) -> None:
     """Park *task_id* exactly the way the real failure breaker does:
     ``_record_task_failure`` with a tripped limit -> ``gave_up`` event +
@@ -104,6 +119,37 @@ def new_task(conn, title="card", assignee="code-monkey", created_by="principal-e
 
 def log_lines(caplog) -> list[str]:
     return [r.getMessage() for r in caplog.records]
+
+
+def climb_to_exhausted(conn, task_id: str, t0: float,
+                       err: str = ERR_WORKER_LOST) -> float:
+    """Drive an already-crash-parked card through all three rungs under a
+    fake clock; return ``now`` at the third fire.
+
+    Timing mirrors production (review round-2 defect Q3: a rung's delay
+    runs from the re-park, never from the previous fire): after each fire
+    the worker crashes again, the next pass sights that re-park one fake
+    second later and re-arms the next rung from the sighting, and the
+    rung then fires a full delay later. On a real board the re-arm uses
+    the park event's own timestamp; under a fake clock that stamp is
+    untrustworthy and the sighting stands in for it.
+
+    Precondition: a heal pass already sighted the first park at ``t0``.
+    Postcondition: phase ``exhausted``, card ``ready`` — the third fire
+    releases it and no park follows, so the caller chooses the next
+    transition: a crash-park + pass makes ``heal_failed``, a healthy run
+    makes a fresh ladder.
+    """
+    now = t0
+    delays = (180, 540, 1620)
+    for i, d in enumerate(delays):
+        now += d
+        heal.heal_board(conn, board=_BOARD, now=now)          # rung fires
+        if i < len(delays) - 1:
+            crash_park(conn, task_id, err)                    # worker dies again
+            now += 1
+            heal.heal_board(conn, board=_BOARD, now=now)      # sighting re-arms
+    return now
 
 
 # ---------------------------------------------------------------------------
@@ -195,10 +241,14 @@ def test_crash_ladder_retries_at_3_9_27_minutes_then_fails(conn, caplog) -> None
     rung2 = [ln for ln in lines if ln.startswith("heal_retry ") and "attempt=2" in ln]
     assert len(rung2) == 1 and "delay_s=540" in rung2[0]
 
-    # Rung 3 at +1620 s.
+    # Rung 3: the re-park is sighted one second after the rung-2 fire and
+    # arms the 1620 s delay from THAT instant (defect Q3: never from the
+    # fire). Fire a full delay after the sighting.
     crash_park(conn, t, ERR_WORKER_LOST)
+    res = heal.heal_board(conn, board=_BOARD, now=t0 + 722)
+    assert res.retried == []  # sighting only re-arms
     with caplog.at_level(logging.WARNING, logger="hermes.kanban.healer"):
-        res = heal.heal_board(conn, board=_BOARD, now=t0 + 721 + 1620)
+        res = heal.heal_board(conn, board=_BOARD, now=t0 + 722 + 1620)
     assert [r["task_id"] for r in res.retried] == [t]
     rung3 = [ln for ln in log_lines(caplog) if ln.startswith("heal_retry ") and "attempt=3" in ln]
     assert len(rung3) == 1 and "delay_s=1620" in rung3[0]
@@ -206,7 +256,7 @@ def test_crash_ladder_retries_at_3_9_27_minutes_then_fails(conn, caplog) -> None
     # Fourth parking: out of rungs -> failed, ERROR line, card left blocked.
     crash_park(conn, t, ERR_WORKER_LOST)
     with caplog.at_level(logging.ERROR, logger="hermes.kanban.healer"):
-        res = heal.heal_board(conn, board=_BOARD, now=t0 + 2341 + 60)
+        res = heal.heal_board(conn, board=_BOARD, now=t0 + 722 + 1620 + 60)
     assert [f["task_id"] for f in res.failed] == [t]
     assert kb.get_task(conn, t).status == "blocked"
     fail_lines = [ln for ln in log_lines(caplog) if ln.startswith("heal_failed ")]
@@ -280,11 +330,8 @@ def test_human_unblock_resets_a_failed_ladder(conn) -> None:
     crash_park(conn, t, ERR_WORKER_LOST)
     t0 = 1_700_000_000
     heal.heal_board(conn, board=_BOARD, now=t0)
-    now = t0
-    for d in (180, 540, 1620):
-        now += d
-        heal.heal_board(conn, board=_BOARD, now=now)
-        crash_park(conn, t, ERR_WORKER_LOST)
+    now = climb_to_exhausted(conn, t, t0)
+    crash_park(conn, t, ERR_WORKER_LOST)  # the rung-3 worker dies too
     now += 60
     res = heal.heal_board(conn, board=_BOARD, now=now)
     assert [f["task_id"] for f in res.failed] == [t]
@@ -304,34 +351,127 @@ def test_human_unblock_resets_a_failed_ladder(conn) -> None:
     assert [r["task_id"] for r in res.retried] == [t]
 
 
-def test_exhausted_ladder_expires_after_a_healthy_gap(conn) -> None:
-    """Review round-1 defect P3: rung 3 fires, the card runs HEALTHY for 30
-    days, then crashes once. A park 30 days later is a new incident, not a
-    crash loop — the exhausted state must expire on the same healthy-gap
-    rule as the waiting state. (Without the gap, a quick re-park still fails
-    instantly: ``test_crash_ladder_retries_at_3_9_27_minutes_then_fails``
-    parks 60 s after the last rung and asserts the immediate ``heal_failed``.)"""
-    t = new_task(conn, title="old wound")
+def test_exhausted_ladder_resets_only_on_a_healthy_run(conn) -> None:
+    """Review round-1 defect P3, corrected by round-2 review: the exhausted
+    state expires only on EVIDENCE that the card ran healthy, never on
+    elapsed time.
+
+    Card A: rung 3 fires, then a crash-park 30 days later with NO healthy
+    run in between — still a crash loop, so it stays failed (the round-2
+    fix for the 45-minute-loop bug: time alone must not revive a ladder).
+
+    Card B: same ladder, but after rung 3 a worker runs and its run ends
+    HEALTHY (``task_runs`` closed with a non-crash outcome, written
+    through the kernel's own claim/end path). Its next crash-park is a new
+    incident and gets a fresh ladder.
+    """
+    def climb_to_rung3_fired(task: str) -> float:
+        crash_park(conn, task, ERR_WORKER_LOST)
+        t0 = 1_700_000_000
+        heal.heal_board(conn, board=_BOARD, now=t0)
+        now = climb_to_exhausted(conn, task, t0)
+        st = heal._get_state(conn, task)
+        assert st is not None
+        assert st["phase"] == "exhausted"
+        assert st["attempts"] == 3  # all three rungs actually fired
+        return now
+
+    # A: no healthy run — 30 days change nothing, the park stays failed.
+    a = new_task(conn, title="old wound")
+    now = climb_to_rung3_fired(a)
+    crash_park(conn, a, ERR_WORKER_LOST)
+    res = heal.heal_board(conn, board=_BOARD, now=now + 30 * 86400)
+    assert res.scheduled == []
+    assert [f["task_id"] for f in res.failed] == [a]
+    assert heal._get_state(conn, a)["phase"] == "failed"
+
+    # B: after rung 3, a run ENDS HEALTHY, then a crash. Fresh ladder.
+    b = new_task(conn, title="wound healed")
+    now_b = climb_to_rung3_fired(b)
+    assert kb.get_task(conn, b) is not None
+    assert kb.get_task(conn, b).status == "ready"
+    assert kb.claim_task(conn, b, claimer="worker-test") is not None
+    assert _close_run_releasing_claim(
+        conn, b, "review_requested", summary="round delivered") is not None
+    crash_park(conn, b, ERR_WORKER_LOST)
+    res = heal.heal_board(conn, board=_BOARD, now=now_b + 60)
+    assert res.failed == []                                  # A stays terminal
+    assert [s["task_id"] for s in res.scheduled] == [b]
+    assert res.scheduled[0]["delay_s"] == 180
+    st = heal._get_state(conn, b)
+    assert st["phase"] == "waiting" and st["attempts"] == 0
+
+
+def test_slow_crash_loop_fails_after_three_retries(conn) -> None:
+    """Review round-2 defect Q2: a card whose worker runs LONGER than the
+    whole ladder span (45 min here; 84 live crash runs exceed 39 min) used
+    to have its elapsed run time read as a healthy gap, resetting the
+    ladder every lap — 31 retries and no failure. With evidence-based
+    resets a crash loop is bounded no matter how slow it is: exactly 3
+    retries, then heal_failed, then stays failed."""
+    t = new_task(conn, title="slow burner")
     crash_park(conn, t, ERR_WORKER_LOST)
     t0 = 1_700_000_000
-    heal.heal_board(conn, board=_BOARD, now=t0)
     now = t0
-    for d in (180, 540, 1620):
-        now += d
+    retries = failed = 0
+    for _ in range(12):  # lap: fire (or fail), then a 45-minute run that crashes
         res = heal.heal_board(conn, board=_BOARD, now=now)
-        if d != 1620:
-            crash_park(conn, t, ERR_WORKER_LOST)
-    assert [r["task_id"] for r in res.retried] == [t]   # rung 3 just fired
-    assert heal._get_state(conn, t)["phase"] == "exhausted"
-
-    # 30 healthy days, then one crash.
+        retries += len(res.retried)
+        failed += len(res.failed)
+        if failed:
+            break
+        st = heal._get_state(conn, t)
+        assert st is not None  # the sighting above always leaves state
+        if st["phase"] == "waiting" and st["next_retry_at"] is not None:
+            # Jump the fake clock to the armed deadline — which is anchored
+            # to the re-park sighting, never to the previous fire (Q3).
+            now = float(st["next_retry_at"])
+            continue
+        # The respawned worker ran 45 minutes and crashed — the kernel's
+        # own trail: claim, then the run closes with outcome='crashed'.
+        row = kb.get_task(conn, t)
+        if row is not None and row.status == "ready":
+            assert kb.claim_task(conn, t, claimer="worker-test") is not None
+            _close_run_releasing_claim(conn, t, "crashed", error=ERR_WORKER_LOST)
+        crash_park(conn, t, ERR_WORKER_LOST)
+        now += 45 * 60  # every lap blows past the whole 39-min ladder span
+        res = heal.heal_board(conn, board=_BOARD, now=now)  # sighting re-arms
+        retries += len(res.retried)
+        failed += len(res.failed)
+        if failed:
+            break
+    assert retries == 3, f"ladder must stop at 3 retries, got {retries}"
+    assert failed == 1
+    # And it stays failed: another slow lap changes nothing.
     crash_park(conn, t, ERR_WORKER_LOST)
-    res = heal.heal_board(conn, board=_BOARD, now=now + 30 * 86400)
-    assert res.failed == []
-    assert [s["task_id"] for s in res.scheduled] == [t]
-    assert res.scheduled[0]["delay_s"] == 180
+    res = heal.heal_board(conn, board=_BOARD, now=now + 45 * 60)
+    assert res.retried == [] and res.scheduled == []
+
+
+def test_backoff_is_measured_from_the_re_park(conn) -> None:
+    """Review round-2 defect Q3: after a fire, the next rung's delay must
+    run from the re-park event, not from the fire. Rung 1 fires; the card
+    re-parks 30 s into rung 2's 540 s window; one heal pass must NOT fire
+    immediately, and the armed deadline must be exactly park + 540 s."""
+    t = new_task(conn, title="late runner")
+    t0 = time.time()
+    crash_park(conn, t, ERR_WORKER_LOST)
+    heal.heal_board(conn, board=_BOARD, now=t0)          # schedule rung 1
+    heal.heal_board(conn, board=_BOARD, now=t0 + 180)    # rung 1 fires
+    crash_park(conn, t, ERR_WORKER_LOST)                 # re-park ~now (30 s in)
+    park_ts = conn.execute(
+        "SELECT created_at FROM task_events WHERE task_id = ? AND kind='gave_up'"
+        " ORDER BY id DESC LIMIT 1", (t,),
+    ).fetchone()["created_at"]
+
+    res = heal.heal_board(conn, board=_BOARD, now=t0 + 210)   # sighting of the re-park
+    assert res.retried == [], "a re-park 30 s into the window must not fire instantly"
     st = heal._get_state(conn, t)
-    assert st["phase"] == "waiting" and st["attempts"] == 0
+    assert st["next_retry_at"] == pytest.approx(park_ts + 540, abs=1.0), (
+        "rung 2 must be armed at the re-park instant + 540 s")
+    res = heal.heal_board(conn, board=_BOARD, now=park_ts + 540)
+    assert [r["task_id"] for r in res.retried] == [t]
+    assert [r["attempt"] for r in res.retried] == [2]
 
 
 def test_ladder_rows_of_completed_cards_are_collected(conn) -> None:
@@ -472,11 +612,8 @@ def test_state_table_upgrades_without_last_event_id(conn) -> None:
     crash_park(conn, t, ERR_WORKER_LOST)
     t0 = 1_700_000_000
     heal.heal_board(conn, board=_BOARD, now=t0)
-    now = t0
-    for d in (180, 540, 1620):
-        now += d
-        heal.heal_board(conn, board=_BOARD, now=now)
-        crash_park(conn, t, ERR_WORKER_LOST)
+    now = climb_to_exhausted(conn, t, t0)
+    crash_park(conn, t, ERR_WORKER_LOST)  # the rung-3 worker dies too
     now += 60
     assert [f["task_id"] for f in heal.heal_board(conn, board=_BOARD, now=now).failed] == [t]
 
@@ -532,6 +669,21 @@ def test_quota_wall_is_never_retried(conn) -> None:
     assert kb.get_task(conn, t).status == "blocked"
 
 
+def _live(name: str):
+    """Return the CURRENTLY-imported module object for *name*.
+
+    A full-suite run must survive module reloads: earlier tests can re-import
+    ``hermes_cli.kanban_db_dispatch`` / ``kanban_db_healer`` (the hazard is
+    documented in test_kanban_core_functionality.py's ``_drive_worker_exit``),
+    and production code resolves both modules with LATE ``from hermes_cli
+    import X`` calls — i.e. fresh from ``sys.modules`` on every tick. A
+    monkeypatch aimed at this file's collection-time binding would then patch
+    a stale copy the healer never calls. Resolve live, patch live.
+    """
+    import importlib
+    return importlib.import_module(name)
+
+
 def test_active_cooldown_defers_a_due_retry(conn, monkeypatch) -> None:
     """A crash-parked card whose due retry would land inside the dispatcher's
     rate-limit cooldown must NOT be released — the cooldown owns the wall;
@@ -540,7 +692,8 @@ def test_active_cooldown_defers_a_due_retry(conn, monkeypatch) -> None:
     crash_park(conn, t, ERR_WORKER_LOST)
     t0 = 1_700_000_000
     heal.heal_board(conn, board=_BOARD, now=t0)
-    monkeypatch.setattr(kbd, "check_respawn_guard",
+    live_kbd = _live("hermes_cli.kanban_db_dispatch")
+    monkeypatch.setattr(live_kbd, "check_respawn_guard",
                         lambda *_a, **_k: "rate_limit_cooldown")
 
     res = heal.heal_board(conn, board=_BOARD, now=t0 + 180)
@@ -548,7 +701,7 @@ def test_active_cooldown_defers_a_due_retry(conn, monkeypatch) -> None:
     assert [q["task_id"] for q in res.quota] == [t]
     assert kb.get_task(conn, t).status == "blocked"
 
-    monkeypatch.setattr(kbd, "check_respawn_guard", lambda *_a, **_k: None)
+    monkeypatch.setattr(live_kbd, "check_respawn_guard", lambda *_a, **_k: None)
     res = heal.heal_board(conn, board=_BOARD, now=t0 + 181)
     assert [r["task_id"] for r in res.retried] == [t]
 
@@ -624,7 +777,10 @@ def test_dispatch_tick_schedules_a_crash_parked_card(conn) -> None:
 
 
 def test_healer_disabled_by_config(conn, monkeypatch) -> None:
-    monkeypatch.setattr(heal, "healer_config",
+    # Patch the LIVE module object: dispatch_once imports the healer late
+    # (fresh from sys.modules), so a collection-time binding may be stale in
+    # a full-suite run — see _live() above.
+    monkeypatch.setattr(_live("hermes_cli.kanban_db_healer"), "healer_config",
                         lambda: heal.HealerConfig(enabled=False))
     t = new_task(conn, title="board with healer off")
     crash_park(conn, t, ERR_WORKER_LOST)

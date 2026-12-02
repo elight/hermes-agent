@@ -15,8 +15,17 @@ of four groups:
 2. **Crash** — the newest block-relevant event is a breaker park
    (``gave_up``). Retry on an exponential ladder (defaults: 3, 9, 27 minutes;
    ``kanban.healer.*`` config), then give up: a ``heal_failed`` ERROR line, a
-   plain-English comment, and the card stays blocked for a human. A human
-   unblock resets the ladder.
+   plain-English comment, and the card stays blocked for a human. The ladder
+   is STRICTLY bounded (Evan: "3 retries ... then failure"): each rung's
+   delay starts at the moment the card is (re-)parked — never at the previous
+   retry, so a long worker run cannot "eat" a pause — and no rung count ever
+   resets on elapsed time alone. A ladder only restarts on evidence, not on
+   the clock: an ``unblocked`` event newer than the healer's watermark (a
+   human/agent release — review-round-2 ruling), a different error
+   fingerprint, or a run that ENDED HEALTHY (``task_runs.outcome`` in
+   completed/blocked/review_requested/changes_requested/scheduled) since the
+   healer's last action. A crash loop whose every run ends in a crash —
+   however slow — therefore always exhausts the ladder and fails.
 3. **Shared failure** — ``kanban.healer.shared_failure_threshold`` or more
    blocked cards share one error fingerprint (the dispatcher's own
    :func:`hermes_cli.kanban_db_dispatch._error_fingerprint`). Instead of
@@ -249,11 +258,14 @@ def _human_unblocked_since(
     The event payload carries no actor (``unblock_task`` writes a bare
     ``unblocked`` event), so the discriminator is position, not authorship:
     the healer stamps its own event-stream watermark on every state write,
-    and in the terminal phases (``failed``/``budget``) the healer itself
-    never calls ``unblock_task`` — an ``unblocked`` event newer than the
-    watermark can only be a human/agent reset. (A NULL watermark on a
-    pre-upgrade row counts any such event, matching the heal_failed comment's
-    promise that "a human unblock resets the ladder".)
+    AFTER its own ``unblock_task`` call has appended its event. Every
+    ``unblocked`` the healer itself causes — ladder rungs, group release — is
+    therefore at or below the watermark, and a newer one can only be a
+    human/agent reset, in ANY phase. (A NULL watermark on a pre-upgrade row
+    counts any such event, matching the heal_failed comment's promise that "a
+    human unblock resets the ladder"; the one benign false-positive is a
+    half-failed group release, which resets a ladder the next pass re-derives
+    anyway.)
     """
     row = conn.execute(
         "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'unblocked'"
@@ -296,6 +308,68 @@ def _error_fingerprint(error_text: str) -> str:
     alert uses), imported late to keep the module import graph acyclic."""
     from hermes_cli import kanban_db_dispatch as _kbd
     return _kbd._error_fingerprint(error_text)
+
+
+#: Run outcomes that prove the card's pipeline worked: the run ENDED and the
+#: ending was not a crash/timeout/reclaim (whitelist, so a future failure
+#: outcome can never sneak in as "health"). This is review-round-2 doctrine:
+#: a ladder may reset only on a run that ended healthy, never on elapsed
+#: time — the dispatcher's own vocabulary, ``task_runs.outcome``.
+_HEALTHY_RUN_OUTCOMES = (
+    "completed", "blocked", "review_requested", "changes_requested",
+    "scheduled",
+)
+
+
+def _healthy_run_since(
+    conn: sqlite3.Connection, task_id: str, since_ts: float
+) -> bool:
+    """True when a run of *task_id* ENDED HEALTHY after *since_ts* (the
+    healer's last ladder action). ``ended_at IS NULL`` = still running:
+    proves nothing."""
+    row = conn.execute(
+        "SELECT 1 FROM task_runs WHERE task_id = ? AND ended_at IS NOT NULL"
+        f" AND ended_at > ? AND outcome IN ({','.join('?' * len(_HEALTHY_RUN_OUTCOMES))})"
+        " LIMIT 1",
+        (task_id, since_ts, *_HEALTHY_RUN_OUTCOMES),
+    ).fetchone()
+    return row is not None
+
+
+def _latest_park_event(
+    conn: sqlite3.Connection, task_id: str
+) -> Optional[tuple]:
+    """``(id, created_at)`` of the newest ``gave_up`` event, or None."""
+    row = conn.execute(
+        "SELECT id, created_at FROM task_events WHERE task_id = ?"
+        " AND kind = 'gave_up' ORDER BY id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    return (int(row["id"]), float(row["created_at"])) if row else None
+
+
+def _park_anchor(park_ts: Optional[float], now: float) -> float:
+    """Timestamp a rung's delay starts from: the crash park itself.
+
+    Review round-2 defect Q3: the pause runs from the moment the card was
+    (re-)parked, NEVER from when the previous retry fired — the worker run
+    between a fire and the re-park is not "waiting already earned"; it
+    usually ended in the very crash that re-parked the card. Arming a rung
+    from the fire instant let a slow loop re-fire 30 s after the re-park.
+
+    ``park_ts`` is the park event's wall-clock stamp. In production it is
+    always ``<= now`` (both are the host wall clock and the healer ticks
+    right after the park), so the stamp is used directly. It is trusted
+    only in that case: on a board whose ``now`` is NOT the wall clock (a
+    test harness with an injected clock, where event rows carry real
+    wall-clock seconds and so appear "in the future"), the stamp is
+    meaningless against ``now`` and the sighting instant is used instead —
+    the earliest time that park is knowable at. The fallback is never the
+    fire/last-action time, which would re-create Q3.
+    """
+    if park_ts is not None and park_ts <= now:
+        return park_ts
+    return now
 
 
 def _respawn_blocker_match(error_text: str) -> bool:
@@ -533,14 +607,19 @@ def heal_board(
         tid = task["id"]
         group, fp, latest = classify_blocked(conn, task)
         state = _get_state(conn, tid)
-        # A human unblock after the healer gave up (or routed a budget card)
-        # resets that verdict: the card is being tried again on purpose. The
-        # predicate is event-stream position, not the latest event kind: the
-        # classic sequence is human unblock -> worker re-claims -> crash-park
-        # again, so by the time the healer looks the latest event is already
-        # ``gave_up`` and a kind-based check misses the reset entirely.
-        if (state is not None and state["phase"] in ("failed", "budget")
-                and _human_unblocked_since(conn, tid, state)):
+        # An unblock from OUTSIDE the healer resets its ladder in every phase
+        # — failed/budget (the card's promise: "a human unblock resets the
+        # retry ladder") and waiting/exhausted alike. The predicate is
+        # event-stream position, not the latest event kind: the classic
+        # sequence is unblock -> worker re-claims -> crash-park again, so by
+        # the time the healer looks the latest event is already ``gave_up``
+        # and a kind-based check misses the reset entirely. It is safe in the
+        # ladder phases because the healer stamps its watermark AFTER its own
+        # ``unblock_task`` calls, so healer-caused releases sit at or below
+        # the watermark and a newer ``unblocked`` is necessarily someone
+        # else's deliberate release. (Review-round-2 ruling: resets are
+        # evidence-driven — a release event or a healthy run — never a clock.)
+        if state is not None and _human_unblocked_since(conn, tid, state):
             if not dry_run:
                 _delete_state(conn, tid)
             state = None
@@ -642,29 +721,35 @@ def heal_board(
 
         delays = cfg.ladder_delays()
         if state is None or state["fingerprint"] != (fp or "") or state["phase"] not in _LADDER_PHASES:
-            # New park (or a different crash): start at rung 1 spacing.
+            # New park (or a different crash, or an external release): start
+            # at rung 1 spacing, timed from the park event itself.
             delay = delays[0] if delays else cfg.base_delay_seconds
+            park = _latest_park_event(conn, tid)
+            anchor = _park_anchor(park[1] if park else None, now)
             if not dry_run:
                 _upsert_state(conn, tid, fingerprint=fp or "", phase="waiting",
-                              attempts=0, delay_s=delay, next_retry_at=now + delay,
+                              attempts=0, delay_s=delay, next_retry_at=anchor + delay,
                               last_action_at=now, now=now)
             result.scheduled.append({"task_id": tid, "delay_s": delay, "fingerprint": fp})
             continue
 
         if state["phase"] == "exhausted":
-            # The last allowed retry already fired and the card crashed again.
-            # But first the same healthy-gap rule as the waiting phase: if
-            # the card ran for longer than the whole ladder span before this
-            # park, that is a NEW incident and gets a full fresh ladder —
-            # without this check a park 30 days after the last retry fails
-            # instantly, as if the ladder had just been climbed.
+            # The last allowed retry already fired and the card crashed
+            # again. It stays failed UNLESS there is EVIDENCE the failure
+            # mode changed: a run that ENDED HEALTHY since the last ladder
+            # action. Elapsed time alone is never evidence — review-round-2
+            # ruling: the clock-based gap reset let a 45-minute crash loop
+            # fire 31 retries without ever failing. (A human/agent unblock
+            # resets the ladder above, in every phase.)
             attempts = int(state["attempts"])
-            span = sum(delays) if delays else cfg.base_delay_seconds
-            if attempts > 0 and (now - float(state["last_action_at"] or now)) > span:
+            last = float(state["last_action_at"] or now)
+            if _healthy_run_since(conn, tid, last):
                 delay = delays[0] if delays else cfg.base_delay_seconds
+                park = _latest_park_event(conn, tid)
+                anchor = _park_anchor(park[1] if park else None, now)
                 if not dry_run:
                     _upsert_state(conn, tid, fingerprint=fp or "", phase="waiting",
-                                  attempts=0, delay_s=delay, next_retry_at=now + delay,
+                                  attempts=0, delay_s=delay, next_retry_at=anchor + delay,
                                   last_action_at=now, now=now)
                 result.scheduled.append({"task_id": tid, "delay_s": delay,
                                          "fingerprint": fp})
@@ -686,8 +771,41 @@ def heal_board(
             continue
 
         # phase == 'waiting'
-        if now < float(state["next_retry_at"] or now + 1):
-            continue  # still inside the backoff window
+        attempts = int(state["attempts"])
+        delay = float(state["delay_s"]
+                      if state["delay_s"] is not None
+                      else (delays[0] if delays else cfg.base_delay_seconds))
+        # Mid-ladder recovery: a run that ENDED HEALTHY since the last ladder
+        # action (the card went through review, was blocked on purpose, or ran
+        # to completion between rungs) makes this park a new incident —
+        # restart at rung-1 spacing. Evidence, never elapsed time.
+        if attempts > 0 and _healthy_run_since(
+                conn, tid, float(state["last_action_at"] or now)):
+            attempts, delay = 0, (delays[0] if delays else cfg.base_delay_seconds)
+        # A rung's delay runs from the moment the card was (re-)parked, NOT
+        # from when the previous retry fired. The fire path leaves
+        # next_retry_at NULL — "waiting for the next park" — so a park event
+        # newer than the healer's watermark is the only clock that matters:
+        # anchor to it. Without this, a worker running longer than the next
+        # rung's delay got retried 30 s after the re-park instead of after
+        # the full delay (review round 2: gaps of 180 s then 30 s, not 180 s
+        # then 540 s).
+        next_retry_at = (
+            None if state["next_retry_at"] is None
+            else float(state["next_retry_at"])
+        )
+        park = _latest_park_event(conn, tid)
+        if park is not None and park[0] > int(state["last_event_id"] or 0):
+            next_retry_at = _park_anchor(park[1], now) + delay
+            if dry_run:
+                result.scheduled.append({"task_id": tid, "delay_s": delay,
+                                         "fingerprint": fp})
+            else:
+                _upsert_state(conn, tid, fingerprint=fp or "", phase="waiting",
+                              attempts=attempts, delay_s=delay,
+                              next_retry_at=next_retry_at, last_action_at=now, now=now)
+        if next_retry_at is None or now < next_retry_at:
+            continue  # not due yet (or still awaiting the park to anchor on)
         # Respect the dispatcher's own cooldowns: unblocking into an active
         # rate-limit or infrastructure cooldown churns the board without any
         # spawn happening. Wait for the next tick once the wall clears.
@@ -697,36 +815,33 @@ def heal_board(
             logger.info("heal_quota board=%s task=%s action=deferred_guard=%s",
                         board or "default", tid, guard)
             continue
-        attempts = int(state["attempts"])
-        # Long healthy gap since the last fire: this is not a crash loop
-        # anymore — restart the ladder instead of escalating.
-        span = sum(delays) if delays else cfg.base_delay_seconds
-        if attempts > 0 and (now - float(state["last_action_at"] or now)) > span:
-            attempts = 0
         if attempts >= cfg.max_retries or not delays:
             # Can't normally happen (fires exhaust at the last rung) but stay
             # bounded: a miscounted ladder must never retry forever.
             if not dry_run:
                 _upsert_state(conn, tid, fingerprint=fp or "", phase="failed",
-                              attempts=attempts, delay_s=float(state["delay_s"]),
+                              attempts=attempts, delay_s=delay,
                               next_retry_at=None, last_action_at=now, now=now)
             result.failed.append({"task_id": tid, "attempts": attempts, "fingerprint": fp})
             logger.error("heal_failed board=%s task=%s attempts=%d fingerprint=%s",
                          board or "default", tid, attempts, fp)
             continue
-        delay = float(state["delay_s"] or delays[0])
         new_attempts = attempts + 1
         if not dry_run:
-            _release_member(conn, tid)
+            _release_member(conn, tid)  # its unblocked event lands pre-watermark
             if new_attempts >= cfg.max_retries:
                 _upsert_state(conn, tid, fingerprint=fp or "", phase="exhausted",
                               attempts=new_attempts, delay_s=delay,
                               next_retry_at=None, last_action_at=now, now=now)
             else:
+                # Arm the next rung by its DELAY LENGTH only; its start time
+                # waits for the next park event (anchor logic above). A
+                # precomputed timestamp here would measure the backoff from
+                # the retry instead of from the re-park.
                 next_delay = delays[new_attempts] if new_attempts < len(delays) else delays[-1]
                 _upsert_state(conn, tid, fingerprint=fp or "", phase="waiting",
                               attempts=new_attempts, delay_s=next_delay,
-                              next_retry_at=now + next_delay, last_action_at=now, now=now)
+                              next_retry_at=None, last_action_at=now, now=now)
         result.retried.append({"task_id": tid, "attempt": new_attempts,
                                "delay_s": delay, "fingerprint": fp})
         logger.warning("heal_retry board=%s task=%s attempt=%d delay_s=%s fingerprint=%s",
