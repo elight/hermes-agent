@@ -30,7 +30,9 @@ labels:
 # still honors whatever depth is passed, and `depth: 0` alone is overridden
 # back to 1 by partial clone (plugin-git 2.11.0, defaults.go). The check step
 # verifies the history before judging, so a clone-config regression fails loudly
-# instead of quietly gating nothing.
+# instead of quietly gating nothing. Measured on this server (pipeline 2,
+# 2026-12-02): this full clone costs 124 s and dominates the gate — the whole
+# green run took 165 s wall clock (clone 124 s, deps 8 s, check 31 s).
 clone:
   git:
     image: woodpeckerci/plugin-git:2.11.0
