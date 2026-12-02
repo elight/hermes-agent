@@ -155,9 +155,22 @@ def ensure_healer_schema(conn: sqlite3.Connection) -> None:
                 delay_s        REAL NOT NULL DEFAULT 0,
                 next_retry_at  REAL,
                 last_action_at REAL NOT NULL,
-                updated_at     REAL NOT NULL
+                updated_at     REAL NOT NULL,
+                last_event_id  INTEGER
             )"""
         )
+        # Upgrade path for boards where a pre-release probe already created
+        # the table (only empty tables exist in the fleet today): ALTER TABLE
+        # ADD COLUMN is cheap and idempotent-guarded by pragma. The healer
+        # never deletes its own task-state rows for a terminal-phase card, so
+        # NULL only ever sits on rows written before the watermark existed;
+        # such a row treats ANY unblocked event as a human reset, which is
+        # exactly what the heal_failed comment promises the reader.
+        cols = {r[1] for r in conn.execute(
+            "PRAGMA table_info(healer_task_state)")}
+        if "last_event_id" not in cols:
+            conn.execute("ALTER TABLE healer_task_state"
+                         " ADD COLUMN last_event_id INTEGER")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS healer_groups (
@@ -199,20 +212,55 @@ def _upsert_state(
     with _kb.write_txn(conn):
         conn.execute(
             "INSERT INTO healer_task_state (task_id, fingerprint, phase, attempts,"
-            " delay_s, next_retry_at, last_action_at, updated_at)"
-            " VALUES (?,?,?,?,?,?,?,?)"
+            " delay_s, next_retry_at, last_action_at, updated_at, last_event_id)"
+            " VALUES (?,?,?,?,?,?,?,?,?)"
             " ON CONFLICT(task_id) DO UPDATE SET fingerprint=excluded.fingerprint,"
             " phase=excluded.phase, attempts=excluded.attempts,"
             " delay_s=excluded.delay_s, next_retry_at=excluded.next_retry_at,"
-            " last_action_at=excluded.last_action_at, updated_at=excluded.updated_at",
+            " last_action_at=excluded.last_action_at, updated_at=excluded.updated_at,"
+            " last_event_id=excluded.last_event_id",
             (task_id, fingerprint, phase, attempts, delay_s, next_retry_at,
-             last_action_at, now),
+             last_action_at, now, _event_watermark(conn, task_id)),
         )
 
 
 def _delete_state(conn: sqlite3.Connection, task_id: str) -> None:
     with _kb.write_txn(conn):
         conn.execute("DELETE FROM healer_task_state WHERE task_id = ?", (task_id,))
+
+
+def _event_watermark(conn: sqlite3.Connection, task_id: str) -> int:
+    """Position in this task's event stream (id is AUTOINCREMENT, so newer
+    actions always have a strictly larger id; ``created_at`` only has seconds
+    resolution and cannot separate same-second actions)."""
+    row = conn.execute(
+        "SELECT COALESCE(MAX(id), 0) FROM task_events WHERE task_id = ?",
+        (task_id,),
+    ).fetchone()
+    return int(row[0])
+
+
+def _human_unblocked_since(
+    conn: sqlite3.Connection, task_id: str, state: dict
+) -> bool:
+    """True when someone OTHER than the healer unblocked *task_id* after the
+    healer's last recorded action.
+
+    The event payload carries no actor (``unblock_task`` writes a bare
+    ``unblocked`` event), so the discriminator is position, not authorship:
+    the healer stamps its own event-stream watermark on every state write,
+    and in the terminal phases (``failed``/``budget``) the healer itself
+    never calls ``unblock_task`` — an ``unblocked`` event newer than the
+    watermark can only be a human/agent reset. (A NULL watermark on a
+    pre-upgrade row counts any such event, matching the heal_failed comment's
+    promise that "a human unblock resets the ladder".)
+    """
+    row = conn.execute(
+        "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'unblocked'"
+        " AND id > ? LIMIT 1",
+        (task_id, int(state.get("last_event_id") or 0)),
+    ).fetchone()
+    return row is not None
 
 
 # ---------------------------------------------------------------------------
@@ -453,6 +501,17 @@ def heal_board(
         # DDL is a write: a dry run never creates the tables. Reads below
         # treat a missing healer table as empty (``_read_optional``).
         ensure_healer_schema(conn)
+        # Housekeeping (review round 1): a card that reached a terminal state
+        # can never be healed again, but its ladder row used to linger
+        # forever — e.g. a card whose retry succeeded and later completed.
+        # Drop those rows so healer_task_state stays bounded without ever
+        # touching a live ladder (waiting/exhausted rows sit on blocked or
+        # running cards, never on done/archived ones).
+        with _kb.write_txn(conn):
+            conn.execute(
+                "DELETE FROM healer_task_state WHERE task_id IN"
+                " (SELECT id FROM tasks WHERE status IN ('done', 'archived'))"
+            )
 
     from hermes_cli import kanban_db_dispatch as _kbd  # late: cycle + load
 
@@ -475,8 +534,13 @@ def heal_board(
         group, fp, latest = classify_blocked(conn, task)
         state = _get_state(conn, tid)
         # A human unblock after the healer gave up (or routed a budget card)
-        # resets that verdict: the card is being tried again on purpose.
-        if state is not None and state["phase"] in ("failed", "budget") and latest == "unblocked":
+        # resets that verdict: the card is being tried again on purpose. The
+        # predicate is event-stream position, not the latest event kind: the
+        # classic sequence is human unblock -> worker re-claims -> crash-park
+        # again, so by the time the healer looks the latest event is already
+        # ``gave_up`` and a kind-based check misses the reset entirely.
+        if (state is not None and state["phase"] in ("failed", "budget")
+                and _human_unblocked_since(conn, tid, state)):
             if not dry_run:
                 _delete_state(conn, tid)
             state = None
@@ -589,7 +653,22 @@ def heal_board(
 
         if state["phase"] == "exhausted":
             # The last allowed retry already fired and the card crashed again.
+            # But first the same healthy-gap rule as the waiting phase: if
+            # the card ran for longer than the whole ladder span before this
+            # park, that is a NEW incident and gets a full fresh ladder —
+            # without this check a park 30 days after the last retry fails
+            # instantly, as if the ladder had just been climbed.
             attempts = int(state["attempts"])
+            span = sum(delays) if delays else cfg.base_delay_seconds
+            if attempts > 0 and (now - float(state["last_action_at"] or now)) > span:
+                delay = delays[0] if delays else cfg.base_delay_seconds
+                if not dry_run:
+                    _upsert_state(conn, tid, fingerprint=fp or "", phase="waiting",
+                                  attempts=0, delay_s=delay, next_retry_at=now + delay,
+                                  last_action_at=now, now=now)
+                result.scheduled.append({"task_id": tid, "delay_s": delay,
+                                         "fingerprint": fp})
+                continue
             if not dry_run:
                 _upsert_state(conn, tid, fingerprint=fp or "", phase="failed",
                               attempts=attempts, delay_s=float(state["delay_s"]),
@@ -664,15 +743,18 @@ def heal_board(
             continue
         released: list[str] = []
         not_released: list[str] = []
-        # Roster-driven: completing the problem card IS the human judgement
-        # that the shared cause is fixed, so every member the group claimed
-        # releases together — including the ones agents had typed
-        # ``needs_input`` while the host refused them (the measured
-        # systemd-scope pattern; a classifier-driven release would strand
-        # them forever). Guards: still blocked, no archived parent (Evan's
-        # rule beats the release), and still carrying the group's
-        # fingerprint — a card that has since crashed with a different error
-        # has its own story now and belongs to the per-card ladder.
+        # Roster-driven, crash-eligibility-gated: completing the problem card
+        # is the human judgement that the shared cause is fixed, so every
+        # member the group CLAIMED with crash evidence releases together.
+        # Members an agent re-blocked deliberately (latest block event
+        # ``blocked``, e.g. typed ``needs_input`` after the host refused) are
+        # blast radius only — the card's own rule says deliberate blocks are
+        # never touched, and their incident-card listing tells the human to
+        # unblock them once the cause is fixed. Guards: still blocked, no
+        # archived parent (Evan's rule beats the release), deliberate block
+        # spared, and still carrying the group's fingerprint — a card that
+        # has since crashed with a different error has its own story now and
+        # belongs to the per-card ladder.
         for mid in json.loads(grp["members"] or "[]"):
             mrow = conn.execute(
                 "SELECT status, last_failure_error FROM tasks WHERE id = ?",
@@ -684,6 +766,16 @@ def heal_board(
                 not_released.append(mid)
                 logger.warning("heal_archived_parent board=%s task=%s action=left_blocked",
                                board or "default", mid)
+                continue
+            # Deliberate-block guard (re-check at RELEASE time, not merely at
+            # open time: an agent may have re-typed the card while the
+            # incident was open). Only breaker parks (``gave_up``) release;
+            # an explicit ``blocked`` event or a legacy board without events
+            # stays for its own human unblock.
+            if _latest_block_event_kind(conn, mid) != "gave_up":
+                not_released.append(mid)
+                logger.info("heal_deliberate board=%s task=%s action=group_release_skipped",
+                            board or "default", mid)
                 continue
             if not mrow["last_failure_error"] or _error_fingerprint(
                 mrow["last_failure_error"]

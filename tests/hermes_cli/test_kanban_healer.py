@@ -269,6 +269,93 @@ def test_config_overrides_shape_the_ladder(conn) -> None:
     assert [f["task_id"] for f in res.failed] == [t]
 
 
+def test_human_unblock_resets_a_failed_ladder(conn) -> None:
+    """Review round-1 defect P2: after ``heal_failed`` a human unblocks, the
+    worker re-claims, crashes, and the breaker parks the card again. By then
+    the latest event is ``gave_up``, NOT ``unblocked`` — the old latest-event
+    check never fires and the card is stranded forever (zero schedules). The
+    event-watermark reset gives it a fresh ladder, exactly as the heal_failed
+    comment promises ("a human unblock resets the healer's retry ladder")."""
+    t = new_task(conn, title="crashy twice")
+    crash_park(conn, t, ERR_WORKER_LOST)
+    t0 = 1_700_000_000
+    heal.heal_board(conn, board=_BOARD, now=t0)
+    now = t0
+    for d in (180, 540, 1620):
+        now += d
+        heal.heal_board(conn, board=_BOARD, now=now)
+        crash_park(conn, t, ERR_WORKER_LOST)
+    now += 60
+    res = heal.heal_board(conn, board=_BOARD, now=now)
+    assert [f["task_id"] for f in res.failed] == [t]
+
+    # Human reads the heal_failed comment and unblocks; the worker crashes
+    # again with the SAME error and is parked again (latest event: gave_up).
+    assert kb.unblock_task(conn, t)
+    crash_park(conn, t, ERR_WORKER_LOST)
+
+    res = heal.heal_board(conn, board=_BOARD, now=now + 60)
+    assert [s["task_id"] for s in res.scheduled] == [t]
+    assert res.scheduled[0]["delay_s"] == 180   # rung 1, not a dead end
+    st = heal._get_state(conn, t)
+    assert st["phase"] == "waiting" and st["attempts"] == 0
+    # The fresh ladder actually fires.
+    res = heal.heal_board(conn, board=_BOARD, now=now + 60 + 180)
+    assert [r["task_id"] for r in res.retried] == [t]
+
+
+def test_exhausted_ladder_expires_after_a_healthy_gap(conn) -> None:
+    """Review round-1 defect P3: rung 3 fires, the card runs HEALTHY for 30
+    days, then crashes once. A park 30 days later is a new incident, not a
+    crash loop — the exhausted state must expire on the same healthy-gap
+    rule as the waiting state. (Without the gap, a quick re-park still fails
+    instantly: ``test_crash_ladder_retries_at_3_9_27_minutes_then_fails``
+    parks 60 s after the last rung and asserts the immediate ``heal_failed``.)"""
+    t = new_task(conn, title="old wound")
+    crash_park(conn, t, ERR_WORKER_LOST)
+    t0 = 1_700_000_000
+    heal.heal_board(conn, board=_BOARD, now=t0)
+    now = t0
+    for d in (180, 540, 1620):
+        now += d
+        res = heal.heal_board(conn, board=_BOARD, now=now)
+        if d != 1620:
+            crash_park(conn, t, ERR_WORKER_LOST)
+    assert [r["task_id"] for r in res.retried] == [t]   # rung 3 just fired
+    assert heal._get_state(conn, t)["phase"] == "exhausted"
+
+    # 30 healthy days, then one crash.
+    crash_park(conn, t, ERR_WORKER_LOST)
+    res = heal.heal_board(conn, board=_BOARD, now=now + 30 * 86400)
+    assert res.failed == []
+    assert [s["task_id"] for s in res.scheduled] == [t]
+    assert res.scheduled[0]["delay_s"] == 180
+    st = heal._get_state(conn, t)
+    assert st["phase"] == "waiting" and st["attempts"] == 0
+
+
+def test_ladder_rows_of_completed_cards_are_collected(conn) -> None:
+    """A card whose retry succeeded and later completed used to leave its
+    ladder row in ``healer_task_state`` forever. The pass now collects rows
+    for done/archived cards without ever touching a live ladder (the row for
+    a card still climbing must survive)."""
+    healed = new_task(conn, title="retry succeeded", body="deliverable: none")
+    crash_park(conn, healed, ERR_WORKER_LOST)
+    live = new_task(conn, title="still climbing")
+    crash_park(conn, live, ERR_WORKER_LOST)
+    t0 = 1_700_000_000
+    heal.heal_board(conn, board=_BOARD, now=t0)
+    heal.heal_board(conn, board=_BOARD, now=t0 + 180)   # rung 1 releases both
+    crash_park(conn, live, ERR_WORKER_LOST)             # live keeps a live ladder
+    assert kb.complete_task(conn, healed, summary="shipped")
+
+    heal.heal_board(conn, board=_BOARD, now=t0 + 181)
+    rows = {r["task_id"] for r in conn.execute(
+        "SELECT task_id FROM healer_task_state")}
+    assert healed not in rows
+    assert live in rows
+
+
 # ---------------------------------------------------------------------------
 # Group 3: shared failure -> one problem card, group released together
 # ---------------------------------------------------------------------------
@@ -336,6 +423,76 @@ def test_shared_group_members_not_released_individually(conn) -> None:
         res = heal.heal_board(conn, board=_BOARD, now=now)
         assert res.retried == []
         assert all(kb.get_task(conn, tid).status == "blocked" for tid in ids)
+
+
+def test_group_release_spares_deliberately_retyped_members(conn, caplog) -> None:
+    """Review round-1 defect P1 — the live island-of-misfit-cards systemd
+    cluster's exact shape: three cards share the host-fault fingerprint (the
+    group opens on blast radius), then agents re-block two of them as
+    ``needs_input`` waiting on a decision. Completing the incident card must
+    release ONLY the crash-parked member. A deliberate block is never
+    touched, and the incident card tells the human to release the others
+    themselves."""
+    ids = []
+    for i in range(3):
+        tid = new_task(conn, title=f"sys victim {i}")
+        crash_park(conn, tid, ERR_SYSTEMD_SCOPE)
+        ids.append(tid)
+    for tid in ids[:2]:
+        assert kb.block_task(conn, tid, reason="needs env decision", kind="needs_input")
+
+    t0 = 1_700_000_000
+    res = heal.heal_board(conn, board=_BOARD, now=t0)
+    assert len(res.groups_opened) == 1
+    pid = res.groups_opened[0]["problem_task_id"]
+
+    kb.add_comment(conn, pid, "ops", "host fixed\n\ndeliverable: none")
+    assert kb.complete_task(conn, pid, summary="linger enabled")
+    with caplog.at_level(logging.INFO, logger="hermes.kanban.healer"):
+        res = heal.heal_board(conn, board=_BOARD, now=t0 + 3600)
+
+    assert len(res.groups_released) == 1
+    rel = res.groups_released[0]
+    assert rel["members"] == [ids[2]]           # only the crash-parked one
+    assert rel["held"] == sorted(ids[:2])       # deliberate ones held
+    assert kb.get_task(conn, ids[2]).status in ("ready", "todo")
+    for tid in ids[:2]:
+        assert kb.get_task(conn, tid).status == "blocked"
+    assert any(ln.startswith("heal_deliberate ") and "group_release_skipped" in ln
+               for ln in log_lines(caplog))
+
+
+def test_state_table_upgrades_without_last_event_id(conn) -> None:
+    """A board database that already carries the pre-watermark
+    ``healer_task_state`` table (a pre-review probe created empty tables on
+    live boards) gains the column on the next real pass, and a failed card on
+    such a board still honours a human unblock (NULL watermark counts any
+    ``unblocked`` event — the conservative direction)."""
+    t = new_task(conn, title="legacy row")
+    crash_park(conn, t, ERR_WORKER_LOST)
+    t0 = 1_700_000_000
+    heal.heal_board(conn, board=_BOARD, now=t0)
+    now = t0
+    for d in (180, 540, 1620):
+        now += d
+        heal.heal_board(conn, board=_BOARD, now=now)
+        crash_park(conn, t, ERR_WORKER_LOST)
+    now += 60
+    assert [f["task_id"] for f in heal.heal_board(conn, board=_BOARD, now=now).failed] == [t]
+
+    # Downgrade the table to the pre-watermark schema, keeping the row.
+    conn.execute("ALTER TABLE healer_task_state DROP COLUMN last_event_id")
+    conn.commit()
+    st = heal._get_state(conn, t)
+    assert "last_event_id" not in st and st["phase"] == "failed"
+
+    # Human unblocks + same crash parks it again: the reset must still work.
+    assert kb.unblock_task(conn, t)
+    crash_park(conn, t, ERR_WORKER_LOST)
+    res = heal.heal_board(conn, board=_BOARD, now=now + 60)
+    assert [s["task_id"] for s in res.scheduled] == [t]
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(healer_task_state)")}
+    assert "last_event_id" in cols   # schema healed itself
 
 
 # ---------------------------------------------------------------------------
