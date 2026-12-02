@@ -21,11 +21,15 @@ of four groups:
    retry, so a long worker run cannot "eat" a pause — and no rung count ever
    resets on elapsed time alone. A ladder only restarts on evidence, not on
    the clock: an ``unblocked`` event newer than the healer's watermark (a
-   human/agent release — review-round-2 ruling), a different error
-   fingerprint, or a run that ENDED HEALTHY (``task_runs.outcome`` in
-   completed/blocked/review_requested/changes_requested/scheduled) since the
-   healer's last action. A crash loop whose every run ends in a crash —
-   however slow — therefore always exhausts the ladder and fails.
+   human/agent release — review-round-2 ruling), or a run that ENDED HEALTHY
+   (``task_runs.outcome`` in completed/blocked/review_requested/
+   changes_requested/scheduled) since the healer's last action. A changed
+   error fingerprint is NOT evidence of health (review-round-3 ruling: the
+   crash census shows 68 of 78 multi-park cards drift their message between
+   parks, so alternating crash text must not re-arm rung 1) — the fingerprint
+   is kept only for grouping and logging. A crash loop whose every run ends
+   in a crash — however slow, whatever its messages — therefore always
+   exhausts the ladder and fails.
 3. **Shared failure** — ``kanban.healer.shared_failure_threshold`` or more
    blocked cards share one error fingerprint (the dispatcher's own
    :func:`hermes_cli.kanban_db_dispatch._error_fingerprint`). Instead of
@@ -705,13 +709,28 @@ def heal_board(
             continue
 
         # -- crash group ----------------------------------------------------
-        if fp in held:
-            # Shared failure owns this card while the incident is open: no
-            # per-card ladder. Pause crash-eligible members (deliberate ones
-            # were classified out above and never get here).
+        # Shared failure owns this card while its incident is open: no
+        # per-card ladder. Two ways to be owned: the card's CURRENT error
+        # matches an open group, or the healer already PAUSED it under a
+        # group that is still open even though its crash text has since
+        # drifted (review-round-3: a member whose message changes mid-
+        # incident must not escape onto a fresh per-card ladder — it waits
+        # for the incident, and the release path's fingerprint guard holds
+        # it back from a wrong-cause release). Deliberate members were
+        # classified out above and never get here.
+        group_fp = fp if fp in held else None
+        if (group_fp is None and state is not None
+                and state["phase"] == "paused"
+                and (state["fingerprint"] or "") in held):
+            group_fp = state["fingerprint"] or ""
+            logger.info(
+                "heal_group board=%s task=%s action=member_held_fingerprint_drift"
+                " group_fingerprint=%s current_fingerprint=%s",
+                board or "default", tid, group_fp, fp)
+        if group_fp is not None:
             if state is None or state["phase"] != "paused":
                 if not dry_run:
-                    _upsert_state(conn, tid, fingerprint=fp or "", phase="paused",
+                    _upsert_state(conn, tid, fingerprint=group_fp, phase="paused",
                                   attempts=0, delay_s=0.0, next_retry_at=None,
                                   last_action_at=now, now=now)
             continue
@@ -720,9 +739,17 @@ def heal_board(
             continue  # terminal until a human unblocks (handled above)
 
         delays = cfg.ladder_delays()
-        if state is None or state["fingerprint"] != (fp or "") or state["phase"] not in _LADDER_PHASES:
-            # New park (or a different crash, or an external release): start
-            # at rung 1 spacing, timed from the park event itself.
+        if state is None or state["phase"] not in _LADDER_PHASES:
+            # First sighting of this card, or a state that never rode a
+            # ladder (e.g. a group member released/dropped after its
+            # incident closed): start at rung 1 spacing, timed from the
+            # park event itself. A CHANGED fingerprint is deliberately NOT
+            # a trigger here — review-round-3 ruling: alternating crash
+            # messages are still crash loops (68/78 live multi-park cards
+            # drift their message between parks), so only the evidence
+            # checks below (external unblock, healthy run) may restart a
+            # ladder. The stored fingerprint still tracks the newest
+            # error, purely for grouping and logging.
             delay = delays[0] if delays else cfg.base_delay_seconds
             park = _latest_park_event(conn, tid)
             anchor = _park_anchor(park[1] if park else None, now)

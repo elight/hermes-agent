@@ -289,19 +289,91 @@ def test_ladder_state_survives_restart(conn, healer_home: Path) -> None:
         fresh.close()
 
 
-def test_new_fingerprint_restart_the_ladder(conn) -> None:
-    """A *different* crash after a released retry is a new problem: the ladder
-    restarts at rung 1 spacing instead of escalating to 540 s."""
+def test_fingerprint_drift_does_not_restart_the_ladder(conn) -> None:
+    """Review round-3 defect R1 (unit shape): a DIFFERENT crash message after
+    a released retry is still the same crash loop, NOT a new incident. 68 of
+    78 live multi-park cards change their message between parks, so a
+    fingerprint change must never re-arm rung 1. The ladder escalates to
+    rung 2 (540 s, armed from the re-park) exactly as a same-message
+    re-park would. Only a healthy run or an external unblock restarts it
+    (covered by test_exhausted_ladder_resets_only_on_a_healthy_run and
+    test_human_unblock_resets_a_failed_ladder)."""
     t = new_task(conn, title="two different crashes")
     crash_park(conn, t, ERR_WORKER_LOST)
     t0 = 1_700_000_000
     heal.heal_board(conn, board=_BOARD, now=t0)
     heal.heal_board(conn, board=_BOARD, now=t0 + 180)   # rung 1 fires
-    crash_park(conn, t, ERR_ADMISSION)                  # different error
+    crash_park(conn, t, ERR_ADMISSION)                  # different message
 
-    res = heal.heal_board(conn, board=_BOARD, now=t0 + 181)
-    assert [s["task_id"] for s in res.scheduled] == [t]
-    assert res.scheduled[0]["delay_s"] == 180
+    res = heal.heal_board(conn, board=_BOARD, now=t0 + 181)  # sighting
+    assert res.scheduled == [], "drift must not hand back a rung-1 schedule"
+    assert res.retried == [], "far too early to fire"
+    st = heal._get_state(conn, t)
+    assert st is not None
+    assert st["phase"] == "waiting" and st["attempts"] == 1
+    assert st["delay_s"] == 540, "rung 2 length, not a rung-1 restart"
+    assert st["next_retry_at"] == pytest.approx(t0 + 181 + 540, abs=1.0)
+    assert st["fingerprint"] == kbd._error_fingerprint(ERR_ADMISSION), (
+        "the stored fingerprint still tracks the newest error (logging)")
+
+    # And rung 2 fires at its armed deadline like any other rung.
+    res = heal.heal_board(conn, board=_BOARD, now=t0 + 181 + 540)
+    assert [r["attempt"] for r in res.retried] == [2]
+
+
+def test_alternating_fingerprint_crash_loop_fails_after_three_retries(
+        conn, caplog) -> None:
+    """Review round-3 defect R1 (loop shape): a worker that dies with
+    ERR_WORKER_LOST one lap and ERR_ADMISSION the next is a crash loop, not
+    three new incidents a minute. Before the fix the fingerprint-change
+    reset made this loop retry forever (Levi's probe R1: 29 retries, no
+    failure). Doctrine: alternating crash text is not evidence of health —
+    exactly 3 WARNING rungs, then the ERROR, then terminal."""
+    errs = (ERR_WORKER_LOST, ERR_ADMISSION)
+    assert kbd._error_fingerprint(errs[0]) != kbd._error_fingerprint(errs[1])
+    t = new_task(conn, title="two-faced burner")
+    crash_park(conn, t, errs[0])
+    t0 = 1_700_000_000
+    now = t0
+    retries = failed = 0
+    lap = 1
+    with caplog.at_level(logging.WARNING, logger="hermes.kanban.healer"):
+        for _ in range(10):  # laps 1..: fire (or fail), then a 1-minute run
+            res = heal.heal_board(conn, board=_BOARD, now=now)
+            retries += len(res.retried)
+            failed += len(res.failed)
+            if failed:
+                break
+            st = heal._get_state(conn, t)
+            assert st is not None
+            if st["phase"] == "waiting" and st["next_retry_at"] is not None:
+                now = float(st["next_retry_at"])
+                continue
+            row = kb.get_task(conn, t)
+            if row is not None and row.status == "ready":
+                assert kb.claim_task(conn, t, claimer="worker-test") is not None
+                _close_run_releasing_claim(
+                    conn, t, "crashed", error=errs[lap % 2])
+            crash_park(conn, t, errs[lap % 2])  # alternate the message
+            lap += 1
+            now += 60
+            res = heal.heal_board(conn, board=_BOARD, now=now)  # sighting
+            retries += len(res.retried)
+            failed += len(res.failed)
+            if failed:
+                break
+    assert retries == 3, f"alternating ladder must stop at 3 retries, got {retries}"
+    assert failed == 1
+    lines = log_lines(caplog)
+    assert len([ln for ln in lines if ln.startswith("heal_retry ")]) == 3
+    fail_lines = [ln for ln in lines if ln.startswith("heal_failed ")]
+    assert len(fail_lines) == 1 and "attempts=3" in fail_lines[0]
+    assert all(r.levelno == logging.ERROR for r in caplog.records
+               if r.getMessage().startswith("heal_failed "))
+    # Terminal: more alternating laps change nothing.
+    crash_park(conn, t, errs[lap % 2])
+    res = heal.heal_board(conn, board=_BOARD, now=now + 60)
+    assert res.retried == [] and res.scheduled == []
 
 
 def test_config_overrides_shape_the_ladder(conn) -> None:
@@ -600,6 +672,64 @@ def test_group_release_spares_deliberately_retyped_members(conn, caplog) -> None
         assert kb.get_task(conn, tid).status == "blocked"
     assert any(ln.startswith("heal_deliberate ") and "group_release_skipped" in ln
                for ln in log_lines(caplog))
+
+
+def test_group_member_fingerprint_drift_stays_paused(conn, caplog) -> None:
+    """Review round-3, shared-group lens: a member whose crash text drifts
+    while its incident is open must NOT escape onto a fresh per-card ladder
+    (a rung-1 restart on every drift is the unbounded loop again). It stays
+    paused under the open incident. When the incident closes, the release
+    path's fingerprint guard still holds it back — its current error no
+    longer proves the shared cause — and only then does it ride its OWN
+    bounded ladder, once."""
+    ids = [new_task(conn, title=f"drift victim {i}") for i in range(3)]
+    for tid in ids:
+        crash_park(conn, tid, ERR_SYSTEMD_SCOPE)
+    t0 = 1_700_000_000
+    res = heal.heal_board(conn, board=_BOARD, now=t0)
+    assert len(res.groups_opened) == 1
+    pid = res.groups_opened[0]["problem_task_id"]
+    victim = ids[0]
+    st = heal._get_state(conn, victim)
+    assert st is not None and st["phase"] == "paused"
+
+    # The fault mutates mid-incident: an infrastructure retry attempt (the
+    # dispatcher's ``infrastructure=True`` path in ``_record_task_failure``
+    # updates ``last_failure_error`` on a *blocked* card with no status gate
+    # and no new park — exactly the systemd-scope churn that spawned this
+    # cluster) stamps a DIFFERENT crash message on the victim. Reproduce
+    # that kernel row write directly; ``crash_park``'s trip UPDATE only
+    # fires on running/ready/review rows, so it cannot drift a blocked one.
+    conn.execute("UPDATE tasks SET last_failure_error = ? WHERE id = ?",
+                 (ERR_ADMISSION, victim))
+    conn.commit()
+    with caplog.at_level(logging.INFO, logger="hermes.kanban.healer"):
+        res = heal.heal_board(conn, board=_BOARD, now=t0 + 120)
+    assert res.scheduled == [] and res.retried == [], (
+        "a drifted member must not get a per-card ladder while its "
+        "incident is open")
+    st = heal._get_state(conn, victim)
+    assert st is not None and st["phase"] == "paused"
+    row = kb.get_task(conn, victim)
+    assert row is not None and row.status == "blocked"
+    assert any("member_held_fingerprint_drift" in ln for ln in log_lines(caplog))
+
+    # Incident done: the two matching members release together; the drifted
+    # one is held for a human — releasing it on a fixed systemd fault would
+    # be a wrong-cause release.
+    assert kb.complete_task(conn, pid, summary="linger enabled")
+    res = heal.heal_board(conn, board=_BOARD, now=t0 + 3600)
+    assert res.groups_released
+    assert set(res.groups_released[0]["members"]) == set(ids[1:])
+    row = kb.get_task(conn, victim)
+    assert row is not None and row.status == "blocked"
+
+    # Incident closed: the drifted member now rides its own ladder — a
+    # single rung-1 schedule that can no longer restart on further drift
+    # (the alternating-loop test proves the bound).
+    res = heal.heal_board(conn, board=_BOARD, now=t0 + 3660)
+    assert [s["task_id"] for s in res.scheduled] == [victim]
+    assert res.scheduled[0]["delay_s"] == 180
 
 
 def test_state_table_upgrades_without_last_event_id(conn) -> None:
