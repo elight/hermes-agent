@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import sqlite3
+import sys
 from pathlib import Path
 
 import pytest
@@ -248,3 +249,149 @@ def test_cli_create_resolvable_preload_passes(skill_home, capsys):
     rc = kc.kanban_command(args)
     assert rc == 0
     assert "Created" in capsys.readouterr().out
+
+
+# ------------------------------------------------------- worker-caller regression
+#
+# A managed worker binds its FROZEN CALLER session config process-wide
+# (``agent/safe_worker_policy.py``; ``agent/managed_worker.py`` binds it at exec),
+# and every config reader in the process returns that frozen copy. The real
+# ``kanban_create`` caller is such a worker, so the guard must read the
+# ASSIGNEE's disable list from the assignee's own config.yaml on disk and must
+# ignore the caller's own skills-off posture. Frozen policy binds once per
+# process, before runtime imports — so these legs run the create in a fresh
+# subprocess (same shape as the review probe).
+
+_WORKER_BOOT = '''"""Subprocess body: bind a frozen CALLER config like the worker bootstrap does,
+then create cards as the guard-under-test would see them."""
+import json, os, sys
+from pathlib import Path
+
+home, tmp, mode, caller_cfg_json, out_path = sys.argv[1:6]
+preload_ids = sys.argv[6:]
+os.environ["HERMES_HOME"] = home
+os.environ["HOME"] = tmp
+Path.home = lambda: Path(tmp)
+
+from agent import safe_worker_policy as swp  # bind before runtime imports, like the worker bootstrap
+caller_cfg = json.loads(caller_cfg_json)
+if mode == "safe":
+    swp._bind_safe_worker_policy(safe_mode=True, ignore_user_config=False, config=caller_cfg)
+else:
+    swp._bind_worker_config(caller_cfg)
+
+from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_db_connect as kbc
+
+kb.init_db()
+results = {}
+for sid in preload_ids:
+    try:
+        with kbc.connect_closing() as conn:
+            kb.create_task(conn, title=f"probe-{sid}", assignee="coder", skills=[sid])
+        results[sid] = "PASS"
+    except ValueError as exc:
+        results[sid] = f"REFUSE: {exc}"
+Path(out_path).write_text(json.dumps(results), encoding="utf-8")
+'''
+
+
+def _worker_home(tmp_path) -> Path:
+    """Assignee profile ``coder``: owns ``coder-good`` and ``banned-skill``, and
+    its OWN ``skills.disabled`` lists only ``banned-skill``. The caller legs
+    below freeze a config that disables ``coder-good`` — the correct verdict is
+    always coder-good PASS, banned-skill REFUSE, no matter what the caller
+    thinks or whether the caller is in safe mode."""
+    home = tmp_path / ".hermes"
+    coder = home / "profiles" / "coder"
+    (coder).mkdir(parents=True)
+    (coder / "config.yaml").write_text(
+        "skills:\n  disabled:\n    - banned-skill\n", encoding="utf-8")
+    _mk_skill(coder / "skills" / "coder-good", "coder-good")
+    _mk_skill(coder / "skills" / "banned-skill", "banned-skill")
+    return home
+
+
+def _run_worker_probe(tmp_path, *, mode: str, caller_cfg: dict, ids: list[str]) -> dict:
+    import json
+    import os
+    import subprocess
+
+    home = _worker_home(tmp_path)
+    script = tmp_path / "worker_boot.py"
+    script.write_text(_WORKER_BOOT, encoding="utf-8")
+    out = tmp_path / "results.json"
+    repo_root = Path(__file__).resolve().parents[2]
+    env = {k: v for k, v in os.environ.items() if not k.startswith("HERMES_")}
+    env.update({
+        "HOME": str(tmp_path), "HERMES_HOME": str(home),
+        "PYTHONPATH": str(repo_root),
+    })
+    proc = subprocess.run(
+        [sys.executable, str(script), str(home), str(tmp_path), mode,
+         json.dumps(caller_cfg), str(out), *ids],
+        cwd=str(repo_root), env=env, capture_output=True, text=True, timeout=180,
+        check=False,  # verdict comes from results.json; returncode asserted below with stderr
+    )
+    assert proc.returncode == 0, f"worker-boot failed ({proc.returncode}):\n{proc.stderr[-3000:]}"
+    return json.loads(out.read_text(encoding="utf-8"))
+
+
+def test_bound_worker_config_does_not_leak_into_the_guard(tmp_path):
+    """RED on the render-path guard: it read skills.disabled through process
+    config readers, which inside a bound worker return the CALLER's frozen
+    config — turning the assignee's resolvable ``coder-good`` into a false
+    refusal and letting the assignee-disabled ``banned-skill`` pass."""
+    results = _run_worker_probe(
+        tmp_path, mode="ordinary",
+        caller_cfg={"skills": {"disabled": ["coder-good"]}},
+        ids=["coder-good", "banned-skill"],
+    )
+    assert results["coder-good"] == "PASS", f"false refusal from caller config: {results}"
+    assert results["banned-skill"].startswith("REFUSE"), \
+        f"assignee's own skills.disabled was ignored: {results}"
+    assert "banned-skill" in results["banned-skill"]
+
+
+def test_safe_mode_worker_caller_is_not_blinded(tmp_path):
+    """RED on the render-path guard: a safe-mode caller has ``_skills_off()``
+    true, which reported EVERY id as missing and refused every preload a
+    troubleshooting worker tried to create. The caller's skills posture has
+    nothing to do with the assignee's disk."""
+    results = _run_worker_probe(
+        tmp_path, mode="safe",
+        caller_cfg={"skills": {"disabled": ["coder-good"]}},
+        ids=["coder-good", "banned-skill"],
+    )
+    assert results["coder-good"] == "PASS", f"safe-mode caller poisoned the check: {results}"
+    assert results["banned-skill"].startswith("REFUSE"), \
+        f"assignee's own skills.disabled was ignored: {results}"
+
+
+def test_create_does_not_execute_or_record_skill_content(tmp_path, monkeypatch):
+    """RED on the render-path guard: create_task ran the full render, so it
+    bumped curator telemetry (``skills/.usage.json`` written/updated on every
+    create) and EXPANDED — i.e. EXECUTED — ``inline_shell`` snippets from
+    SKILL.md bodies at create time (a SKILL.md with a ``!`touch canary``` line
+    created the canary file). The guard resolves; it must run nothing and
+    write nothing outside the card row."""
+    home = tmp_path / ".hermes"
+    coder = home / "profiles" / "coder"
+    coder.mkdir(parents=True)
+    (coder / "config.yaml").write_text("skills:\n  inline_shell: true\n", encoding="utf-8")
+    canary = tmp_path / "INLINE_SHELL_RAN"
+    sk = coder / "skills" / "coder-good"
+    sk.mkdir(parents=True)
+    (sk / "SKILL.md").write_text(
+        "---\nname: coder-good\ndescription: probe\n---\n\n"
+        f"now: !`touch {canary} && echo ran`\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    kb.init_db()
+
+    with kbc.connect_closing() as conn:
+        tid = _create(conn, assignee="coder", skills=["coder-good"])
+    assert tid, "a resolvable preload must still pass"
+    assert not canary.exists(), "create must NOT execute SKILL.md inline shell"
+    assert not (sk / ".usage.json").exists() and not (coder / "skills" / ".usage.json").exists(), \
+        "create must NOT bump curator usage telemetry"

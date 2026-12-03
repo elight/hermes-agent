@@ -11,12 +11,19 @@ only under ``profiles/principal-engineer/skills/``.
 
 Decisions (see PR):
 
-* **Same lookup as spawn, literally.** ``build_preloaded_skills_prompt`` is run under
-  the assignee's bound profile scope (``bind_profile_scope``, the dispatcher's own
-  seam from ``kanban_db_dispatch._worker_profile_scope``), so this guard can never
-  disagree with the loader about what resolves — external/shared dirs, the
-  ``skills.disabled`` list (disabled == missing on the preload path), and
-  skills-off posture all follow automatically.
+* **Same lookup as spawn, resolution-only.** The spawn-time loader's resolution
+  core (``normalize_skill_lookup_name`` + the shared roots order + ``locate_skill``
+  + the platform gate) is run under the assignee's bound profile scope
+  (``bind_profile_scope``, the dispatcher's own seam from
+  ``kanban_db_dispatch._worker_profile_scope``), so the search roots follow the
+  assignee. The guard resolves and never RENDERS: no ``bump_use`` telemetry, no
+  ``inline_shell`` execution, no skill body reads. ``skills.disabled`` counts as
+  missing (``disabled_as_missing`` on the preload path) and is read from the
+  ASSIGNEE's own ``config.yaml`` on disk — process config readers return the
+  caller's frozen worker config inside a managed worker, which is not the
+  assignee's answer. Known limits (spawn-time crash stays the backstop):
+  external-dirs roots still follow process config, plugin-namespaced ids stand
+  down, ``skills.platform_disabled`` is not applied at create time.
 * **Any unresolvable id refuses the create/assign.** Partial-missing used to pass
   with a silent warning; a silently-dropped preload is the degraded-worker defect
   the census recorded, not something to sleep through. Spawn-time tolerance
@@ -91,20 +98,108 @@ def validate_skill_preload(
 
 
 def _resolve_for_profile(ids: list[str], profile_home: str) -> tuple[list[str], list[str]]:
-    """Resolve *ids* exactly as the spawn-time preload will.
+    """Resolve *ids* with the spawn-time loader's lookup — and NOTHING else.
 
-    The dispatcher spawns under ``bind_profile_scope(assignee_home)`` and the turn
-    then calls ``build_preloaded_skills_prompt`` in that home; running the same call
-    under the same seam is the only way this guard stays honest about external dirs,
-    the disabled list, and skills-off posture. Prompt text is discarded — only the
-    loaded/missing partition matters here.
+    Same resolution core as what ``build_preloaded_skills_prompt`` drives at
+    spawn time (``normalize_skill_lookup_name`` + the shared ``(tier, dir)``
+    root order + ``locate_skill`` precedence + the platform gate), run under
+    the dispatcher's own ``bind_profile_scope`` seam so the search roots follow
+    the assignee's home. Deliberately does NOT call
+    ``build_preloaded_skills_prompt`` itself: that renders skill blocks, and the
+    render path has side effects a create call must never carry — ``bump_use``
+    writes the curator's ``skills/.usage.json`` on every create, and
+    ``preprocess_skill_content`` EXPANDS (executes) ``inline_shell`` snippets
+    from SKILL.md bodies at card-creation time.
+
+    The disabled check reads the ASSIGNEE's own ``config.yaml`` on disk (see
+    ``_assignee_disabled_names``); process config readers are poisoned inside
+    managed workers, and the caller's skills-off posture is irrelevant to what
+    resolves on the assignee's disk.
     """
     from agent.runtime_scope import bind_profile_scope
-    from agent.skill_commands import build_preloaded_skills_prompt
 
     with bind_profile_scope(profile_home, hydrate_secrets=False):
-        _prompt, loaded, missing = build_preloaded_skills_prompt(list(ids), task_id=None)
-    return list(loaded), list(missing)
+        disabled = _assignee_disabled_names(profile_home)
+        loaded: list[str] = []
+        missing: list[str] = []
+        for sid in ids:
+            (loaded if _resolves_for_assignee(sid, disabled) else missing).append(sid)
+        return loaded, missing
+
+
+def _assignee_disabled_names(profile_home: str) -> frozenset[str]:
+    """``skills.disabled`` read from the ASSIGNEE's own ``config.yaml`` on disk.
+
+    Never a process config reader: a managed worker binds its FROZEN CALLER
+    session config process-wide (``agent/safe_worker_policy.py``) and every
+    reader (``load_config``, ``skill_utils._skills_cfg``) returns that copy —
+    inside a ``kanban_create`` call that would answer with the CALLER profile's
+    disable list, not the assignee's. The ``ESSENTIAL_SKILLS`` subtraction and
+    the JSON-array-string form mirror ``agent.skill_utils.get_disabled_skill_names``.
+    Scope note: global list only — ``skills.platform_disabled`` is keyed by the
+    platform a worker eventually runs under, which is not knowable at create
+    time; that narrow case stays a spawn-time concern (crash backstop).
+    """
+    cfg_path = Path(profile_home) / "config.yaml"
+    if not cfg_path.is_file():
+        return frozenset()
+    try:
+        import hermes_yaml  # the vendored stdlib-only YAML reader hermes_cli.config uses
+
+        cfg = hermes_yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+        block = cfg.get("skills") if isinstance(cfg, dict) else None
+        raw = block.get("disabled") if isinstance(block, dict) else None
+        if raw is None:
+            return frozenset()
+        from agent.skill_utils import ESSENTIAL_SKILLS, parse_config_string_list
+
+        return frozenset(set(parse_config_string_list(raw)) - set(ESSENTIAL_SKILLS))
+    except Exception:
+        # Unreadable/odd config: treat as nothing disabled. Refusing every
+        # preload because a config file is malformed would be a false refusal.
+        return frozenset()
+
+
+def _resolves_for_assignee(identifier: str, disabled: frozenset[str]) -> bool:
+    """Pure lookup of one preload id under the already-bound assignee scope.
+
+    Mirrors ``agent.skill_commands._load_skill_payload`` (the loader the spawn
+    path runs): normalize the identifier, search the shared roots via
+    ``locate_skill``, apply the same platform gate ``skill_view`` applies.
+    Deliberately NOT ``skill_view`` itself: its body render touches config
+    seams the guard must stay out of, and its internal disabled gate reads the
+    poisoned process config — the assignee's own ``skills.disabled`` (already
+    fetched) is applied here instead. The SKILL.md read is frontmatter-only in
+    effect: nothing executes content from here.
+    """
+    name = (identifier or "").strip()
+    if not name:
+        return False
+    if ":" in name and not Path(name).is_absolute():
+        # plugin-namespaced preload id: stands down (unvalidated). Plugin
+        # enablement lives in process config, which a bound worker caller
+        # cannot answer for the assignee — refusing would be a false refusal.
+        # The spawn-time crash remains the backstop for a dead plugin id.
+        return True
+    from agent.skill_utils import normalize_skill_lookup_name, parse_frontmatter, skill_matches_platform
+    from tools.skills_tool import locate_skill, skill_lookup_path_error, skill_search_dirs
+
+    normalized = normalize_skill_lookup_name(name)
+    if skill_lookup_path_error(normalized):
+        return False
+    roots, _active = skill_search_dirs()
+    error, _skill_dir, skill_md = locate_skill(normalized, None, roots)
+    if error is not None or skill_md is None:
+        return False
+    try:
+        frontmatter, _body = parse_frontmatter(Path(skill_md).read_text(encoding="utf-8"))
+    except Exception:
+        frontmatter = {}
+    if not skill_matches_platform(frontmatter):
+        return False  # skill_view refuses to load an unsupported-platform skill
+    resolved_name = str(frontmatter.get("name") or Path(skill_md).parent.name)
+    # disabled == missing, per build_preloaded_skills_prompt's disabled_as_missing.
+    return resolved_name not in disabled and name not in disabled and normalized not in disabled
 
 
 def _hermes_root(profile_home: str) -> Path:
