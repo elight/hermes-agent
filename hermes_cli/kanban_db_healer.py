@@ -32,7 +32,13 @@ of four groups:
    exhausts the ladder and fails.
 3. **Shared failure** — ``kanban.healer.shared_failure_threshold`` or more
    blocked cards share one error fingerprint (the dispatcher's own
-   :func:`hermes_cli.kanban_db_dispatch._error_fingerprint`). Instead of
+   :func:`hermes_cli.kanban_db_dispatch._error_fingerprint`), counted only
+   among cards whose newest park evidence (crash event, spawn refusal,
+   block, or run end) falls inside
+   ``kanban.healer.shared_failure_window_hours`` (default 24): an old park
+   is evidence of an OLD fault, and a first sweep over ancient parks must
+   never mint a live incident (t_d63d98a8, after the 16-member false
+   incident of t_3def6189). Instead of
    retrying each card, the healer opens ONE problem card in the eight-field
    incident format, pauses the crash-parked members, and releases them
    together when that card is done. Deliberately-blocked members are listed on
@@ -70,6 +76,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import sqlite3
 import time
 from dataclasses import asdict, dataclass, field
@@ -117,6 +124,10 @@ class HealerConfig:
     base_delay_seconds: float = 180.0
     delay_factor: float = 3.0
     shared_failure_threshold: int = 3
+    # Only crash parks fresher than this count toward the shared-failure
+    # threshold (t_d63d98a8: the first live sweep minted one 16-member
+    # incident from parks spanning 4 prior days — none a live fault).
+    shared_failure_window_hours: float = 24.0
 
     def ladder_delays(self) -> list[float]:
         """Backoff delays in seconds: 180, 540, 1620 at the defaults."""
@@ -152,6 +163,8 @@ def healer_config() -> HealerConfig:
         base_delay_seconds=max(1.0, _num("base_delay_seconds", float)),
         delay_factor=max(1.0, _num("delay_factor", float)),
         shared_failure_threshold=max(2, _num("shared_failure_threshold", int)),
+        shared_failure_window_hours=max(
+            0.0, _num("shared_failure_window_hours", float)),
     )
 
 
@@ -543,7 +556,8 @@ def _iso(ts: float) -> str:
 
 
 def _problem_card_body(board: Optional[str], fingerprint: str, members: list[dict],
-                       sample_error: str, opened_at: float, threshold: int) -> str:
+                       sample_error: str, opened_at: float, threshold: int,
+                       window_hours: float) -> str:
     """One incident card in the eight-field ``incident-report`` format, with
     the plain-English rule honoured (every named thing gets a what/why)."""
     listing = "\n".join(
@@ -571,7 +585,8 @@ cannot work, and the healer pauses its retry ladder for them while this card
 is open.
 
 **Measurable impact**: {len(members)} blocked cards sharing fingerprint
-`{fingerprint}` (healer threshold: {threshold}).
+`{fingerprint}` — each one crash-parked within the last {window_hours:g}h
+(healer threshold: {threshold} cards inside that window).
 
 **Hosts/services**: the Hermes gateway kanban dispatcher
 (`hermes_cli/kanban_db_dispatch.py` — the code that hands cards to workers and
@@ -596,11 +611,12 @@ deliverable: none
 def _open_problem_card(
     conn: sqlite3.Connection, *, board: Optional[str], fingerprint: str,
     members: list[dict], sample_error: str, opened_at: float, threshold: int,
+    window_hours: float,
 ) -> str:
     return _kb.create_task(
         conn,
         title=f"Healer incident: shared kanban failure on board {board or 'default'} — {fingerprint[:60]}",
-        body=_problem_card_body(board, fingerprint, members, sample_error, opened_at, threshold),
+        body=_problem_card_body(board, fingerprint, members, sample_error, opened_at, threshold, window_hours),
         assignee=None,
         created_by=HEALER_AUTHOR,
     )
@@ -691,6 +707,89 @@ def run_healer_pass(
         result.healed = heal.report_ids()
     except Exception:  # health: allow BLE001 -- tick isolation: a healer failure is logged with traceback and must never take the dispatch tick down
         _kb._log.exception("kanban healer pass failed; tick continues")
+
+
+#: Event kinds that book a park moment. A breaker trip writes
+#: ``gave_up``, the crash reaper writes ``crashed``, and a spawn-refusal
+#: park (host burst, t_c09f1c38's shape) books ``spawn_failed`` +
+#: ``blocked`` and NEVER a crash event — round-2 review proved anchoring
+#: on crash kinds alone made every spawn-failure park look eternally
+#: fresh (6 four-day-old systemd-scope parks counted toward a new
+#: incident). Parks older than the event stream leave only run ends.
+_PARK_EVENT_KINDS = ("crashed", "gave_up", "spawn_failed", "blocked")
+
+
+def _latest_park_ts(conn: sqlite3.Connection, task_id: str) -> Optional[float]:
+    """Timestamp of the card's newest park evidence, or ``None`` when the
+    card has no timestamped park evidence at all (the benefit-of-the-doubt
+    case — review round-2 finding 2).
+
+    Anchors on every stamp a park actually leaves: park-kind events
+    (:data:`_PARK_EVENT_KINDS`) and, for parks older than the event
+    stream, the newest closed run's ``ended_at``. The max, not the first
+    hit: a re-block after an old crash is newer evidence of why the card
+    sits blocked.
+    """
+    placeholders = ",".join("?" * len(_PARK_EVENT_KINDS))
+    marks: list[float] = []
+    row = conn.execute(
+        f"SELECT MAX(created_at) AS ts FROM task_events WHERE task_id = ?"
+        f" AND kind IN ({placeholders})",
+        (task_id, *_PARK_EVENT_KINDS),
+    ).fetchone()
+    if row and row["ts"] is not None:
+        marks.append(float(row["ts"]))
+    row = conn.execute(
+        "SELECT MAX(ended_at) AS ts FROM task_runs"
+        " WHERE task_id = ? AND ended_at IS NOT NULL",
+        (task_id,),
+    ).fetchone()
+    if row and row["ts"] is not None:
+        marks.append(float(row["ts"]))
+    return max(marks) if marks else None
+
+
+def _crash_park_is_recent(parked_at: Optional[float], now: float, window_s: float) -> bool:
+    """Age gate for shared-failure counting (t_d63d98a8). A park with no
+    timestamped evidence at all, or stamped ahead of ``now``, gets the
+    benefit of the doubt — the same trust rule as ``_park_anchor``: an
+    untrustworthy clock is never evidence of age. A park genuinely older
+    than the window is evidence of an OLD fault and must not help mint a
+    new incident."""
+    if parked_at is None or parked_at > now:
+        return True
+    return (now - parked_at) <= window_s
+
+
+def _legacy_fingerprint(error_text: str) -> str:
+    """The fingerprint rule from BEFORE t_d63d98a8, frozen verbatim (main @
+    3de70b1ac7, ``kanban_db_dispatch._error_fingerprint``).
+
+    This is not dead code awaiting cleanup: every ``healer_groups`` row
+    written before the fingerprint change is keyed by THIS rule, and the
+    deploy-transition guard in ``_classify_and_open_groups`` must be able to
+    read those rows through it. Do not "fix" it to match the new
+    fingerprint — that defeats the only reason it exists."""
+    fp = re.sub(r"\bpid \d+\b", "pid N", error_text[:80])
+    fp = re.sub(r"\b\d{10,}\b", "<TS>", fp)
+    return fp.lower().strip()
+
+
+def _member_error_carries_key(error_text: str, group_fingerprint: str) -> bool:
+    """Does *error_text* fingerprint to *group_fingerprint* under EITHER
+    era of the fingerprint rule?
+
+    Deploy transition (review round-4, PR #95): every deployed
+    ``healer_groups`` row carries the LEGACY key (the frozen first-80 rule
+    above); rows minted after the deploy carry the new key. A comparison
+    that knows only the current rule releases ZERO wrapped members from a
+    legacy-key group when the incident card completes — yet the pass stamps
+    ``released_at`` anyway, stranding the members blocked forever (live
+    census: 2 open legacy-key wrapped groups, 7 releasable members).
+    Accept either era at the release gate.
+    """
+    return (_error_fingerprint(error_text) == group_fingerprint
+            or _legacy_fingerprint(error_text) == group_fingerprint)
 
 
 #: Run outcomes that book a genuine infra/crash failure and therefore count
@@ -800,9 +899,12 @@ def _classify_and_open_groups(
             cluster.setdefault(fp, []).append({
                 "task_id": tid, "title": task.get("title") or tid,
                 "crash_eligible": group == "crash",
+                "parked_at": _latest_park_ts(conn, tid),
+                "error_text": task.get("last_failure_error") or "",
             })
 
     held: dict[str, dict] = dict(open_groups)
+    window_s = cfg.shared_failure_window_hours * 3600.0
     # Released groups (card t_e6c1ade0): a human already closed the incident
     # this fingerprint opened. Re-clustering the same blocked cards proves
     # nothing — deliberate blocks keep their ``last_failure_error`` stamp
@@ -819,9 +921,28 @@ def _classify_and_open_groups(
     }
     blocked_ids = [t["id"] for t in rows]
     for fp, members in cluster.items():
-        if len(members) < cfg.shared_failure_threshold or fp in held:
+        # Recency gate (t_d63d98a8): only parks inside the window count and
+        # join the roster. The first live sweep minted one 16-member
+        # incident from parks spanning 4 prior days (t_3def6189) — age is
+        # the tell that a cluster is history, not a live shared fault.
+        members = [m for m in members
+                   if _crash_park_is_recent(m["parked_at"], now, window_s)]
+        if len(members) < cfg.shared_failure_threshold:
             continue
-        rel_at = released_at.get(fp)
+        # Deploy transition (review round-2, finding 3): every deployed
+        # healer_groups row is keyed by the pre-change first-80 fingerprint,
+        # so a new-key cluster is blind to it. Read the cluster through that
+        # LEGACY key too: an incident still OPEN under the old key already
+        # owns these cards (a second problem card would be a duplicate), and
+        # one RELEASED under the old key keeps #93's fresh-evidence gate. A
+        # key change must never duplicate an incident a human is dealing
+        # with — nor resurrect one a human already dealt with.
+        legacy_fps = {_legacy_fingerprint(m["error_text"]) for m in members}
+        if fp in held or legacy_fps & held.keys():
+            continue
+        rel = [released_at[x]
+               for x in ({fp} | legacy_fps) & released_at.keys()]
+        rel_at = max(rel) if rel else None
         if rel_at is not None and _fresh_rearm_evidence(
             conn, fp, rel_at, blocked_ids,
         ) is None:
@@ -847,6 +968,7 @@ def _classify_and_open_groups(
             problem_id = _open_problem_card(
                 conn, board=board, fingerprint=fp, members=members,
                 sample_error=sample, opened_at=now, threshold=cfg.shared_failure_threshold,
+                window_hours=cfg.shared_failure_window_hours,
             )
             conn.execute(
                 "INSERT INTO healer_groups (fingerprint, board, problem_task_id,"
@@ -1207,9 +1329,13 @@ def _release_groups(
                 logger.info("heal_deliberate board=%s task=%s action=group_release_skipped",
                             board or "default", mid)
                 continue
-            if not mrow["last_failure_error"] or _error_fingerprint(
-                mrow["last_failure_error"]
-            ) != grp["fingerprint"]:
+            # Either-era key match (review round-4): the group's stored
+            # fingerprint is the LEGACY rule on every pre-deploy row and the
+            # new rule on every post-deploy row; a member still carrying
+            # either era's key for this group releases.
+            if not mrow["last_failure_error"] or not _member_error_carries_key(
+                mrow["last_failure_error"], grp["fingerprint"]
+            ):
                 not_released.append(mid)
                 continue
             if not dry_run:
