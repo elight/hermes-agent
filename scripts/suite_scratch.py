@@ -82,7 +82,7 @@ def _mount_entry(path: Path) -> tuple[str, str] | None:
     best: tuple[str, str] | None = None
     target = str(path)
     try:
-        with open(MOUNTS_FILE, encoding="utf-8", errors="replace") as fh:
+        with open(MOUNTS_FILE, encoding="utf-8-sig", errors="replace") as fh:
             for line in fh:
                 parts = line.split()
                 if len(parts) < 4:
@@ -100,7 +100,7 @@ def _mount_entry(path: Path) -> tuple[str, str] | None:
 
 def _mem_available_bytes() -> int | None:
     try:
-        with open(MEMINFO_FILE, encoding="utf-8", errors="replace") as fh:
+        with open(MEMINFO_FILE, encoding="utf-8-sig", errors="replace") as fh:
             for line in fh:
                 if line.startswith("MemAvailable:"):
                     return int(line.split()[1]) * 1024  # kB
@@ -173,7 +173,7 @@ def _outside_home(sysroot: Path) -> Path:
     hosts whose temp lives under the profile)."""
     try:
         native = hermes_constants_platform_home()
-    except Exception:
+    except (ImportError, OSError, ValueError):
         native = None
     if native is not None:
         try:

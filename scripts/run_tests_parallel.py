@@ -86,6 +86,49 @@ def _stale_run_idle_hours(file_timeout_seconds: float) -> float:
     return min(24.0, max(2.0, 4.0 * file_timeout_seconds / 3600.0))
 
 
+def _scratch_launch(file_timeout_seconds: float) -> Path | None:
+    """Resolve and gate suite scratch at launch (t_766f760e). Refuses — returns None, and
+    the caller exits 2 ("cannot run", distinct from test failures) — a disk-backed scratch
+    root below the free-space floor HERE, before N workers each start writing GB-class
+    temp trees, rather than discovering ENOSPC mid-suite on a host already in the crash
+    band. Sweeps dead runs from earlier attempts on the way through."""
+    try:
+        root = Path(_runner_scratch_root())
+    except RuntimeError as exc:
+        print(f"✗ suite scratch: {exc}")  # stdout: the run report saying it will not run
+        return None
+    _gc_stale_suite_scratch(str(root), _stale_run_idle_hours(file_timeout_seconds))
+    return root
+
+
+def _print_time_distribution(file_times, elapsed: float, jobs: int, repo_root) -> None:
+    """Report how subprocess time is distributed across files (startup-dominated or
+    spread), so a slow suite can be diagnosed from the run report itself."""
+    if not file_times:
+        return
+    times = sorted([t for _, t in file_times])
+    total_subproc = sum(times)
+    p50 = times[len(times) // 2]
+    p90 = times[int(len(times) * 0.90)]
+    p95 = times[int(len(times) * 0.95)]
+    p99 = times[min(int(len(times) * 0.99), len(times) - 1)]
+    max_t = times[-1]
+    # How many files finish in <1s? That's roughly "just startup".
+    fast = sum(1 for t in times if t < 1.0)
+    fast_2s = sum(1 for t in times if t < 2.0)
+    print()
+    print("=== Per-file subprocess time distribution ===")
+    print(f"  Files:   {len(times)}")
+    print(f"  Total subprocess CPU-wall: {total_subproc:.1f}s  (runner wall: {elapsed:.1f}s, parallelism: {jobs}x)")
+    print(f"  P50: {p50:.2f}s  P90: {p90:.2f}s  P95: {p95:.2f}s  P99: {p99:.2f}s  Max: {max_t:.2f}s")
+    print(f"  <1s: {fast} files ({fast/len(times)*100:.0f}%)  <2s: {fast_2s} files ({fast_2s/len(times)*100:.0f}%)")
+    # Top 10 slowest files — likely the ones dragging the run.
+    slowest = sorted(file_times, key=lambda x: x[1], reverse=True)[:10]
+    print("  Top 10 slowest:")
+    for f, t in slowest:
+        print(f"    {t:>6.2f}s  {_format_file(f, repo_root)}")
+
+
 def _rmtree_force(path: str) -> None:
     def _chmod_retry(fn, p, _exc):
         try:
@@ -1636,16 +1679,9 @@ def main() -> int:
 
     if str(repo_root) not in sys.path:
         sys.path.insert(0, str(repo_root))
-    # Launch-time scratch decision (t_766f760e): refuse a disk-backed scratch root below
-    # the free-space floor HERE — before 24 workers each start writing GB-class temp
-    # trees — rather than discovering ENOSPC mid-suite on a host already in the crash
-    # band. Exit code 2: "cannot run", distinct from test failures (1).
-    try:
-        scratch_root_path = Path(_runner_scratch_root())
-    except RuntimeError as exc:
-        print(f"✗ suite scratch: {exc}")  # stdout: this is the run report saying it will not run
+    scratch_root_path = _scratch_launch(args.file_timeout)
+    if scratch_root_path is None:
         return 2
-    _gc_stale_suite_scratch(str(scratch_root_path), _stale_run_idle_hours(args.file_timeout))
 
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         # Duration cache for the timeout scaler: known-slow files get
@@ -1732,37 +1768,11 @@ def main() -> int:
 
     # Per-file time distribution (throwaway diagnostic — shows how
     # subprocess time is distributed so we can see if startup dominates).
-    if file_times:
-        times = sorted([t for _, t in file_times])
-        total_subproc = sum(times)
-        median_t = times[len(times) // 2]
-        p50 = median_t
-        p90 = times[int(len(times) * 0.90)]
-        p95 = times[int(len(times) * 0.95)]
-        p99 = times[min(int(len(times) * 0.99), len(times) - 1)]
-        max_t = times[-1]
-        # How many files finish in <1s? That's roughly "just startup".
-        fast = sum(1 for t in times if t < 1.0)
-        fast_2s = sum(1 for t in times if t < 2.0)
-        print()
-        print("=== Per-file subprocess time distribution ===")
-        print(f"  Files:   {len(times)}")
-        print(f"  Total subprocess CPU-wall: {total_subproc:.1f}s  (runner wall: {elapsed:.1f}s, parallelism: {args.jobs}x)")
-        print(f"  P50: {p50:.2f}s  P90: {p90:.2f}s  P95: {p95:.2f}s  P99: {p99:.2f}s  Max: {max_t:.2f}s")
-        print(f"  <1s: {fast} files ({fast/len(times)*100:.0f}%)  <2s: {fast_2s} files ({fast_2s/len(times)*100:.0f}%)")
-        # Top 10 slowest files — likely the ones dragging the run.
-        slowest = sorted(file_times, key=lambda x: x[1], reverse=True)[:10]
-        print("  Top 10 slowest:")
-        for f, t in slowest:
-            print(f"    {t:>6.2f}s  {_format_file(f, repo_root)}")
+    _print_time_distribution(file_times, elapsed, args.jobs, repo_root)
 
     skips_fail_the_run = bool(args.fail_on_skip) and _report_skips(skipped_files, repo_root)
 
-    # Zero-residue close: every attempt root was force-removed in its finally; if the
-    # shared root itself is now empty, remove that too (a root with content means a leak
-    # worth seeing, not sweeping under the rug). t_766f760e acceptance: a completed run
-    # leaves nothing newer than run-start under the scratch roots.
-    suite_scratch.remove_empty_roots([scratch_root_path])
+    suite_scratch.remove_empty_roots([scratch_root_path])  # zero-residue close (t_766f760e)
 
     if failures:
         _print_failure_report(failures, repo_root)
