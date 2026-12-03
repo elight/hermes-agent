@@ -44,6 +44,8 @@ from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlsplit
 
+import httpx
+
 logger = logging.getLogger(__name__)
 
 # A rate-limited 429 that names a reset at least this far out is a window nobody should sit
@@ -168,14 +170,14 @@ def relay_catalog(base_url: str) -> dict[str, str]:
             return cached[1]
     owned: dict[str, str] = {}
     try:
-        import httpx
-
         response = httpx.get(url, timeout=httpx.Timeout(2.0, connect=1.0))
         response.raise_for_status()
         for entry in (response.json() or {}).get("data") or []:
             if isinstance(entry, dict) and str(entry.get("id") or "").strip():
                 owned[str(entry["id"]).strip().lower()] = str(entry.get("owned_by") or "").strip().lower()
-    except Exception as exc:
+    except (httpx.HTTPError, ValueError, TypeError, AttributeError, OSError) as exc:
+        # A relay that cannot answer is normal operation, not an incident: the dial proceeds on
+        # the namespace fallback. Nothing above needs the traceback of a refused GET.
         logger.debug("relay catalog %s unread (%s); path identity falls back to namespace", url, exc)
     expires = now + (_CATALOG_TTL_SECONDS if owned else _CATALOG_FAILURE_TTL_SECONDS)
     with _catalog_lock:
