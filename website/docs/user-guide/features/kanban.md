@@ -1016,6 +1016,8 @@ All commands are also available as a slash command in the interactive CLI and in
 | `kanban.auto_promote_children` | `true` | After `decompose_triage_task()` produces children with no parent-blocker dependencies, they're automatically promoted to `ready` so the dispatcher can pick them up. Set to `false` to require manual review — children stay in `todo` until you promote them. |
 | `kanban.default_workdir` | unset | Board-level default working directory applied to new tasks when neither `--workspace` nor the task itself overrides it. Per-task `workspace:` still wins. |
 
+These caps are read at dispatch time, and a registered [`kanban_dispatch_limits`](hooks.md#kanban_dispatch_limits) plugin hook may supply them per tick (up or down); with no hook registered the configured values above are the whole story.
+
 ```yaml
 kanban:
   max_in_progress: 2
