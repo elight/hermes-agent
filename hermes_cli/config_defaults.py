@@ -2217,12 +2217,11 @@ DEFAULT_CONFIG = {
         # latest message / creation) about once per min_interval_hours at CLI/gateway/cron startup.
         # Open, pinned, or mid-turn sessions are never deleted; stale automation sessions whose
         # process died are *closed*, then get a full retention window before removal.
-        # Off by default (deleting history is opt-in). While the user's config.yaml has no
-        # auto_prune key, every surface asks once the disk holding state.db runs low
-        # (hermes_cli/prune_advisor.py); either answer writes the key and ends the question.
-        "auto_prune": False,
-        # Inactive days of ended-session history to keep (= `hermes sessions prune`).
-        "retention_days": 90,
+        # ON by default: an unbounded state.db is the top disk failure mode on busy installs
+        # (one active writer measured ~55 MB/h). Set auto_prune: false to keep every ended session.
+        "auto_prune": True,
+        # Inactive days of ended-session history to keep; measured fleet mass is <30 d (pin 14).
+        "retention_days": 30,
         # Auto-archive (soft-hide, never delete) sessions with no activity for auto_archive_days,
         # once per min_interval_hours. Pinned sessions are exempt.
         "auto_archive": False,

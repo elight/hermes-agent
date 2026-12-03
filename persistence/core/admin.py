@@ -167,6 +167,15 @@ class StoreAdmin(Protocol):
         """``(pid, path)`` of each other holder that makes a vacuum unsafe now."""
         ...
 
+    def auto_vacuum_mode(self) -> Optional[str]:
+        """The file's on-disk auto-vacuum mode (``"none"``, ``"full"``, ``"incremental"``); None when unreadable."""
+        ...
+
+    def incremental_reclaim(self, max_pages: Optional[int] = None) -> Optional[int]:
+        """Release free pages at the end of the file while other connections hold it (the online sibling of
+        ``vacuum``); pages actually freed, or None when the file cannot do it. Never raises."""
+        ...
+
     def try_acquire_auto_maintenance_lock(self) -> Optional[AdminLockHandle]:
         """The auto-maintenance lock, or None when another process holds it."""
         ...

@@ -56,7 +56,7 @@ def _spillover_retention_hours() -> int:
     Falls back to the legacy 24h cache age when the config is unreadable."""
     try:
         from hermes_cli.config import load_config_readonly
-        days = float((load_config_readonly().get("sessions") or {}).get("retention_days", 90))
+        days = float((load_config_readonly().get("sessions") or {}).get("retention_days", 30))
         if not math.isfinite(days):  # YAML ``.inf`` / ``.nan`` parse as floats; int() would raise
             return SPILLOVER_MAX_AGE_HOURS
     except Exception:  # health: allow BLE001 -- any config read/parse failure means the legacy floor
