@@ -1987,7 +1987,10 @@ def _dispatch_lane_task(
     _kbw._maybe_emit_scratch_tip(conn, claimed.id, claimed.workspace_kind)
     if lane == "review":
         # Force-load sdlc-review; the kanban lifecycle is already in every
-        # worker's system prompt via KANBAN_GUIDANCE.
+        # worker's system prompt via KANBAN_GUIDANCE. ADVISORY guidance: the
+        # owner marks lane-injected names advisory, so a reviewer profile
+        # without the skill runs degraded with a board-visible worker_warning
+        # instead of dying; only CARD-pinned skills stay demanded (t_46dd2811).
         claimed.skills = list(dict.fromkeys([*(claimed.skills or []), "sdlc-review"]))
     try:
         pid = _call_spawn_fn(spawn_fn if spawn_fn is not None else _default_spawn, claimed, str(workspace), board)
