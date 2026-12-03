@@ -650,6 +650,7 @@ gateway:
     smart_deny_heading: "⚠️ **Smart DENY — owner override for one operation:**"
     timed_out_notice: "⌛ Approval timed out after {window} — the command was NOT run. Ask me to try again if you still want it, or raise approvals.timeout in config.yaml."
     timed_out_card_body: "{notice}\n```\n{command}\n```"
+    restart_cancelled_notice: "⚠️ Approval request `{request_id}` from the previous run was CANCELLED: Hermes restarted while it waited, and the command was NOT run. Nothing is pending — ask again if you still want it."
     action_once: "Allow Once"
     action_session: "Allow Session"
     action_always: "Always Allow"

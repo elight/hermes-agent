@@ -827,6 +827,22 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             return (requester,)
         return tuple(sorted({a for a in (str(x).strip() for x in (row.get("approvers") or [])) if a and a != "*"}))
 
+    def _approval_ledger_track(self, approval_data: dict) -> None:
+        """Ledger a delivered gate so a process death mid-wait cancels it loudly next boot
+        (fleet post-mortem t_ef5e789b: a restart used to forget live gates with zero markers).
+        Never raises — losing the ledger entry must not break the delivery it annotates."""
+        try:
+            from gateway.approval_pending_ledger import track_pending
+            ctx = self._ctx
+            platform = (getattr(getattr(ctx, "source", None), "platform", None)
+                        or getattr(ctx._status_adapter, "platform", None))
+            track_pending(approval_data.get("request_id") or "", ctx.session_key or "",
+                          getattr(platform, "value", platform) or "", ctx._status_chat_id,
+                          (ctx._status_thread_metadata or {}).get("thread_id"))
+        except Exception:
+            logger.warning("approval ledger: could not track delivered gate %s",
+                           approval_data.get("request_id"), exc_info=True)
+
     def _render_approval_sync(self, approval_data: dict, *, background: bool = False) -> None:
         """Send the approval request from the agent thread: the adapter's interactive button
         approvals (``send_exec_approval``) when available, else plain text with ``/approve`` steps."""
@@ -872,6 +888,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                     register_timeout_notice(
                         self, approval_data, command=cmd,
                         card_message_id=getattr(fut.result(timeout=0), "message_id", None))
+                    # Ledger the gate: if this process dies mid-wait, next boot cancels it loudly.
+                    self._approval_ledger_track(approval_data)
                     return
                 if outcome == "ambiguous":
                     # Timeout ≠ failure: the card may have posted with a late ack. The prompt
@@ -882,6 +900,9 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                         "as possibly-delivered (no re-send; the prompt "
                         "stays armed for a late tap)"
                     )
+                    # Possibly on screen and pending: a death from now on must be as visible
+                    # as for an acked card — ledger it too.
+                    self._approval_ledger_track(approval_data)
                     return
                 if outcome == "declined":
                     # P5(b): the connector AUTHORIZED this destination and
@@ -947,6 +968,9 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 # No card to edit on the text path: the prompt has no buttons to drop and carries
                 # the /approve instructions, so the timeout notice is posted as a new message.
                 register_timeout_notice(self, approval_data, command=cmd, card_message_id=None)
+                if outcome in ("sent", "ambiguous"):
+                    # On screen (or possibly on screen) and pending: ledger against process death.
+                    self._approval_ledger_track(approval_data)
             if background and outcome not in ("sent", "ambiguous"):
                 # Nobody else can still show a background child's prompt: undelivered fails it closed.
                 raise RuntimeError("Approval notification was not delivered")
