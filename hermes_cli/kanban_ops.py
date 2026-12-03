@@ -198,6 +198,7 @@ def _cmd_heal(args: argparse.Namespace) -> int:
                      "retried": res.retried, "scheduled": res.scheduled,
                      "failed": res.failed, "groups_opened": res.groups_opened,
                      "groups_released": res.groups_released,
+                     "groups_rearm_refused": res.groups_rearm_refused,
                      "budget_routed": res.budget_routed, "quota": res.quota,
                      "archived_parent": res.archived_parent,
                      "deliberate_count": len(res.deliberate)})
@@ -223,6 +224,10 @@ def _cmd_heal(args: argparse.Namespace) -> int:
                 print(f"  release  fingerprint [{g['fingerprint']}] released="
                       f"{','.join(g['members']) or 'none'} held="
                       f"{','.join(g.get('held') or []) or 'none'}")
+            for g in res.groups_rearm_refused:
+                print(f"  refused  fingerprint [{g['fingerprint']}] members="
+                      f"{','.join(g['members'])} — closed incident: needs a"
+                      f" fresh crash run after release to re-open")
             for r in res.budget_routed:
                 print(f"  budget   {r['task_id']} -> routed to creator"
                       f" {r.get('creator') or '?'} for splitting")

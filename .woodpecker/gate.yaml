@@ -71,7 +71,15 @@ steps:
     image: python:3.14-bookworm
     commands:
       - apt-get update -qq
-      - apt-get install -y -qq --no-install-recommends ripgrep ca-certificates
+      # node + npm: scripts/code_health/ts_measure.py measures the TypeScript files in the
+      # diff by parsing them under node with the lockfile's pinned typescript. A fresh
+      # clone has no node_modules, so it installs that pin with npm into its own cache
+      # first. Pipeline 899 (2026-12-03) died here — "code health needs node to measure
+      # TypeScript files" — because the image has neither tool and this PR added TS files.
+      # The install lives HERE, not in deps: every step is a fresh container sharing only
+      # the workspace, the health check runs in this one, and the Debian pair (node 18)
+      # satisfies typescript's engines floor (>=14.17).
+      - apt-get install -y -qq --no-install-recommends ripgrep ca-certificates nodejs npm
       # Do not trust the clone to have stayed full: if the repo arrives shallow
       # (clone-config drift), try to recover the history here — but do not trust
       # the recovery: on a MULTI-branch shallow clone of this repo GitHub answers
