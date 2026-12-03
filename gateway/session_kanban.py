@@ -455,8 +455,12 @@ def _run_task_turns(agent, frame, history, context):
     # whose evidence lived only in the profile's worker log (the t_7ba31621 crash storm).
     demanded = [s for s in missing if s not in advisory]
     if demanded and not loaded:
-        raise ValueError(
-            f"kanban_skills_unavailable: skills={demanded} profile={context.get('profile')}")
+        # Structured + text contract (hermes_cli.kanban_skill_guard): the message is
+        # what the crash-accounting lane matches to park the card on its FIRST death
+        # instead of burning the breaker budget on identical pre-turn-1 retries.
+        from hermes_cli.kanban_skill_guard import SKILL_PRELOAD_FAILURE_MARKER, SkillPreloadUnavailable
+        raise SkillPreloadUnavailable(
+            f"{SKILL_PRELOAD_FAILURE_MARKER} skills={demanded} profile={context.get('profile')}")
     degraded = [s for s in missing if s in advisory]
     if degraded:
         _record_skill_degradation(context, degraded)

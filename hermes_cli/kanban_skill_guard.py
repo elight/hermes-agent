@@ -295,3 +295,63 @@ def _refusal(profile: str, action: str, profile_home: str, missing: list[str]) -
         "skill where the assignee can see it, or assign the card to a profile that "
         "owns it."
     )
+
+
+# --- Spawn-time backstop: park-once classification (t_a98faace, R3) ----------
+# This module refuses poison at CREATE time, but pre-existing bad cards and hosts
+# without the guard still reach spawn, where ``gateway/session_kanban.py``
+# ``_run_task_turns`` dies before turn one. That death used to burn the whole
+# ``consecutive_failures`` budget on identical retries (observed: one card, ten
+# deaths in seven hours). The crash-accounting lane now parks the card on the
+# FIRST such death with a named reason, like ``terminal_provider`` before it
+# (precedent 88a1c1f4b1: classify what cannot heal by retry; book it once; keep
+# the breaker meaningful for real faults). The marker below is the on-board text
+# contract between the raise site and ``skill_preload_death`` — one home, here.
+
+SKILL_PRELOAD_FAILURE_MARKER = "kanban_skills_unavailable:"
+
+
+class SkillPreloadUnavailable(ValueError):
+    """Every demanded ``skills=`` id is unresolvable for the assignee profile.
+
+    Raised pre-first-turn by ``_run_task_turns`` (message = the text contract:
+    ``<marker> skills=[...] profile=...``, carried into
+    ``worker_result.last_output`` by ``_failure_output``). Stays a ``ValueError``
+    so every pre-classification caller and handler is unchanged.
+    """
+
+
+def is_skill_preload_failure(text: str) -> bool:
+    """True when *text* carries the spawn-side poison marker."""
+    return SKILL_PRELOAD_FAILURE_MARKER in (text or "")
+
+
+def skill_preload_death(
+    conn: sqlite3.Connection, task_id: str, claimer: Optional[str]
+) -> Optional[str]:
+    """Named diagnosis if this claim's worker died pre-turn-1 on the poison.
+
+    Reads back the worker's own ``worker_result`` event — the ONLY board-visible
+    home of the marker (the traceback itself goes to the profile's
+    managed-worker.log, and the per-task log the crash sweep tail-reads never
+    carries it; verified against the t_47c55b4e storm). The match is per-claim:
+    a stale run's poison text must not park a card whose current worker died of
+    something else. Returns ``None`` on any absence — pure read, books nothing.
+    """
+    row = conn.execute(
+        "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'worker_result'"
+        " ORDER BY id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    try:
+        payload = json.loads(row[0] or "")
+    except (TypeError, ValueError):  # malformed payload: never let the classifier wedge the tick
+        return None
+    if not isinstance(payload, dict) or payload.get("claim_lock") != claimer:
+        return None
+    last_output = str(payload.get("last_output") or "")
+    if not is_skill_preload_failure(last_output):
+        return None
+    return last_output[-300:]

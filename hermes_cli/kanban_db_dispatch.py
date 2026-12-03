@@ -29,6 +29,7 @@ from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 from hermes_cli._startup_fast import project_root_str
 from hermes_cli.kanban_worker_log import open_task_worker_log as _open_worker_log
 from hermes_cli.kanban_review_staleness import warn_stale_reviews
+from hermes_cli import kanban_skill_guard as _skill_guard
 
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import Task
@@ -1279,6 +1280,23 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
                 release_claim=False,
                 end_run=False,
                 event_payload_extra={"pid": pid, "claimer": claimer, "terminal_provider": True},
+            )
+        elif (skill_reason := _skill_guard.skill_preload_death(conn, tid, claimer)) is not None:
+            # All-missing skill preloads die identically before turn one: every
+            # retry re-burns a full board slot to reach the same ValueError
+            # (observed storm: ten deaths on one card in seven hours). Park on
+            # the FIRST death, sticky, naming the missing ids — a misconfigured
+            # card to fix, not infrastructure to retry (see kanban_skill_guard).
+            tripped = _record_task_failure(
+                conn, tid,
+                error=f"skill preload unavailable — {skill_reason}",
+                outcome="crashed",
+                force_trip=True,
+                release_claim=False,
+                end_run=False,
+                event_payload_extra={
+                    "pid": pid, "claimer": claimer, "skill_preload_unavailable": True,
+                },
             )
         else:
             is_systemic = fp_counts.get(_error_fingerprint(error_text), 0) >= 3
