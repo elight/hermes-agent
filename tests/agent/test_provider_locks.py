@@ -11,10 +11,11 @@ import time
 
 import pytest
 
+from agent import provider_locks
 from agent.error_classifier import ClassifiedError, FailoverReason
 from agent.provider_locks import (
     TRANSIENT_LOCK_MIN_SECONDS, ProviderPathLocked, clear_lock, create_lock, dial,
-    list_locks, maybe_lock_from_error, path_id, read_lock, resolve_path,
+    list_locks, maybe_lock_from_error, path_id, read_lock, relay_catalog, resolve_path,
 )
 
 
@@ -242,3 +243,55 @@ class TestTripFromClassifiedError:
             assert create_lock(provider="openrouter", lock_class="rate_limit", reason="later") is None
         finally:
             os.chmod(_lock_dir(home), 0o700)
+
+
+# ── relay catalog: an unread relay is normal operation, never an exception ─
+
+class TestRelayCatalogUnreadable:
+    """relay_catalog's contract is "{} when the relay can't say" — even a malformed URL.
+
+    httpx.InvalidURL subclasses Exception, not httpx.HTTPError (MRO measured on httpx
+    0.28.1, the uv.lock pin: InvalidURL -> Exception), so a base_url carrying a NUL byte
+    escaped relay_catalog's except tuple. The same input passes _is_local_endpoint, so
+    provider_locks.dial -> egress_path -> relay_catalog turned the lock check itself
+    into the turn's exception instead of the documented namespace fallback (t_0a9bee09).
+    """
+
+    @pytest.fixture
+    def cold_cache(self, monkeypatch):
+        """An empty catalog cache, so each test sees a first sight of its relay URL."""
+        cache: dict = {}
+        monkeypatch.setattr(provider_locks, "_catalog_cache", cache)
+        return cache
+
+    def test_nul_in_the_url_is_an_unread_relay_not_an_exception(self, cold_cache):
+        # RED before t_0a9bee09: httpx.get raises InvalidURL (non-printable ASCII at
+        # position 24) and it is not an HTTPError, so it escaped the function.
+        assert relay_catalog("http://localhost:8080/v1\x00") == {}
+
+    @pytest.mark.parametrize("base_url", [
+        "http://localhost:8080/v1\x00",   # NUL in path      -> httpx.InvalidURL (the escape)
+        "http://localhost:8080/v1\x01",   # another control char, same family
+        "not-a-url",                      # no scheme        -> UnsupportedProtocol (HTTPError)
+        "ftp://localhost:8",              # scheme httpx refuses -> UnsupportedProtocol
+    ])
+    def test_malformed_base_urls_return_empty_and_never_raise(self, cold_cache, base_url):
+        assert relay_catalog(base_url) == {}
+
+    def test_the_failure_is_cached_with_the_short_cooldown(self, cold_cache):
+        now = time.monotonic()
+        assert relay_catalog("http://localhost:8080/v1\x00") == {}
+        expires, owned = cold_cache["http://localhost:8080/v1\x00/models"]
+        assert owned == {}
+        # Failure TTL (30 s), not the success TTL (300 s): a dial must not sit on this
+        # fetch again, but a relay that was merely restarting gets another chance soon.
+        assert now <= expires <= now + provider_locks._CATALOG_FAILURE_TTL_SECONDS + 1.0
+
+    def test_a_cached_failure_is_served_without_a_second_fetch(self, cold_cache, monkeypatch):
+        assert relay_catalog("http://localhost:8080/v1\x00") == {}
+
+        def refuse(*args, **kwargs):
+            raise AssertionError("relay_catalog refetched inside the failure cooldown")
+
+        monkeypatch.setattr(provider_locks.httpx, "get", refuse)
+        assert relay_catalog("http://localhost:8080/v1\x00") == {}
