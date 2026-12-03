@@ -61,6 +61,26 @@ _SOURCE = textwrap.dedent(
         except Exception:
             pass
 
+        # The recorded command is whatever form the gateway exec'd in; a captured
+        # `python -m hermes_cli.main …` resolves only through the original launcher's cwd or
+        # PYTHONPATH, and this detached watcher inherits neither — the verbatim respawn dies at
+        # import exactly like the 2026-12-03 update-resume replay did. Rebuild onto this install's
+        # launch contract (pinned interpreter + sys.path-injecting bootstrap, the same repair the
+        # replay applies), keeping every recorded Hermes argument. Commands with no recognizable
+        # hermes entry point (custom wrappers) and launches already on the contract pass through.
+        # A failed rebuild respawns the recorded command — but never silently.
+        try:
+            from pathlib import Path
+            from hermes_cli._launchers import normalized_gateway_replay_argv
+            cmd = normalized_gateway_replay_argv(Path({project_root_literal}), cmd)
+        except Exception as exc:  # best-effort: the raw argv still beats no respawn
+            if _stdio_fh is not None:
+                try:
+                    _stdio_fh.write(f"restart-watcher: launch-contract rebuild failed ({{exc!r}}); "
+                                    "respawning the recorded argv verbatim\\n".encode())
+                except OSError:
+                    pass
+
         # Detach the respawn: POSIX setsid; Windows needs CREATE_BREAKAWAY_FROM_JOB, since the watcher may sit in a job
         # object (Electron/Tauri parent) whose teardown would otherwise kill it (_subprocess_compat.windows_detach_flags).
         _popen_kwargs = {{"stdout": _stdio_target, "stderr": _stdio_target}}
@@ -104,7 +124,10 @@ _SOURCE = textwrap.dedent(
 def watcher_source(old_pid: int, *, respawn_cwd: str, respawn_env_overlay: dict[str, str],
                    timeout_s: float, project_root: str) -> str:
     """The watcher program for *old_pid*, whose start time is read now, while the parent knows it
-    is the gateway being replaced. Literals ride the source, not argv."""
+    is the gateway being replaced. Literals ride the source, not argv. The respawn is put on this
+    install's launch contract by the generated source itself (``normalized_gateway_replay_argv``):
+    callers hand over whatever form the gateway was exec'd in, and a captured bare
+    ``python -m hermes_cli.main`` could not import from the detached watcher's environment."""
     return _SOURCE.format(respawn_cwd_literal=json.dumps(respawn_cwd),
                           respawn_env_literal=json.dumps(respawn_env_overlay),
                           watcher_timeout_literal=json.dumps(timeout_s),
