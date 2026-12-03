@@ -116,7 +116,9 @@ class KanbanSeam:
         self.calls: list[dict] = []
 
     def __call__(self, spec, *, title, body):
-        self.calls.append({"title": title, "body": body})
+        # spec is recorded too: review round 1 (item 4) — a filing seam that ignores
+        # it lets board/assignee/title-format drift go unobserved.
+        self.calls.append({"spec": spec, "title": title, "body": body})
         return True
 
 
@@ -194,7 +196,7 @@ def test_merge_conflict_stops_everything_and_files_card(world):
     """Case 4: conflict — nothing pushed, live untouched, card filed with the files, exit 1."""
     _commit_file(world["fork_w"], "shared.txt", "fork line\n")
     _run_git(world["fork_w"], "push", str(world["fork_bare"]), "main:main")
-    _commit_file(world["up_w"], "shared.txt", "upstream line\n")
+    up_tip = _commit_file(world["up_w"], "shared.txt", "upstream line\n")
     _run_git(world["up_w"], "push", "origin", "main")
     before_fork = _remote_main(world["fork_bare"])
     before_live = _run_git(world["live"], "rev-parse", "HEAD")
@@ -209,10 +211,130 @@ def test_merge_conflict_stops_everything_and_files_card(world):
     assert _run_git(world["live"], "rev-parse", "HEAD") == before_live
     assert _live_origin_url(world["live"]) == str(world["up_bare"])  # live untouched
     assert len(kanban.calls) == 1
-    assert "shared.txt" in kanban.calls[0]["body"]
-    assert "code-monkey" and "hermes-agent"  # spec carried into the filing
+    call = kanban.calls[0]
+    # card contract (review round 1, item 4): exact title, both full SHAs, and the
+    # board/assignee the filing seam actually received — not a tautology.
+    assert call["title"] == (
+        f"Hermes update: merge conflict merging upstream {up_tip[:10]} into main"
+    )
+    assert up_tip in call["body"] and before_fork in call["body"]
+    assert "shared.txt" in call["body"]
+    assert call["spec"].board == "hermes-agent"
+    assert call["spec"].assignee == "code-monkey"
     # no leaked worktrees in the canonical clone
     assert len(_run_git(world["canonical"], "worktree", "list").splitlines()) == 1
+
+
+def test_fork_url_drives_fetch_and_push_not_the_canonical_remote_names(world):
+    """Review round 1, blocking defect 1: `updates.fork_url` must steer the FETCH and
+    the PUSH, not only the live origin. With fork_url set to a throwaway fork while
+    the canonical clone's own `origin` is the real one (exactly the card's test-Hermes
+    flow), the merge lands on the CONFIGURED fork; the canonical clone's origin fork
+    does NOT move; the live checkout rides the pushed commit; and the canonical
+    clone's main is not fast-forwarded onto a test commit."""
+    alt_bare = world["tmp"] / "alt_fork.git"  # stands in for the throwaway TEST fork
+    _run_git(world["tmp"], "init", "--bare", "-b", "main", str(alt_bare))
+    _run_git(world["fork_w"], "push", str(alt_bare), "main:main")
+    up_new = _commit_file(world["up_w"], "theirs.txt", "upstream feature\n")
+    _run_git(world["up_w"], "push", "origin", "main")
+    before_real = _remote_main(world["fork_bare"])
+    before_alt = _remote_main(alt_bare)
+    before_canon = _run_git(world["canonical"], "rev-parse", "HEAD")
+    kanban = KanbanSeam()
+    spec = ForkFirstSpec(
+        live_root=world["live"],
+        canonical=world["canonical"],
+        fork_url=str(alt_bare),  # differs from the canonical clone's origin on purpose
+        upstream_url=str(world["up_bare"]),
+        board="hermes-agent",
+        assignee="code-monkey",
+    )
+
+    outcome = run_fork_first(spec, kanban_file=kanban)
+
+    assert outcome.status == "ok", outcome.message
+    assert outcome.merged is True and not kanban.calls
+    new_main = _remote_main(alt_bare)
+    assert new_main != before_alt, "configured fork_url never received the merge"
+    assert new_main == outcome.fork_after
+    # the REAL fork (canonical's origin) must not move — that push is the defect
+    assert _remote_main(world["fork_bare"]) == before_real
+    # the merge carries both sides
+    for ancestor in (world["ours_sha"], up_new):
+        check = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", ancestor, new_main],
+            cwd=str(world["canonical"]),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert check.returncode == 0, f"{ancestor} not in merged main"
+    # live rides the CONFIGURED fork, and its tracking ref equals the pushed commit
+    # (the leg PE measured False at 9ab4b7d746)
+    assert _live_origin_url(world["live"]) == str(alt_bare)
+    assert _run_git(world["live"], "rev-parse", "refs/remotes/origin/main") == new_main
+    # the fleet's canonical clone main stays off the test commit
+    assert _run_git(world["canonical"], "rev-parse", "HEAD") == before_canon
+    assert outcome.canonical_updated is False
+
+
+def test_channel_flips_to_main_once_live_origin_is_the_fork(world):
+    """Review round 1, item 3: the hook runs before upstream's channel resolution, so
+    prove the flip it relies on in the throwaway world: with origin at the official
+    repo (today's production state) the default channel is `stable`; once preflight
+    retargets origin at the fork, the default channel is `main` — our main. The
+    end-to-end run through the real ``_cmd_update_impl`` is the agreed test-Hermes
+    proof (ship step 3, after review approval).
+    """
+    from hermes_cli import update_channel
+
+    live = world["live"]
+    _run_git(
+        live,
+        "remote",
+        "set-url",
+        "origin",
+        "https://github.com/NousResearch/hermes-agent.git",
+    )
+    assert update_channel.default_channel(live) == update_channel.CHANNEL_STABLE
+    _run_git(live, "remote", "set-url", "origin", str(world["fork_bare"]))
+    assert update_channel.default_channel(live) == update_channel.CHANNEL_MAIN
+
+
+def test_conflict_card_child_env_is_scrubbed(monkeypatch, tmp_path):
+    """Review round 1, item 5: the conflict card is filed by whoever runs the update,
+    never under a dispatched worker's kanban identity. The filing child must not
+    inherit HERMES_KANBAN_* or HERMES_DELEGATED_CHILD_CONTEXT from the updater."""
+    import os
+
+    import hermes_cli.update_fork_first as mod
+
+    captured: dict = {}
+
+    def fake_run(argv, **kwargs):
+        captured["argv"] = list(argv)
+        captured["env"] = kwargs.get("env")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(mod.shutil, "which", lambda name: "/usr/bin/hermes")
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_should_not_leak")
+    monkeypatch.setenv("HERMES_KANBAN_BOARD", "leaked-board")
+    monkeypatch.setenv("HERMES_DELEGATED_CHILD_CONTEXT", "1")
+
+    spec = ForkFirstSpec(
+        live_root=tmp_path,
+        canonical=tmp_path,
+        fork_url="https://fork.invalid/r.git",
+        upstream_url="https://up.invalid/r.git",
+    )
+    assert mod._file_kanban_card(spec, title="T", body="B") is True
+
+    env = captured["env"]
+    assert env is not None and env is not os.environ
+    assert not any(k.startswith("HERMES_KANBAN_") for k in env), sorted(env)
+    assert "HERMES_DELEGATED_CHILD_CONTEXT" not in env
+    assert "PATH" in env  # everything unrelated still flows through
 
 
 def test_push_rejected_once_retries_and_succeeds(world):
