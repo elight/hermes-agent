@@ -1042,3 +1042,150 @@ def test_synthesized_run_for_unassigned_card_keeps_null_profile(kanban_home: Pat
             "SELECT profile, outcome FROM task_runs WHERE task_id = ? ORDER BY id DESC LIMIT 1", (tid,),
         ).fetchone()
         assert (run["outcome"], run["profile"]) == ("blocked", None)
+
+
+# ---------------------------------------------------------------------------
+# Kickback routing: a review-phase run is never the implementer (t_327353f1)
+# ---------------------------------------------------------------------------
+# Incident (t_ee3785a1, board hermes-agent, 2026-12-03): a reviewer run
+# recorded ``review_requested`` instead of ``changes_requested``; the producer
+# stamped the CURRENT run's profile as implementer — the reviewer itself — and
+# ``request_changes`` faithfully kicked the card back to that pointer, so the
+# dispatcher spawned a reviewer run to implement the reviewer's own
+# send-back. Loop until a human intervened.
+
+
+def test_reviewer_run_cannot_stamp_itself_as_implementer(kanban_home: Path) -> None:
+    """A ``request_review`` mis-issued from the reviewer's own (review-claimed)
+    run must record NO implementer, never the reviewer. The run row keeps the
+    reviewer's profile — the actor attribution is forensic truth; only the
+    handoff pointer must stay clean."""
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="mis-issued", assignee="worker")
+        kb.add_comment(conn, tid, "fixture", "deliverable: none")
+        kb.claim_task(conn, tid)
+        assert kb.request_review(conn, tid, summary="v1", reviewer="lead") is True
+        review = kb.claim_review_task(conn, tid, claimer="lead")
+        assert review is not None
+        # The reviewer mis-records review_requested instead of changes_requested.
+        assert kb.request_review(
+            conn, tid, summary="oops", reviewer="lead",
+            expected_run_id=review.current_run_id,
+        ) is True
+        evs = _events(conn, tid, kind="review_requested")
+        assert evs[-1][1]["reviewer"] == "lead"
+        assert evs[-1][1]["implementer"] is None
+        run = conn.execute(
+            "SELECT profile, outcome FROM task_runs WHERE id = ?",
+            (review.current_run_id,),
+        ).fetchone()
+        assert (run["profile"], run["outcome"]) == ("lead", "review_requested")
+
+
+def test_changes_requested_self_heals_blank_handoff_pointer(kanban_home: Path) -> None:
+    """The t_327353f1 incident end to end: after the mis-issued record (no
+    implementer provenance), the reviewer's repair ``request_changes`` must
+    route to the last implement-phase run — not refuse (a worker cannot
+    reassign the card from inside the misrouted run) and not the reviewer."""
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="loop", assignee="worker")
+        kb.add_comment(conn, tid, "fixture", "deliverable: none")
+        kb.claim_task(conn, tid)
+        assert kb.request_review(conn, tid, summary="v1", reviewer="lead") is True
+        review = kb.claim_review_task(conn, tid, claimer="lead")
+        assert kb.request_review(
+            conn, tid, summary="oops", reviewer="lead",
+            expected_run_id=review.current_run_id,
+        ) is True
+        # The dispatcher re-spawns the reviewer from the review column; that
+        # run repairs the transition with a real send-back.
+        repair = kb.claim_review_task(conn, tid, claimer="lead")
+        assert repair is not None
+        ok, implementer = kb.request_changes(
+            conn, tid, reason="rework", expected_run_id=repair.current_run_id,
+        )
+        assert ok is True
+        assert implementer == "worker"
+        task = kb.get_task(conn, tid)
+        assert task.status == "ready" and task.assignee == "worker"
+        ev = _events(conn, tid, kind="changes_requested")[-1][1]
+        assert ev["implementer"] == "worker" and ev["reviewer"] == "lead"
+
+
+def test_changes_requested_routes_past_legacy_self_referential_handoff(
+    kanban_home: Path,
+) -> None:
+    """Already-recorded poison (implementer == reviewer, exactly t_ee3785a1's
+    run 397 event) must also route to the implementer: the consumer cannot
+    trust a pointer that names the profile it is handing off FROM."""
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="legacy poison", assignee="worker")
+        kb.add_comment(conn, tid, "fixture", "deliverable: none")
+        kb.claim_task(conn, tid)
+        assert kb.request_review(conn, tid, summary="v1", reviewer="lead") is True
+        # Corrupt the handoff the way the old producer did pre-fix.
+        with kb.write_txn(conn):
+            row = conn.execute(
+                "SELECT id, payload FROM task_events WHERE task_id = ? "
+                "AND kind = 'review_requested' ORDER BY id DESC LIMIT 1",
+                (tid,),
+            ).fetchone()
+            payload = json.loads(row["payload"])
+            payload["implementer"] = "lead"
+            conn.execute(
+                "UPDATE task_events SET payload = ? WHERE id = ?",
+                (json.dumps(payload), row["id"]),
+            )
+        review = kb.claim_review_task(conn, tid, claimer="lead")
+        assert review is not None
+        ok, implementer = kb.request_changes(
+            conn, tid, reason="rework", expected_run_id=review.current_run_id,
+        )
+        assert ok is True
+        assert implementer == "worker"
+        assert kb.get_task(conn, tid).assignee == "worker"
+
+
+def test_changes_requested_still_refuses_without_implement_phase_run(
+    kanban_home: Path,
+) -> None:
+    """The fallback must not invent provenance: a card whose reviewer is its
+    only run refuses the kickback loudly (the refusal is recoverable by an
+    operator ``assign``; a silent misroute to the reviewer is not)."""
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="reviewer only", assignee="lead")
+        kb.add_comment(conn, tid, "fixture", "deliverable: none")
+        assert kb.request_review(conn, tid, summary="review this", reviewer="lead") is True
+        review = kb.claim_review_task(conn, tid, claimer="lead")
+        assert review is not None
+        ok, reason = kb.request_changes(
+            conn, tid, reason="found 3 issues", expected_run_id=review.current_run_id,
+        )
+        assert ok is False
+        assert "implementer provenance" in (reason or "")
+        # The refusal left the review run's ownership untouched for retry.
+        assert kb.get_task(conn, tid).status == "running"
+
+
+def test_reopen_review_restores_real_implementer_past_missing_pointer(
+    kanban_home: Path,
+) -> None:
+    """``review -> ready`` reopen restores the implementer from the LAST
+    NON-review-claimed run when the handoff pointer is blank/self-referential:
+    leaving the reviewer as assignee spawns the reviewer as coder — the same
+    loop as ``request_changes``, reached through the reopen surface."""
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="reopen", assignee="worker")
+        kb.add_comment(conn, tid, "fixture", "deliverable: none")
+        kb.claim_task(conn, tid)
+        assert kb.request_review(conn, tid, summary="v1", reviewer="lead") is True
+        review = kb.claim_review_task(conn, tid, claimer="lead")
+        assert kb.request_review(
+            conn, tid, summary="oops", reviewer="lead",
+            expected_run_id=review.current_run_id,
+        ) is True
+        assert kb.get_task(conn, tid).status == "review"
+        assert kb.reopen_review_task(conn, tid) is True
+        task = kb.get_task(conn, tid)
+        assert task.status == "ready"
+        assert task.assignee == "worker"
