@@ -18,7 +18,8 @@ so a stock install elsewhere behaves exactly as upstream's.
 
 Config (``config.yaml`` ``updates:``): ``fork_url``, ``upstream_url`` (default to the
 canonical clone's own ``origin``/``upstream`` remotes), ``canonical_clone``
-(default ``~/work/hermes-agent``), ``fork_first: false`` to disable.
+(default: the first existing SOP location, see ``CANONICAL_CANDIDATES``),
+``fork_first: false`` to disable.
 """
 
 from __future__ import annotations
@@ -39,7 +40,11 @@ from typing import Callable, Optional
 log = logging.getLogger(__name__)
 
 STATE_FILENAME = "hermes-fork-first.json"
-DEFAULT_CANONICAL = "~/work/hermes-agent"
+# Canonical-clone locations tried when ``updates.canonical_clone`` is unset, newest
+# SOP move first: the fleet moved its shared clone from ~/work/hermes-agent to
+# ~/repos/elight/hermes-agent, so a host that has moved, is mid-move, or never
+# moved all resolve. A host with none of them simply self-disables, as before.
+CANONICAL_CANDIDATES = ("~/repos/elight/hermes-agent", "~/work/hermes-agent")
 DEFAULT_BOARD = "hermes-agent"
 DEFAULT_ASSIGNEE = "code-monkey"
 _STOP_STATUSES = ("dirty", "no-network", "conflict", "push-rejected", "failed")
@@ -119,6 +124,18 @@ def state_path(root, *, git: Optional[Callable] = None) -> Path:
     return (Path(common) if common else Path(root) / ".git") / STATE_FILENAME
 
 
+def _resolve_canonical(section) -> Path:
+    """``updates.canonical_clone`` wins; else the first SOP candidate present."""
+    configured = str(section.get("canonical_clone") or "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    for candidate in CANONICAL_CANDIDATES:
+        path = Path(candidate).expanduser()
+        if (path / ".git").exists() or (path / "HEAD").exists():
+            return path
+    return Path(CANONICAL_CANDIDATES[0]).expanduser()
+
+
 def spec_from_config(echo: Callable[[str], None] = print) -> Optional[ForkFirstSpec]:
     """Resolve the ``updates:`` section into a spec; ``None`` disables the feature."""
     try:
@@ -130,9 +147,7 @@ def spec_from_config(echo: Callable[[str], None] = print) -> Optional[ForkFirstS
         return None
     if section.get("fork_first") is False:
         return None
-    canonical = Path(
-        str(section.get("canonical_clone") or DEFAULT_CANONICAL)
-    ).expanduser()
+    canonical = _resolve_canonical(section)
     if not (canonical / ".git").exists() and not (canonical / "HEAD").exists():
         return None
     fork_url = str(section.get("fork_url") or "").strip()
@@ -520,8 +535,13 @@ def _fast_forward_canonical(git, canonical, spec, new_main, outcome, echo) -> No
 
 
 def _dirty_paths(git, root) -> list:
-    """Every uncommitted path (``--porcelain -z``: stable format, no quoting games)."""
-    proc = git(root, ["status", "--porcelain", "-z"], timeout=60)
+    """Every *tracked* uncommitted path (``--porcelain -z -uno``: stable format,
+    no quoting games). Untracked scratch is deliberately not a blocker: no
+    checkout can destroy it, and the live tree carries it permanently — counting
+    it would veto every future update (live audit, 2026-12-02)."""
+    proc = git(
+        root, ["status", "--porcelain", "-z", "--untracked-files=no"], timeout=60
+    )
     raw = getattr(proc, "stdout", None) or ""
     parts, paths = raw.split("\0"), []
     i = 0
@@ -766,7 +786,10 @@ def guard_gateway_health_after_restart(
 
 
 def _rollback(git, root, old_sha: str, restart, echo) -> None:
-    if (_out(git, root, ["status", "--porcelain"], timeout=60) or "").strip():
+    if (
+        _out(git, root, ["status", "--porcelain", "--untracked-files=no"], timeout=60)
+        or ""
+    ).strip():
         echo(
             "✗ rollback SKIPPED: the live checkout has uncommitted changes; not touching it."
         )

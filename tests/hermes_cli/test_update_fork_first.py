@@ -302,7 +302,9 @@ def _make_git(world, patched_run):
 
 
 def test_live_dirty_stops_before_anything_changes(world):
-    """Case 6: uncommitted live edits — stop, list the files, touch nothing."""
+    """Case 6: uncommitted *tracked* live edits — stop, list the files, touch
+    nothing. Untracked scratch files are NOT the loss risk the card's rule
+    targets (a checkout cannot destroy them) and must not appear as blockers."""
     _commit_file(world["up_w"], "theirs.txt", "upstream feature\n")
     _run_git(world["up_w"], "push", "origin", "main")
     (world["live"] / "README.md").write_text("someone's live edit\n")
@@ -313,11 +315,30 @@ def test_live_dirty_stops_before_anything_changes(world):
     outcome = run_fork_first(world["spec"], kanban_file=kanban)
 
     assert outcome.status == "dirty" and outcome.exit_code == 1
-    assert "README.md" in outcome.dirty_files and "scratch.txt" in outcome.dirty_files
+    assert "README.md" in outcome.dirty_files
+    assert "scratch.txt" not in outcome.dirty_files
     assert _remote_main(world["fork_bare"]) == before_fork
     assert _live_origin_url(world["live"]) == str(world["up_bare"])
     assert _run_git(world["live"], "status", "--porcelain")  # edits still there
     assert not kanban.calls
+
+
+def test_untracked_files_alone_do_not_refuse_the_update(world):
+    """Live-audit defect (2026-12-02): the live checkout permanently carries
+    untracked scratch files. They survive every move untouched (git checkout
+    cannot destroy them), so they must not block every future update."""
+    _commit_file(world["up_w"], "theirs.txt", "upstream feature\n")
+    _run_git(world["up_w"], "push", "origin", "main")
+    (world["live"] / "audit-notes.md").write_text("scratch, never committed\n")
+    kanban = KanbanSeam()
+
+    outcome = run_fork_first(world["spec"], kanban_file=kanban)
+
+    assert outcome.status == "ok", outcome.message
+    assert not outcome.dirty_files
+    new_main = _remote_main(world["fork_bare"])
+    assert _run_git(world["live"], "rev-parse", "refs/remotes/origin/main") == new_main
+    assert (world["live"] / "audit-notes.md").read_text() == "scratch, never committed\n"
 
 
 def test_check_mode_wiring_never_reaches_the_fork_step(world):
@@ -506,3 +527,59 @@ def test_spec_urls_default_from_canonical_clone(world, monkeypatch):
     )
     spec2 = spec_from_config()
     assert spec2 is not None and spec2.fork_url == "https://example.invalid/fork.git"
+
+
+def test_guard_rolls_back_even_with_untracked_files(tmp_path: Path):
+    """Untracked scratch in the live tree must not veto the health rollback:
+    rollback touches tracked state only; refusing here leaves bad code live."""
+    live = tmp_path / "live"
+    _run_git(tmp_path, "init", "-b", "main", str(live))
+    old = _commit_file(live, "app.txt", "old\n")
+    _commit_file(live, "app.txt", "new\n")
+    new = _run_git(live, "rev-parse", "HEAD")
+    (live / "audit-notes.md").write_text("scratch\n")
+    state = state_path(live, git=lambda cwd, args, **kw: None)
+    state.parent.mkdir(parents=True, exist_ok=True)
+    state.write_text(json.dumps({"old_live_sha": old, "target": new}))
+    restarts: list = []
+
+    with pytest.raises(SystemExit) as boom:
+        guard_gateway_health_after_restart(
+            live,
+            probe=lambda: [{"profile": "default", "state": "down", "code_sha": None}],
+            restart=lambda: restarts.append(True),
+            settle_seconds=0.0,
+            poll_seconds=0.0,
+        )
+
+    assert boom.value.code == 1
+    assert _run_git(live, "rev-parse", "HEAD") == old  # rolled back despite scratch
+    assert (live / "audit-notes.md").exists()  # and the scratch survived
+
+
+def test_canonical_default_follows_the_sop_move(tmp_path: Path, monkeypatch):
+    """No config: pick the first SOP candidate that exists. The SOP moved the
+    canonical clone from ~/work/hermes-agent to ~/repos/elight/hermes-agent
+    (2026-11-29); a host mid-move must keep working, and an explicit
+    updates.canonical_clone beats both candidates."""
+    from hermes_cli import update_cmd
+    from hermes_cli import update_fork_first as mod
+
+    new_home = tmp_path / "repos" / "elight" / "hermes-agent"
+    old_home = tmp_path / "work" / "hermes-agent"
+    monkeypatch.setattr(mod, "CANONICAL_CANDIDATES", (str(new_home), str(old_home)))
+    monkeypatch.setattr(update_cmd, "_updates_config", dict)
+    assert spec_from_config() is None  # neither SOP location exists -> disabled
+
+    for home in (old_home, new_home):
+        _run_git(tmp_path, "init", "-b", "main", str(home))
+        _run_git(home, "remote", "add", "origin", str(tmp_path / "fork.git"))
+        _run_git(home, "remote", "add", "upstream", str(tmp_path / "up.git"))
+        spec = spec_from_config()
+        assert spec is not None and spec.canonical == home
+
+    monkeypatch.setattr(
+        update_cmd, "_updates_config", lambda: {"canonical_clone": str(old_home)}
+    )
+    spec3 = spec_from_config()
+    assert spec3 is not None and spec3.canonical == old_home  # config beats candidates
