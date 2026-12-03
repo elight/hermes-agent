@@ -732,6 +732,82 @@ def test_group_member_fingerprint_drift_stays_paused(conn, caplog) -> None:
     assert res.scheduled[0]["delay_s"] == 180
 
 
+def test_released_group_rearms_only_on_fresh_crash_evidence(conn, caplog) -> None:
+    """Card t_e6c1ade0 — the live t_c09f1c38 shape: one short host burst
+    stamps the fingerprint, agents then re-type the cards as deliberate
+    ``needs_input`` blocks, and the incident opens on that blast radius. An
+    operator closes it; the release guard spares every deliberate member, so
+    their DEAD ``last_failure_error`` stamps keep feeding the cluster. A
+    released fingerprint may therefore never re-arm on pre-release evidence:
+    every later pass re-clustered the same stale cards and re-opened an
+    identical incident forever. Re-arm requires a fresh infra-failure run
+    (``spawn_failed`` etc.) carrying the fingerprint that ENDED AFTER
+    ``released_at`` on a currently-blocked card — then the group opens, once.
+    """
+    ids = []
+    for i in range(3):
+        tid = new_task(conn, title=f"stale victim {i}")
+        crash_park(conn, tid, ERR_SYSTEMD_SCOPE)
+        assert kb.block_task(conn, tid, reason="awaiting human gate",
+                             kind="needs_input")
+        ids.append(tid)
+    t0 = 1_700_000_000
+
+    res = heal.heal_board(conn, board=_BOARD, now=t0)
+    assert len(res.groups_opened) == 1
+    pid = res.groups_opened[0]["problem_task_id"]
+
+    # Operator closes the incident. Release spares all three deliberate
+    # members (nothing releases) but still stamps ``released_at``.
+    assert kb.complete_task(conn, pid, summary="burst long over")
+    res = heal.heal_board(conn, board=_BOARD, now=t0 + 3600)
+    assert len(res.groups_released) == 1
+    assert sorted(res.groups_released[0]["held"]) == sorted(ids)
+    grp = conn.execute(
+        "SELECT released_at FROM healer_groups WHERE fingerprint = ?",
+        (kbd._error_fingerprint(ERR_SYSTEMD_SCOPE),),
+    ).fetchone()
+    assert grp is not None and grp["released_at"] is not None
+
+    # THE DEFECT: days later the same three deliberate cards are still
+    # blocked carrying the dead stamps. Passes — live and dry-run — must
+    # open NOTHING.
+    with caplog.at_level(logging.INFO, logger="hermes.kanban.healer"):
+        for now in (t0 + 7200, t0 + 86_400):
+            res = heal.heal_board(conn, board=_BOARD, now=now)
+            assert res.groups_opened == [], (
+                "stale pre-release evidence re-armed a released group")
+        res = heal.heal_board(conn, board=_BOARD, now=t0 + 86_500, dry_run=True)
+        assert res.groups_opened == []
+        refused = [ln for ln in log_lines(caplog)
+                   if ln.startswith("heal_group_rearm_refused ")]
+    assert refused, "a refused re-arm must be visible in the log"
+    assert all(ln.startswith("heal_group_rearm_refused board=") and
+               kbd._error_fingerprint(ERR_SYSTEMD_SCOPE) in ln for ln in refused)
+
+    # FRESH evidence: after the release the host refuses a spawn for a 4th
+    # card with the SAME fingerprint (the dispatcher's infrastructure path
+    # closes a ``spawn_failed`` run and leaves the card retryable), and the
+    # card parks blocked on the same stamp. The incident opens again — once.
+    fresh = new_task(conn, title="fresh victim")
+    assert kb.claim_task(conn, fresh) is not None
+    kbd._record_task_failure(conn, fresh, ERR_SYSTEMD_SCOPE,
+                             outcome="spawn_failed", release_claim=True,
+                             end_run=True, infrastructure=True)
+    assert kb.block_task(conn, fresh, reason="host still refuses my spawn",
+                         kind="needs_input")
+    res = heal.heal_board(conn, board=_BOARD, now=t0 + 90_000)
+    assert len(res.groups_opened) == 1
+    reopened = res.groups_opened[0]
+    assert reopened["fingerprint"] == kbd._error_fingerprint(ERR_SYSTEMD_SCOPE)
+    assert reopened["problem_task_id"] != pid
+    assert fresh in reopened["members"]
+
+    # Held open: the next tick adds no second incident.
+    res = heal.heal_board(conn, board=_BOARD, now=t0 + 90_060)
+    assert res.groups_opened == []
+
+
 def test_state_table_upgrades_without_last_event_id(conn) -> None:
     """A board database that already carries the pre-watermark
     ``healer_task_state`` table (a pre-review probe created empty tables on

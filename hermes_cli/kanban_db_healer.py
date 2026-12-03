@@ -36,7 +36,14 @@ of four groups:
    retrying each card, the healer opens ONE problem card in the eight-field
    incident format, pauses the crash-parked members, and releases them
    together when that card is done. Deliberately-blocked members are listed on
-   the incident for blast-radius but only a human releases them.
+   the incident for blast-radius but only a human releases them. A RELEASED
+   fingerprint re-arms only on fresh crash evidence: an infra-failure run
+   (``spawn_failed`` etc.) carrying that fingerprint whose ``ended_at`` is
+   newer than the group's ``released_at``, on a still-blocked card. Stale
+   pre-release stamps never re-arm — deliberate blocks keep
+   ``last_failure_error`` for the card's whole life, so without the gate the
+   same closed incident re-opens every couple of ticks forever (live defect
+   t_e6c1ade0: a 35-second host burst re-fired its incident 4 days later).
 4. **Out of budget** — ``Iteration budget exhausted``: no retry can help a
    card too big for one run. Comment once, route it back to its creator to
    split. Never retried.
@@ -53,7 +60,8 @@ Hard invariants:
 
 Log lines are machine-parseable by design, one fixed format per event:
 ``heal_retry board=<b> task=<id> attempt=<n> delay_s=<s> fingerprint=<fp>``
-plus ``heal_failed``, ``heal_group``, ``heal_release``, ``heal_deliberate``,
+plus ``heal_failed``, ``heal_group``, ``heal_group_rearm_refused``,
+``heal_release``, ``heal_deliberate``,
 ``heal_quota``, ``heal_budget``, ``heal_archived_parent`` on logger
 ``hermes.kanban.healer``.
 """
@@ -466,6 +474,11 @@ class HealResult:
     failed: list[dict] = field(default_factory=list)
     groups_opened: list[dict] = field(default_factory=list)
     groups_released: list[dict] = field(default_factory=list)
+    #: Released fingerprints that met the cluster threshold again on STALE
+    #: (pre-release) evidence and were refused a re-open. Nothing was
+    #: engaged — deliberately absent from ``touched``/``report_ids``; this
+    #: is the "why did no new incident appear" signal for logs and the CLI.
+    groups_rearm_refused: list[dict] = field(default_factory=list)
     budget_routed: list[dict] = field(default_factory=list)
     quota: list[dict] = field(default_factory=list)
     archived_parent: list[dict] = field(default_factory=list)
@@ -680,6 +693,58 @@ def run_healer_pass(
         _kb._log.exception("kanban healer pass failed; tick continues")
 
 
+#: Run outcomes that book a genuine infra/crash failure and therefore count
+#: as crash evidence for RE-ARMING a released group (card t_e6c1ade0): the
+#: host refused the spawn (systemd-scope burst), the worker died (host fault
+#: / OOM), a restart wave lost the worker (reclaim), the runtime cap killed
+#: it, or the breaker tripped on the spawn path (the trip closes the run as
+#: ``gave_up`` carrying the crash text). ``rate_limited`` is excluded by the
+#: quota doctrine — it requeues without counting a failure and the healer
+#: never drives quota. ``completed``/``blocked``/review outcomes are healthy
+#: or deliberate transitions, not crash evidence.
+_REARM_EVIDENCE_OUTCOMES = (
+    "spawn_failed", "crashed", "reclaimed", "timed_out", "gave_up",
+)
+
+#: Closed runs walked per candidate card. Re-arm wants the newest sighting,
+#: not a history audit; no board keeps thousands of post-release crash runs
+#: on one blocked card, and the bound keeps the gate tick-cheap.
+_REARM_RUN_SCAN_LIMIT = 20
+
+
+def _fresh_rearm_evidence(
+    conn: sqlite3.Connection, fingerprint: str, released_at: float,
+    blocked_task_ids: list[str],
+) -> Optional[str]:
+    """Task id of a blocked card whose crash run re-fired AFTER the release.
+
+    The re-arm gate for released fingerprints (card t_e6c1ade0). The stamps
+    that re-formed the cluster may all predate the release — deliberate
+    blocks keep ``last_failure_error`` for the card's whole life — so
+    without this the healer re-opened the same dead incident forever (live:
+    t_c09f1c38 re-fired 4 days after a 35-second burst, every ~2 ticks from
+    then on). Evidence must be NEW: a run with an infra/crash outcome
+    (:data:`_REARM_EVIDENCE_OUTCOMES`) whose error re-fingerprints to
+    *fingerprint* and whose ``ended_at`` is newer than *released_at*. The
+    run's own error text is the evidence, NOT the card's current stamp —
+    stamps drift across parks (review-round-3 ruling) and a drifted fresh
+    crash is still fresh. Returns the sighting task id, or None (stale only).
+    """
+    placeholders = ",".join("?" * len(_REARM_EVIDENCE_OUTCOMES))
+    for tid in blocked_task_ids:
+        for row in conn.execute(
+            "SELECT outcome, error FROM task_runs"
+            " WHERE task_id = ? AND ended_at IS NOT NULL AND ended_at > ?"
+            f" AND outcome IN ({placeholders})"
+            " ORDER BY id DESC LIMIT ?",
+            (tid, released_at, *_REARM_EVIDENCE_OUTCOMES,
+             _REARM_RUN_SCAN_LIMIT),
+        ).fetchall():
+            if _error_fingerprint(row["error"] or "") == fingerprint:
+                return tid
+    return None
+
+
 def _classify_and_open_groups(
     conn: sqlite3.Connection,
     rows: list[dict],
@@ -738,8 +803,37 @@ def _classify_and_open_groups(
             })
 
     held: dict[str, dict] = dict(open_groups)
+    # Released groups (card t_e6c1ade0): a human already closed the incident
+    # this fingerprint opened. Re-clustering the same blocked cards proves
+    # nothing — deliberate blocks keep their ``last_failure_error`` stamp
+    # forever, so without a freshness gate every later pass re-opened an
+    # identical incident on dead pre-release evidence, forever. Preload like
+    # ``open_groups``; per-fingerprint evidence runs only when a released
+    # fingerprint re-meets the threshold.
+    released_at = {
+        str(g["fingerprint"]): float(g["released_at"])
+        for g in _read_optional(
+            conn, "SELECT fingerprint, released_at FROM healer_groups"
+                  " WHERE released_at IS NOT NULL"
+        )
+    }
+    blocked_ids = [t["id"] for t in rows]
     for fp, members in cluster.items():
         if len(members) < cfg.shared_failure_threshold or fp in held:
+            continue
+        rel_at = released_at.get(fp)
+        if rel_at is not None and _fresh_rearm_evidence(
+            conn, fp, rel_at, blocked_ids,
+        ) is None:
+            result.groups_rearm_refused.append({
+                "fingerprint": fp,
+                "members": sorted(m["task_id"] for m in members),
+                "released_at": rel_at,
+            })
+            logger.info(
+                "heal_group_rearm_refused board=%s fingerprint=%s"
+                " released_at=%.0f members=%d",
+                board or "default", fp, rel_at, len(members))
             continue
         sample = ""
         for m in members:

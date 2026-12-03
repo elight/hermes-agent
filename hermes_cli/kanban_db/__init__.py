@@ -2205,61 +2205,6 @@ def claim_review_task(
         return get_task(conn, task_id)
 
 
-def _retry_status_for_run(
-    conn: sqlite3.Connection, task_id: str, run_id: Optional[int] = None,
-) -> str:
-    """``review`` when the run's ``claimed`` event says ``source_status=review``,
-    else ``ready`` — one place, so crash/timeout/reclaim can't silently turn a
-    reviewer run into an implementation run."""
-    if run_id is None:
-        run_id = _current_run_id(conn, task_id)
-    if run_id is None:
-        return "ready"
-    event = _latest_event(conn, task_id, "claimed", run_id)
-    payload = _json_dict(_row_get(event, "payload"))
-    return "review" if payload.get("source_status") == "review" else "ready"
-
-
-# Run outcome -> lifecycle status a goal loop should report for a handed-off run.
-_RUN_OUTCOME_TERMINAL_STATUS = {
-    "completed": "done",
-    "review_requested": "review",
-    "changes_requested": "changes_requested",
-    "blocked": "blocked",
-    "dependency_wait": "blocked",
-}
-
-
-def goal_run_status(
-    conn: sqlite3.Connection, task_id: str, expected_run_id: Optional[int] = None,
-) -> Optional[str]:
-    """Lifecycle status as seen by ONE run: terminal handoffs bind to that run,
-    any other ownership loss is ``superseded`` — otherwise an old goal loop
-    would read the successor's live ``running`` and mutate it."""
-    task = get_task(conn, task_id)
-    if task is None:
-        return None
-    if expected_run_id is not None:
-        row = conn.execute(
-            "SELECT outcome FROM task_runs WHERE id = ? AND task_id = ?",
-            (int(expected_run_id), task_id),
-        ).fetchone()
-        outcome = str(row["outcome"]) if row and row["outcome"] is not None else None
-        terminal_status = _RUN_OUTCOME_TERMINAL_STATUS.get(outcome)
-        if terminal_status is not None:
-            return terminal_status
-        if outcome is not None or task.current_run_id != int(expected_run_id):
-            return "superseded"
-    if task.status in {"ready", "todo"}:
-        event = conn.execute(
-            "SELECT kind FROM task_events WHERE task_id = ? "
-            "ORDER BY id DESC LIMIT 1", (task_id,),
-        ).fetchone()
-        if event and event["kind"] == "changes_requested":
-            return "changes_requested"
-    return task.status
-
-
 def heartbeat_claim(
     conn: sqlite3.Connection, task_id: str, *, ttl_seconds: Optional[int] = None,
     claimer: Optional[str] = None,
@@ -3303,8 +3248,10 @@ def request_review(
             # which is what ``kanban create --assignee <reviewer>`` followed by
             # ``request-review`` produces. Recording the reviewer as its own
             # implementer is worse than recording nothing: request_changes()
-            # routes on this field, and it already refuses a handoff that
-            # carries no implementer provenance.
+            # routes on this field. Nor does a run carrying the reviewer's OWN
+            # profile attribute implementation, from any claim source -- a
+            # reviewer claimed from ready is the legacy misroute (t_ee3785a1
+            # run 400), not a coder (t_327353f1; ``_kickback_target`` routes).
             implementer = None
             if trow["current_run_id"] is not None:
                 arow = conn.execute(
@@ -3312,6 +3259,13 @@ def request_review(
                     (trow["current_run_id"],),
                 ).fetchone()
                 implementer = arow["profile"] if arow else None
+                if implementer is not None and (
+                    implementer == reviewer
+                    or _retry_status_for_run(
+                        conn, task_id, trow["current_run_id"],
+                    ) == "review"
+                ):
+                    implementer = None
             if implementer is None and trow["assignee"] != reviewer:
                 implementer = trow["assignee"]
             assignee_sql = ", assignee = ?" if reviewer is not None else ""
@@ -3406,10 +3360,19 @@ def request_changes(
         requested_event = _latest_event(conn, task_id, "review_requested")
         if requested_event is None:
             return False, "no prior review_requested event"
-        implementer = _nonblank_str(_json_dict(requested_event["payload"]).get("implementer"))
+        reviewer = _canonical_assignee(_nonblank_str(task_row["assignee"]))
+        handoff = _json_or(_row_get(requested_event, "payload"), None)
+        if not isinstance(handoff, dict):
+            # Malformed provenance fails closed — the run-history fallback is
+            # for blanks and self-reference, never for unreadable handoffs.
+            return False, "review handoff has no valid implementer provenance"
+        implementer = _kickback_target(
+            conn, task_id,
+            recorded=_nonblank_str(handoff.get("implementer")),
+            handed_off_from=reviewer,
+        )
         if implementer is None:
             return False, "review handoff has no valid implementer provenance"
-        reviewer = _canonical_assignee(_nonblank_str(task_row["assignee"]))
 
         new_status = _landing_status_after_parents(conn, task_id)
         # consecutive_failures deliberately PRESERVED: a review transition is
@@ -3582,8 +3545,23 @@ def reopen_review_task(conn: sqlite3.Connection, task_id: str) -> bool:
         )
         new_status = _landing_status_after_parents(conn, task_id)
         review_event = _latest_event(conn, task_id, "review_requested")
-        handoff = _json_dict(_row_get(review_event, "payload"))
-        implementer = _nonblank_str(handoff.get("implementer"))
+        handoff = _json_or(_row_get(review_event, "payload"), None)
+        # Same kickback routing as request_changes: a blank or self-referential
+        # handoff pointer must NOT restore the reviewer as the assignee of a
+        # card landing in ready — the dispatcher would spawn the reviewer as
+        # coder, the t_327353f1 loop reached through the reopen surface. A
+        # malformed (non-object) handoff keeps the fail-closed doctrine: no
+        # fallback, assignee untouched.
+        implementer = None
+        if isinstance(handoff, dict):
+            arow = conn.execute("SELECT assignee FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            implementer = _kickback_target(
+                conn, task_id,
+                recorded=_nonblank_str(handoff.get("implementer")),
+                handed_off_from=_canonical_assignee(
+                    _nonblank_str(_row_get(arow, "assignee") if arow else None)
+                ),
+            )
         params: tuple[Any, ...] = (new_status, *((implementer,) if implementer else ()), task_id)
         cur = conn.execute(
             # consecutive_failures deliberately PRESERVED: review reopen is not
@@ -4199,4 +4177,16 @@ from hermes_cli.kanban_db_dispatch import (
     _worker_alive,
     _worker_survived_termination,
     _worker_terminal_timeout_env,
+)
+
+
+# Review-handoff status (file-line ratchet, t_327353f1): the definitions live
+# in ``kanban_db_kickback``; this facade keeps ``kb._retry_status_for_run`` /
+# ``kb.goal_run_status`` the canonical attribute paths for callers, patched
+# tests, and the late-bound ``_kb`` references in the dispatcher and gateway.
+from hermes_cli.kanban_db_kickback import (
+    _kickback_target,
+    _RUN_OUTCOME_TERMINAL_STATUS,
+    _retry_status_for_run,
+    goal_run_status,
 )
