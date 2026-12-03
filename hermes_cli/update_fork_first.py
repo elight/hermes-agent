@@ -20,6 +20,13 @@ Config (``config.yaml`` ``updates:``): ``fork_url``, ``upstream_url`` (default t
 canonical clone's own ``origin``/``upstream`` remotes), ``canonical_clone``
 (default: the first existing SOP location, see ``CANONICAL_CANDIDATES``),
 ``fork_first: false`` to disable.
+
+The configured URLs are the single source of direction (review round 1, defect 1):
+every fetch and every push addresses the URL itself, never a remote *name* in the
+canonical clone — a test run pointing ``fork_url`` at a throwaway fork must not push
+into whatever ``origin`` happens to be there. Fetched heads live under
+``refs/fork-first/*``; the canonical clone's own ``main``/tracking refs are touched
+only when its ``origin`` actually IS the configured fork.
 """
 
 from __future__ import annotations
@@ -40,6 +47,10 @@ from typing import Callable, Optional
 log = logging.getLogger(__name__)
 
 STATE_FILENAME = "hermes-fork-first.json"
+# Ref namespace the fork-first flow owns inside the canonical clone. Both sides are
+# fetched BY URL into these refs (never ``git fetch <remote-name>``), so a configured
+# ``fork_url`` that differs from the canonical clone's ``origin`` steers everything.
+REF_PREFIX = "refs/fork-first"
 # Canonical-clone locations tried when ``updates.canonical_clone`` is unset, newest
 # SOP move first: the fleet moved its shared clone from ~/work/hermes-agent to
 # ~/repos/elight/hermes-agent, so a host that has moved, is mid-move, or never
@@ -168,6 +179,11 @@ def spec_from_config(echo: Callable[[str], None] = print) -> Optional[ForkFirstS
     if not fork_url or not upstream_url:
         echo(
             f"ℹ fork-first update disabled: canonical clone {canonical} lacks origin/upstream remotes"
+        )
+        return None
+    if _norm_url(fork_url) == _norm_url(upstream_url):
+        echo(
+            f"ℹ fork-first update disabled: fork_url and upstream_url are the same repo ({fork_url})."
         )
         return None
     return ForkFirstSpec(
@@ -325,15 +341,21 @@ def run_fork_first(
 
 
 def _fetch_both_sides(git, canonical, spec, outcome, echo):
-    """Fetch fork and upstream main in the canonical clone; (fork_sha, up_sha) or None."""
-    for remote, url in (("origin", spec.fork_url), ("upstream", spec.upstream_url)):
+    """Fetch fork and upstream main in the canonical clone BY URL; (fork_sha, up_sha) or None.
+
+    The configured URLs, never the canonical clone's remote names: in the card's
+    test-Hermes flow ``fork_url`` is a throwaway fork whose commits must not be
+    confused with (or pushed into) whatever ``origin`` the canonical clone holds.
+    """
+    heads = {}
+    for label, url in (("fork", spec.fork_url), ("upstream", spec.upstream_url)):
         proc = git(
             canonical,
             [
                 "fetch",
                 "--force",
-                remote,
-                f"+refs/heads/{spec.branch}:refs/remotes/{remote}/{spec.branch}",
+                url,
+                f"+refs/heads/{spec.branch}:{REF_PREFIX}/{label}/{spec.branch}",
             ],
             timeout=900,
         )
@@ -344,26 +366,35 @@ def _fetch_both_sides(git, canonical, spec, outcome, echo):
                 else "git unavailable"
             )
             outcome.status = "no-network"
-            outcome.message = f"fetch {remote} failed: {err}"
-            echo(f"✗ fork-first update stopped: cannot fetch {remote} ({url}).")
+            outcome.message = f"fetch {label} failed: {err}"
+            echo(f"✗ fork-first update stopped: cannot fetch {label} ({url}).")
             echo(f"  {err}")
             echo("  Nothing was merged, pushed, or moved; production is unchanged.")
             return None
-    fork_sha = _out(
-        git, canonical, ["rev-parse", f"refs/remotes/origin/{spec.branch}"], timeout=30
-    )
-    upstream_sha = _out(
-        git,
-        canonical,
-        ["rev-parse", f"refs/remotes/upstream/{spec.branch}"],
-        timeout=30,
-    )
+        heads[label] = _out(
+            git,
+            canonical,
+            ["rev-parse", f"{REF_PREFIX}/{label}/{spec.branch}"],
+            timeout=30,
+        )
+    fork_sha, upstream_sha = heads["fork"], heads["upstream"]
     outcome.fork_before, outcome.upstream_sha = fork_sha, upstream_sha
     if not fork_sha or not upstream_sha:
         outcome.status = "no-network"
         echo(f"✗ fork-first update stopped: missing refs in {canonical} after fetch.")
         return None
     return fork_sha, upstream_sha
+
+
+def _canonical_origin_is_fork(git, canonical: Path, spec: ForkFirstSpec) -> bool:
+    """True when the canonical clone's own ``origin`` IS the configured fork (the
+    normal fleet config). Only then may the flow refresh the clone's
+    ``refs/remotes/origin/*`` or fast-forward its ``main``: a run configured for a
+    different fork (the test-Hermes flow, ``updates.fork_url`` pointing elsewhere)
+    must leave the fleet clone's own refs and main alone (review round 1, defect 1).
+    """
+    url = _out(git, canonical, ["remote", "get-url", "origin"], timeout=30) or ""
+    return bool(url) and _norm_url(url) == _norm_url(spec.fork_url)
 
 
 def _merge_and_push(
@@ -391,6 +422,7 @@ def _merge_and_push(
     )
     wt_ok = wt_proc is not None and wt_proc.returncode == 0
     pushed_ok = False
+    pushed_sha: Optional[str] = None
     try:
         if not wt_ok:
             outcome.status = "failed"
@@ -416,23 +448,34 @@ def _merge_and_push(
                 )
                 return None
             proc = git(
-                tmp, ["push", "origin", f"HEAD:refs/heads/{spec.branch}"], timeout=900
+                tmp,
+                ["push", spec.fork_url, f"HEAD:refs/heads/{spec.branch}"],
+                timeout=900,
             )
             if proc is not None and proc.returncode == 0:
                 pushed_ok = True
-                # A detached-HEAD push does NOT refresh remote-tracking refs; set it
-                # explicitly so every later read of refs/remotes/origin/<branch> is exact.
+                # Pushes address spec.fork_url — the canonical clone's remote NAME
+                # ``origin`` is not necessarily the configured fork (review round 1,
+                # defect 1). A detached-HEAD push to a URL refreshes nothing, so keep
+                # the refs the flow reads honest; the clone's own origin tracking ref
+                # is refreshed only when its origin IS the configured fork.
                 pushed_sha = _out(git, tmp, ["rev-parse", "HEAD"], timeout=30)
                 if pushed_sha:
                     git(
                         canonical,
-                        [
-                            "update-ref",
-                            f"refs/remotes/origin/{spec.branch}",
-                            pushed_sha,
-                        ],
+                        ["update-ref", f"{REF_PREFIX}/fork/{spec.branch}", pushed_sha],
                         timeout=30,
                     )
+                    if _canonical_origin_is_fork(git, canonical, spec):
+                        git(
+                            canonical,
+                            [
+                                "update-ref",
+                                f"refs/remotes/origin/{spec.branch}",
+                                pushed_sha,
+                            ],
+                            timeout=30,
+                        )
                 break
             if attempt == 2:
                 outcome.status = "push-rejected"
@@ -449,21 +492,21 @@ def _merge_and_push(
                 [
                     "fetch",
                     "--force",
-                    "origin",
-                    f"+refs/heads/{spec.branch}:refs/remotes/origin/{spec.branch}",
+                    spec.fork_url,
+                    f"+refs/heads/{spec.branch}:{REF_PREFIX}/fork/{spec.branch}",
                 ],
                 timeout=900,
             )
             fresh = _out(
                 git,
                 canonical,
-                ["rev-parse", f"refs/remotes/origin/{spec.branch}"],
+                ["rev-parse", f"{REF_PREFIX}/fork/{spec.branch}"],
                 timeout=30,
             )
             if not fresh:
                 outcome.status, outcome.message = (
                     "push-rejected",
-                    "origin/main unreadable after refetch",
+                    "our main unreadable after refetch",
                 )
                 break
             # Reset the THROWAWAY worktree only — main itself is never reset.
@@ -480,12 +523,14 @@ def _merge_and_push(
             spec, git, canonical, file_card, outcome, echo
         )
         return None
-    # The temp worktree is gone; read the pushed sha back from the remote.
+    # The temp worktree is gone; trust the sha recorded at push time, falling back
+    # to the ref the flow owns (updated with the same value), then the merge base.
     return (
-        _out(
+        pushed_sha
+        or _out(
             git,
             canonical,
-            ["rev-parse", f"refs/remotes/origin/{spec.branch}"],
+            ["rev-parse", f"{REF_PREFIX}/fork/{spec.branch}"],
             timeout=30,
         )
         or fork_sha
@@ -533,6 +578,11 @@ def _retarget_live(git, live, spec, new_main, outcome, echo) -> None:
 def _fast_forward_canonical(git, canonical, spec, new_main, outcome, echo) -> None:
     """Fast-forward the canonical clone's main. Its worktrees are untouched by a
     main-worktree ff; a diverged/dirty main checkout (or a non-main HEAD) only warns."""
+    if not _canonical_origin_is_fork(git, canonical, spec):
+        echo(
+            "ℹ fork-first: canonical clone origin is not the configured fork; main not fast-forwarded."
+        )
+        return
     head_ref = _out(git, canonical, ["symbolic-ref", "--quiet", "HEAD"], timeout=30)
     if head_ref != f"refs/heads/{spec.branch}":
         echo(
@@ -662,6 +712,20 @@ def _stop_with_card(
     return filed
 
 
+def _card_child_env() -> dict:
+    """Environment for the card-filing child: the updater's environment MINUS this
+    process's kanban identity. The conflict card must be filed by whoever ran the
+    update, never attributed to (or scoped into) a dispatched worker's card — the
+    update may run from the CLI, the gateway, or a scheduled job (review round 1,
+    item 5)."""
+    return {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("HERMES_KANBAN_")
+        and key != "HERMES_DELEGATED_CHILD_CONTEXT"
+    }
+
+
 def _file_kanban_card(spec: ForkFirstSpec, *, title: str, body: str) -> bool:
     hermes = shutil.which("hermes")
     cmd = [hermes] if hermes else [sys.executable, "-m", "hermes_cli.main"]
@@ -684,7 +748,7 @@ def _file_kanban_card(spec: ForkFirstSpec, *, title: str, body: str) -> bool:
         capture_output=True,
         text=True,
         timeout=120,
-        env=os.environ,
+        env=_card_child_env(),
         check=False,
     )
     return proc.returncode == 0
