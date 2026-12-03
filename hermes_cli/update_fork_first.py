@@ -26,7 +26,12 @@ every fetch and every push addresses the URL itself, never a remote *name* in th
 canonical clone — a test run pointing ``fork_url`` at a throwaway fork must not push
 into whatever ``origin`` happens to be there. Fetched heads live under
 ``refs/fork-first/*``; the canonical clone's own ``main``/tracking refs are touched
-only when its ``origin`` actually IS the configured fork.
+only when its ``origin`` actually IS the configured fork. The same rule governs the
+live checkout (review round 2, defect 1): its ``origin`` must already be one of the
+two configured repos — the fork (normal) or upstream (the pre-retarget state step 4
+switches, requirement 9). A third origin stops the whole run before any fetch or
+push: pushing anyway would leave live off the pushed commit with an incoherent pair
+of remotes.
 """
 
 from __future__ import annotations
@@ -58,7 +63,7 @@ REF_PREFIX = "refs/fork-first"
 CANONICAL_CANDIDATES = ("~/repos/elight/hermes-agent", "~/work/hermes-agent")
 DEFAULT_BOARD = "hermes-agent"
 DEFAULT_ASSIGNEE = "code-monkey"
-_STOP_STATUSES = ("dirty", "no-network", "conflict", "push-rejected", "failed")
+_STOP_STATUSES = ("dirty", "origin-mismatch", "no-network", "conflict", "push-rejected", "failed")
 
 # The fallback merge identity, used only when the canonical clone has none configured.
 _FALLBACK_IDENTITY = ("Hermes Fork Updater", "fork-updater@localhost")
@@ -77,7 +82,7 @@ class ForkFirstSpec:
 
 @dataclass
 class ForkFirstOutcome:
-    status: str  # ok | skipped | dirty | no-network | conflict | push-rejected | failed
+    status: str  # ok | skipped | dirty | origin-mismatch | no-network | conflict | push-rejected | failed
     message: str = ""
     old_live_sha: Optional[str] = None
     fork_before: Optional[str] = None
@@ -311,6 +316,31 @@ def run_fork_first(
         )
         return outcome
     outcome.old_live_sha = _out(git, live, ["rev-parse", "HEAD"], timeout=30)
+
+    # 1b. The live checkout's origin must already be one of the two configured repos:
+    #     the fork (normal) or upstream (today's production state; step 4 retargets).
+    #     A THIRD origin is someone's deliberate setup this flow cannot land the pushed
+    #     commit onto — refuse BEFORE any fetch/merge/push (review round 2, defect 1:
+    #     pushing first and printing "left alone" afterwards left live off the pushed
+    #     commit, skipped the health guard, and exited successfully).
+    live_origin_url = _out(git, live, ["remote", "get-url", "origin"], timeout=30) or ""
+    if _norm_url(live_origin_url) not in (
+        _norm_url(spec.fork_url),
+        _norm_url(spec.upstream_url),
+    ):
+        outcome.status = "origin-mismatch"
+        outcome.message = (
+            f"live checkout origin {_short(live_origin_url) or '(no origin remote)'} is neither "
+            f"the configured fork ({spec.fork_url}) nor upstream ({spec.upstream_url})"
+        )
+        echo("✗ fork-first update stopped: the live checkout's origin is a third repository.")
+        echo(f"    live origin:         {live_origin_url or '(no origin remote)'}")
+        echo(f"    configured fork:     {spec.fork_url}")
+        echo(f"    configured upstream: {spec.upstream_url}")
+        echo("    Nothing was fetched, merged or pushed; production is unchanged.")
+        echo("    Fix: point the live checkout's origin at the configured fork, or set")
+        echo("    updates.fork_url to the repository this checkout actually tracks.")
+        return outcome
 
     # 2. Fetch both sides in the canonical clone. No network -> clean failure.
     refs = _fetch_both_sides(git, canonical, spec, outcome, echo)
@@ -552,9 +582,15 @@ def _retarget_live(git, live, spec, new_main, outcome, echo) -> None:
                 f"↪ live checkout origin retargeted: {_short(origin_url)} -> {_short(spec.fork_url)}"
             )
     elif _norm_url(origin_url) != _norm_url(spec.fork_url):
+        # Unreachable via run_fork_first: step 1b refuses a third origin before
+        # anything is fetched or pushed. Kept as a defensive no-op in case origin
+        # somehow moves mid-update: do NOT fetch a repo we do not recognise — that
+        # is exactly what would land live off the pushed commit.
         echo(
-            f"ℹ fork-first: live origin is {_short(origin_url)} (neither fork nor upstream); left alone."
+            f"⚠ fork-first: live origin is {_short(origin_url) or '(none)'} (neither fork nor "
+            "upstream); not fetching it. The update's own move will stop or be flagged."
         )
+        return
     _ensure_remote(git, live, "upstream", spec.upstream_url)
     # update-ref cannot write a ref for an object the repo does not have yet; FETCH the
     # pushed commit into the live checkout instead. The existing update flow's own fetch

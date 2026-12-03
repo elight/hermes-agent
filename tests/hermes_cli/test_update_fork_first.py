@@ -278,6 +278,61 @@ def test_fork_url_drives_fetch_and_push_not_the_canonical_remote_names(world):
     assert outcome.canonical_updated is False
 
 
+def test_live_origin_third_repo_refuses_before_any_fetch_or_push(world):
+    """Review round 2, blocking defect 1: the live checkout's origin must already be one
+    of the two configured repos. Here the live checkout tracks a THIRD repo — exactly
+    the card's test-Hermes shape (checkout's origin = the fleet fork while
+    ``updates.fork_url`` = a throwaway test fork, PE's probe_live_other.py). The old
+    code pushed the merge to the configured fork FIRST, then printed "left alone" and
+    fetched the wrong origin: live ended off the pushed commit and the health guard
+    skipped itself. Required: refuse before any fetch or push, print both URLs, exit
+    non-zero, touch nothing."""
+    alt_bare = world["tmp"] / "alt_fork.git"  # the configured (throwaway test) fork
+    _run_git(world["tmp"], "init", "--bare", "-b", "main", str(alt_bare))
+    _run_git(world["fork_w"], "push", str(alt_bare), "main:main")
+    # live rides the fleet fork: neither the configured fork nor upstream.
+    _run_git(world["live"], "remote", "set-url", "origin", str(world["fork_bare"]))
+    _commit_file(world["up_w"], "theirs.txt", "upstream feature\n")
+    _run_git(world["up_w"], "push", "origin", "main")
+    before_fork = _remote_main(world["fork_bare"])
+    before_alt = _remote_main(alt_bare)
+    before_live = _run_git(world["live"], "rev-parse", "HEAD")
+    before_canon = _run_git(world["canonical"], "rev-parse", "HEAD")
+    kanban = KanbanSeam()
+    lines: list[str] = []
+    spec = ForkFirstSpec(
+        live_root=world["live"],
+        canonical=world["canonical"],
+        fork_url=str(alt_bare),
+        upstream_url=str(world["up_bare"]),
+        board="hermes-agent",
+        assignee="code-monkey",
+    )
+
+    outcome = run_fork_first(spec, kanban_file=kanban, echo=lines.append)
+
+    assert outcome.status == "origin-mismatch", outcome.status
+    assert outcome.exit_code == 1
+    # nothing moved anywhere (the three legs PE measured must all read unchanged/False)
+    assert _remote_main(alt_bare) == before_alt, "refusal must not push to the configured fork"
+    assert _remote_main(world["fork_bare"]) == before_fork
+    assert _run_git(world["live"], "rev-parse", "HEAD") == before_live
+    assert _live_origin_url(world["live"]) == str(world["fork_bare"])  # not retargeted
+    assert _run_git(world["canonical"], "rev-parse", "HEAD") == before_canon
+    # the refusal happens BEFORE any fetch: the flow-owned refs do not exist at all
+    check = subprocess.run(
+        ["git", "rev-parse", "--verify", "refs/fork-first/fork/main"],
+        cwd=str(world["canonical"]),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert check.returncode != 0, "a fetch ran despite the required early refusal"
+    assert not kanban.calls  # a misconfigured checkout is not a merge conflict
+    text = "\n".join(lines)
+    assert str(alt_bare) in text and str(world["fork_bare"]) in text  # both URLs printed
+
+
 def test_channel_flips_to_main_once_live_origin_is_the_fork(world):
     """Review round 1, item 3: the hook runs before upstream's channel resolution, so
     prove the flip it relies on in the throwaway world: with origin at the official
