@@ -32,7 +32,12 @@ of four groups:
    exhausts the ladder and fails.
 3. **Shared failure** — ``kanban.healer.shared_failure_threshold`` or more
    blocked cards share one error fingerprint (the dispatcher's own
-   :func:`hermes_cli.kanban_db_dispatch._error_fingerprint`). Instead of
+   :func:`hermes_cli.kanban_db_dispatch._error_fingerprint`), counted only
+   among cards whose newest crash park falls inside
+   ``kanban.healer.shared_failure_window_hours`` (default 24): an old park
+   is evidence of an OLD fault, and a first sweep over ancient parks must
+   never mint a live incident (t_d63d98a8, after the 16-member false
+   incident of t_3def6189). Instead of
    retrying each card, the healer opens ONE problem card in the eight-field
    incident format, pauses the crash-parked members, and releases them
    together when that card is done. Deliberately-blocked members are listed on
@@ -109,6 +114,10 @@ class HealerConfig:
     base_delay_seconds: float = 180.0
     delay_factor: float = 3.0
     shared_failure_threshold: int = 3
+    # Only crash parks fresher than this count toward the shared-failure
+    # threshold (t_d63d98a8: the first live sweep minted one 16-member
+    # incident from parks spanning 4 prior days — none a live fault).
+    shared_failure_window_hours: float = 24.0
 
     def ladder_delays(self) -> list[float]:
         """Backoff delays in seconds: 180, 540, 1620 at the defaults."""
@@ -144,6 +153,8 @@ def healer_config() -> HealerConfig:
         base_delay_seconds=max(1.0, _num("base_delay_seconds", float)),
         delay_factor=max(1.0, _num("delay_factor", float)),
         shared_failure_threshold=max(2, _num("shared_failure_threshold", int)),
+        shared_failure_window_hours=max(
+            0.0, _num("shared_failure_window_hours", float)),
     )
 
 
@@ -530,7 +541,8 @@ def _iso(ts: float) -> str:
 
 
 def _problem_card_body(board: Optional[str], fingerprint: str, members: list[dict],
-                       sample_error: str, opened_at: float, threshold: int) -> str:
+                       sample_error: str, opened_at: float, threshold: int,
+                       window_hours: float) -> str:
     """One incident card in the eight-field ``incident-report`` format, with
     the plain-English rule honoured (every named thing gets a what/why)."""
     listing = "\n".join(
@@ -558,7 +570,8 @@ cannot work, and the healer pauses its retry ladder for them while this card
 is open.
 
 **Measurable impact**: {len(members)} blocked cards sharing fingerprint
-`{fingerprint}` (healer threshold: {threshold}).
+`{fingerprint}` — each one crash-parked within the last {window_hours:g}h
+(healer threshold: {threshold} cards inside that window).
 
 **Hosts/services**: the Hermes gateway kanban dispatcher
 (`hermes_cli/kanban_db_dispatch.py` — the code that hands cards to workers and
@@ -583,11 +596,12 @@ deliverable: none
 def _open_problem_card(
     conn: sqlite3.Connection, *, board: Optional[str], fingerprint: str,
     members: list[dict], sample_error: str, opened_at: float, threshold: int,
+    window_hours: float,
 ) -> str:
     return _kb.create_task(
         conn,
         title=f"Healer incident: shared kanban failure on board {board or 'default'} — {fingerprint[:60]}",
-        body=_problem_card_body(board, fingerprint, members, sample_error, opened_at, threshold),
+        body=_problem_card_body(board, fingerprint, members, sample_error, opened_at, threshold, window_hours),
         assignee=None,
         created_by=HEALER_AUTHOR,
     )
@@ -680,6 +694,28 @@ def run_healer_pass(
         _kb._log.exception("kanban healer pass failed; tick continues")
 
 
+def _latest_crash_park_ts(conn: sqlite3.Connection, task_id: str) -> Optional[float]:
+    """Timestamp of the card's newest ``crashed``/``gave_up`` event, or
+    ``None`` when it has none (a park older than the event stream)."""
+    row = conn.execute(
+        "SELECT created_at FROM task_events WHERE task_id = ?"
+        " AND kind IN ('crashed', 'gave_up') ORDER BY id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    return float(row["created_at"]) if row and row["created_at"] is not None else None
+
+
+def _crash_park_is_recent(parked_at: Optional[float], now: float, window_s: float) -> bool:
+    """Age gate for shared-failure counting (t_d63d98a8). A park with no
+    crash event, or stamped ahead of ``now``, gets the benefit of the doubt
+    — the same trust rule as ``_park_anchor``: an untrustworthy clock is
+    never evidence of age. A park genuinely older than the window is
+    evidence of an OLD fault and must not help mint a new incident."""
+    if parked_at is None or parked_at > now:
+        return True
+    return (now - parked_at) <= window_s
+
+
 def _classify_and_open_groups(
     conn: sqlite3.Connection,
     rows: list[dict],
@@ -735,10 +771,18 @@ def _classify_and_open_groups(
             cluster.setdefault(fp, []).append({
                 "task_id": tid, "title": task.get("title") or tid,
                 "crash_eligible": group == "crash",
+                "parked_at": _latest_crash_park_ts(conn, tid),
             })
 
     held: dict[str, dict] = dict(open_groups)
+    window_s = cfg.shared_failure_window_hours * 3600.0
     for fp, members in cluster.items():
+        # Recency gate (t_d63d98a8): only parks inside the window count and
+        # join the roster. The first live sweep minted one 16-member
+        # incident from parks spanning 4 prior days (t_3def6189) — age is
+        # the tell that a cluster is history, not a live shared fault.
+        members = [m for m in members
+                   if _crash_park_is_recent(m["parked_at"], now, window_s)]
         if len(members) < cfg.shared_failure_threshold or fp in held:
             continue
         sample = ""
@@ -753,6 +797,7 @@ def _classify_and_open_groups(
             problem_id = _open_problem_card(
                 conn, board=board, fingerprint=fp, members=members,
                 sample_error=sample, opened_at=now, threshold=cfg.shared_failure_threshold,
+                window_hours=cfg.shared_failure_window_hours,
             )
             conn.execute(
                 "INSERT INTO healer_groups (fingerprint, board, problem_task_id,"

@@ -674,6 +674,167 @@ def test_group_release_spares_deliberately_retyped_members(conn, caplog) -> None
                for ln in log_lines(caplog))
 
 
+# ---------------------------------------------------------------------------
+# Recency gate on shared-failure clustering (card t_d63d98a8). The live
+# counter-example (t_3def6189): the healer's FIRST sweep (2026-12-03
+# 00:52:53) opened one 16-member incident from crash parks spanning 4 prior
+# days — no live shared fault at all; every park predated the healer's own
+# boot. An old park is evidence of an OLD fault: it must never count toward
+# the shared-failure threshold. Window = kanban.healer
+# .shared_failure_window_hours, default 24.
+# ---------------------------------------------------------------------------
+
+def test_stale_parks_outside_the_window_do_not_open_a_group(conn) -> None:
+    """Four identically-fingerprinted parks aged 4 days (the false
+    incident's shape) open NOTHING; the cards ride per-card ladders
+    instead. Real clock, because the gate compares parks to wall time."""
+    ids = [new_task(conn, title=f"stale park {i}") for i in range(4)]
+    for tid in ids:
+        crash_park(conn, tid, ERR_WORKER_LOST)
+    aged = time.time() - 4 * 86400
+    conn.execute(
+        "UPDATE task_events SET created_at = ?"
+        " WHERE kind IN ('crashed', 'gave_up')",
+        (aged,),
+    )
+    conn.commit()
+
+    res = heal.heal_board(conn, board=_BOARD, now=time.time())
+    assert res.groups_opened == []
+    assert conn.execute(
+        "SELECT count(*) FROM healer_groups").fetchone()[0] == 0
+    # Blast radius is NOT why they wait — age is: each rides its own ladder.
+    assert sorted(s["task_id"] for s in res.scheduled) == sorted(ids)
+
+
+def test_fresh_parks_inside_the_window_open_the_group(conn) -> None:
+    """The counter-test: the same population with fresh parks still opens
+    the incident — the gate filters age, it does not disable clustering.
+    One of four parks is aged out of the window, so the incident counts
+    three members and its roster names only the fresh ones; the stale card
+    shares the fingerprint and is paused under the open incident (blast
+    radius), not driven by a per-card ladder."""
+    ids = [new_task(conn, title=f"fresh park {i}") for i in range(4)]
+    for tid in ids:
+        crash_park(conn, tid, ERR_WORKER_LOST)
+    stale = ids[0]
+    conn.execute(
+        "UPDATE task_events SET created_at = ? WHERE task_id = ?"
+        " AND kind IN ('crashed', 'gave_up')",
+        (time.time() - 3 * 86400, stale),
+    )
+    conn.commit()
+
+    res = heal.heal_board(conn, board=_BOARD, now=time.time())
+    assert len(res.groups_opened) == 1
+    opened = res.groups_opened[0]
+    assert sorted(opened["members"]) == sorted(ids[1:])
+    assert stale not in opened["members"]
+    assert heal._get_state(conn, stale)["phase"] == "paused"
+    for tid in ids[1:]:
+        assert heal._get_state(conn, tid)["phase"] == "paused"
+
+
+def test_recency_window_is_configurable(conn) -> None:
+    """The window is config (``kanban.healer.shared_failure_window_hours``):
+    three parks aged 3 days open nothing at the 24h default but DO open the
+    incident when the operator widens the window to a week."""
+    ids = [new_task(conn, title=f"week-old park {i}") for i in range(3)]
+    for tid in ids:
+        crash_park(conn, tid, ERR_WORKER_LOST)
+    aged = time.time() - 3 * 86400
+    conn.execute(
+        "UPDATE task_events SET created_at = ?"
+        " WHERE kind IN ('crashed', 'gave_up')",
+        (aged,),
+    )
+    conn.commit()
+
+    assert heal.heal_board(conn, board=_BOARD, now=time.time()).groups_opened == []
+    wide = heal.HealerConfig(shared_failure_window_hours=24 * 7)
+    res = heal.heal_board(conn, board=_BOARD, now=time.time(), config=wide)
+    assert len(res.groups_opened) == 1
+    assert sorted(res.groups_opened[0]["members"]) == sorted(ids)
+
+
+# ---------------------------------------------------------------------------
+# The dead-worker wrapper must never hide what the worker died of (card
+# t_d63d98a8). The 80-char fingerprint cut landed INSIDE the crash wrapper
+# ("pid N exited ... [owner note] Worker's last output: '<tail>'"), so every
+# lost-managed-worker death shared one fingerprint no matter the cause —
+# that is what grouped t_3def6189's 16 unrelated parks into one incident.
+# Fingerprint = wrapper class + worker tail; same wrapper different tails
+# split, same wrapper same tail group.
+# ---------------------------------------------------------------------------
+
+def _crash_error(note: str, tail: str, pid: int = 3743635) -> str:
+    """One crash park in the verbatim production shape: dispatcher death
+    clause, owner note in brackets, worker tail appended as repr()."""
+    return (f"pid {pid} exited with code 1 [{note}] "
+            f"Worker's last output: {tail!r}")
+
+
+def test_same_wrapper_different_tails_fingerprint_apart() -> None:
+    # The three real distinct causes from the false incident (t_3def6189),
+    # all wrapped identically — they must never share a fingerprint again.
+    note = "managed worker lost: managed_worker_failed"
+    fps = {
+        kbd._error_fingerprint(_crash_error(note,
+            "Gateway inaccessible: service_identity_unavailable", pid=111)),
+        kbd._error_fingerprint(_crash_error(note,
+            "Kanban execution unknown; retained by owner", pid=222)),
+        kbd._error_fingerprint(_crash_error(note,
+            "The drive is out of room", pid=333)),
+    }
+    assert len(fps) == 3, ("one fingerprint per cause — never one "
+                           "fingerprint for every worker death")
+
+
+def test_same_wrapper_and_tail_group_together() -> None:
+    note = "managed worker lost: managed_worker_failed"
+    tail = ("Session: local-d596ecd3 Kanban owner refused: Kanban execution "
+            "unknown; retained by owner Session: local-8b1d6728")
+    assert kbd._error_fingerprint(ERR_WORKER_LOST) == kbd._error_fingerprint(
+        _crash_error(note, tail, pid=3799001)), (
+        "same wrapper AND same tail is one group (pid normalisation)")
+
+
+def test_rotating_session_ids_still_group() -> None:
+    # Real worker tails embed 'Session: local-<token>' lines that rotate
+    # every run (ERR_WORKER_LOST's tail carries two). A run identifier is
+    # not a cause: the same fault on two cards must not become two
+    # incidents.
+    note = "managed worker lost: managed_worker_failed"
+    assert kbd._error_fingerprint(_crash_error(note,
+        "Session: local-d596ecd3 Kanban execution unknown; retained by owner"
+    )) == kbd._error_fingerprint(_crash_error(note,
+        "Session: local-8b1d6728 Kanban execution unknown; retained by owner"
+    ))
+
+
+def test_wrapper_class_splits_identical_tails() -> None:
+    # The card's decision keeps the wrapper class as a SECONDARY component:
+    # a lost-managed-worker booking and an owner-admission booking with the
+    # same last words are different recovery paths and group apart.
+    tail = "Kanban owner refused: Kanban execution unknown; retained by owner"
+    assert kbd._error_fingerprint(_crash_error(
+        "managed worker lost: managed_worker_failed", tail,
+    )) != kbd._error_fingerprint(_crash_error(
+        "owner admission settled interrupted", tail, pid=3743878,
+    ))
+
+
+def test_plain_errors_keep_the_old_fingerprint_rule() -> None:
+    # Error text without the crash wrapper grammar (no ``pid N`` head) is
+    # untouched by the fix — the systemd-scope cluster depends on the plain
+    # first-80 rule, and its string has no wrapper at all.
+    assert kbd._error_fingerprint(ERR_SYSTEMD_SCOPE) == ERR_SYSTEMD_SCOPE[:80].lower().strip()
+    assert kbd._error_fingerprint(ERR_BUDGET) == ERR_BUDGET[:80].lower().strip()
+    # pid/timestamp normalisation still holds outside the wrapper:
+    assert kbd._error_fingerprint("spawn failed pid 4242 at 1732345678") == \
+        kbd._error_fingerprint("spawn failed pid 99 at 1700000001")
+
+
 def test_group_member_fingerprint_drift_stays_paused(conn, caplog) -> None:
     """Review round-3, shared-group lens: a member whose crash text drifts
     while its incident is open must NOT escape onto a fresh per-card ladder
