@@ -36,9 +36,11 @@ Three trees matter. Read the URL, not the name:
 | Test env | `/home/claude/work/hermes-agent-test` | A **worktree** of the canonical clone, serving `127.0.0.1:10119` as profile `hermes-test`. See [`deploy/RUNBOOK.md`](../deploy/RUNBOOK.md). |
 | Production | `/home/claude/.hermes/hermes-agent` | Its own clone. The `hermes` launcher and the running gateway execute from here. |
 
-> `deploy/RUNBOOK.md` still names `/home/claude/work/hermes-agent` as the
-> canonical clone. That path does not exist on this box. Measure before you
-> type any path from that document.
+> Drift window closed 2026-12-03 (card t_704fb54c): `deploy/RUNBOOK.md` and the
+> `deploy/` scripts named the pre-move path `/home/claude/work/hermes-agent`
+> (the canonical clone moved to the table's path on 2026-11-29); every copy of
+> it was corrected to this table on 2026-12-03. The standing rule stands
+> regardless: measure before you type any path from any document.
 
 ## Step 1 — never run `hermes update` in a tree whose `origin` is upstream
 
