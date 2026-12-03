@@ -1841,6 +1841,14 @@ DEFAULT_CONFIG = {
         "review_dispatch": True,
         # Seconds between dispatcher ticks. Lower = snappier pickup; higher = less SQL pressure.
         "dispatch_interval_seconds": 60,
+        # Deadline for one embedded tick phase (zombie reap / auto-decompose /
+        # dispatch / ready-probe). A phase whose thread never returned used to
+        # freeze the whole loop in silence (2026-11-28: gpud stalled ~4h while
+        # CLI dispatch worked). Now it logs a loud hang ERROR, keeps counting
+        # stuck warnings, and skips ticks until the thread returns. Unset =
+        # derived: 10 intervals, floored at 600s so a legitimate multi-minute
+        # auto-decompose tick is never mislabelled hung. 0 disables the deadline.
+        "dispatch_tick_timeout_seconds": None,
         # Auto-block after this many consecutive non-success attempts (spawn_failed, timed_out,
         # crashed) for the same task/profile. Reassignment resets the streak.
         "failure_limit": 2,

@@ -322,6 +322,13 @@ up on the next tick (60s by default).
 kanban:
   dispatch_in_gateway: true        # default
   dispatch_interval_seconds: 60    # default
+  # dispatch_tick_timeout_seconds: # per-tick-phase deadline for the embedded
+                                   # dispatcher. Unset = derived (10 intervals,
+                                   # min 600s). A phase whose thread hangs blows
+                                   # the deadline: loud ERROR, repeating stuck
+                                   # warnings, ticks skipped until it returns
+                                   # (never a concurrent second dispatch). 0
+                                   # disables the watchdog.
   review_dispatch: true            # default: spawn the assigned profile with
                                    # the bundled sdlc-review skill. Set false
                                    # for human-only review boards.

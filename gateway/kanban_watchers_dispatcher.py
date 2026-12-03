@@ -29,6 +29,23 @@ def _kbd():
 _CORRUPT_DB_MARKERS = ("file is not a database", "database disk image is malformed")
 
 
+class _DispatcherPhaseTimeout(Exception):
+    """A tick phase blew its deadline; its worker thread is STILL in flight.
+
+    Raised to the watcher loop so the hang is loud and skippable. Python
+    cannot kill the stuck thread — the loop keeps the entry registered in
+    ``_kanban_dispatcher_inflight`` and skips board work until the thread
+    returns on its own (the done-callback logs the late return).
+    """
+
+    def __init__(self, phase: str, timeout: float) -> None:
+        self.phase = phase
+        self.timeout = timeout
+        super().__init__(
+            f"kanban dispatcher phase '{phase}' exceeded its {timeout:.0f}s deadline"
+        )
+
+
 @dataclass
 class _DispatcherSettings:
     """``kanban.*`` dispatch settings, read once at boot (restart to apply)."""
@@ -41,6 +58,11 @@ class _DispatcherSettings:
     reconcile_orphans: bool
     default_assignee: Optional[str]
     max_in_progress_per_profile: Optional[int]
+    # Deadline for ONE tick phase (reap / decompose / tick_once / probe) — the
+    # t_8b8889bb hang watchdog. Appended with a default so positional
+    # construction stays valid; NOT a dispatch_once() argument (tick_once_for_board
+    # filters it out of the kwargs splat).
+    tick_timeout_seconds: float = 600.0
 
 
 def _resolve_dispatcher_settings(kanban_cfg: dict, kb: Any) -> _DispatcherSettings:
@@ -52,6 +74,40 @@ def _resolve_dispatcher_settings(kanban_cfg: dict, kb: Any) -> _DispatcherSettin
                        kanban_cfg.get("dispatch_interval_seconds"))
         interval = 60.0
     interval = max(interval, 1.0)  # sanity floor — tighter than this is a footgun
+
+    # t_8b8889bb hang watchdog: the per-phase deadline for one tick phase.
+    # A phase whose thread never returned used to freeze the whole supervised
+    # loop in silence — supervision respawns DEAD loops, not HUNG ones, and the
+    # "dispatcher stuck" warning lives inside the same frozen coroutine, so it
+    # went silent exactly when it should have shouted (gpud stalled ~4h on
+    # 2026-11-28 while CLI dispatch kept working). Default is 10 intervals
+    # floored at 600s so a legitimate multi-minute auto-decompose tick is never
+    # mislabelled hung. 0 disables the deadline (the pre-fix behaviour).
+    derived_timeout = max(10 * interval, 600.0)
+    raw_tick_timeout = kanban_cfg.get("dispatch_tick_timeout_seconds")
+    if raw_tick_timeout is None:
+        tick_timeout_seconds = derived_timeout
+    else:
+        try:
+            tick_timeout_seconds = float(raw_tick_timeout)
+        except (TypeError, ValueError):
+            logger.warning(
+                "kanban dispatcher: invalid kanban.dispatch_tick_timeout_seconds=%r; "
+                "using derived default %.0fs", raw_tick_timeout, derived_timeout,
+            )
+            tick_timeout_seconds = derived_timeout
+        if tick_timeout_seconds < 0:
+            logger.warning(
+                "kanban dispatcher: kanban.dispatch_tick_timeout_seconds=%r is negative; "
+                "using derived default %.0fs", raw_tick_timeout, derived_timeout,
+            )
+            tick_timeout_seconds = derived_timeout
+    if tick_timeout_seconds > 0:
+        logger.info(
+            "kanban dispatcher: per-tick phase deadline %.0fs "
+            "(kanban.dispatch_tick_timeout_seconds; 0 disables)",
+            tick_timeout_seconds,
+        )
 
     max_spawn = kanban_cfg.get("max_spawn")
     if max_spawn is not None:
@@ -114,6 +170,8 @@ def _resolve_dispatcher_settings(kanban_cfg: dict, kb: Any) -> _DispatcherSettin
         # Per-profile concurrency cap: no single profile's local model / API
         # quota / browser pool gets overwhelmed by a fan-out.
         max_in_progress_per_profile=_positive_int_setting(kanban_cfg, "max_in_progress_per_profile"),
+        # t_8b8889bb hang watchdog deadline (parsed above).
+        tick_timeout_seconds=tick_timeout_seconds,
     )
 
 
@@ -182,7 +240,10 @@ class _KanbanDispatcher:
         fingerprint = self.board_db_fingerprint(slug)
         if not self._quarantine_lifted(slug, fingerprint):
             return None
-        kwargs = {k: v for k, v in asdict(self.settings).items() if k != "interval"}
+        kwargs = {
+            k: v for k, v in asdict(self.settings).items()
+            if k not in ("interval", "tick_timeout_seconds")
+        }
         try:
             # No explicit init_db(): connect() runs the migration once per
             # process (see the matching note in the notifier collector).
