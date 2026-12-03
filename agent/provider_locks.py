@@ -175,9 +175,18 @@ def relay_catalog(base_url: str) -> dict[str, str]:
         for entry in (response.json() or {}).get("data") or []:
             if isinstance(entry, dict) and str(entry.get("id") or "").strip():
                 owned[str(entry["id"]).strip().lower()] = str(entry.get("owned_by") or "").strip().lower()
-    except (httpx.HTTPError, ValueError, TypeError, AttributeError, OSError) as exc:
+    except (httpx.HTTPError, httpx.InvalidURL, httpx.CookieConflict, httpx.StreamError,
+            ValueError, TypeError, AttributeError, OSError) as exc:
         # A relay that cannot answer is normal operation, not an incident: the dial proceeds on
         # the namespace fallback. Nothing above needs the traceback of a refused GET.
+        # The httpx names beyond HTTPError are deliberate (t_0a9bee09): InvalidURL subclasses
+        # Exception directly, not HTTPError (measured on httpx 0.28.1, the uv.lock pin), so a
+        # base_url with a NUL byte used to escape the check and turn the lock probe itself into
+        # the turn's exception. CookieConflict and StreamError (parent of the Request/Response-
+        # NotRead and Stream{Closed,Consumed} family) are the only other httpx exports outside
+        # the HTTPError tree — unreachable from this call shape today, caught so the contract
+        # holds if the fetch ever gains a cookie jar or streaming. UnsupportedProtocol and its
+        # siblings ARE HTTPError subclasses and need no entry.
         logger.debug("relay catalog %s unread (%s); path identity falls back to namespace", url, exc)
     expires = now + (_CATALOG_TTL_SECONDS if owned else _CATALOG_FAILURE_TTL_SECONDS)
     with _catalog_lock:
