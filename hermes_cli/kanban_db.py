@@ -3277,13 +3277,10 @@ def request_review(
             # which is what ``kanban create --assignee <reviewer>`` followed by
             # ``request-review`` produces. Recording the reviewer as its own
             # implementer is worse than recording nothing: request_changes()
-            # routes on this field, and it already refuses a handoff that
-            # carries no implementer provenance. The same self-reference comes
-            # through the run path when a ``request_review`` is mis-issued from
-            # the reviewer's OWN (review-claimed) run -- that run did not
-            # implement the card, whatever profile it carries -- so a
-            # review-phase run never attributes implementation (t_327353f1;
-            # ``_kickback_target`` resolves the real implementer downstream).
+            # routes on this field. Nor does a run carrying the reviewer's OWN
+            # profile attribute implementation, from any claim source -- a
+            # reviewer claimed from ready is the legacy misroute (t_ee3785a1
+            # run 400), not a coder (t_327353f1; ``_kickback_target`` routes).
             implementer = None
             if trow["current_run_id"] is not None:
                 arow = conn.execute(
@@ -3291,9 +3288,12 @@ def request_review(
                     (trow["current_run_id"],),
                 ).fetchone()
                 implementer = arow["profile"] if arow else None
-                if implementer is not None and _retry_status_for_run(
-                    conn, task_id, trow["current_run_id"],
-                ) == "review":
+                if implementer is not None and (
+                    implementer == reviewer
+                    or _retry_status_for_run(
+                        conn, task_id, trow["current_run_id"],
+                    ) == "review"
+                ):
                     implementer = None
             if implementer is None and trow["assignee"] != reviewer:
                 implementer = trow["assignee"]

@@ -44,17 +44,30 @@ def _kickback_target(
     reviewer run to implement the reviewer's own send-back — a loop the worker
     cannot exit (reassign is CLI-fenced from inside the run; t_ee3785a1 cost
     three runs and a human keystroke). Blank or self-referential provenance
-    falls back to the LAST run not claimed from the review column: the profile
-    that actually did the implementation work. No such run returns None — the
-    caller keeps its loud refusal; routing must never invent provenance."""
+    falls back to the LAST run that is neither claimed from the review column
+    nor carries the handed-off-from profile — a reviewer run claimed from
+    READY (the legacy misroute, t_ee3785a1 run 400) implements nothing; the
+    claim column lies about the actor, the profile does not. SOLO-PROFILE
+    EXCEPTION: when NO other profile ever ran the card, its reviewer IS its
+    coder (the single-operator board, t_327353f1 review round 1 red) and a
+    second pass restores the handed-off-from profile's own implement-phase
+    run — refusing there would strand the card, which is worse than the loop
+    this guard kills. No implement-phase run returns None — the caller keeps
+    its loud refusal; routing must never invent provenance."""
     if recorded is not None and recorded != handed_off_from:
         return recorded
-    for run in conn.execute(
+    runs = conn.execute(
         "SELECT id, profile FROM task_runs WHERE task_id = ? AND profile IS NOT NULL "
         "ORDER BY id DESC LIMIT 50",
         (task_id,),
-    ).fetchall():
-        if _retry_status_for_run(conn, task_id, run["id"]) != "review":
+    ).fetchall()
+    phases = [_retry_status_for_run(conn, task_id, run["id"]) for run in runs]
+    for exclude_actor in (True, False):
+        for run, phase in zip(runs, phases):
+            if phase == "review":
+                continue
+            if exclude_actor and run["profile"] == handed_off_from:
+                continue
             return run["profile"]
     return None
 

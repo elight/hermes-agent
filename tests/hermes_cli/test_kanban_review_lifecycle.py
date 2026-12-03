@@ -1189,3 +1189,81 @@ def test_reopen_review_restores_real_implementer_past_missing_pointer(
         task = kb.get_task(conn, tid)
         assert task.status == "ready"
         assert task.assignee == "worker"
+
+
+def test_changes_requested_skips_reviewer_run_claimed_from_ready(
+    kanban_home: Path,
+) -> None:
+    """t_ee3785a1 run-400 shape: a pre-fix kernel already misrouted the
+    kickback, so the reviewer's own next run is claimed from READY, not
+    from review. The claim source then lies about who the actor is — only
+    the profile does not. The producer must stamp no implementer for a run
+    carrying the reviewer's own profile (whatever it was claimed from), and
+    the consumer's fallback must skip such runs too (t_327353f1 review
+    round 1; the loop this card exists to kill)."""
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="misrouted twice", assignee="worker")
+        kb.add_comment(conn, tid, "fixture", "deliverable: none")
+        kb.claim_task(conn, tid)
+        assert kb.request_review(conn, tid, summary="v1", reviewer="lead") is True
+        first = kb.claim_review_task(conn, tid, claimer="lead")
+        assert first is not None
+        # Legacy kernel misroute (run 399's damage): the kickback landed the
+        # card in ready with the reviewer as its assignee.
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET status = 'ready', assignee = 'lead', "
+                "claim_lock = NULL, claim_expires = NULL, current_run_id = NULL "
+                "WHERE id = ?",
+                (tid,),
+            )
+            conn.execute(
+                "UPDATE task_runs SET ended_at = 1, outcome = 'changes_requested' "
+                "WHERE id = ?",
+                (first.current_run_id,),
+            )
+        # The reviewer claims from READY (run 400's shape): a claim-source
+        # check alone can never identify this run as a reviewer run.
+        misrouted = kb.claim_task(conn, tid)
+        assert misrouted is not None
+        assert kb.request_review(
+            conn, tid, summary="oops again", reviewer="lead",
+            expected_run_id=misrouted.current_run_id,
+        ) is True
+        ev = _events(conn, tid, kind="review_requested")[-1][1]
+        assert ev["reviewer"] == "lead"
+        assert ev["implementer"] is None
+        second = kb.claim_review_task(conn, tid, claimer="lead")
+        assert second is not None
+        ok, implementer = kb.request_changes(
+            conn, tid, reason="rework", expected_run_id=second.current_run_id,
+        )
+        assert ok is True
+        assert implementer == "worker"
+        task = kb.get_task(conn, tid)
+        assert task.status == "ready" and task.assignee == "worker"
+
+
+def test_changes_requested_solo_card_kicks_back_to_its_reviewer(
+    kanban_home: Path,
+) -> None:
+    """A single-profile board: when NO other profile ever ran the card, its
+    reviewer IS its coder and the kickback must land back on them. The
+    reviewer-run skip in ``_kickback_target`` is a preference, not a ban —
+    refusing here would strand solo cards, worse than the loop the skip
+    kills (t_327353f1 review round 1; contract of the shipped redaction
+    test in test_kanban_review_surfaces.py, pinned by name)."""
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="solo", assignee="lead")
+        kb.add_comment(conn, tid, "fixture", "deliverable: none")
+        assert kb.claim_task(conn, tid) is not None
+        assert kb.request_review(conn, tid, summary="v1", reviewer="lead") is True
+        review = kb.claim_review_task(conn, tid, claimer="lead")
+        assert review is not None
+        ok, implementer = kb.request_changes(
+            conn, tid, reason="rework", expected_run_id=review.current_run_id,
+        )
+        assert ok is True
+        assert implementer == "lead"
+        task = kb.get_task(conn, tid)
+        assert task.status == "ready" and task.assignee == "lead"
