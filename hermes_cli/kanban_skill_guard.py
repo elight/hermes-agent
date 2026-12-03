@@ -42,7 +42,9 @@ Decisions (see PR):
 
 from __future__ import annotations
 
+import json
 import logging
+import sqlite3
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -69,10 +71,12 @@ def validate_skill_preload(
     try:
         from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
     except Exception:  # pragma: no cover — profiles module unimportable: no gate
+        logger.debug("skill-preload guard: profiles module unimportable", exc_info=True)
         return
     try:
         profile = normalize_profile_name(assignee or "")
     except Exception:
+        logger.debug("skill-preload guard: assignee normalisation failed", exc_info=True)
         profile = None
     if not profile:
         # Unassigned card: the assign seam validates when a profile is picked.
@@ -83,18 +87,43 @@ def validate_skill_preload(
         logger.debug(
             "kanban skill-preload guard: no live profile dir for %r; preload left "
             "unvalidated (dispatcher never spawns unknown assignees)", profile,
+            exc_info=True,
         )
         return
     try:
         _loaded, missing = _resolve_for_profile(ids, profile_home)
-    except Exception as exc:
+    except Exception:
         logger.warning(
-            "kanban skill-preload guard skipped (resolver failed): %s", exc,
+            "kanban skill-preload guard skipped (resolver failed)", exc_info=True,
         )
         return
     if not missing:
         return
     raise ValueError(_refusal(profile, action, profile_home, list(missing)))
+
+
+def validate_task_preload_on_assign(
+    conn: sqlite3.Connection,
+    task_id: str,
+    profile: Optional[str],
+) -> None:
+    """Assign-seam façade: validate the stored preload of *task_id* against *profile*.
+
+    Reads the row OUTSIDE any write txn so a ``ValueError`` here leaves the row
+    untouched (same refusal contract as :func:`validate_skill_preload`). A no-op
+    when unassigning (*profile* falsy) or when the task carries no preload.
+    """
+    if not profile:
+        return
+    row = conn.execute("SELECT skills FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    raw = row["skills"] if row is not None else None
+    if not raw:
+        return
+    try:
+        skills_now = json.loads(raw)
+    except (TypeError, ValueError):
+        return  # column unreadable: leave it to the spawn-time backstop
+    validate_skill_preload(skills_now, profile, action="assign")
 
 
 def _resolve_for_profile(ids: list[str], profile_home: str) -> tuple[list[str], list[str]]:
@@ -140,13 +169,12 @@ def _assignee_disabled_names(profile_home: str) -> frozenset[str]:
     platform a worker eventually runs under, which is not knowable at create
     time; that narrow case stays a spawn-time concern (crash backstop).
     """
-    cfg_path = Path(profile_home) / "config.yaml"
-    if not cfg_path.is_file():
-        return frozenset()
-    try:
-        import hermes_yaml  # the vendored stdlib-only YAML reader hermes_cli.config uses
+    from hermes_cli.config_backend import read_config_doc_readonly
 
-        cfg = hermes_yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+    try:
+        # The sanctioned read seam (config-reader gate); FileBackend reads this
+        # exact path. A missing config raises like open() -> nothing disabled.
+        cfg = read_config_doc_readonly(Path(profile_home) / "config.yaml") or {}
         block = cfg.get("skills") if isinstance(cfg, dict) else None
         raw = block.get("disabled") if isinstance(block, dict) else None
         if raw is None:
@@ -154,9 +182,12 @@ def _assignee_disabled_names(profile_home: str) -> frozenset[str]:
         from agent.skill_utils import ESSENTIAL_SKILLS, parse_config_string_list
 
         return frozenset(set(parse_config_string_list(raw)) - set(ESSENTIAL_SKILLS))
+    except FileNotFoundError:
+        return frozenset()
     except Exception:
         # Unreadable/odd config: treat as nothing disabled. Refusing every
         # preload because a config file is malformed would be a false refusal.
+        logger.debug("skill-preload guard: assignee config unreadable", exc_info=True)
         return frozenset()
 
 
@@ -192,8 +223,11 @@ def _resolves_for_assignee(identifier: str, disabled: frozenset[str]) -> bool:
     if error is not None or skill_md is None:
         return False
     try:
-        frontmatter, _body = parse_frontmatter(Path(skill_md).read_text(encoding="utf-8"))
+        frontmatter, _body = parse_frontmatter(
+            Path(skill_md).read_text(encoding="utf-8-sig")
+        )
     except Exception:
+        logger.debug("skill-preload guard: SKILL.md unreadable", exc_info=True)
         frontmatter = {}
     if not skill_matches_platform(frontmatter):
         return False  # skill_view refuses to load an unsupported-platform skill
@@ -210,10 +244,7 @@ def _hermes_root(profile_home: str) -> Path:
 
 
 def _display(path: Path) -> str:
-    try:
-        return str(path.expanduser())
-    except Exception:  # pragma: no cover
-        return str(path)
+    return str(path.expanduser())
 
 
 def _find_in(base: Path, sid: str) -> list[Path]:

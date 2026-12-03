@@ -31,7 +31,11 @@ from typing import Any, Iterable, Optional
 
 from hermes_cli.kanban_workflow import DEFAULT_STATUSES as VALID_STATUSES
 from hermes_cli.kanban_deliverable_gate import NoDeliverableError, gate_deliverable
-from toolsets import get_toolset_names
+from hermes_cli.kanban_skill_guard import (
+    validate_skill_preload,
+    validate_task_preload_on_assign,
+)
+from hermes_cli.kanban_db.task_skills import KNOWN_TOOLSET_NAMES, _normalize_task_skills
 from utils import unlink_files_older_than
 
 _log = logging.getLogger(__name__)
@@ -132,7 +136,6 @@ def normalize_reasoning_effort(effort: Optional[str]) -> Optional[str]:
     raise ValueError(f"reasoning_effort must be one of {allowed}, got {effort!r}")
 
 
-KNOWN_TOOLSET_NAMES = frozenset(name.casefold() for name in get_toolset_names())
 _IS_WINDOWS = sys.platform == "win32"
 KANBAN_ATTACHMENT_MAX_BYTES = 25 * 1024 * 1024  # one cap for dashboard, tools and CLI
 
@@ -1115,46 +1118,6 @@ def _project_from_source_task(
     return project_obj, project_repo
 
 
-def _normalize_task_skills(skills: Optional[Iterable[str]]) -> Optional[list[str]]:
-    """Strip/dedupe a skills list. Commas are refused (a comma-joined string must
-    not land in one argv slot); toolset names are rejected all at once because
-    agents that confuse the two usually pass several."""
-    if skills is None:
-        return None
-    cleaned: list[str] = []
-    seen: set[str] = set()
-    toolset_typos: list[str] = []
-    for s in skills:
-        if not s:
-            continue
-        name = str(s).strip()
-        if not name:
-            continue
-        if "," in name:
-            raise ValueError(
-                f"skill name cannot contain comma: {name!r} "
-                f"(pass a list of separate names instead of a comma-joined string)"
-            )
-        if name.casefold() in KNOWN_TOOLSET_NAMES:
-            toolset_typos.append(name)
-            continue
-        if name in seen:
-            continue
-        seen.add(name)
-        cleaned.append(name)
-    if toolset_typos:
-        quoted = ", ".join(repr(n) for n in toolset_typos)
-        noun = "is a toolset name" if len(toolset_typos) == 1 else "are toolset names"
-        raise ValueError(
-            f"{quoted} {noun}, not skill name(s). "
-            "Put toolsets in the assignee profile's `toolsets:` config "
-            "instead of per-task skills. Skills are named skill bundles "
-            "(e.g. `blogwatcher`, `github-code-review`); toolsets are runtime "
-            "capabilities (e.g. `web`, `browser`, `terminal`)."
-        )
-    return cleaned
-
-
 def create_task(
     conn: sqlite3.Connection, *, title: str, body: Optional[str] = None,
     assignee: Optional[str] = None, created_by: Optional[str] = None,
@@ -1222,12 +1185,10 @@ def create_task(
     )
     parents = tuple(p for p in parents if p)
     skills_list = _normalize_task_skills(skills)
-    if skills_list:
-        # Refuse a preload the assignee profile cannot resolve before the card exists:
-        # a spawn that loads NONE of the preloaded skills dies before turn one
-        # (kanban_skills_unavailable) and auto-blocks the card. See kanban_skill_guard.
-        from hermes_cli.kanban_skill_guard import validate_skill_preload
-        validate_skill_preload(skills_list, assignee, action="create")
+    # Refuse a preload the assignee cannot resolve before the card exists — a spawn
+    # that loads NONE of its preloaded skills dies before turn one
+    # (kanban_skills_unavailable) and auto-blocks the card. hermes_cli.kanban_skill_guard.
+    validate_skill_preload(skills_list, assignee, action="create")
 
     # Idempotency check BEFORE the write txn (no lock held); a concurrent-create
     # race may insert twice, the next lookup stabilises on the newest.
@@ -1462,19 +1423,10 @@ def list_tasks(
 def assign_task(conn: sqlite3.Connection, task_id: str, profile: Optional[str]) -> bool:
     """Assign/reassign; raises RuntimeError while the task is running under a claim."""
     profile = _canonical_assignee(profile)
-    if profile:
-        # Moving a card onto a profile that cannot load its skill preload re-arms the
-        # spawn crash create_task now refuses (hermes_cli.kanban_skill_guard). Checked
-        # outside the txn so a refusal (ValueError) leaves the row untouched.
-        pre = conn.execute("SELECT skills FROM tasks WHERE id = ?", (task_id,)).fetchone()
-        if pre and pre["skills"]:
-            try:
-                skills_now = json.loads(pre["skills"])
-            except (TypeError, ValueError):
-                skills_now = None
-            if skills_now:
-                from hermes_cli.kanban_skill_guard import validate_skill_preload
-                validate_skill_preload(skills_now, profile, action="assign")
+    # Moving a card onto a profile that cannot load its skill preload re-arms the
+    # spawn crash create_task refuses. Read + check happen outside the write txn
+    # so a refusal (ValueError) leaves the row untouched. hermes_cli.kanban_skill_guard.
+    validate_task_preload_on_assign(conn, task_id, profile)
     with write_txn(conn):
         row = conn.execute(
             "SELECT status, claim_lock, assignee FROM tasks WHERE id = ?", (task_id,)
