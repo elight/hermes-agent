@@ -29,6 +29,10 @@ systemd scope ...``) keeps the old first-80 rule — the systemd-scope
 cluster depends on it. Only the dispatcher's own crash grammar triggers
 the split (the head must start with the death clause), so worker output
 that merely quotes the separator can never fake one.
+
+Every component is NORMALIZED BEFORE IT IS TRUNCATED: the 80-character
+window is spent on the cause, never on noise (pid, timestamp, session
+token) the normalizer was written to remove.
 """
 
 from __future__ import annotations
@@ -66,9 +70,15 @@ def split_worker_error(error_text: str) -> tuple[str, str]:
 
 
 def _normalized(chunk: str, limit: int) -> str:
-    fp = re.sub(r"\bpid \d+\b", "pid N", chunk[:limit])
+    # NORMALIZE FIRST, TRUNCATE SECOND (review round-2 finding 1). Real
+    # worker tails open with ``Session: local-<64 hex>`` — 79 characters.
+    # Cutting to ``limit`` before substituting spent the whole window on
+    # the token and hid the cause again: 14 live cards with different
+    # causes collapsed to one key. The window must be spent on signal.
+    fp = re.sub(r"\bpid \d+\b", "pid N", chunk)
     fp = re.sub(r"\b\d{10,}\b", "<TS>", fp)
-    return _SESSION_TOKEN.sub("<session>", fp).lower().strip()
+    fp = _SESSION_TOKEN.sub("<session>", fp)
+    return fp.lower().strip()[:limit]
 
 
 def _wrapper_parts(wrapper: str) -> tuple[str, str]:

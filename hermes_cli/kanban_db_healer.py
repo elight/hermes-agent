@@ -33,7 +33,8 @@ of four groups:
 3. **Shared failure** — ``kanban.healer.shared_failure_threshold`` or more
    blocked cards share one error fingerprint (the dispatcher's own
    :func:`hermes_cli.kanban_db_dispatch._error_fingerprint`), counted only
-   among cards whose newest crash park falls inside
+   among cards whose newest park evidence (crash event, spawn refusal,
+   block, or run end) falls inside
    ``kanban.healer.shared_failure_window_hours`` (default 24): an old park
    is evidence of an OLD fault, and a first sweep over ancient parks must
    never mint a live incident (t_d63d98a8, after the 16-member false
@@ -75,6 +76,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import sqlite3
 import time
 from dataclasses import asdict, dataclass, field
@@ -707,26 +709,70 @@ def run_healer_pass(
         _kb._log.exception("kanban healer pass failed; tick continues")
 
 
-def _latest_crash_park_ts(conn: sqlite3.Connection, task_id: str) -> Optional[float]:
-    """Timestamp of the card's newest ``crashed``/``gave_up`` event, or
-    ``None`` when it has none (a park older than the event stream)."""
+#: Event kinds that book a park moment. A breaker trip writes
+#: ``gave_up``, the crash reaper writes ``crashed``, and a spawn-refusal
+#: park (host burst, t_c09f1c38's shape) books ``spawn_failed`` +
+#: ``blocked`` and NEVER a crash event — round-2 review proved anchoring
+#: on crash kinds alone made every spawn-failure park look eternally
+#: fresh (6 four-day-old systemd-scope parks counted toward a new
+#: incident). Parks older than the event stream leave only run ends.
+_PARK_EVENT_KINDS = ("crashed", "gave_up", "spawn_failed", "blocked")
+
+
+def _latest_park_ts(conn: sqlite3.Connection, task_id: str) -> Optional[float]:
+    """Timestamp of the card's newest park evidence, or ``None`` when the
+    card has no timestamped park evidence at all (the benefit-of-the-doubt
+    case — review round-2 finding 2).
+
+    Anchors on every stamp a park actually leaves: park-kind events
+    (:data:`_PARK_EVENT_KINDS`) and, for parks older than the event
+    stream, the newest closed run's ``ended_at``. The max, not the first
+    hit: a re-block after an old crash is newer evidence of why the card
+    sits blocked.
+    """
+    placeholders = ",".join("?" * len(_PARK_EVENT_KINDS))
+    marks: list[float] = []
     row = conn.execute(
-        "SELECT created_at FROM task_events WHERE task_id = ?"
-        " AND kind IN ('crashed', 'gave_up') ORDER BY id DESC LIMIT 1",
+        f"SELECT MAX(created_at) AS ts FROM task_events WHERE task_id = ?"
+        f" AND kind IN ({placeholders})",
+        (task_id, *_PARK_EVENT_KINDS),
+    ).fetchone()
+    if row and row["ts"] is not None:
+        marks.append(float(row["ts"]))
+    row = conn.execute(
+        "SELECT MAX(ended_at) AS ts FROM task_runs"
+        " WHERE task_id = ? AND ended_at IS NOT NULL",
         (task_id,),
     ).fetchone()
-    return float(row["created_at"]) if row and row["created_at"] is not None else None
+    if row and row["ts"] is not None:
+        marks.append(float(row["ts"]))
+    return max(marks) if marks else None
 
 
 def _crash_park_is_recent(parked_at: Optional[float], now: float, window_s: float) -> bool:
     """Age gate for shared-failure counting (t_d63d98a8). A park with no
-    crash event, or stamped ahead of ``now``, gets the benefit of the doubt
-    — the same trust rule as ``_park_anchor``: an untrustworthy clock is
-    never evidence of age. A park genuinely older than the window is
-    evidence of an OLD fault and must not help mint a new incident."""
+    timestamped evidence at all, or stamped ahead of ``now``, gets the
+    benefit of the doubt — the same trust rule as ``_park_anchor``: an
+    untrustworthy clock is never evidence of age. A park genuinely older
+    than the window is evidence of an OLD fault and must not help mint a
+    new incident."""
     if parked_at is None or parked_at > now:
         return True
     return (now - parked_at) <= window_s
+
+
+def _legacy_fingerprint(error_text: str) -> str:
+    """The fingerprint rule from BEFORE t_d63d98a8, frozen verbatim (main @
+    3de70b1ac7, ``kanban_db_dispatch._error_fingerprint``).
+
+    This is not dead code awaiting cleanup: every ``healer_groups`` row
+    written before the fingerprint change is keyed by THIS rule, and the
+    deploy-transition guard in ``_classify_and_open_groups`` must be able to
+    read those rows through it. Do not "fix" it to match the new
+    fingerprint — that defeats the only reason it exists."""
+    fp = re.sub(r"\bpid \d+\b", "pid N", error_text[:80])
+    fp = re.sub(r"\b\d{10,}\b", "<TS>", fp)
+    return fp.lower().strip()
 
 
 #: Run outcomes that book a genuine infra/crash failure and therefore count
@@ -836,7 +882,8 @@ def _classify_and_open_groups(
             cluster.setdefault(fp, []).append({
                 "task_id": tid, "title": task.get("title") or tid,
                 "crash_eligible": group == "crash",
-                "parked_at": _latest_crash_park_ts(conn, tid),
+                "parked_at": _latest_park_ts(conn, tid),
+                "error_text": task.get("last_failure_error") or "",
             })
 
     held: dict[str, dict] = dict(open_groups)
@@ -863,9 +910,22 @@ def _classify_and_open_groups(
         # the tell that a cluster is history, not a live shared fault.
         members = [m for m in members
                    if _crash_park_is_recent(m["parked_at"], now, window_s)]
-        if len(members) < cfg.shared_failure_threshold or fp in held:
+        if len(members) < cfg.shared_failure_threshold:
             continue
-        rel_at = released_at.get(fp)
+        # Deploy transition (review round-2, finding 3): every deployed
+        # healer_groups row is keyed by the pre-change first-80 fingerprint,
+        # so a new-key cluster is blind to it. Read the cluster through that
+        # LEGACY key too: an incident still OPEN under the old key already
+        # owns these cards (a second problem card would be a duplicate), and
+        # one RELEASED under the old key keeps #93's fresh-evidence gate. A
+        # key change must never duplicate an incident a human is dealing
+        # with — nor resurrect one a human already dealt with.
+        legacy_fps = {_legacy_fingerprint(m["error_text"]) for m in members}
+        if fp in held or legacy_fps & held.keys():
+            continue
+        rel = [released_at[x]
+               for x in ({fp} | legacy_fps) & released_at.keys()]
+        rel_at = max(rel) if rel else None
         if rel_at is not None and _fresh_rearm_evidence(
             conn, fp, rel_at, blocked_ids,
         ) is None:
