@@ -83,6 +83,7 @@ def _last_run(conn, tid):
 def test_request_review_transitions_running_to_review(kanban_home: Path) -> None:
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="impl a feature", assignee="worker")
+        kb.add_comment(conn, tid, "fixture", "deliverable: none")
         kb.claim_task(conn, tid)
         run_id = kb.get_task(conn, tid).current_run_id
         assert run_id is not None
@@ -133,6 +134,7 @@ def test_repeated_review_requests_never_triage(kanban_home: Path) -> None:
     ``block_loop_detected`` event. ``request_review`` must never do that."""
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="cycle me", assignee="worker")
+        kb.add_comment(conn, tid, "fixture", "deliverable: none")
 
         for _ in range(4):
             # Executor claims (ready->running or review->running) and finishes
@@ -170,6 +172,7 @@ def test_repeated_review_requests_never_triage(kanban_home: Path) -> None:
 def test_request_review_expected_run_id_mismatch_is_noop(kanban_home: Path) -> None:
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="stale worker", assignee="worker")
+        kb.add_comment(conn, tid, "fixture", "deliverable: none")
         kb.claim_task(conn, tid)
         real_run = kb.get_task(conn, tid).current_run_id
 
@@ -200,6 +203,7 @@ def test_request_review_refuses_to_clear_live_claim_without_ownership(
     """
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="live claim", assignee="worker")
+        kb.add_comment(conn, tid, "fixture", "deliverable: none")
         claimed = kb.claim_task(conn, tid)
         assert claimed is not None
         # This process stands in for the spawned worker: alive, fingerprinted.
@@ -227,6 +231,7 @@ def test_request_review_refuses_to_clear_live_claim_without_ownership(
     # 3) force=True: explicit human override on a fresh live-claimed task.
     with kbc.connect() as conn:
         tid2 = kb.create_task(conn, title="forced", assignee="worker")
+        kb.add_comment(conn, tid2, "fixture", "deliverable: none")
         assert kb.claim_task(conn, tid2) is not None
         assert kb.request_review(conn, tid2, summary="override", force=True) is True
         assert kb.get_task(conn, tid2).status == "review"
@@ -239,6 +244,7 @@ def test_request_review_malformed_provenance_gets_distinct_reason(
     the generic 'unknown id or not in running/ready'."""
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="provenance", assignee="builder")
+        kb.add_comment(conn, tid, "fixture", "deliverable: none")
         claimed = kb.claim_task(conn, tid)
         assert kb.request_review(
             conn, tid, summary="v1", reviewer="reviewer",
@@ -289,6 +295,7 @@ def test_request_review_whitespace_only_summary_does_not_crash(
     """
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="blank summary", assignee="worker")
+        kb.add_comment(conn, tid, "fixture", "deliverable: none")
         kb.claim_task(conn, tid)
         run_id = kb.get_task(conn, tid).current_run_id
 
@@ -313,6 +320,7 @@ def test_complete_task_closes_review_to_done(kanban_home: Path) -> None:
     completable by a human approval via ``complete_task``."""
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="approve me", assignee="worker")
+        kb.add_comment(conn, tid, "fixture", "deliverable: none")
         kb.claim_task(conn, tid)
         kb.request_review(
             conn, tid, summary="ready",
@@ -342,6 +350,7 @@ def test_review_requested_event_is_claimable_for_wake(kanban_home: Path) -> None
     so later review cycles keep notifying."""
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="wake me", assignee="worker")
+        kb.add_comment(conn, tid, "fixture", "deliverable: none")
         kbn.add_notify_sub(
             conn,
             task_id=tid,
@@ -392,6 +401,7 @@ def test_review_dispatch_gate_prevents_phantom_reviewer(
 
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="park", assignee="worker")
+        kb.add_comment(conn, tid, "fixture", "deliverable: none")
         kb.claim_task(conn, tid)
         kb.request_review(
             conn, tid, summary="done",
@@ -446,6 +456,7 @@ def test_active_pr_guard_skipped_for_review_lane_but_defers_ready_lane(
     with kbc.connect() as conn:
         # Review-lane task with a fresh PR comment.
         review_id = kb.create_task(conn, title="review me", assignee="reviewer")
+        kb.add_comment(conn, review_id, "fixture", "deliverable: none")
         claimed = kb.claim_task(conn, review_id)
         assert claimed is not None
         kb.add_comment(conn, review_id, author="worker", body=pr_comment)
@@ -455,6 +466,7 @@ def test_active_pr_guard_skipped_for_review_lane_but_defers_ready_lane(
         )
         # Ready-lane task with the same fresh PR comment.
         ready_id = kb.create_task(conn, title="already PRed", assignee="worker")
+        kb.add_comment(conn, ready_id, "fixture", "deliverable: none")
         kb.add_comment(conn, ready_id, author="worker", body=pr_comment)
 
         assert kbd.check_respawn_guard(conn, ready_id) == "active_pr"
@@ -515,8 +527,10 @@ def test_active_pr_guard_lifts_for_profile_handed_the_card_after_the_pr(
 
     with kbc.connect() as conn:
         dev_id = kb.create_task(conn, title="dev own pr", assignee="dev")
+        kb.add_comment(conn, dev_id, "fixture", "deliverable: none")
         kb.add_comment(conn, dev_id, author="dev", body=pr_comment)
         closer_id = kb.create_task(conn, title="closer recovery", assignee="dev")
+        kb.add_comment(conn, closer_id, "fixture", "deliverable: none")
         kb.add_comment(conn, closer_id, author="dev", body=pr_comment)
         _backdate_comments(conn, closer_id)
         assert kb.assign_task(conn, closer_id, "closer") is True
@@ -553,6 +567,7 @@ def test_active_pr_guard_holds_through_same_profile_reassign_and_unassign(
     pr_comment = "Opened https://github.com/example/repo/pull/44 for review."
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="same assign", assignee="dev")
+        kb.add_comment(conn, tid, "fixture", "deliverable: none")
         kb.add_comment(conn, tid, author="dev", body=pr_comment)
         _backdate_comments(conn, tid)
         assert kb.assign_task(conn, tid, "dev") is True
@@ -573,6 +588,93 @@ def test_active_pr_guard_holds_through_same_profile_reassign_and_unassign(
         assert kbd.check_respawn_guard(conn, tid) is None
 
 
+def test_active_pr_guard_lifts_on_same_second_changes_requested(
+    kanban_home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """review -> changes_requested -> ready must survive same-second writes.
+
+    t_b13a4839, proven live: the reviewer's findings comment quotes the PR URL
+    and ``request_changes`` writes its ``changes_requested`` event the same
+    second (timestamps are second-granularity). The old strict-after lift could
+    not order the two, so the card stayed ``active_pr`` forever and the whole
+    review loop deadlocked (6/6 island cards + gpud t_50117016). The reviewer's
+    handoff is exactly the event meant to re-enter the loop — it lifts on a tie.
+    """
+    import hermes_cli.config as cfgmod
+    import hermes_cli.profiles as profmod
+
+    monkeypatch.setattr(profmod, "profile_exists", lambda name: True)
+    monkeypatch.setattr(
+        cfgmod, "load_config", lambda *a, **k: {"kanban": {"review_dispatch": True}},
+    )
+
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="review loop", assignee="dev")
+        claim = kb.claim_task(conn, tid)
+        assert claim is not None
+        kb.add_comment(conn, tid, author="dev",
+                       body="Opened https://github.com/example/repo/pull/4521 for review.")
+        assert kb.request_review(
+            conn, tid, summary="PR up", reviewer="reviewer",
+            expected_run_id=claim.current_run_id,
+        )
+        review = kb.claim_review_task(conn, tid)
+        assert review is not None
+        # The reviewer's voice, same second by construction: a findings
+        # comment quoting the PR (what kanban_comment writes), then the
+        # changes_requested handoff.
+        kb.add_comment(conn, tid, author="reviewer",
+                       body="Fix both defects in https://github.com/example/repo/pull/4521.")
+        assert kb.request_changes(
+            conn, tid, reason="two defects", expected_run_id=review.current_run_id,
+        ) == (True, "dev")
+        assert kb.get_task(conn, tid).status == "ready"
+
+        assert kbd.check_respawn_guard(conn, tid) is None
+        res = kbd.dispatch_once(conn, dry_run=True)
+        assert tid in [s[0] for s in res.spawned]
+
+
+def test_active_pr_guard_lifts_on_same_second_review_reopened(
+    kanban_home: Path,
+) -> None:
+    """The operator ``reopen --reason`` writes its comment beside the event.
+
+    ``_cmd_reopen_review`` appends the CHANGES-REQUESTED reason comment (which
+    quotes the PR) in the same second as ``review_reopened``; an operator
+    pulling the card back out of review is an explicit handoff and must lift
+    the guard on a tie, exactly like ``changes_requested``.
+    """
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="reopen loop", assignee="dev")
+        claim = kb.claim_task(conn, tid)
+        kb.add_comment(conn, tid, author="dev",
+                       body="Opened https://github.com/example/repo/pull/77 for review.")
+        assert kb.request_review(
+            conn, tid, summary="PR up", reviewer="reviewer",
+            expected_run_id=claim.current_run_id,
+        )
+        kb.add_comment(conn, tid, author="operator",
+                       body="CHANGES REQUESTED: see https://github.com/example/repo/pull/77")
+        assert kb.reopen_review_task(conn, tid) is True
+        assert kbd.check_respawn_guard(conn, tid) is None
+
+
+def test_describe_suppression_names_guarded_task_ids() -> None:
+    """The stuck-dispatcher warn must name the guarded cards, not just count
+    them. t_b13a4839: the ready queue sat non-empty for 1000+ ticks while the
+    suppression line showed only ``active_pr=6`` — the operator could not see
+    WHICH cards were held, so the deadlock was invisible until a worker
+    comment reconstructed it."""
+    res = kbd.DispatchResult(
+        respawn_guarded=[("t_aaaaaaaaaaaaaaaa", "active_pr"),
+                         ("t_bbbbbbbbbbbbbbbb", "blocker_auth")],
+    )
+    held = kbd.describe_suppression([res])
+    assert "t_aaaaaaaaaaaaaaaa" in held
+    assert "t_bbbbbbbbbbbbbbbb" in held
+
+
 def test_active_pr_guard_lifts_for_implementer_after_changes_requested(
     kanban_home: Path,
 ) -> None:
@@ -582,6 +684,7 @@ def test_active_pr_guard_lifts_for_implementer_after_changes_requested(
     pr_comment = "Opened https://github.com/example/repo/pull/44 for review."
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="changes requested", assignee="dev")
+        kb.add_comment(conn, tid, "fixture", "deliverable: none")
         claimed = kb.claim_task(conn, tid)
         kb.add_comment(conn, tid, author="dev", body=pr_comment)
         _backdate_comments(conn, tid)
@@ -598,6 +701,7 @@ def test_active_pr_guard_lifts_for_implementer_after_changes_requested(
         assert kbd.check_respawn_guard(conn, tid) is None
 
         done_id = kb.create_task(conn, title="recent success", assignee="dev")
+        kb.add_comment(conn, done_id, "fixture", "deliverable: none")
         kb.claim_task(conn, done_id)
         assert kb.complete_task(conn, done_id, summary="done") is True
         with kb.write_txn(conn):
@@ -657,6 +761,7 @@ def test_review_dispatch_preserves_task_skills_and_adds_reviewer_skill(
             assignee="reviewer",
             skills=["domain-specific-review"],
         )
+        kb.add_comment(conn, task_id, "fixture", "deliverable: none")
         implementation = kb.claim_task(conn, task_id)
         assert implementation is not None
         assert kb.request_review(
@@ -700,12 +805,14 @@ def test_review_dispatch_honors_global_and_per_profile_caps(
 
     with kbc.connect() as conn:
         running_id = kb.create_task(conn, title="already running", assignee="builder")
+        kb.add_comment(conn, running_id, "fixture", "deliverable: none")
         running = kb.claim_task(conn, running_id)
         assert running is not None
 
         review_ids: list[str] = []
         for title in ("review one", "review two"):
             task_id = kb.create_task(conn, title=title, assignee="reviewer")
+            kb.add_comment(conn, task_id, "fixture", "deliverable: none")
             implementation = kb.claim_task(conn, task_id)
             assert implementation is not None
             assert kb.request_review(
@@ -765,6 +872,7 @@ def test_reopen_review_task_returns_to_ready(kanban_home: Path) -> None:
     NOT touch ``block_recurrences`` (review was never a block)."""
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="reopen me", assignee="worker")
+        kb.add_comment(conn, tid, "fixture", "deliverable: none")
         kb.claim_task(conn, tid)
         kb.request_review(
             conn, tid, summary="v1", reviewer="reviewer",
@@ -796,6 +904,7 @@ def test_review_cycle_end_to_end(kanban_home: Path) -> None:
     until done."""
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="cycle", assignee="worker")
+        kb.add_comment(conn, tid, "fixture", "deliverable: none")
 
         # Pass 1: implement -> review.
         kb.claim_task(conn, tid)
@@ -834,6 +943,7 @@ def test_request_review_on_unclaimed_ready_synthesizes_run(kanban_home: Path) ->
     synthesized run so the reviewer keeps the context."""
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="ready then review", assignee="worker")
+        kb.add_comment(conn, tid, "fixture", "deliverable: none")
         assert kb.get_task(conn, tid).status == "ready"
         assert kb.get_task(conn, tid).current_run_id is None
 
@@ -855,6 +965,7 @@ def test_reviewer_reassigns_for_autonomous_dispatch(kanban_home: Path) -> None:
     """An explicit reviewer routes the review run while preserving implementer provenance."""
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="route reviewer", assignee="worker")
+        kb.add_comment(conn, tid, "fixture", "deliverable: none")
         claimed = kb.claim_task(conn, tid)
         assert claimed is not None
         ok = kb.request_review(
@@ -875,6 +986,7 @@ def test_review_handoff_without_live_run_attributes_run_to_implementer(kanban_ho
     the rewrite, not the reviewer read back off the mutated row."""
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="handoff attribution", assignee="worker")
+        kb.add_comment(conn, tid, "fixture", "deliverable: none")
         assert kb.request_review(conn, tid, summary="ready", reviewer="lead-reviewer") is True
         assert kb.get_task(conn, tid).assignee == "lead-reviewer"
         run = conn.execute(
@@ -897,6 +1009,7 @@ def test_review_handoff_of_card_assigned_to_its_reviewer_records_no_implementer(
     *none*, and the rejection must refuse rather than misroute."""
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="already applied", assignee="reviewer-a")
+        kb.add_comment(conn, tid, "fixture", "deliverable: none")
         assert kb.request_review(
             conn, tid, summary="review this", reviewer="reviewer-a",
         ) is True
@@ -923,6 +1036,7 @@ def test_synthesized_run_for_unassigned_card_keeps_null_profile(kanban_home: Pat
     sentinel must not turn "unassigned" into a re-read of the row)."""
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="unassigned handoff")
+        kb.add_comment(conn, tid, "fixture", "deliverable: none")
         assert kb.block_task(conn, tid, reason="waiting on upstream") is True
         run = conn.execute(
             "SELECT profile, outcome FROM task_runs WHERE task_id = ? ORDER BY id DESC LIMIT 1", (tid,),

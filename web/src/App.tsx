@@ -6,7 +6,6 @@ import {
   useMemo,
   useRef,
   useState,
-  type ComponentProps,
   type ComponentType,
   type FocusEvent,
   type MouseEvent,
@@ -72,11 +71,7 @@ import { AuthWidget } from "@/components/AuthWidget";
 import { PageHeaderProvider } from "@/contexts/PageHeaderProvider";
 import { useProfileScope } from "@/contexts/useProfileScope";
 import { ProfileSwitcher } from "@/components/ProfileSwitcher";
-import { ProfileScopeBanner } from "@/components/ProfileScopeBanner";
-import { MemoryPressureBanner } from "@/components/MemoryPressureBanner";
-import { ProviderLocksBanner } from "@/components/ProviderLocksBanner";
-import { MultiplexStandaloneBanner } from "@/components/MultiplexStandaloneBanner";
-import { SharedMetricsConsentBanner } from "@/components/SharedMetricsConsentBanner";
+import { ShellNotices } from "@/components/ShellNotices";
 import { useSystemActions } from "@/contexts/useSystemActions";
 import type { SystemAction } from "@/contexts/system-actions-context";
 // Route pages are lazy-loaded so the initial dashboard shell does not pay for
@@ -374,21 +369,6 @@ function buildRoutes(
 
 const SIDEBAR_COLLAPSED_KEY = "hermes-sidebar-collapsed";
 
-/** The status-banner stack under the header. A component of its own so the App
- *  function stays inside its size cap: new banners land here, not inside App. */
-function AppBanners({
-  sidebarStatus,
-}: {
-  sidebarStatus: ComponentProps<typeof MemoryPressureBanner>["status"];
-}) {
-  return (
-    <>
-      <MemoryPressureBanner status={sidebarStatus} />
-      <ProviderLocksBanner />
-    </>
-  );
-}
-
 export default function App() {
   const { t } = useI18n();
   const { pathname } = useLocation();
@@ -593,10 +573,7 @@ export default function App() {
           stacked three offsets (NS-656 review P3). One spacer, applied once. */}
       <div aria-hidden className="h-14 shrink-0 lg:hidden" />
       <PluginSlot name="header-banner" />
-      <ProfileScopeBanner />
-      <AppBanners sidebarStatus={sidebarStatus} />
-      <MultiplexStandaloneBanner status={sidebarStatus} />
-      <SharedMetricsConsentBanner />
+      <ShellNotices status={sidebarStatus} />
 
       <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
         <div className="flex min-h-0 min-w-0 flex-1">
