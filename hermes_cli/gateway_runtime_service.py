@@ -105,6 +105,38 @@ def _exists(path: Path) -> bool:
         return False
 
 
+def _identity_at_start_reread(command: list[str], unit: str, deadline: float,
+                              home: Path, system: bool) -> dict[str, str] | None:
+    """Second manager read after an identity-at-start refusal; fresh props if it verifies clean.
+
+    A single dirty sample is not a verdict: ``systemctl set-property``/``systemctl edit`` and the
+    backend-migration env drop-in all land through ``daemon-reload``, and a check racing the
+    reload window can see an identity-mutating property for an instant that the unit does not
+    carry (2026-11-30: one such instant refused eight cards). A refusal that survives the
+    re-read is the unit's real state, unchanged.
+    """
+    from hermes_cli.gateway_runtime_service_identity import (
+        ForeignRoot, SYSTEMD_IDENTITY_PROPERTIES, verify_systemd)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.5:
+        return None
+    time.sleep(min(0.25, remaining * 0.25))
+    result = _run([*command, "show", unit, "--no-pager", "--all",
+                   "--property=LoadState,ActiveState,SubState,UnitFileState,"
+                   + ",".join(SYSTEMD_IDENTITY_PROPERTIES)], deadline)
+    props = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    if result.returncode or props.get("LoadState") != "loaded":
+        return None
+    environment = _run([*command, "show-environment"], deadline)
+    if environment.returncode:
+        return None
+    try:
+        verify_systemd(props, environment.stdout, home, system=system)
+    except (ValueError, ForeignRoot):
+        return None
+    return props
+
+
 def _systemd(home: Path, deadline: float) -> ExistingService | None:
     from hermes_cli import gateway as gw
     from hermes_cli.service_manager import _s6_running
@@ -158,7 +190,14 @@ def _systemd(home: Path, deadline: float) -> ExistingService | None:
             reason = str(exc)
             if reason in {"profile_mismatch", "service_account_mismatch"}:
                 raise RuntimeStartError(reason) from None
-            raise RuntimeStartError("service_identity_unverified", detail=_unverified_detail(exc)) from None
+            fresh = (_identity_at_start_reread(command, unit, deadline, home, system)
+                     if getattr(exc, "identity_at_start", False) else None)
+            if fresh is not None and fresh.get("ActiveState") in {"inactive", "active", "activating", "reloading"}:
+                # The first read caught the manager mid reload; the unit verifies clean twice over.
+                state = fresh["ActiveState"]
+            else:
+                raise RuntimeStartError("service_identity_unverified",
+                                        detail=_unverified_detail(exc)) from None
         found.append(ExistingService("systemd", tuple([*command, "--no-ask-password", "start", unit]),
                                      state != "inactive"))
     if len(found) > 1:

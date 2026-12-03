@@ -17,6 +17,7 @@ import pytest
     ("missing_identity", "service_identity_unverified"),
     ("omitted_empty_exec_lists", "deadline"),
     ("env_file", "service_identity_unverified"), ("dynamic_user", "service_identity_unverified"),
+    ("flap_identity", "deadline"),
     ("wrong_command", "service_identity_unverified"), ("command_profile", "profile_mismatch"),
     ("dropin_home", "profile_mismatch"), ("manager_home", "profile_mismatch"),
 ])
@@ -84,8 +85,15 @@ def test_ensure_checks_effective_service_binding_before_start(tmp_path, monkeypa
         # An older default install may rely on the user manager's HOME.
         props['Environment'] = 'HERMES_SUPERVISED_CHILD=1'
         manager_env = f'HOME={tmp_path}\n'
+    props_list = None
+    if case == "flap_identity":
+        # 2026-11-30 storm: drop-in churn (`systemctl set-property`/`edit`, a backend-migration
+        # env drop-in appearing then disappearing) can leave an identity-mutating property on the
+        # LOADED unit for only an instant. One dirty sample is not a verdict; the second read decides.
+        props_list = [dict(props, EnvironmentFiles=f'{tmp_path / "10-lcm.env"} (ignore_errors=no)'), props]
     definition = tmp_path / "effective.json"
-    definition.write_text(json.dumps({'props': props, 'system': False, 'env': manager_env}), encoding="utf-8")
+    definition.write_text(json.dumps({'props': props, 'system': False, 'env': manager_env,
+                                      'props_list': props_list}), encoding="utf-8")
     calls = tmp_path / 'calls.jsonl'
     executable = tmp_path / 'inert-supervisor'
     executable.write_text('#!' + sys.executable + '\nimport json,sys\nfrom pathlib import Path\n'
@@ -93,6 +101,11 @@ def test_ensure_checks_effective_service_binding_before_start(tmp_path, monkeypa
         + 'with (p/"calls.jsonl").open("a") as f: f.write(json.dumps(sys.argv[1:])+"\\n")\n'
         + 'if "show-environment" in sys.argv: print(d["env"])\n'
         + 'elif "show" in sys.argv:\n'
+        + ' ls=d.get("props_list")\n'
+        + ' if ls:\n'
+        + '  cs=[json.loads(line) for line in (p/"calls.jsonl").read_text().splitlines()]\n'
+        + '  n=sum(1 for c in cs[:-1] if "show" in c and "show-environment" not in c)\n'
+        + '  d=dict(d, props=ls[min(n, len(ls)-1)])\n'
         + ' if ("--user" not in sys.argv) == d["system"]: print("\\n".join(k+"="+v for k,v in d["props"].items()))\n'
         + ' else: print("LoadState=not-found")\n'
         + 'elif "start" not in sys.argv: sys.exit(91)\n', encoding='utf-8')
@@ -106,6 +119,14 @@ def test_ensure_checks_effective_service_binding_before_start(tmp_path, monkeypa
     starts = [cmd for cmd in commands if 'start' in cmd]
     assert len(starts) == (1 if reason == 'deadline' else 0)
     assert all('--no-ask-password' in cmd for cmd in starts)
+    if reason == "service_identity_unverified" and case in {"env_file", "dynamic_user"}:
+        # The refusal must name the property that actually fired (it used to carry only a static
+        # candidate list), and an identity-at-start refusal must be re-confirmed against the
+        # manager before it is final — a single sample can catch a drop-in swap in flight.
+        assert {"env_file": "EnvironmentFiles=", "dynamic_user": "DynamicUser=yes"}[case] in (result.detail or "")
+    if case in {"env_file", "dynamic_user", "flap_identity"}:
+        shows = [cmd for cmd in commands if 'show' in cmd and 'show-environment' not in cmd]
+        assert len(shows) >= 2, f"the identity verdict must rest on two manager reads: {commands}"
     assert unit.read_bytes() == original
     assert not (home / 'logs').exists()
 

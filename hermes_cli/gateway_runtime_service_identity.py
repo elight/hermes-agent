@@ -27,9 +27,15 @@ SYSTEMD_OMITTED_WHEN_EMPTY = ("EnvironmentFiles", "ExecStartPre", "ExecCondition
 class Unverified(ValueError):
     """``str()`` stays the reason code callers map; ``check`` names the rule the definition broke."""
 
-    def __init__(self, check: str):
+    def __init__(self, check: str, identity_at_start: bool = False):
         super().__init__("service_identity_unverified")
         self.check = check
+        # True when the fired rule rejected loaded systemd properties that can change the unit's
+        # identity at start. The ensure path re-reads the manager once before accepting such a
+        # refusal: a concurrent ``systemctl set-property``/``systemctl edit`` or a drop-in swap
+        # caught mid ``daemon-reload`` can expose a property for an instant that the unit does
+        # not carry (the 2026-11-30 storm refused eight cards on one such sample).
+        self.identity_at_start = identity_at_start
 
 
 def _unverified(check: str) -> NoReturn:
@@ -193,6 +199,31 @@ def apply_unset_environment(env: dict[str, str], value: str) -> dict[str, str]:
     return env
 
 
+def _identity_at_start_mutations(props: dict[str, str]) -> list[tuple[str, str]]:
+    """The (property, loaded value) pairs in *props* that can change the unit's identity at start:
+    they alter the execution account, environment or mount namespace between verification and start,
+    and ``show`` does not expose the resulting identity. ``props`` is the manager-loaded view, not
+    the unit file: a drop-in (or ``systemctl set-property``) can set these invisibly to the file."""
+    mutations: list[tuple[str, str]] = []
+    if props["DynamicUser"] != "no":
+        mutations.append(("DynamicUser", props["DynamicUser"]))
+    mutations += [(key, value) for key in ("EnvironmentFiles", "PAMName", "RootDirectory",
+                                           "RootImage", "ExecStartPre", "ExecCondition")
+                  if (value := props[key])]
+    return mutations
+
+
+def _identity_at_start_refusal(fired: list[tuple[str, str]], props: dict[str, str]) -> str:
+    """The static candidate list hid WHICH rule fired through the whole 2026-11-30 storm; name the
+    fired property and its loaded value first, then the loaded drop-ins — the usual reason a
+    property appears that the unit file on disk does not contain."""
+    tripping = ", ".join(f"{key}={value[:80]}" for key, value in fired)
+    refusal = f"the loaded unit sets {tripping}, which can change its identity at start"
+    if dropins := (props.get("DropInPaths") or "").split():
+        refusal += "; loaded drop-ins: " + " ".join(dropins)
+    return refusal
+
+
 def verify_systemd(props: dict[str, str], manager_env: str, home: Path, *, system: bool) -> None:
     import pwd
 
@@ -201,13 +232,8 @@ def verify_systemd(props: dict[str, str], manager_env: str, home: Path, *, syste
     props = {**{key: "" for key in SYSTEMD_OMITTED_WHEN_EMPTY}, **props}
     if not all(key in props for key in SYSTEMD_IDENTITY_PROPERTIES):
         _unverified("systemctl show omitted an identity property")
-    # These can change the execution account, environment, mount namespace, or
-    # definitions at start time; show does not expose their resulting identity.
-    if props["DynamicUser"] != "no" or any(props[key] for key in (
-        "EnvironmentFiles", "PAMName", "RootDirectory", "RootImage", "ExecStartPre", "ExecCondition",
-    )):
-        _unverified("the unit can change its identity at start (DynamicUser, EnvironmentFiles, PAMName, "
-                    "RootDirectory, RootImage, ExecStartPre or ExecCondition)")
+    if fired := _identity_at_start_mutations(props):
+        raise Unverified(_identity_at_start_refusal(fired, props), identity_at_start=True)
     user = props["User"]
     uid = os.getuid()  # windows-footgun: ok — native systemd only
     if user:
