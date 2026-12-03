@@ -797,7 +797,37 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             authority.register_approval(session_id, generation, self._ctx.session_key, approval_data,
                                         timeout_s=local_viewer_events.prompt_timeout_s(self, "approval"))
 
-    def _render_approval_sync(self, approval_data: dict, *, background=False) -> None:
+    def _approval_attention_targets(self, approval_data: dict) -> tuple:
+        """Platform-native ids to mention on line 1 of an approval prompt (audit 2026-11-28).
+
+        Resolution order: the turn's requester (inbound metadata) → the pending entry's requester
+        → its named approvers. ``*`` ("anyone admitted") is not a person and never becomes a
+        mention. Only adapters whose mentions are real notifications (``approval_attention_mentions``)
+        are consulted; elsewhere this is empty and the card renders exactly as before. The ids come
+        from the gateway's own metadata/authority — never from agent-authored text.
+        """
+        adapter = self._ctx._status_adapter
+        if not getattr(type(adapter), "approval_attention_mentions", False):
+            return ()
+        metadata = self._ctx._status_thread_metadata or {}
+        requester = str(metadata.get("requester_user_id") or "").strip()
+        if requester:
+            return (requester,)
+        # Cron/wake/automation turns carry no inbound metadata requester; the queue entry's
+        # authority (who asked + who config named) does.
+        try:
+            from tools.approval import list_gateway_approval_authority
+            rows = list_gateway_approval_authority(self._ctx.session_key or "")
+        except Exception:  # attention is best-effort: a lookup failure must not swallow the prompt
+            logger.debug("approval attention: authority lookup failed", exc_info=True)
+            rows = []
+        row = next((r for r in rows if r.get("request_id") == approval_data.get("request_id")), None) or {}
+        requester = str(row.get("requester_id") or "").strip()
+        if requester and requester != "*":
+            return (requester,)
+        return tuple(sorted({a for a in (str(x).strip() for x in (row.get("approvers") or [])) if a and a != "*"}))
+
+    def _render_approval_sync(self, approval_data: dict, *, background: bool = False) -> None:
         """Send the approval request from the agent thread: the adapter's interactive button
         approvals (``send_exec_approval``) when available, else plain text with ``/approve`` steps."""
         from gateway.run import _approval_send_outcome, _interim_metadata, _redact_approval_command
@@ -815,6 +845,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         cmd = _redact_approval_command(approval_data.get("command", ""))
         desc = _redact_approval_command(approval_data.get("description")) or ea_default_reason_text()
         flags = {k: approval_data.get(k, d) for k, d in (("allow_permanent", True), ("allow_session", True), ("smart_denied", False))}
+        # Line-1 attention mention on platforms where a mention is a real notification (Matrix).
+        attention = self._approval_attention_targets(approval_data)
         # Check the *class*, not the instance — MagicMock auto-creates attributes in tests.
         if _renders_exec_approval_buttons(type(adapter)):
             try:
@@ -822,7 +854,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                     adapter.send_exec_approval(
                         chat_id=ctx._status_chat_id, command=cmd, session_key=ctx.session_key or "",
                         description=desc, metadata=ctx._status_thread_metadata,
-                        request_id=approval_data.get("request_id"), **flags,
+                        request_id=approval_data.get("request_id"), attention=attention, **flags,
                     ),
                     "send_exec_approval scheduling error",
                 )
@@ -888,6 +920,13 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         # in Slack threads and reserved by Matrix clients.
         msg = approval_text_prompt(adapter, ctx._status_chat_id, ctx.session_key or "", approval_data.get("request_id"),
                                    cmd, desc, getattr(adapter, "typed_command_prefix", "/"), **flags)
+        # Same attention line as the card path: with no card to decorate, the mention opens
+        # the sent text. Fall back to the adapter's pinned handles when no identity is known.
+        _tokens = attention or (
+            tuple(getattr(adapter, "approval_attention_handles", ()) or ())
+            if getattr(type(adapter), "approval_attention_mentions", False) else ())
+        if _tokens:
+            msg = " ".join(_tokens) + "\n\n" + msg
         try:
             # Mark as approval prompt: WeCom routes it through the control lane and Telegram pushes it
             # in "important" mode (#132516). Never ``notify`` — A2A reads that as the turn-final reply.
