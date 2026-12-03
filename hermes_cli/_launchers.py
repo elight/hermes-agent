@@ -72,6 +72,32 @@ def runtime_command(repo_root: Path, args=(), *, module: str = "hermes_cli.main"
     return [str(python), "-I", "-c", bootstrap, *args]
 
 
+def normalized_gateway_replay_argv(repo_root: Path, argv: list[str]) -> list[str]:
+    """Rebuild a captured gateway command line into this install's launch contract.
+
+    A running gateway's live argv is whatever form it was exec'd in, and the
+    ``python -m hermes_cli.main ...`` form only resolves when the launcher's cwd or
+    PYTHONPATH happens to carry the checkout: a replay under a clean env and a foreign
+    cwd dies at import with ModuleNotFoundError (the 2026-12-03 update-resume replay
+    blacked out a standalone gateway three times over exactly this). The rebuild drops
+    the recorded interpreter and its path flags in favour of ``runtime_command`` — the
+    bootstrap that injects the checkout's sys.path at start — and keeps every Hermes
+    argument (subcommand, --profile, --quiet, --replace) exactly as recorded. A command
+    line with no recognizable hermes entry point — a custom wrapper, or an
+    already-normalized bootstrap, which makes this idempotent — is returned unchanged:
+    replaying beats guessing.
+    """
+    entry = -1  # index of the entry-point token; the Hermes args start after it
+    for i, token in enumerate(argv):
+        if (token == "hermes_cli.main" and i > 0 and argv[i - 1] == "-m") or \
+                token.replace("\\", "/").endswith("/hermes_cli/main.py"):
+            entry = i
+            break
+    if entry < 0 or entry + 1 >= len(argv):
+        return list(argv)
+    return runtime_command(Path(repo_root), argv[entry + 1:])
+
+
 def print_runtime_command(repo_root: Path, argv: list[str]) -> None:
     """Machine boundary for consumers holding the exact published launcher."""
     import argparse

@@ -58,7 +58,11 @@ _REPLAY_ENVS: dict[str, dict] = {}
 _LEFT_PENDING: dict[int, int] = {}
 
 _STOP_TIMEOUT_S = 120.0
-_READY_TIMEOUT_S = 30.0
+# Boot-to-serving for a standalone profile that runs MCP servers measures minutes
+# (discovery era; ~3.5 min on 2026-12-03 vs the old 30s window, which guaranteed this
+# timeout for slow homes). A child that dies (bad argv, refused replace) is still caught
+# by the poll below on the next tick, so the window only bounds a boot that hangs.
+_READY_TIMEOUT_S = 300.0
 
 
 class PauseRefused(RuntimeError):
@@ -599,14 +603,38 @@ def _bare_replay_env(home: str) -> dict:
 
 def _relaunch_bare(entry: dict) -> int:
     """Replay a bare gateway from its recorded argv under its recorded home; the new PID once it
-    is serving. A gateway already serving that home (an earlier attempt's) is adopted instead."""
-    if (existing := _gateway_on_home(entry["home"], {int(entry["pid"])})) is not None:
-        return existing
+    is serving. A gateway already serving that home (an earlier attempt's) is adopted instead.
+    The home may still be held by the very gateway this pause stopped — told to stop, still
+    draining. Aborting beside it is not an option: the replay waits out the stop budget, then
+    replays with ``--replace`` and takes the home (an un-replaced replay just exits 1 next to a
+    running gateway; update 2026-12-03)."""
+    old = int(entry["pid"])
+    replace = False
+    if (serving := _gateway_on_home(entry["home"], set())) is not None:
+        if serving != old:
+            return serving  # a gateway other than the stopped one serves the home: adopt it
+        replace = bool(_wait_gone([serving], _STOP_TIMEOUT_S, {serving: entry.get("ct")}))
     logs = Path(entry["home"]) / "logs"
     logs.mkdir(parents=True, exist_ok=True)
     env = _bare_replay_env(entry["home"])
+    argv = list(entry["argv"])
+    try:
+        # Rebuild the recorded interpreter form: a captured `python -m hermes_cli.main`
+        # resolves only through the original launcher's cwd/PYTHONPATH, both gone here.
+        # Tokens recorded before this fix replay through the same repair (#defect 1).
+        from hermes_cli._launchers import normalized_gateway_replay_argv
+        from hermes_cli.gateway import PROJECT_ROOT
+        argv = normalized_gateway_replay_argv(PROJECT_ROOT, argv)
+    except Exception as exc:  # health: allow BLE001 — raw argv still beats no respawn
+        # But never silently: the last time this degraded it blacked a gateway out for
+        # ten minutes with only a ModuleNotFoundError at the end of the log to show it.
+        with suppress(OSError):
+            (logs / "gateway-update-resume.log").open("ab").write(
+                f"replay: launch-contract rebuild failed ({exc!r}); replaying the recorded argv verbatim\n".encode())
+    if replace and "--replace" not in argv:
+        argv.append("--replace")
     with open(logs / "gateway-update-resume.log", "ab") as log:
-        proc = subprocess.Popen(list(entry["argv"]), env=env, stdin=subprocess.DEVNULL, stdout=log,
+        proc = subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=log,
                                 # detached-spawn: ok — resumes the paused gateway after an update; it must outlive the updater
                                 stderr=subprocess.STDOUT, start_new_session=True, close_fds=True)
     deadline = time.monotonic() + _READY_TIMEOUT_S
