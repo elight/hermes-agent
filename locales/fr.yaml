@@ -739,6 +739,7 @@ gateway:
       ```
       {command}
       ```
+    restart_cancelled_notice: "⚠️ La demande d'approbation `{request_id}` de la session précédente a été ANNULÉE : Hermes a redémarré pendant l'attente et la commande n'a PAS été exécutée. Rien n'est en attente — demandez-la de nouveau si vous la voulez toujours."
     action_once: "Autoriser une fois"
     action_session: "Autoriser (session)"
     action_always: "Toujours autoriser"

@@ -646,6 +646,7 @@ gateway:
     smart_deny_heading: "⚠️ **스마트 거부 — 한 번의 작업에 대한 소유자 재정의:**"
     timed_out_notice: "⌛ {window} 후 승인 시간이 초과되어 명령이 실행되지 않았어요. 여전히 원하시면 다시 요청하시거나, config.yaml의 approvals.timeout을 늘려 주세요."
     timed_out_card_body: "{notice}\n```\n{command}\n```"
+    restart_cancelled_notice: "⚠️ 이전 실행에서 대기 중이던 승인 요청 `{request_id}`이 취소되었어요 — 기다리는 동안 Hermes가 재시작되어 명령이 실행되지 않았어요. 대기 중인 항목이 없어요. 여전히 필요하시면 다시 요청해 주세요."
     action_once: "한 번 허용"
     action_session: "세션 동안 허용"
     action_always: "항상 허용"
