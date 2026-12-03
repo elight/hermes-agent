@@ -375,6 +375,45 @@ def test_check_mode_wiring_never_reaches_the_fork_step(world):
     )
 
 
+def test_hook_runs_no_git_when_the_update_targets_another_checkout(world, monkeypatch):
+    """Isolation (t_ee3785a1 live audit): on a host where the canonical clone EXISTS,
+    an update aimed at a different checkout than this code's own (upstream tests patch
+    ``PROJECT_ROOT`` to a sandbox, dev clones) must run ZERO git commands. Without this
+    guard the hook reached ``spec_from_config`` and ran ``git remote get-url`` inside
+    the real canonical clone — escaping the test sandbox into the real repository
+    (test_update_existing_branch_baseline::test_command_hands_off_after_existing_main_switch).
+    """
+    import argparse
+
+    from hermes_cli import update_cmd
+    from hermes_cli import update_fork_first
+
+    monkeypatch.setattr(
+        update_fork_first,
+        "CANONICAL_CANDIDATES",
+        (str(world["canonical"]), "~/nonexistent-clone"),
+    )
+    monkeypatch.setattr(update_cmd, "_updates_config", dict)
+
+    calls = []
+
+    def spying_git(cwd, args, **kwargs):
+        calls.append((str(cwd), list(args)))
+        return subprocess.CompletedProcess(["git"] + list(args), 0, "", "")
+
+    monkeypatch.setattr(update_fork_first, "_default_git", spying_git)
+
+    other = world["live"].parent / "other-checkout"
+    other.mkdir(exist_ok=True)
+    monkeypatch.setattr(update_cmd._m(), "PROJECT_ROOT", other)
+
+    outcome = update_fork_first.fork_first_preflight(
+        argparse.Namespace(check=False, repo=None, hard_repair=False, branch=None)
+    )
+    assert outcome is None
+    assert calls == [], f"hook ran git for an external checkout: {calls}"
+
+
 def test_preflight_honours_fork_first_off_and_skip_args(world):
     """--check/--hard-repair/--repo/--branch and config off all skip without touching git."""
     import argparse

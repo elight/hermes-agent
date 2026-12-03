@@ -208,6 +208,19 @@ def fork_first_preflight(
         return None  # custom repo / explicit channel / repair / check: not this flow
     if sys.platform == "darwin" or sys.platform == "win32" or not shutil.which("git"):
         return None  # the zip/store updater owns those platforms
+    # Isolation (t_ee3785a1 live audit): this step applies only when the checkout being
+    # updated IS the checkout this code lives in. Upstream tests patch ``PROJECT_ROOT``
+    # to a sandbox and dev flows move other trees; on a fleet host (the canonical clone
+    # exists) reaching ``spec_from_config`` from such a run would execute git inside the
+    # real canonical clone — escaping their sandbox into the real repository.
+    from hermes_cli import update_cmd as _cmd_mod
+
+    try:
+        target_root = Path(str(_cmd_mod._m().PROJECT_ROOT)).resolve()
+    except (AttributeError, OSError, TypeError):
+        return None
+    if target_root != Path(_live_root()).resolve():
+        return None  # the update targets another checkout: production is not at stake
     spec = spec_from_config()
     if spec is None:
         return None
