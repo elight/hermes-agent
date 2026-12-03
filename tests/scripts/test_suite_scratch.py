@@ -53,7 +53,7 @@ def arms(monkeypatch, tmp_path):
     monkeypatch.setattr(os, "statvfs", _fake_statvfs(50 * 1024**3, 140 * 1024**3))
     real_isdir = os.path.isdir
     monkeypatch.setattr(os.path, "isdir",
-                        lambda p: False if p == suite_scratch.DISK_TEMP_ROOT else real_isdir(p))
+                        lambda p: False if str(p) == "/var/tmp" else real_isdir(p))
     for var in (suite_scratch.ROOT_ENV, suite_scratch.POLICY_ENV, suite_scratch.MIN_FREE_ENV):
         monkeypatch.delenv(var, raising=False)
     return SimpleNamespace(fake_temp=fake_temp, mounts=mounts, meminfo=meminfo)
@@ -61,10 +61,10 @@ def arms(monkeypatch, tmp_path):
 
 class TestScratchRootSelection:
     def test_tmpfs_is_preferred_when_the_host_can_afford_it(self, arms, tmp_path, monkeypatch):
-        arms.mounts.write_text("tmpfs /tmp tmpfs rw,nosuid,nodev,relatime 0 0\n"
-                               "/dev/sda1 / ext4 rw,relatime 0 0\n")
         tmpfs_temp = tmp_path / "fake-tmpfs"
         tmpfs_temp.mkdir()
+        arms.mounts.write_text(f"tmpfs {tmpfs_temp} tmpfs rw,nosuid,nodev,relatime 0 0\n"
+                               "/dev/sda1 / ext4 rw,relatime 0 0\n")
         monkeypatch.setattr(suite_scratch.tempfile, "gettempdir", lambda: str(tmpfs_temp))
         root = suite_scratch.scratch_root()
         assert root == tmpfs_temp / suite_scratch.root_name()
@@ -85,7 +85,6 @@ class TestScratchRootSelection:
         assert r1.name == f"hermes-pytest-{os.getuid()}"
 
     def test_policy_disk_forces_the_disk_arm_over_tmpfs(self, arms, monkeypatch):
-        arms.mounts.write_text("tmpfs /tmp tmpfs rw,nosuid,nodev 0 0\n")
         monkeypatch.setenv(suite_scratch.POLICY_ENV, "disk")
         fake_disk = arms.fake_temp / "fake-var-tmp"
         fake_disk.mkdir()
@@ -98,7 +97,7 @@ class TestScratchRootSelection:
         with pytest.raises(RuntimeError, match="tmpfs"):
             suite_scratch.scratch_root()
 
-    def test_env_override_wins_and_skips_selection(self, arms, tmp_path):
+    def test_env_override_wins_and_skips_selection(self, arms, tmp_path, monkeypatch):
         override = tmp_path / "gate-scratch"
         monkeypatch.setenv(suite_scratch.ROOT_ENV, str(override))
         assert suite_scratch.scratch_root() == override
@@ -119,11 +118,11 @@ class TestScratchRootSelection:
 
 class TestTmpfsOk:
     def test_true_for_roomy_executable_tmpfs(self, arms):
-        arms.mounts.write_text("tmpfs /tmp tmpfs rw,nosuid,nodev 0 0\n")
+        arms.mounts.write_text(f"tmpfs {arms.fake_temp} tmpfs rw,nosuid,nodev 0 0\n")
         assert suite_scratch.tmpfs_scratch_ok(arms.fake_temp / "x") is True
 
     def test_false_when_noexec(self, arms):
-        arms.mounts.write_text("tmpfs /tmp tmpfs rw,noexec,nosuid 0 0\n")
+        arms.mounts.write_text(f"tmpfs {arms.fake_temp} tmpfs rw,noexec,nosuid 0 0\n")
         assert suite_scratch.tmpfs_scratch_ok(arms.fake_temp) is False
 
     def test_false_when_disk_backed(self, arms):
@@ -131,7 +130,7 @@ class TestTmpfsOk:
 
     def test_false_when_meminfo_unreadable(self, arms):
         # Fail-closed: without proof RAM can absorb the churn, scratch stays on disk.
-        arms.mounts.write_text("tmpfs /tmp tmpfs rw 0 0\n")
+        arms.mounts.write_text(f"tmpfs {arms.fake_temp} tmpfs rw 0 0\n")
         arms.meminfo.write_text("")
         arms.meminfo.chmod(0)
         try:
@@ -140,7 +139,7 @@ class TestTmpfsOk:
             arms.meminfo.chmod(stat_module.S_IRWXU)
 
     def test_false_when_mem_available_is_low(self, arms):
-        arms.mounts.write_text("tmpfs /tmp tmpfs rw 0 0\n")
+        arms.mounts.write_text(f"tmpfs {arms.fake_temp} tmpfs rw 0 0\n")
         arms.meminfo.write_text("MemAvailable: 1000000 kB\n")  # 1 GB
         assert suite_scratch.tmpfs_scratch_ok(arms.fake_temp) is False
 
@@ -151,7 +150,7 @@ class TestTmpfsOk:
 
 class TestFreeGuard:
     def test_no_guard_when_the_root_is_tmpfs(self, arms, monkeypatch):
-        arms.mounts.write_text("tmpfs /tmp tmpfs rw 0 0\n")
+        arms.mounts.write_text(f"tmpfs {arms.fake_temp} tmpfs rw 0 0\n")
         monkeypatch.setenv(suite_scratch.MIN_FREE_ENV, "999999999")
         assert suite_scratch.scratch_free_guard_error(arms.fake_temp) is None
 

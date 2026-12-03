@@ -32,7 +32,9 @@ def _fake_host(monkeypatch, tmp_path):
     fake_temp = tmp_path / "fake-sys-temp"
     fake_temp.mkdir()
     mounts = tmp_path / "mounts"
-    mounts.write_text("/dev/sda1 / ext4 rw,relatime 0 0\n")
+    # The fake temp is declared tmpfs so selection lands here deterministically on
+    # every host (roomy fake meminfo says RAM can absorb the churn).
+    mounts.write_text(f"tmpfs {fake_temp} tmpfs rw,nosuid,nodev 0 0\n/dev/sda1 / ext4 rw,relatime 0 0\n")
     meminfo = tmp_path / "meminfo"
     meminfo.write_text("MemAvailable: 25000000 kB\n")
     monkeypatch.setattr(suite_scratch.tempfile, "gettempdir", lambda: str(fake_temp))
@@ -179,10 +181,12 @@ def test_reaper_scan_never_resolves_foreign_hermes_homes(tmp_path, monkeypatch):
     monkeypatch.setattr(psutil, "process_iter",
                         lambda: iter([_Proc(900 + i, h) for i, h in enumerate(homes)]))
 
+    _real = os.path.realpath
+
     def _no_foreign_resolves(path, *a, **k):
         assert not str(path).startswith(str(Path.home() / ".hermes")), \
             f"reaper resolved a foreign real-home path: {path}"
-        return os.path.realpath(path)
+        return _real(path, *a, **k)
 
     monkeypatch.setattr(os.path, "realpath", _no_foreign_resolves)
 

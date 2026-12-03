@@ -64,18 +64,26 @@ from typing import Callable, Dict, List, Optional, Tuple
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from scripts.ci.list_os_marked_tests import gated_specs, spec_hosts
 from scripts.run_tests_launch import start_pytest
+from scripts import suite_scratch
 
 
-def _sweep_killed_run_roots(root: str) -> None:
-    """Remove per-file temp roots older runs left behind. Each attempt deletes its own root
-    in ``finally``, but a runner that is SIGKILLed (a tool timeout, a stray pkill) never gets
-    there and leaks one root per in-flight worker; nothing else looks at this directory, so
-    983 of them (3.4 GB) accumulated on one host in three days. Idle for a day = dead."""
-    try:
-        from hermes_constants_scratch import prune_idle_entries
-    except ImportError:  # runner invoked from outside the repo root
-        return
-    prune_idle_entries(Path(root), 24, frozenset())
+def _gc_stale_suite_scratch(root: str, idle_hours: float) -> None:
+    """Remove per-attempt/relocated roots older runs left behind, this lane's prefixes only.
+
+    Each attempt deletes its own root in ``finally``, but a runner that is SIGKILLed (a
+    tool timeout, a stray pkill, an ENOSPC crash-park) never gets there and leaks one
+    root per in-flight worker; nothing else looks at this directory, so 983 of them
+    (3.4 GB) accumulated on one host in three days. ``idle_hours`` comes from
+    ``_stale_run_idle_hours`` so the sweep can never race a live sibling run (t_766f760e).
+    """
+    suite_scratch.gc_suite_scratch([Path(root)], idle_hours)
+
+
+def _stale_run_idle_hours(file_timeout_seconds: float) -> float:
+    """Idle bound for the dead-run sweep: comfortably past a live attempt's worst case
+    (timeout x retries x slack), floored so normal leftovers still die same-day and
+    capped at the legacy 24h sweep bound."""
+    return min(24.0, max(2.0, 4.0 * file_timeout_seconds / 3600.0))
 
 
 def _rmtree_force(path: str) -> None:
@@ -88,26 +96,27 @@ def _rmtree_force(path: str) -> None:
             pass
     shutil.rmtree(path, onerror=_chmod_retry)
 
-def _runner_scratch_root() -> str:
-    """Per-run temp roots live on DISK, never the system temp dir: a full-suite run writes
-    gigabytes of tmp_path fixtures and /tmp is RAM-backed tmpfs on many Linux hosts. /var/tmp is
-    the FHS disk-backed temp root and is used because the alternatives fail tests that assume
-    the root's shape: under the Hermes home conftest relocates the basetemp; under a dot-dir
-    (~/.cache) the hidden-dir search tests see every fixture as hidden; anything longer than
-    the old /tmp root pushes AF_UNIX test sockets past sun_path.
+_suite_scratch_root_cache: str | None = None
 
-    The name is per-USER because a fixed literal in a world-writable sticky dir belongs to
-    whoever created it first: a root-owned root (a container or system-service run) makes every
-    later makedirs/mkdtemp here fail with EPERM for every other user on the host, with no way
-    back that does not need root. Keying by uid means no run is blocked by another's leftovers.
+
+def _runner_scratch_root() -> str:
+    """Where per-attempt temp roots live: ``scripts.suite_scratch.scratch_root()``, cached
+    for the process lifetime (t_766f760e).
+
+    Selection prefers a tmpfs system temp when the host can absorb the churn (a full-suite
+    run peaks ~2-3 GB; keeping that off the root disk is the whole point), falls back to
+    the disk-era ``/var/tmp/hermes-pytest-<uid>`` with a free-space floor enforced at
+    launch, and escapes beside the Hermes home when even the system temp sits inside it.
+    The per-USER name stays: a fixed literal in a world-writable sticky dir belongs to
+    whoever created it first, and a root-owned root EPERM-blocks every later non-root run.
+
+    Cached: the free-space guard is a launch decision, not per-file. Mid-suite it would
+    only convert an ENOSPC storm into a flood of confusing per-file failures.
     """
-    name = "hermes-pytest" + (f"-{os.getuid()}" if hasattr(os, "getuid") else "")
-    if os.name == "nt" or not os.path.isdir("/var/tmp"):  # no-tmp: ok — probing the disk-backed FHS root
-        root = os.path.join(tempfile.gettempdir(), name)
-    else:
-        root = f"/var/tmp/{name}"  # no-tmp: ok — /var/tmp is disk-backed by FHS, never tmpfs
-    os.makedirs(root, exist_ok=True)
-    return root
+    global _suite_scratch_root_cache
+    if _suite_scratch_root_cache is None:
+        _suite_scratch_root_cache = str(suite_scratch.scratch_root())
+    return _suite_scratch_root_cache
 
 
 
@@ -1627,7 +1636,16 @@ def main() -> int:
 
     if str(repo_root) not in sys.path:
         sys.path.insert(0, str(repo_root))
-    _sweep_killed_run_roots(_runner_scratch_root())
+    # Launch-time scratch decision (t_766f760e): refuse a disk-backed scratch root below
+    # the free-space floor HERE — before 24 workers each start writing GB-class temp
+    # trees — rather than discovering ENOSPC mid-suite on a host already in the crash
+    # band. Exit code 2: "cannot run", distinct from test failures (1).
+    try:
+        scratch_root_path = Path(_runner_scratch_root())
+    except RuntimeError as exc:
+        print(f"✗ suite scratch: {exc}")  # stdout: this is the run report saying it will not run
+        return 2
+    _gc_stale_suite_scratch(str(scratch_root_path), _stale_run_idle_hours(args.file_timeout))
 
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         # Duration cache for the timeout scaler: known-slow files get
@@ -1739,6 +1757,12 @@ def main() -> int:
             print(f"    {t:>6.2f}s  {_format_file(f, repo_root)}")
 
     skips_fail_the_run = bool(args.fail_on_skip) and _report_skips(skipped_files, repo_root)
+
+    # Zero-residue close: every attempt root was force-removed in its finally; if the
+    # shared root itself is now empty, remove that too (a root with content means a leak
+    # worth seeing, not sweeping under the rug). t_766f760e acceptance: a completed run
+    # leaves nothing newer than run-start under the scratch roots.
+    suite_scratch.remove_empty_roots([scratch_root_path])
 
     if failures:
         _print_failure_report(failures, repo_root)

@@ -44,9 +44,14 @@ def _probe_root(tmp_path):
     scripts = root / "scripts"
     (scripts / "ci").mkdir(parents=True, exist_ok=True)
     real = Path(__file__).resolve().parents[2] / "scripts"
+    repo = real.parent
     shutil.copy2(real / "run_tests_parallel.py", scripts)
     shutil.copy2(real / "run_tests_launch.py", scripts)
     shutil.copy2(real / "run_tests_fork_child.py", scripts)
+    shutil.copy2(real / "suite_scratch.py", scripts)
+    # suite_scratch's GC leg reaches the scratch-retention rules (repo-root modules).
+    for mod in ("hermes_constants_scratch.py", "hermes_constants_scratch_stuck.py"):
+        shutil.copy2(repo / mod, root)
     # The runner shares the platforms() spec resolver with the CI lane selector.
     shutil.copy2(real / "ci" / "list_os_marked_tests.py", scripts / "ci")
     return root
@@ -822,10 +827,13 @@ def test_run_leaves_zero_residue_in_the_scratch_root(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     scratch = tmp_path / "scratch-root"
+    mounts = tmp_path / "mounts"
+    mounts.write_text("/dev/root / ext4 rw,relatime 0 0\n")  # fake host: scratch is disk-backed
     env = dict(os.environ)
     env[suite_scratch.ROOT_ENV] = str(scratch)
+    env[suite_scratch.MOUNTS_FILE_ENV] = str(mounts)
+    env[suite_scratch.MIN_FREE_ENV] = "1"  # the guard must not decide this test's outcome
     env.pop(suite_scratch.POLICY_ENV, None)
-    env.pop(suite_scratch.MIN_FREE_ENV, None)
 
     result = _run_runner(probe_dir, env=env)
 
@@ -842,8 +850,11 @@ def test_run_refuses_a_scratch_root_without_room(tmp_path: Path) -> None:
 
     probe_dir = _make_probe_dir(tmp_path)
     scratch = tmp_path / "gate-scratch"
+    mounts = tmp_path / "mounts"
+    mounts.write_text("/dev/root / ext4 rw,relatime 0 0\n")  # fake host: a plain disk root
     env = dict(os.environ)
     env[suite_scratch.ROOT_ENV] = str(scratch)
+    env[suite_scratch.MOUNTS_FILE_ENV] = str(mounts)
     env[suite_scratch.MIN_FREE_ENV] = "999999999"  # 1TB: nothing on this host clears it
     env.pop(suite_scratch.POLICY_ENV, None)
 
