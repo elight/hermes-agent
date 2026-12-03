@@ -8,8 +8,10 @@ dead thing is shared. A lock makes the fact shared too: one file per egress path
 every process on this host obeys before it dials.
 
 Unit: the EGRESS PATH, not the account. ``gpud`` consolidates the Anthropic accounts behind one
-subscription path, so Hermes tracks paths (``openrouter``, ``claude-subscription``, …) and never
-mirrors account state.
+subscription path and OpenRouter-routed models behind the OpenRouter account, so Hermes tracks
+paths (``openrouter``, ``claude-sub``, …) and never mirrors account state. A relay's own
+``/v1/models`` catalog (``owned_by``) decides which path a relayed model exits through — see
+:func:`egress_path`.
 
 State: ``<hermes home>/providers/<path>.lock``. Existence = closed; the contents are for display.
 Created atomically and never clobbered (the first failure to close a path owns the record);
@@ -137,7 +139,64 @@ def _is_local_endpoint(base_url: str) -> bool:
     return bool(ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_reserved)
 
 
-def egress_path(provider: str, model: str = "", base_url: str = "") -> str:
+# How long a relay's model catalog is trusted. The routing it reports changes when the operator
+# reconfigures the relay, not per request; a dial must never sit on this fetch, so failures get a
+# short cooldown and an empty answer (the caller's fallback is then the model's namespace).
+_CATALOG_TTL_SECONDS = 300.0
+_CATALOG_FAILURE_TTL_SECONDS = 30.0
+_catalog_cache: dict[str, tuple[float, dict[str, str]]] = {}
+_catalog_lock = threading.Lock()
+
+
+def relay_catalog(base_url: str) -> dict[str, str]:
+    """model id -> ``owned_by`` from a relay's ``/v1/models``. Cached; {} when the relay can't say.
+
+    The relay is the only party that knows where it routes each model: gpud publishes
+    ``claude-sub/*`` as ``claude-subscription`` and every OpenRouter-routed model as ``openrouter``
+    (reviewer reproduction, PR #43 round 2: the 402 for OpenRouter's dead credit arrived on
+    ``deepseek/deepseek-v4.1-flash`` and locked ``deepseek``, leaving every other OpenRouter model
+    dialing the same account). Reading ``owned_by`` is not hardcoding a vendor list — it is asking
+    the relay which account a model exits through.
+    """
+    url = str(base_url or "").strip().rstrip("/") + "/models"
+    if not url.strip("/"):
+        return {}
+    now = time.monotonic()
+    with _catalog_lock:
+        cached = _catalog_cache.get(url)
+        if cached is not None and cached[0] > now:
+            return cached[1]
+    owned: dict[str, str] = {}
+    try:
+        import httpx
+
+        response = httpx.get(url, timeout=httpx.Timeout(2.0, connect=1.0))
+        response.raise_for_status()
+        for entry in (response.json() or {}).get("data") or []:
+            if isinstance(entry, dict) and str(entry.get("id") or "").strip():
+                owned[str(entry["id"]).strip().lower()] = str(entry.get("owned_by") or "").strip().lower()
+    except Exception as exc:
+        logger.debug("relay catalog %s unread (%s); path identity falls back to namespace", url, exc)
+    expires = now + (_CATALOG_TTL_SECONDS if owned else _CATALOG_FAILURE_TTL_SECONDS)
+    with _catalog_lock:
+        _catalog_cache[url] = (expires, owned)
+    return owned
+
+
+def _owned_by_map(model: str, base_url: str) -> Optional[dict[str, str]]:
+    """The catalog worth consulting for this route, or None when nothing could use it.
+
+    Only a relay serving a namespaced model can be mislabelled by namespace, so only that route
+    pays the lookup — a box dialing its own local models never touches the network here."""
+    if not str(base_url or "").strip() or not model_namespace(model):
+        return None
+    if not _is_local_endpoint(base_url):
+        return None
+    return relay_catalog(base_url)
+
+
+def egress_path(provider: str, model: str = "", base_url: str = "",
+                owned_by: Optional[dict[str, str]] = None) -> str:
     """The egress path a route exits through — or "" when nothing lockable carries this request.
 
     THE UNIT IS THE PATH THE TRAFFIC TAKES, NOT THE NAME IN THE CONFIG (Evan/reviewer, 2026-11-20).
@@ -146,19 +205,34 @@ def egress_path(provider: str, model: str = "", base_url: str = "") -> str:
     models off one address. Keying a lock on the provider would have meant one dead Claude account
     closed every local model on the box — a wider outage than the storm the lock exists to stop.
 
-    So, on a local endpoint (a relay), the model's namespace is the route: ``claude-sub/opus-5.5``
-    -> ``claude-sub``. A model with no namespace on a relay is served here — it is not egress and
-    never takes a lock. On a public endpoint the provider *is* the egress: OpenRouter is a reseller
-    whose catalog spells models ``vendor/model``, and its vendor prefixes are catalog labels, not
-    paths, so everything on it folds onto ``openrouter``.
+    On a local endpoint (a relay) the route comes from the relay's own catalog (``owned_by``):
 
-    With no endpoint to read, the provider is the only fact left, and a caller that can name its
-    base_url should pass it (every dial site in the agent loop can).
+    * no namespace (``qfn-nvfp4-w4a8``) — served here; not egress, never takes a lock;
+    * owner names a different account than the namespace (``deepseek/deepseek-v4.1-flash``,
+      ``owned_by=openrouter``) — the namespace is a catalog label; the owner is the path, so every
+      OpenRouter-routed model folds onto ``openrouter`` and one dead account closes one path;
+    * the owner is the namespace spelled out (``claude-sub/opus-5.5``, ``owned_by=claude-subscription``)
+      — the namespace already names the path: ``claude-sub``;
+    * the relay cannot be read — namespace is the best fact left.
+
+    On a public endpoint the provider *is* the egress: OpenRouter is a reseller whose catalog
+    spells models ``vendor/model``, and its vendor prefixes are catalog labels, not paths, so
+    everything on it folds onto ``openrouter``.
+
+    With no endpoint at all the caller passed nothing to route on. If the model has a namespace
+    that at least names a route narrowly (locking ``gpud`` on a relay alias would repeat the
+    round-1 fleet-wide outage); otherwise the provider name is the only fact left.
     """
     if not str(base_url or "").strip():
-        return path_id(canonical_provider(provider))
+        return path_id(model_namespace(model) or canonical_provider(provider))
     if _is_local_endpoint(base_url):
-        return path_id(model_namespace(model))
+        namespace = model_namespace(model)
+        if not namespace:
+            return ""
+        owner = path_id((owned_by or {}).get(str(model or "").strip().lower(), ""))
+        if not owner or owner.startswith(namespace) or namespace.startswith(owner):
+            return path_id(namespace)  # the namespace is the owner, spelled short (or unknown)
+        return owner  # the relay says this model exits through someone else's account
     return path_id(canonical_provider(provider))
 
 
@@ -361,6 +435,20 @@ def describe(lock: ProviderLock) -> str:
     return f"{lock.path}: {lock.lock_class} — {lock.reason} {verb} {when}"
 
 
+def _dial_path(provider: str, auth: str, model: str, base_url: str) -> str:
+    """Which lock file this route belongs to — the same computation on both the dial and trip side.
+
+    There is no fallback from the route: an egress path of "" is a decision, not a gap — a local
+    model on the relay carries no egress, and must consult no lock and close none (falling back to
+    the relay-wide path would recreate the round-1 fleet outage). The auth discriminator applies
+    when the provider itself is the path (two auth modes on one public endpoint bill separately).
+    """
+    path = egress_path(provider, model, base_url, owned_by=_owned_by_map(model, base_url))
+    if auth and path and path == path_id(canonical_provider(provider)):
+        path = path_id(canonical_provider(provider), auth)
+    return path
+
+
 def dial(provider: str, auth: str = "", *, component: str = "", model: str = "",
          base_url: str = "") -> None:
     """The one question every dial site asks first: is this path open? Raises if it is not.
@@ -369,7 +457,7 @@ def dial(provider: str, auth: str = "", *, component: str = "", model: str = "",
     actually exits. The message names every closed path, because the operator needs the whole
     picture to decide what to reopen, and the caller's retry loop never sees a request it could
     repeat."""
-    path = egress_path(provider, model, base_url) or path_id(provider, auth)
+    path = _dial_path(provider, auth, model, base_url)
     lock = read_lock(path) if path else None
     if lock is None:
         return
@@ -398,8 +486,9 @@ def maybe_lock_from_error(classified: Any, *, provider: str, auth: str = "",
 
     reason = getattr(classified, "reason", None)
     # The lock lands on the path the refusal arrived through: a spend-limit reply to
-    # ``claude-sub/opus-5.5`` on the gpud relay closes ``claude-sub``, not the whole relay.
-    path = egress_path(provider, model, base_url) or path_id(provider, auth)
+    # ``claude-sub/opus-5.5`` on the gpud relay closes ``claude-sub``, not the whole relay; a 402
+    # the relay routed to OpenRouter closes ``openrouter``, not the model's vendor namespace.
+    path = _dial_path(provider, auth, model, base_url)
     if not path or reason is None:
         return None
     message = _clip(getattr(classified, "message", ""), _SOURCE_MAX_CHARS)
