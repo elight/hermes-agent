@@ -62,17 +62,21 @@ def test_a_command_line_without_a_recognizable_entry_replays_unchanged(argv):
     assert normalized_gateway_replay_argv(Path("/opt/hermes-checkout"), argv) == argv
 
 
-def test_capture_records_the_normalized_form(monkeypatch, tmp_path):
-    """The repair also runs at capture, so detached restart watchers and pause tokens
-    written for the NEXT launch's recovery carry a replayable command line too."""
+def test_capture_records_the_command_line_verbatim(monkeypatch, tmp_path):
+    """Capture is a recorder, not a repair: it returns the live command line exactly
+    as the process carries it. The rebuild runs at the replay's spawn point, so even
+    tokens recorded before the fix are repaired when they are replayed (see the
+    defect-3 tests, which pin the launch contract on the recorded spawn)."""
     from hermes_cli import gateway as gw
+
+    recorded = ["/store/bin/python3", "-m", "hermes_cli.main", "gateway", "run", "--quiet"]
 
     class _FakeProcess:
         def __init__(self, pid):
             self.pid = pid
 
         def cmdline(self):
-            return ["/store/bin/python3", "-m", "hermes_cli.main", "gateway", "run", "--quiet"]
+            return list(recorded)
 
     class _FakePsutil:
         Process = _FakeProcess
@@ -80,9 +84,7 @@ def test_capture_records_the_normalized_form(monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, "psutil", _FakePsutil)
     # A worktree checkout under the real ~/.hermes is guarded from IO in tests.
     monkeypatch.setattr(gw, "PROJECT_ROOT", tmp_path / "checkout")
-    argv = gw._capture_gateway_argv(4242)
-    assert argv is not None and argv[1:3] == ["-I", "-c"], argv
-    assert argv[4:] == ["gateway", "run", "--quiet"], argv
+    assert gw._capture_gateway_argv(4242) == recorded
 
 
 # ── defect 2: the readiness window must cover a real boot ────────────────────────

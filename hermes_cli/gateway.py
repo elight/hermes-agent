@@ -960,14 +960,7 @@ def _capture_gateway_argv(pid: int) -> list[str] | None:
             return None
     except Exception:
         pass
-    # Rewrite the captured interpreter form into this install's launch contract: every
-    # consumer respawns this argv under a scrubbed env and a foreign cwd, where a bare
-    # `python -m hermes_cli.main` cannot find the checkout (update 2026-12-03).
-    try:
-        from hermes_cli._launchers import normalized_gateway_replay_argv
-        return normalized_gateway_replay_argv(PROJECT_ROOT, argv)
-    except Exception:
-        return argv  # the raw command line still beats no respawn at all
+    return argv
 
 
 def _prepare_profile_gateway_update_restart(profile: str, pid: int) -> str | None:
