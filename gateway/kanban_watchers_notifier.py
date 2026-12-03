@@ -834,7 +834,18 @@ class _KanbanNotification:
                 for self.synth, self.wake_diagnostic, self.wake_kinds in wake_payloads:
                     await self.wake()
                 self.clear_failures()
-            except WakeNotAccepted:
+            except WakeNotAccepted as exc:
+                if exc.permanent:
+                    # The authority proved the destination gone for good (a deleted session's row
+                    # and local receipt both absent): this wake can never land. Drop the
+                    # subscription now — rewinding just re-refuses forever (t_62a6555f: 8185
+                    # refusals in one boot). Only proven-permanent refusals take this branch.
+                    logger.warning(
+                        "kanban notifier: dropping subscription %s on %s: wake destination refused "
+                        "for good (%s)", self.task_id, self.platform_str, exc.reason)
+                    await self.unsub()
+                    self.clear_failures()
+                    return
                 # Startup / full queue is not a dead destination. Keep the durable
                 # subscription alive regardless of how long admission takes.
                 await self.rewind()
