@@ -1397,6 +1397,7 @@ platform:
       legend_session: "🌀 = aprobar para esta sesión"
       legend_always: "♾️ = aprobar siempre"
       legend_deny: "❎ = denegar"
+      vanished_notice: "⚠️ La tarjeta de aprobación de la solicitud `{request_id}` no sobrevivió en esta sala (se aceptó y luego dejó de ser legible). No se ejecutó nada. Aún puedes responder con `!approve` (ejecutar una vez) o `!deny`; si no, esta aprobación expirará por sí sola."
       invalid_reaction: "Esa reacción no es válida para esta solicitud de aprobación."
       expired: "Esta solicitud de aprobación ha expirado. Ejecuta el comando de nuevo si aún quieres aprobarlo."
     picker:

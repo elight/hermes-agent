@@ -1414,6 +1414,7 @@ platform:
       legend_session: "🌀 = jóváhagyás erre a munkamenetre"
       legend_always: "♾️ = jóváhagyás mindig"
       legend_deny: "❎ = elutasítás"
+      vanished_notice: "⚠️ A(z) `{request_id}` azonosítójú jóváhagyási kártya nem élte túl ebben a szobában (elfogadták, majd olvashatatlanná vált). Semmi nem futott le. Még mindig válaszolhatsz `!approve` (futtatás egyszer) vagy `!deny` segítségével; egyébként ez a jóváhagyás magától lejár."
       invalid_reaction: "Ez a reakció nem érvényes ennél a jóváhagyási kérdésnél."
       expired: "Ez a jóváhagyási kérdés lejárt. Futtasd újra a parancsot, ha még mindig jóvá akarod hagyni."
     picker:

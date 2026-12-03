@@ -1397,6 +1397,7 @@ platform:
       legend_session: "🌀 = ceadaigh don seisiún seo"
       legend_always: "♾️ = ceadaigh i gcónaí"
       legend_deny: "❎ = diúltaigh"
+      vanished_notice: "⚠️ Níor mhair an cárta cheadaithe don iarratas `{request_id}` sa seomra seo (glacadh leis agus tháinig sé ina neamhléite ina dhiaidh sin). Níor ritheadh aon rud. Is féidir leat freagra a thabhairt le `!approve` (rith uair amháin) nó `!deny` fós; mura ndéanfar, rachaidh an cead thar am leis féin."
       invalid_reaction: "Níl an frithghníomh sin bailí don leid cheada seo."
       expired: "Tá an leid cheada seo imithe in éag. Rith an t-ordú arís má tá tú fós ag iarraidh é a cheadú."
     picker:

@@ -1397,6 +1397,7 @@ platform:
       legend_session: "🌀 = 批准本会话"
       legend_always: "♾️ = 始终批准"
       legend_deny: "❎ = 拒绝"
+      vanished_notice: "⚠️ 请求 `{request_id}` 的审批卡片在本房间中已丢失（它曾被接收，随后变得不可读）。任何命令均未运行。你仍可用 `!approve`（运行一次）或 `!deny` 回应；否则该审批会自行超时。"
       invalid_reaction: "该表情回应对此审批提示无效。"
       expired: "此审批提示已过期。如仍需批准，请重新运行该命令。"
     picker:

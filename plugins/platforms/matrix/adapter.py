@@ -787,6 +787,8 @@ class MatrixAdapter(BasePlatformAdapter):
             "✅": "once", "🌀": "session", "♾️": "always", "♾": "always", "\u267e\ufe0f": "always",
             "\u267e": "always", "❌": "deny", "❎": "deny"}
         self._approval_prompts_by_event: dict[str, _MatrixApprovalPrompt] = {}
+        # Live delivery probes (②): strong refs so the event loop cannot GC a pending read-back.
+        self._approval_delivery_probes: set[asyncio.Task] = set()
         self._approval_prompt_by_session: dict[str, str] = {}
         self._approval_require_sender: bool = _env_truthy("MATRIX_APPROVAL_REQUIRE_SENDER", "true")
         self._approval_timeout_seconds = _env_number("MATRIX_APPROVAL_TIMEOUT_SECONDS", 300, int)
@@ -1559,6 +1561,9 @@ class MatrixAdapter(BasePlatformAdapter):
         return result
 
     _EA_REACTIONS = {"once": "✅", "session": "🌀", "always": "♾️", "deny": "❌"}
+    # How long after the receipt to read an approval card back (② delivery probe). One read,
+    # no polling: it exists to catch the accepted-then-vanished failure, not to babysit rooms.
+    _APPROVAL_DELIVERY_PROBE_DELAY_S = 30.0
     _EA_LEGEND_KEYS = {"once": "platform.matrix.approval.legend_once", "session": "platform.matrix.approval.legend_session",
                        "always": "platform.matrix.approval.legend_always", "deny": "platform.matrix.approval.legend_deny"}
     # Whole sentences per offered tier (the highest tier wins) so translations never splice fragments.
@@ -1602,8 +1607,63 @@ class MatrixAdapter(BasePlatformAdapter):
             return _MatrixApprovalPrompt(
                 session_key=session_key, chat_id=chat_id, message_id=message_id, requester_user_id=requester,
                 expires_at=expires_at, request_id=prompt.request_id, offered=tuple(choices))
-        return await self._send_reaction_prompt(
+        result = await self._send_reaction_prompt(
             chat_id, text, prompt.metadata, _make, self._approval_prompts_by_event, reactions, "approval")
+        if result.success and result.message_id:
+            # 200 is a receipt, not delivered-for-good: read the card back once. If it vanished
+            # (redacted, room gone), the gate must still be visible — see _approval_delivery_probe.
+            try:
+                self._schedule_approval_delivery_probe(chat_id, result.message_id, prompt.request_id)
+            except Exception:
+                logger.warning("Exec approval %s: delivery probe could not be armed",
+                               prompt.request_id, exc_info=True)
+        return result
+
+    async def _approval_delivery_probe(self, chat_id: str, event_id: str, request_id: str) -> None:
+        """Read the receipted approval card back exactly once. Matrix's HTTP 200 is not
+        delivered-for-good: the fleet post-mortem found cards accepted at 16:00 and never
+        seen again, with the humans staring at a live card for 100 minutes. If the event is
+        decisively unreadable (404/403), say so LOUDLY and post a plain-text, mention-bearing
+        fallback. Anything short of decisive (5xx, network) warns but never re-sends: a
+        duplicate card on a flaky homeserver is worse than a warning.
+
+        Classification follows this file's own doctrine (see _is_permanent_matrix_auth_error):
+        mautrix's ``get_event`` returns the deserialized ``Event`` itself on success and raises
+        ``MatrixRequestError`` carrying ``errcode``/``http_status`` for every non-2xx — so the
+        exception carries the verdict. There is no ``response.status_code`` on this client;
+        reading one here would have classified every healthy card as inconclusive and every
+        real 404 as a shrug.
+        """
+        prompt = None
+        try:
+            await asyncio.sleep(self._APPROVAL_DELIVERY_PROBE_DELAY_S)
+            prompt = self._approval_prompts_by_event.get(event_id)
+            if prompt is None:
+                return  # answered or expired: the card stopping to matter is expected, not a death
+            await self._client.get_event(chat_id, event_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # never break the gateway over a probe; classify what we can
+            status = getattr(exc, "http_status", None)
+            if status in (403, 404):
+                logger.warning("Exec approval %s card vanished from %s (event %s -> HTTP %s) — posting plain-text fallback",
+                               request_id, chat_id, event_id, status, exc_info=True)
+                requester = str(getattr(prompt, "requester_user_id", "") or "")
+                tokens = [requester] if requester.startswith("@") else list(self._approval_attention_handles or ())
+                body = t("platform.matrix.approval.vanished_notice", request_id=request_id)
+                try:
+                    await self.send(chat_id, (" ".join(tokens) + "\n\n" + body) if tokens else body)
+                except Exception:
+                    logger.warning("Exec approval %s vanished-notice fallback failed",
+                                   request_id, exc_info=True)
+            else:
+                logger.warning("Exec approval %s delivery probe inconclusive for %s (event %s): %s",
+                               request_id, chat_id, event_id, exc, exc_info=True)
+
+    def _schedule_approval_delivery_probe(self, chat_id: str, event_id: str, request_id: str) -> None:
+        task = asyncio.create_task(self._approval_delivery_probe(chat_id, event_id, request_id))
+        self._approval_delivery_probes.add(task)
+        task.add_done_callback(self._approval_delivery_probes.discard)
 
     async def send_model_picker(
         self, chat_id: str, providers: list, current_model: str, current_provider: str, session_key: str,
