@@ -12,8 +12,9 @@ Terms used below:
   and test instances run from. Our work lives here and nowhere else.
 - **the patch ledger** — [`docs/fork-patches.md`](fork-patches.md): one row per
   commit the fork carries that upstream does not. It is the thing a roll-forward
-  is executed against. A roll-forward with no ledger is guesswork. (If that link
-  404s, the ledger card has not merged yet — no roll-forward may run without it.)
+  is executed against. A roll-forward with no ledger is guesswork. (It landed on
+  `main` 2026-12-03; if a tree you work in predates that, fetch before you start
+  — no roll-forward may run without it.)
 - **roll-forward** — merging upstream's tip into the fork's `main`, reaching one
   verdict per ledger row, and deploying the result. Never a rebase, never a
   hand-carried cherry-pick pile.
@@ -274,17 +275,24 @@ Copy this into the card and tick it honestly:
 [ ] Step 9  every drop candidate has an upstream issue/PR URL
 ```
 
-## Known state of the box (measured 2026-12-04 UTC)
+## Known state of the box (measured 2026-12-03 UTC; production lines re-measured 21:55 UTC)
 
 Volatile. Re-measure with the commands above before acting on any line here.
 
-- `/home/claude/.hermes/hermes-agent` (production) has `origin` = upstream and
-  the fork under the name `elight`: Step 1's check returns **STOP**. `hermes
-  update` there is forbidden until the remotes are repointed.
-- That same tree was detached at an upstream commit (`a6d60eda2aa`, 2026-12-01)
-  which is an ancestor of upstream's tip, and `elight/main` was 41 commits away
-  from it. Read that as: production may be running upstream's code without our
-  patches. Check it before and after every deploy.
+- `/home/claude/.hermes/hermes-agent` (production) had its remotes repointed
+  at 2026-12-03 21:18 UTC: `origin` = the fork, `upstream` = NousResearch,
+  `elight` kept as an alias. Step 1's check returns **PASS** there now — the
+  same line read `origin` = upstream an hour before it was written, which is
+  exactly why this section is a snapshot and not a fact.
+- One drift window is closed, dated: that tree was detached from `main` onto
+  upstream commit `a6d60eda2aa` at 2026-12-03 18:08:42 UTC — its `origin`
+  pointed at upstream at the time, so the updater classified it as not a
+  fork (Step 1) — and `main` was fast-forwarded back to `elight/main`
+  (`921517a242`) at 20:44:44 UTC; the reflog line is
+  `merge elight/main: Fast-forward`. Roughly 2 h 36 min on upstream's code
+  without our patches. A returned tree does not prove the running processes
+  returned with it: check `HEAD` lineage before and after every deploy, and
+  count the deploy finished only at a proven changed main PID (Step 2).
 - The test checkout's branch (`ship3-main`) had no commits, so `git log` in it
   fails. Resolve the deployed ref from `deploy-test.sh`'s printed sha and
   `SOAK.json`, not from the worktree's branch.
