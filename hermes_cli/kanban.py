@@ -626,6 +626,32 @@ def _rows_by_task(conn, table: str, ids: list[str]) -> dict[str, list]:
     return by
 
 
+def _dispatch_cap_lines(home_cfg) -> list[str]:
+    """Effective per-profile dispatch cap + where it actually comes from.
+
+    The CLI process does not load the gateway's plugins, so in-process wrapper
+    detection alone would always say "no plugin". Also probe the installed
+    plugin dir (HOME-profile plugins are what the embedded dispatcher loads).
+    kanban-one-card is named because it is the only cap-override wrapper this
+    fleet ships (t_69607cbc); the wording is deliberately "detected", not
+    "confirmed active in the dispatcher".
+    """
+    from hermes_cli.kanban_dispatch_suppression import dispatch_cap_summary
+
+    try:
+        home_path = str(kb.kanban_home().parent / "config.yaml")
+    except Exception:
+        home_path = "the home config.yaml"
+    wrapped = bool(getattr(kbd._dispatch_lane_task, "_kanban_one_card", False))
+    if not wrapped:
+        try:
+            wrapped = (kb.kanban_home().parent / "plugins" / "kanban-one-card").is_dir()
+        except Exception:
+            pass
+    cfg = home_cfg.get("kanban", {}) if isinstance(home_cfg, dict) else {}
+    return dispatch_cap_summary(cfg, home_config_path=home_path, lane_wrapped=wrapped)
+
+
 def _cmd_diagnostics(args: argparse.Namespace) -> int:
     """List active diagnostics on the board via the same rule engine the dashboard uses."""
     from hermes_cli import kanban_diagnostics as kd
@@ -636,7 +662,8 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
     # relies on the gateway-embedded dispatcher.
     from hermes_cli.config import load_config
 
-    diag_config = kd.config_from_runtime_config(load_config())
+    home_cfg = load_config()
+    diag_config = kd.config_from_runtime_config(home_cfg)
 
     with kbc.connect_closing() as conn:
         # Either one-task mode or fleet mode.
@@ -679,16 +706,24 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
 
     # What this home believes it may claim on a shared board (#113620).
     allowlist = kbd.dispatch_profile_allowlist_summary()
+    # t_69607cbc: name the effective per-profile cap and its source, so nobody
+    # triages a phantom "2/4 workers" problem (per-profile kanban blocks are
+    # dead config for the embedded dispatcher; kanban.max_in_flight_per_profile
+    # is only read by the kanban-one-card plugin).
+    caps = _dispatch_cap_lines(home_cfg)
 
     if getattr(args, "json", False):
         # Per-task rows unchanged; the home-scope allowlist rides as a trailing row
         # (task_id null) so existing `payload[0]["diagnostics"]` consumers keep working.
         _print_json([{"task_id": tid, **meta.get(tid, {}), "diagnostics": [d.to_dict() for d in dl]}
                      for tid, dl in diags_by_task.items()]
-                    + [{"task_id": None, "dispatch_profiles": allowlist, "diagnostics": []}])
+                    + [{"task_id": None, "dispatch_profiles": allowlist,
+                        "dispatch_caps": caps, "diagnostics": []}])
         return 0
 
     print(f"kanban.dispatch_profiles: {allowlist}")
+    for line in caps:
+        print(line)
     if not diags_by_task:
         print("No active diagnostics on this board.")
         return 0

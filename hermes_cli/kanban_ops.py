@@ -113,6 +113,10 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             "rate_limited": res.rate_limited,
             "skipped_locked": res.skipped_locked,
             "memory_pressure": res.memory_pressure,
+            "cap_overrides": [
+                {"assignee": who, "configured_cap": configured, "effective_cap": effective}
+                for (who, configured, effective) in res.cap_overrides
+            ],
         }, ascii=True)
         return 0
     print(f"Reclaimed:    {res.reclaimed}")
@@ -141,6 +145,12 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         print(f"Skipped (unassigned): {', '.join(res.skipped_unassigned)}")
     for tid, who, current in res.skipped_per_profile_capped:
         print(f"Deferred ({who} at per-profile cap, {current} running): {tid}")
+    if res.cap_overrides:
+        ov = ", ".join(
+            f"{who}:{'unset' if configured is None else configured}->{effective}"
+            for who, configured, effective in res.cap_overrides
+        )
+        print(f"Cap overridden in-tick by a plugin (configured->effective): {ov}")
     if res.skipped_nonspawnable:
         print(
             f"Skipped (non-spawnable assignee — terminal lane, OK): "
