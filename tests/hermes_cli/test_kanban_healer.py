@@ -1234,6 +1234,50 @@ def test_fingerprint_rekey_does_not_duplicate_an_open_legacy_group(conn) -> None
         assert state is not None and state["phase"] == "paused"
 
 
+def test_legacy_key_group_releases_wrapped_members_on_card_done(conn) -> None:
+    """Round-4 blocker — the deploy transition's missing truth-table row.
+    Every deployed ``healer_groups`` row carries the LEGACY key, but
+    ``_release_groups`` compared the NEW fingerprint rule against it, so
+    completing an open legacy incident card post-deploy released ZERO
+    wrapped members and stamped ``released_at`` anyway (live: 2 open
+    legacy-key wrapped groups with 7 releasable members on
+    island-of-misfit-cards — exactly the t_3def6189 population). The fix
+    accepts either era's key at the release gate: members still carrying
+    the group's key under EITHER rule release together; a member whose
+    current error matches neither era keeps its own story and stays held."""
+    ids = [new_task(conn, title=f"legacy release {i}") for i in range(2)]
+    for tid in ids:
+        crash_park(conn, tid, ERR_WORKER_LOST)
+    # Roster member that re-crashed with a DIFFERENT cause after the
+    # incident opened: it has its own story now and must stay held.
+    diverged = new_task(conn, title="legacy release diverged")
+    crash_park(conn, diverged, ERR_ADMISSION)
+    legacy = _legacy_fingerprint(ERR_WORKER_LOST)
+    new_fp = kbd._error_fingerprint(ERR_WORKER_LOST)
+    assert legacy != new_fp, "premise: the deploy re-keys this cluster"
+    assert _legacy_fingerprint(ERR_ADMISSION) != legacy
+    assert kbd._error_fingerprint(ERR_ADMISSION) != legacy
+    problem = new_task(conn, title="legacy incident to close")
+    _seed_group(conn, legacy, ids + [diverged], problem,
+                time.time() - 86400, None)
+
+    kb.add_comment(conn, problem, "ops", "host fixed\n\ndeliverable: none")
+    assert kb.complete_task(conn, problem, summary="host fixed")
+    res = heal.heal_board(conn, board=_BOARD, now=time.time() + 60)
+
+    assert [sorted(r["members"]) for r in res.groups_released] == [sorted(ids)]
+    assert res.groups_released[0]["held"] == [diverged]
+    for tid in ids:
+        assert kb.get_task(conn, tid).status in ("ready", "todo")
+    assert kb.get_task(conn, diverged).status == "blocked"
+    # The stamp only lands when the release actually happened — the row's
+    # release is real, not the round-3 silent no-op.
+    assert conn.execute(
+        "SELECT released_at FROM healer_groups WHERE fingerprint = ?",
+        (legacy,),
+    ).fetchone()[0] is not None
+
+
 def test_state_table_upgrades_without_last_event_id(conn) -> None:
     """A board database that already carries the pre-watermark
     ``healer_task_state`` table (a pre-review probe created empty tables on

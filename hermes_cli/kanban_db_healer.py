@@ -775,6 +775,23 @@ def _legacy_fingerprint(error_text: str) -> str:
     return fp.lower().strip()
 
 
+def _member_error_carries_key(error_text: str, group_fingerprint: str) -> bool:
+    """Does *error_text* fingerprint to *group_fingerprint* under EITHER
+    era of the fingerprint rule?
+
+    Deploy transition (review round-4, PR #95): every deployed
+    ``healer_groups`` row carries the LEGACY key (the frozen first-80 rule
+    above); rows minted after the deploy carry the new key. A comparison
+    that knows only the current rule releases ZERO wrapped members from a
+    legacy-key group when the incident card completes — yet the pass stamps
+    ``released_at`` anyway, stranding the members blocked forever (live
+    census: 2 open legacy-key wrapped groups, 7 releasable members).
+    Accept either era at the release gate.
+    """
+    return (_error_fingerprint(error_text) == group_fingerprint
+            or _legacy_fingerprint(error_text) == group_fingerprint)
+
+
 #: Run outcomes that book a genuine infra/crash failure and therefore count
 #: as crash evidence for RE-ARMING a released group (card t_e6c1ade0): the
 #: host refused the spawn (systemd-scope burst), the worker died (host fault
@@ -1312,9 +1329,13 @@ def _release_groups(
                 logger.info("heal_deliberate board=%s task=%s action=group_release_skipped",
                             board or "default", mid)
                 continue
-            if not mrow["last_failure_error"] or _error_fingerprint(
-                mrow["last_failure_error"]
-            ) != grp["fingerprint"]:
+            # Either-era key match (review round-4): the group's stored
+            # fingerprint is the LEGACY rule on every pre-deploy row and the
+            # new rule on every post-deploy row; a member still carrying
+            # either era's key for this group releases.
+            if not mrow["last_failure_error"] or not _member_error_carries_key(
+                mrow["last_failure_error"], grp["fingerprint"]
+            ):
                 not_released.append(mid)
                 continue
             if not dry_run:
