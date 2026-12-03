@@ -211,6 +211,14 @@ def test_implementation_lane_admission_records_no_advisory_skills(tmp_path, monk
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     (workspace / "pyproject.toml").write_text("[project]\nname = \"task\"\n")
+    # create-time guard (t_f96d1f02): the default assignee's preload resolves against the
+    # store-root skills dir, so seed the fixture skill the fake profile ships with.
+    skill = tmp_path / "skills" / "domain-skill"
+    skill.mkdir(parents=True, exist_ok=True)
+    (skill / "SKILL.md").write_text(
+        "---\nname: domain-skill\ndescription: Domain fixture\n---\nBody.\n",
+        encoding="utf-8",
+    )
     kb.create_board("owned")
     with closing(connect(board="owned")) as conn:
         task_id = kb.create_task(conn, title="impl", assignee="default",
