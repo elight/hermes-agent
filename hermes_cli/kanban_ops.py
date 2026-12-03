@@ -69,9 +69,15 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         max_in_progress_per_profile = kbd._positive_int(
             _kanban_cfg.get("max_in_progress_per_profile"), None
         )
-        # Memory-derived default when unset — same fallback the gateway applies.
+        # Cap resolution (t_80b1723d precedence): the concurrency: block
+        # decides when it has a usable value (concurrency.max_in_progress,
+        # else concurrency.budget 1:1); otherwise the legacy
+        # kanban.max_in_progress key; otherwise the memory-derived default
+        # the gateway also applies. See hermes_cli/concurrency_config.py.
+        from hermes_cli.concurrency_config import derive_max_in_progress
         max_in_progress = kbd.resolve_max_in_progress(
-            kbd._positive_int(_kanban_cfg.get("max_in_progress"), None)
+            derive_max_in_progress(_cfg)
+            or kbd._positive_int(_kanban_cfg.get("max_in_progress"), None)
         )
         # CLI --max is the more explicit signal, so it wins over kanban.max_spawn.
         cli_max = getattr(args, "max", None)

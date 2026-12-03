@@ -49,7 +49,18 @@ def coerce_max_concurrent_sessions(value: Any, key: str = "max_concurrent_sessio
 
 
 def resolve_max_concurrent_sessions(config: Any) -> Optional[int]:
-    """Resolve top-level max_concurrent_sessions with gateway.* fallback."""
+    """Resolve max_concurrent_sessions.
+
+    Precedence (t_80b1723d): the ``concurrency:`` block decides when it
+    carries a usable value (``concurrency.max_concurrent_sessions``; else
+    ``concurrency.budget`` x ``SESSION_SURFACE_MULTIPLIER``; 0/null inside the
+    block explicitly disables). Otherwise the legacy top-level
+    ``max_concurrent_sessions`` with ``gateway.*`` fallback, unchanged.
+    """
+    from hermes_cli.concurrency_config import derive_max_concurrent_sessions
+    cap, explicit = derive_max_concurrent_sessions(config)
+    if explicit:
+        return cap
     raw: Any = None
     key = "max_concurrent_sessions"
     if isinstance(config, dict):

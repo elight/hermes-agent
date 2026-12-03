@@ -14,6 +14,7 @@ import threading
 import time
 import types
 import unittest
+from contextlib import ExitStack, contextmanager
 from unittest.mock import MagicMock, patch
 
 from tools.delegate_tool import (
@@ -1592,6 +1593,49 @@ class TestConcurrencyDefaults(unittest.TestCase):
     def test_zero_clamped_to_one(self, mock_cfg):
         """Floor of 1 is enforced; zero or negative values raise to 1."""
         self.assertEqual(_get_max_concurrent_children(), 1)
+
+    @contextmanager
+    def _full_cfg(self, cfg):
+        """Drive the block AND the legacy delegation section through the real
+        loader path (load_config_readonly), with a clean env."""
+        import os as _os
+        env = {k: v for k, v in _os.environ.items()
+               if k not in {"DELEGATION_MAX_CONCURRENT_CHILDREN", "HERMES_IGNORE_USER_CONFIG"}}
+        with ExitStack() as stack:
+            stack.enter_context(patch.dict(_os.environ, env, clear=True))
+            stack.enter_context(patch(
+                "hermes_cli.config.load_config_readonly", return_value=cfg))
+            yield
+
+    def test_concurrency_block_beats_legacy_and_env(self):
+        """concurrency.max_concurrent_children > concurrency.budget >
+        delegation.max_concurrent_children > env > default 10."""
+        with self._full_cfg({"concurrency": {"budget": 3, "max_concurrent_children": 6},
+                             "delegation": {"max_concurrent_children": 50}}):
+            self.assertEqual(_get_max_concurrent_children(), 6)
+
+    def test_concurrency_budget_feeds_children(self):
+        cfg = {"concurrency": {"budget": 3}, "delegation": {"max_concurrent_children": 50}}
+        with self._full_cfg(cfg):
+            self.assertEqual(_get_max_concurrent_children(), 3)
+
+    def test_env_beat_by_budget_but_beats_absent_block(self):
+        """The precedence rule: anything inside the block beats the env; with
+        no block at all the legacy env path is untouched."""
+        cfg = {"delegation": {}}
+        with patch.dict("os.environ", {"DELEGATION_MAX_CONCURRENT_CHILDREN": "8"}, clear=False), \
+             patch("hermes_cli.config.load_config_readonly", return_value=cfg):
+            self.assertEqual(_get_max_concurrent_children(), 8)
+        cfg = {"concurrency": {"budget": 2}, "delegation": {}}
+        with patch.dict("os.environ", {"DELEGATION_MAX_CONCURRENT_CHILDREN": "8"}, clear=False), \
+             patch("hermes_cli.config.load_config_readonly", return_value=cfg):
+            self.assertEqual(_get_max_concurrent_children(), 2)
+
+    def test_malformed_block_leaves_legacy_path(self):
+        cfg = {"concurrency": {"max_concurrent_children": "banana"},
+               "delegation": {"max_concurrent_children": 12}}
+        with self._full_cfg(cfg):
+            self.assertEqual(_get_max_concurrent_children(), 12)
 
 class TestAsyncCapUnified(unittest.TestCase):
     """max_async_children is deprecated: the async cap IS max_concurrent_children."""
