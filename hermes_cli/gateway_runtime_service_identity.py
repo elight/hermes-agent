@@ -27,15 +27,18 @@ SYSTEMD_OMITTED_WHEN_EMPTY = ("EnvironmentFiles", "ExecStartPre", "ExecCondition
 class Unverified(ValueError):
     """``str()`` stays the reason code callers map; ``check`` names the rule the definition broke."""
 
-    def __init__(self, check: str, identity_at_start: bool = False):
+    def __init__(self, check: str, identity_at_start: bool = False, fired: tuple = ()):
         super().__init__("service_identity_unverified")
         self.check = check
         # True when the fired rule rejected loaded systemd properties that can change the unit's
-        # identity at start. The ensure path re-reads the manager once before accepting such a
-        # refusal: a concurrent ``systemctl set-property``/``systemctl edit`` or a drop-in swap
-        # caught mid ``daemon-reload`` can expose a property for an instant that the unit does
-        # not carry (the 2026-11-30 storm refused eight cards on one such sample).
+        # identity at start. The ensure path does not accept a single dirty sample: it re-reads
+        # the manager, and if both reads agree it corroborates the fired properties against the
+        # unit and drop-ins on disk, repairing a diverging (stale) manager parse with one
+        # ``daemon-reload`` before any refusal becomes final (the 2026-11-30 storm refused
+        # eight cards on samples the unit file did not carry). ``fired`` names the properties
+        # the rule rejected, so corroboration checks those, not the whole candidate list.
         self.identity_at_start = identity_at_start
+        self.fired = tuple(fired)
 
 
 def _unverified(check: str) -> NoReturn:
@@ -224,6 +227,71 @@ def _identity_at_start_refusal(fired: list[tuple[str, str]], props: dict[str, st
     return refusal
 
 
+# Disk spellings that name the same setting as a modern property: ``EnvironmentFile=`` on
+# systemd < 257, which still loads as the ``EnvironmentFiles`` the manager reports.
+_DISK_SPELLINGS = {"environmentfile": "environmentfiles"}
+# A directive holding the property's default declares no mutation, mirroring
+# ``_identity_at_start_mutations`` (which rejects DynamicUser only when != "no").
+_DEFAULTS_WITHOUT_MUTATION = {"dynamicuser": "no"}
+
+
+def _service_section_directives(text: str) -> list[tuple[str, str]]:
+    """``(lowercased key, value)`` of every directive in the text's ``[Service]`` section, joined
+    across backslash continuations and blind to comments and other sections — how systemd loads
+    a unit fragment, because corroboration is only as honest as the parse it trusts."""
+    directives: list[tuple[str, str]] = []
+    section, pending = "", ""
+
+    def consume(line: str) -> None:
+        nonlocal section
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("#", ";")):
+            return
+        if stripped.startswith("[") and stripped.endswith("]"):
+            section = stripped[1:-1].lower()
+            return
+        if section == "service" and "=" in stripped:
+            key, _, value = stripped.partition("=")
+            directives.append((key.strip().lower(), value.strip().strip('"')))
+
+    for raw in text.splitlines():
+        line = pending + raw
+        if line.endswith("\\"):
+            pending = line[:-1]
+            continue
+        pending = ""
+        consume(line)
+    if pending:
+        consume(pending)
+    return directives
+
+
+def identity_mutations_declared_on_disk(fired, fragments) -> bool:
+    """Whether any on-disk fragment declares a fired identity-mutating property with an effect.
+
+    The manager parses each fragment at load time and keeps that copy until the next reload, so
+    disk agreeing with the loaded dirty value means the mutation is the unit's real state (a
+    reload changes nothing — refuse). Disk declaring nothing while the loaded state carries the
+    property is the stale-parse divergence of the 2026-11-30 storm, which one daemon-reload
+    repairs. A directive set to the property's default or an empty exec/env list declares no
+    mutation. Unreadable fragments declare nothing here; loading them is a separate failure."""
+    names = {name.lower() for name in fired}
+    for fragment in fragments:
+        try:
+            text = Path(fragment).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for key, value in _service_section_directives(text):
+            if _DISK_SPELLINGS.get(key, key) not in names:
+                continue
+            if key in _DEFAULTS_WITHOUT_MUTATION:
+                if value != _DEFAULTS_WITHOUT_MUTATION[key]:
+                    return True
+            elif value:
+                return True
+    return False
+
+
 def verify_systemd(props: dict[str, str], manager_env: str, home: Path, *, system: bool) -> None:
     import pwd
 
@@ -233,7 +301,8 @@ def verify_systemd(props: dict[str, str], manager_env: str, home: Path, *, syste
     if not all(key in props for key in SYSTEMD_IDENTITY_PROPERTIES):
         _unverified("systemctl show omitted an identity property")
     if fired := _identity_at_start_mutations(props):
-        raise Unverified(_identity_at_start_refusal(fired, props), identity_at_start=True)
+        raise Unverified(_identity_at_start_refusal(fired, props), identity_at_start=True,
+                         fired=tuple(key for key, _ in fired))
     user = props["User"]
     uid = os.getuid()  # windows-footgun: ok — native systemd only
     if user:
