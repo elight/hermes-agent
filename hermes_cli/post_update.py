@@ -201,6 +201,16 @@ def step_drop_live_plugin_catalog() -> dict:
     return {"ok": True}
 
 
+def step_reap_plugin_staging() -> dict:
+    """Delete plugin staging clones a killed install/update/repin run orphaned beside the plugins
+    tree. Not content maintenance but disk hygiene, and it belongs on every start
+    (boot_bootstrap's recheck), not only on a new revision: the leaks come from killed runs, not
+    from revisions, and a gateway that rarely updates would hold a 200MB orphan forever."""
+    from hermes_cli.plugins_staging import reap_home_plugin_staging
+
+    return reap_home_plugin_staging()
+
+
 def step_adopt_blessed_checkout(project_root: Path | None = None) -> dict:
     """One-time adoption of shipped stampless installs (birth certificate).
 
@@ -338,6 +348,7 @@ HOME_STEPS: tuple = (
     ("sync_skills", step_sync_skills),
     ("state_db_guard", step_state_db_guard),
     ("drop_live_plugin_catalog", step_drop_live_plugin_catalog),
+    ("reap_plugin_staging", step_reap_plugin_staging),
     ("expose_cli", expose_cli),
     ("install_default_plugins", step_install_default_plugins),
 )

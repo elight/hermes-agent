@@ -113,11 +113,10 @@ def update_plugin(
     returns the carried paths so a scan block can attribute findings to them.
     *surface_gate(manifest, staged)* may raise (``RepinConsentRequired`` for a widened plugin) to
     refuse the candidate before it is scanned or published."""
-    import tempfile
-
     from hermes_cli import plugins_cmd as pc
     from hermes_cli.plugins_cmd_catalog import RepinConsentRequired, refuse_if_installed_removed
     from hermes_cli.plugins_cmd_git import _refuse_foreign_checkout
+    from hermes_cli.plugins_staging import staging_directory
     from pm.store import tree_digest
 
     target = target.resolve()
@@ -147,7 +146,7 @@ def update_plugin(
                 pc._check_manifest_version({"requires_hermes": feed["min_hermes"]}, target.name)
     refuse_if_installed_removed(target.name, target)
     before = tree_digest(target)
-    with tempfile.TemporaryDirectory(prefix=".update-", dir=target.parent) as directory:
+    with staging_directory(".update-", target.parent) as directory:
         staged = Path(directory) / "plugin"
         try:
             if catalog_entry:

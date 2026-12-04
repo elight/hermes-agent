@@ -18,7 +18,7 @@ from typing import Dict, List, Optional, Tuple
 
 from agent.file_safety import HOME_CREDENTIAL_DIRS
 from hermes_cli.archive_safe import archive_root_dirs, make_targz, normalize_archive_parts, safe_extract_targz
-from hermes_cli import config_backend as _config_backend
+from hermes_cli import config_backend as _config_backend, plugin_identity as _plugin_identity
 from hermes_cli.profiles_config import _migrate_profile_config_if_outdated
 from hermes_cli.home_data_layout import CREDENTIAL_STORE_DIRS, HOME_ENV_FILES, PM_RUNTIME_ROOT_DIRS, SECRET_CACHE_STORES, provider_plugin_snapshot_dir
 from hermes_cli.profiles_remove import _rmtree_make_writable, _rmtree_with_retry, delete_failed_error, delete_incomplete_message, record_delete_finished, wait_profile_unowned
@@ -1270,14 +1270,14 @@ def _strip_multiplex_flag(config_path: Path) -> None:
 
 def _clone_plugins_ignore(plugins_root: Path):
     """copytree ignore for a cloned ``plugins/``: :func:`_non_exportable_entries` everywhere, plus
-    the installer's in-flight ``.install-*`` / ``.update-*`` staging dirs at the root."""
+    the installer's staging dirs (``STAGING_PREFIXES``) at the root — leaked clones must not ride."""
     root = str(plugins_root)
 
     def _ignore(directory: str, names: list[str]) -> set:
         ignored = _non_exportable_entries(directory, names)
         if directory == root:
             # Directories only: ``.install-metadata.json`` shares the prefix and must travel.
-            ignored.update(n for n in names if n.startswith((".install-", ".update-"))
+            ignored.update(n for n in names if n.startswith(_plugin_identity.STAGING_PREFIXES)
                            and os.path.isdir(os.path.join(directory, n)))
         return ignored
     return _ignore

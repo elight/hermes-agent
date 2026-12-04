@@ -271,6 +271,9 @@ def run_boot_bootstrap(project_root: Path) -> dict:
         outcome = _retry_owed_migration(record, identity, known)
         if outcome == "skipped":
             _recheck_default_plugins(post_update)
+        # Gated on nothing but a settled revision: disk hygiene has no part in another step's
+        # owed backoff, and a home whose plugin step fails forever must not hold orphans too.
+        _recheck_plugin_staging(post_update)
         return {"home": outcome}
     if _home_runs_elsewhere():
         return {"home": "runs-elsewhere"}
@@ -301,6 +304,20 @@ def _recheck_default_plugins(post_update) -> None:
         step()
     except (Exception, SystemExit):  # health: allow BLE001 -- a recheck never stops a start (ConfigBackendUnavailable is a SystemExit)
         logger.debug("default plugin recheck failed", exc_info=True)
+
+
+def _recheck_plugin_staging(post_update) -> None:
+    """Every start of an already-maintained revision re-asks the staging reaper: the leaks come
+    from killed runs, not from new revisions, so a home that never updates would hold every
+    orphan forever. Like the default-plugin recheck it is not recorded, and it never stops a
+    start."""
+    step = dict(post_update.BOOT_HOME_STEPS).get("reap_plugin_staging")
+    if step is None or _home_runs_elsewhere():
+        return
+    try:
+        step()
+    except (Exception, SystemExit):  # health: allow BLE001 -- a recheck never stops a start (ConfigBackendUnavailable is a SystemExit)
+        logger.debug("plugin staging recheck failed", exc_info=True)
 
 
 def _owed_steps(known: dict) -> list[str]:
