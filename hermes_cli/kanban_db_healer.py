@@ -65,7 +65,8 @@ Hard invariants:
   status sentence "warning still rate-limited at 300 s" refused its crash
   ladder 38/38 passes).
 * A card whose parent is archived is never released (Evan's rule: it strands
-  the child). Logged as ``heal_archived_parent`` and left alone.
+  the child). Logged as ``heal_archived_parent`` and left alone; the WARNING
+  fires once per state and unchanged repeats log at DEBUG (t_4e83d94a).
 * Retry state lives in the board database (``healer_task_state`` /
   ``healer_groups``), never in memory: a gateway restart loses nothing.
 * ``dry_run=True`` writes NOTHING and changes no status; it only reports.
@@ -75,7 +76,10 @@ Log lines are machine-parseable by design, one fixed format per event:
 plus ``heal_failed``, ``heal_group``, ``heal_group_rearm_refused``,
 ``heal_release``, ``heal_deliberate``,
 ``heal_quota``, ``heal_budget``, ``heal_archived_parent`` on logger
-``hermes.kanban.healer``.
+``hermes.kanban.healer``. ``heal_archived_parent`` WARNINGs fire once per
+(board, task, action) state — the state cannot self-heal, so unchanged
+repeats are noise, not news, and log at DEBUG (t_4e83d94a: 885 identical
+WARNINGs a day per stuck card ate the log shipper's budget).
 """
 
 from __future__ import annotations
@@ -663,6 +667,82 @@ def _release_member(conn: sqlite3.Connection, task_id: str) -> bool:
     return _kb.unblock_task(conn, task_id)
 
 
+# ---------------------------------------------------------------------------
+# Repeat-suppression for heal_archived_parent (t_4e83d94a)
+# ---------------------------------------------------------------------------
+
+class _WarnOnceGate:
+    """Log-only memory of which ``(board, task, action)`` states have already
+    been announced at WARNING. It lives in process memory on purpose: the
+    healer's real state machine (``healer_task_state``) must not learn
+    logging concerns, and a gateway restart re-announcing each stuck card
+    once is acceptable news. The defect this exists for (t_4e83d94a): a card
+    blocked on an archived parent cannot self-heal (Evan's rule), so every
+    dispatcher tick (~98 s) re-observed the identical unchanged state and
+    logged it as WARNING — 885 lines per card per day, ~55,000 a day fleet-
+    wide, exhausting the log shipper's daily budget and queueing real errors
+    behind noise.
+
+    A *pass* is one :func:`heal_board` call. Keys observed during the pass
+    are collected; when the pass ends, any key the same board observed on the
+    PREVIOUS pass but not this one is forgotten — that state just changed
+    (parent unarchived, card released, action differs) — so its next
+    appearance is news again and warns. No lock: the dispatcher heals one
+    board per tick under its single-writer lock; a mid-pass exception leaves
+    a stale collect bucket that the next ``begin_pass`` overwrites, and one
+    extra full pass evicts it. Self-healing, log-only.
+    """
+
+    def __init__(self) -> None:
+        self._warned: set[tuple[str, str, str]] = set()
+        self._seen_by_board: dict[str, set[tuple[str, str, str]]] = {}
+        self._collect: dict[str, set[tuple[str, str, str]]] = {}
+
+    def begin_pass(self, board: str) -> None:
+        self._collect[board] = set()
+
+    def end_pass(self, board: str) -> None:
+        active = self._collect.pop(board, set())
+        for gone in self._seen_by_board.get(board, set()) - active:
+            self._warned.discard(gone)
+        self._seen_by_board[board] = active
+
+    def should_announce(self, key: tuple[str, str, str]) -> bool:
+        self._collect.setdefault(key[0], set()).add(key)
+        if key in self._warned:
+            return False
+        self._warned.add(key)
+        return True
+
+    def reset(self) -> None:
+        """Forget everything. Test hook: a module-level gate outlives one
+        pytest test and would otherwise leak warnings across tests."""
+        self._warned.clear()
+        self._seen_by_board.clear()
+        self._collect.clear()
+
+
+#: The only gated line today. Both heal_archived_parent sites (the
+#: archived_parent handler and the group-release sweep) go through it, so
+#: one (board, task, action) state yields exactly one WARNING per change.
+_ARCHIVED_PARENT_GATE = _WarnOnceGate()
+
+
+def _log_archived_parent(board: Optional[str], task_id: str,
+                         action: str = "left_blocked") -> None:
+    """WARNING once per unchanged (board, task, action); DEBUG on repeats.
+
+    The parseable prefix ``heal_archived_parent board=… task=… action=…``
+    is unchanged; suppressed repeats carry a trailing ``repeat=suppressed``
+    so DEBUG-level triage can still count them."""
+    key = (board or "default", task_id, action)
+    if _ARCHIVED_PARENT_GATE.should_announce(key):
+        logger.warning("heal_archived_parent board=%s task=%s action=%s", *key)
+    else:
+        logger.debug("heal_archived_parent board=%s task=%s action=%s"
+                     " repeat=suppressed", *key)
+
+
 def heal_board(
     conn: sqlite3.Connection,
     *,
@@ -709,6 +789,12 @@ def heal_board(
 
     rows = [dict(r) for r in conn.execute(_BLOCKED_SCAN_SQL)]
     delays = cfg.ladder_delays()
+    # Repeat-suppression pass boundary (t_4e83d94a): everything the healers
+    # announce on THIS pass is collected so end_pass can forget keys whose
+    # state just changed. Placed after the enabled/legacy guards so a
+    # disabled healer (which observes nothing) never reconciles the gate.
+    board_key = board or "default"
+    _ARCHIVED_PARENT_GATE.begin_pass(board_key)
     # -- phase 1: classify, cluster, and open shared-failure groups ----------
     # Groups open BEFORE the per-card pass, so a card whose fingerprint just
     # joined a cluster is claimed by the group on the same tick instead of
@@ -722,6 +808,7 @@ def heal_board(
                   dry_run=dry_run, result=result, board=board, held=held)
     # -- shared-failure groups: release -------------------------------------
     _release_groups(conn, board=board, now=now, dry_run=dry_run, result=result)
+    _ARCHIVED_PARENT_GATE.end_pass(board_key)
     return result
 
 
@@ -1063,8 +1150,7 @@ def _heal_one(
 def _on_archived_parent(_conn: sqlite3.Connection, **kw: Any) -> None:
     result, board, tid = kw["result"], kw["board"], kw["tid"]
     result.archived_parent.append({"task_id": tid})
-    logger.warning("heal_archived_parent board=%s task=%s action=left_blocked",
-                   board or "default", tid)
+    _log_archived_parent(board, tid)
 
 
 def _on_deliberate(_conn: sqlite3.Connection, **kw: Any) -> None:
@@ -1352,8 +1438,7 @@ def _release_groups(
                 continue  # human already moved it
             if _has_archived_parent(conn, mid):
                 not_released.append(mid)
-                logger.warning("heal_archived_parent board=%s task=%s action=left_blocked",
-                               board or "default", mid)
+                _log_archived_parent(board, mid)
                 continue
             # Deliberate-block guard (re-check at RELEASE time, not merely at
             # open time: an agent may have re-typed the card while the

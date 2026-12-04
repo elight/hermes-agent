@@ -286,6 +286,22 @@ _HERMES_BEHAVIORAL_VARS = frozenset({
     "MATRIX_HOME_CHANNEL",
     "MATRIX_HOME_CHANNEL_THREAD_ID",
     "MATRIX_HOME_CHANNEL_NAME",
+    # Matrix names its cron-delivery/home variable MATRIX_HOME_ROOM (not
+    # *_HOME_CHANNEL like every other platform, see
+    # plugins/platforms/matrix/adapter.py cron_deliver_env_var); the naming
+    # exception slipped through this block and a gateway host shell's real
+    # room leaked into cron origin/delivery assertions (room ids surfaced in
+    # test failures as !<base64> targets).
+    "MATRIX_HOME_ROOM",
+    # Same completion for the remaining channel-shaped vars that
+    # hermes_cli/config.py._EXTRA_ENV_KEYS writes to a profile .env:
+    "QQBOT_HOME_CHANNEL",
+    "QQBOT_HOME_CHANNEL_NAME",
+    "QQ_HOME_CHANNEL",  # legacy pre-rename aliases, still read for back-compat
+    "QQ_HOME_CHANNEL_NAME",
+    "BLUEBUBBLES_HOME_CHANNEL",
+    "BLUEBUBBLES_HOME_CHANNEL_NAME",
+    "IRC_CHANNEL",
     "DINGTALK_HOME_CHANNEL",
     "DINGTALK_HOME_CHANNEL_THREAD_ID",
     "DINGTALK_HOME_CHANNEL_NAME",

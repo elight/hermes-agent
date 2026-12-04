@@ -66,7 +66,10 @@ def test_fresh_external_handoff_is_not_recovered_before_worker_adopts(
     assert adopted["handoff_pending"] == 0
 
 
-def test_stale_external_handoff_is_recovered_unknown(monkeypatch, tmp_path):
+def test_stale_external_handoff_never_adopted_is_recovered_missed(monkeypatch, tmp_path):
+    """A handoff whose worker never adopted and is provably dead ran nothing: adoption stamps
+    ``started`` strictly before any script/agent side effect, so the honest terminal is
+    ``missed``, not ``unknown`` (card t_2c353f83)."""
     executions = _point_ledger(monkeypatch, tmp_path)
     record = executions.create_execution("handoff-job", source="builtin")
     pending = executions.mark_execution_handoff_pending(record["id"])
@@ -83,7 +86,8 @@ def test_stale_external_handoff_is_recovered_unknown(monkeypatch, tmp_path):
 
     assert executions.recover_interrupted_executions() == 1
     recovered = executions.get_execution(record["id"])
-    assert recovered["status"] == "unknown"
+    assert recovered["status"] == "missed"
+    assert "no user code ran" in (recovered["error"] or "")
     assert recovered["handoff_pending"] == 0
 
 
