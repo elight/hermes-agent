@@ -1,0 +1,52 @@
+name: matrix-requests
+version: "0.1.0"
+description: >
+  REQUESTS-channel approval bridge + agent asks. Approval gates (gateway and
+  worker sessions included) are bridged through the host-owned plugin
+  approval-transport seam: the gate itself posts to the Matrix REQUESTS room
+  (thread root + explicit m.mentions + ❓), waits for the authority's explicit
+  verdict on that thread, flips ❓->👍/👎, and returns a correlated decision to
+  the host; timeout, redaction, scope validation and persistence stay
+  host-owned and fail-closed. Card-decision and clarification asks ride the
+  requests_post/await/resolve tools, judged by the originating agent. Cron
+  orphan scan flags abandoned requests; it never judges. Select via
+  security.approval.transport: matrix-requests; enable via plugins.enabled.
+provides_tools:
+  - requests_post
+  - requests_await
+  - requests_poll
+  - requests_resolve
+  - requests_list
+requires_env: []
+optional_env:
+  - MATRIX_HOMESERVER
+  - MATRIX_ACCESS_TOKEN
+config:
+  authority_user_id:
+    type: string
+    default: "@evan:llmbox.tail291e4.ts.net"
+    description: >
+      The only Matrix user whose thread replies count as verdicts. Overridden
+      by the REQUESTS_EVAN_MXID env var; may also be any @evan-prefixed entry
+      in MATRIX_ALLOWED_USERS.
+  room_id:
+    type: string
+    default: ""
+    description: >
+      Matrix room id for REQUESTS. Resolution order: this config, then
+      <hermes home>/state/requests-room.json (ops contract), then the
+      registry meta room recorded by scripts/requests_room_setup.py.
+  poll_interval_seconds:
+    type: int
+    default: 5
+    description: Thread poll cadence while an approval gate or ask is waiting.
+  orphan_after_seconds:
+    type: int
+    default: 3600
+    description: >
+      Age after which the orphan scan flags an open/answered request to the
+      authority. Flags only, never auto-judges.
+  ask_ttl_seconds:
+    type: int
+    default: 604800
+    description: Freshness window for clarify/card_decision asks (7 days).
