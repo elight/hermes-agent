@@ -3,6 +3,12 @@
 Split out of ``hermes_cli.kanban_db``; origin-resident helpers are reached
 late-bound via ``_kb`` (import-cycle breaking) so monkeypatching
 ``kanban_db.<name>`` keeps working.
+
+Folder layout: ``suppression.py`` builds the why-nothing-spawned explanation
+of the stuck-dispatcher warning (``describe_suppression``, per-board cap-held
+attribution, the cap-source honesty summary) and records in-tick cap
+overrides; its surface is re-exported here because callers (the gateway
+watchers, the CLI) use this module's names.
 """
 
 from __future__ import annotations
@@ -28,6 +34,14 @@ from typing import TYPE_CHECKING
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 from hermes_cli._startup_fast import project_root_str
 from hermes_cli.kanban_worker_log import open_task_worker_log as _open_worker_log
+# Facade surface (t_69607cbc): the suppression topic module. Safe at import
+# time — suppression.py imports nothing from hermes_cli (no cycle).
+from hermes_cli.kanban_db_dispatch.suppression import (
+    describe_suppression,
+    dispatch_cap_summary,
+    format_suppression_block,
+    record_cap_override,
+)
 from hermes_cli.kanban_review_staleness import warn_stale_reviews
 # Crash-text grammar lives in its own module (t_d63d98a8; FILE_LINES: dispatch may only shrink).
 from hermes_cli.kanban_worker_error import WORKER_OUTPUT_SEP, error_fingerprint as _error_fingerprint
@@ -106,6 +120,19 @@ class DispatchResult:
     """``(task_id, assignee, current_running_count)`` deferred because the
     assignee is at ``kanban.max_in_progress_per_profile``. Picked up on a later
     tick; separate bucket so dashboards show "profile busy" vs "stuck"."""
+    board: Optional[str] = None
+    """Board slug this tick dispatched. The gateway's stuck-warning counter is
+    host-wide (``bad_ticks`` resets on ANY board's spawn, ``ready_nonempty()``
+    ORs all boards), so suppression attribution needs the board this result
+    came from (t_69607cbc)."""
+    cap_overrides: list[tuple[str, Optional[int], int]] = field(default_factory=list)
+    """``(assignee, configured_cap, effective_cap)`` triples recorded when an
+    external patch (a plugin) changed the effective per-profile cap in-tick;
+    ``configured_cap`` is None when the home config sets no cap at all.
+    t_69607cbc: a fleet override (kanban-one-card, per-profile
+    ``kanban.max_in_flight_per_profile``) made the boot log's
+    ``max_in_progress_per_profile=1`` fiction for some profiles; this bucket
+    names the override in the stuck warning and the dispatch JSON."""
     crashed: list[str] = field(default_factory=list)
     """Task ids reclaimed because their worker PID disappeared."""
     auto_blocked: list[str] = field(default_factory=list)
@@ -130,37 +157,6 @@ class DispatchResult:
     """Memory pressure that restricted this tick: ``"critical"`` (no new
     workers), ``"elevated"`` (at most one), ``None`` (no restriction).
     Reclaim/promotion bookkeeping still ran; deferred tasks stay queued."""
-
-
-def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
-    """One line naming why the tick(s) held ready work back, or ``""``.
-
-    ``active_pr=1, recent_success=2, rate_limited=1, skipped_locked=1,
-    memory_pressure=critical`` — the respawn-guard reasons counted per task
-    plus the tick-level holds. Feeds the "dispatcher stuck" warnings of the
-    CLI daemon and the embedded gateway dispatcher, which otherwise report a
-    bare zero-spawn count while ``hermes kanban tail`` is the only place the
-    guard reason is written (#111910).
-    """
-    counts: dict[str, int] = {}
-    ids: dict[str, list[str]] = {}
-    pressure: Optional[str] = None
-    for res in results:
-        if res is None:
-            continue
-        for task_id, reason in res.respawn_guarded:
-            counts[reason] = counts.get(reason, 0) + 1
-            ids.setdefault(reason, []).append(task_id)
-        if res.rate_limited:
-            counts["rate_limited"] = counts.get("rate_limited", 0) + len(res.rate_limited)
-        if res.skipped_locked:
-            counts["skipped_locked"] = counts.get("skipped_locked", 0) + 1
-        if res.memory_pressure:
-            pressure = res.memory_pressure
-    parts = [f"{k}={v}" + (f"[{','.join(ids[k])}]" if k in ids else "") for k, v in sorted(counts.items())]
-    if pressure:
-        parts.append(f"memory_pressure={pressure}")
-    return ", ".join(parts)
 
 
 # Bounded registry of recently-reaped worker exits, filled by the reap loop in
@@ -1901,6 +1897,7 @@ def _dispatch_lane_task(
     spawn_fn,
     per_profile_cap: Optional[int],
     per_profile_running: dict[str, int],
+    configured_cap: Optional[int] = None,
 ) -> bool:
     """Guard, claim, resolve the workspace and spawn one ready/review row.
     Returns True when a spawn slot was consumed (real or ``dry_run``); every
@@ -1931,6 +1928,7 @@ def _dispatch_lane_task(
     # Per-profile cap: one profile's local model / API quota / browser pool
     # must not be overwhelmed by a fan-out even with global headroom.
     if per_profile_cap is not None:
+        record_cap_override(result, assignee, configured_cap, per_profile_cap)
         current = per_profile_running.get(assignee, 0)
         if current >= per_profile_cap:
             result.skipped_per_profile_capped.append((task_id, assignee, current))
@@ -2180,7 +2178,7 @@ def _dispatch_once_locked(
     call ``spawn_fn(task, workspace_path, board) -> Optional[int]``, recording
     the PID so later ticks catch crashes before the TTL. Cap semantics:
     :func:`_tick_spawn_budget`."""
-    result = DispatchResult()
+    result = DispatchResult(board=board)
     _run_reclaim_phase(
         conn, result, stale_timeout_seconds=stale_timeout_seconds,
         failure_limit=failure_limit, reconcile_orphans=reconcile_orphans, board=board,
@@ -2230,6 +2228,7 @@ def _dispatch_once_locked(
         dry_run=dry_run, ttl_seconds=ttl_seconds, board=board,
         failure_limit=failure_limit, spawn_fn=spawn_fn,
         per_profile_cap=per_profile_cap, per_profile_running=per_profile_running,
+        configured_cap=max_in_progress_per_profile if per_profile_cap is not None else None,
     )
     default_assignee = _resolve_default_assignee(default_assignee)
     spawned = 0
