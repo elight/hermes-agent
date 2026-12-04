@@ -80,6 +80,37 @@ def test_checker_vendored_and_self_test_green():
     assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
+def test_body_file_with_bom_validates_like_bomless(tmp_path):
+    """Regression (card t_c1498029): a UTF-8 BOM must not kill a well-formed report.
+
+    ``--body-file`` is how the auditor feeds in a comment written by other
+    tooling, and Windows editors prepend a BOM. With the file read as plain
+    ``utf-8`` the BOM stays in the text, line 1 stops matching the tag regex,
+    and a valid report is rejected E_TAG — burning a reviewer retry for a
+    comment that counts. The read must be ``utf-8-sig``, which strips the BOM
+    and is byte-identical for BOM-less input.
+    """
+    body = (
+        "[test] Review of the retry change.\n"
+        "FINDING: src/a.py#L1-L2 bad anchor, must-fix"
+    )
+    runs = {}
+    for label, text in (("bom", "\ufeff" + body), ("plain", body)):
+        path = tmp_path / f"{label}.md"
+        path.write_bytes(text.encode("utf-8"))
+        runs[label] = subprocess.run(
+            [sys.executable, "-I", str(CHECKER),
+             "--author", "test", "--body-file", str(path)],
+            capture_output=True, text=True, timeout=120, check=False,
+        )
+    assert runs["plain"].returncode == 0, runs["plain"].stdout + runs["plain"].stderr
+    assert runs["bom"].returncode == 0, (
+        "BOM-prefixed valid comment was rejected "
+        f"(stdout={runs['bom'].stdout!r}): the --body-file read must use utf-8-sig"
+    )
+    assert runs["bom"].stdout == runs["plain"].stdout
+
+
 @pytest.mark.parametrize("skill", sorted(ROLE_SKILLS))
 def test_skill_loadable_identity(skill: str):
     frontmatter, _ = _split_frontmatter(_skill_text(skill))
@@ -141,12 +172,16 @@ def test_skill_points_at_canonical_spec(skill: str):
 # Byte-for-byte identity with the reviewed/approved artifacts, as recorded in the
 # parent cards' completion metadata (t_6c466bc6, t_a15f7e2f, t_b5b866b8, t_e172814a).
 # Any content change to these six files must go through review of that content first.
+# Re-pinned at t_c1498029 (PR #85 gate, ordered by principal-engineer 2026-12-04):
+# checker --body-file read utf-8 -> utf-8-sig (BOM footgun); the three role skills
+# drop related_skills: [requesting-code-review] (auto-fix semantics contradict the
+# read-only reviewer contract; empty list matches the shipped test-review shape).
 APPROVED_SHA256 = {
     "docs/reviewer-comment-format.md": "8dbf346b822c75edabc448db0ea441855d429d08bacb1f7adb0d346e0466cd23",
-    "hermes_cli/review_format_check.py": "9b3208658265c4cf2f1f5c1d7eb02bf5453fa932a59418871535e7ae0a106938",
-    "optional-skills/review/architect1-review/SKILL.md": "be6b1af80db175c196db42aa3c2733ca846db6d7f18d60f78e1fa7c3342120c7",
-    "optional-skills/review/architect2-review/SKILL.md": "e8c816dfee9ba4e991a43ff573338bf60d29cf0e05e3da45b397a10a5cbe5f11",
-    "optional-skills/review/correctness-review/SKILL.md": "ea0a3247c7218411fc3bd82c7a05f2e3e5c8d02953a8aef60488ba123d4b9dd2",
+    "hermes_cli/review_format_check.py": "ca6fac83759b712a62a24505918a299b751477a2c24f6fcccc356fdba6c49381",
+    "optional-skills/review/architect1-review/SKILL.md": "f9eba00c41a0a7777a7b4e20a555a81a4f5fd204ea27bf4482c1f5e4f8feb8fd",
+    "optional-skills/review/architect2-review/SKILL.md": "8887e810fe5c4107cf4aeb205f0b1d252a14734a3752c095ca443b195de10224",
+    "optional-skills/review/correctness-review/SKILL.md": "4d73d11e8250157aaaa95a3bda1bd9b9fdb7859140b119ccd29af2da28ae973f",
     "optional-skills/review/test-review/SKILL.md": "e3a420f363305e98b712ef2c1875385fc45d9d04187896551a1275d4ad960408",
 }
 

@@ -8,7 +8,7 @@ platforms: [linux, macos, windows]
 metadata:
   hermes:
     tags: [review, kanban, correctness, reviewer-role]
-    related_skills: [requesting-code-review]
+    related_skills: []
 ---
 
 # Correctness Reviewer Skill

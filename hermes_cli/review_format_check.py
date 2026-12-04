@@ -198,7 +198,7 @@ def main(argv: list[str]) -> int:
     if not ns.author:
         ap.print_usage(sys.stderr)
         return 2
-    raw = open(ns.body_file, encoding="utf-8").read() if ns.body_file else sys.stdin.read()
+    raw = open(ns.body_file, encoding="utf-8-sig").read() if ns.body_file else sys.stdin.read()
     errors = check_comment(raw, ns.author)
     for e in errors:
         print(e)

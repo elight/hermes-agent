@@ -8,7 +8,7 @@ platforms: [linux, macos, windows]
 metadata:
   hermes:
     tags: [review, architecture, conventions, patterns, kanban, reviewer-role]
-    related_skills: [requesting-code-review]
+    related_skills: []
 ---
 
 # Architect Reviewer Skill
