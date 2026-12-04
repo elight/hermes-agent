@@ -47,6 +47,7 @@ async def test_completed_board_wake_is_admitted_without_changing_human_input(tmp
     kb.init_db()
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="wake receipt", assignee="worker")
+        kb.add_comment(conn, tid, "fixture", "deliverable: none")
         kb.complete_task(conn, tid, summary="completed result")
         task = kb.get_task(conn, tid)
     assert task is not None and task.status == "done"

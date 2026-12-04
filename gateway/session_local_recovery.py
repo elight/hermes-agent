@@ -65,7 +65,13 @@ def _refused_check(exc):
 
 
 class _ReceiptRefused(AuthorityRefusal):
-    """A refused receipt ``restore_local_session`` already logged with its failing check."""
+    """A refused receipt ``restore_local_session`` already logged with its failing check.
+
+    ``refused_check`` names the check that proved the refusal FINAL (set when
+    ``wake.permanent_receipt_check`` matches), so the mark stays visible to wake producers
+    when the exception is re-raised from the process-wide record."""
+
+    refused_check: str | None = None
 
 
 class _CatchUpPending(AuthorityRefusal):
@@ -200,8 +206,22 @@ def prepare_local_session(authority, sid, *, catch_up=True):
 
 
 def restore_local_session(authority, sid):
-    prepared = prepare_local_session(authority, sid)
-    return publish_local_session(authority, sid, prepared)
+    cached = _permanent_receipt_refusals.get(sid)
+    if cached is not None:
+        # Refused by a FINAL check earlier in this process (t_a4202026): re-running the restore
+        # would read the same immutable rows to the same answer, and re-logging it produced
+        # 15k WARNINGs/day behind one dead receipt. The stored exception carries the original
+        # raise-site, so every consumer's log and permanence proof sees the check that fired.
+        raise cached
+    try:
+        prepared = prepare_local_session(authority, sid)
+        return publish_local_session(authority, sid, prepared)
+    except _ReceiptRefused as refused:
+        from gateway.wake import permanent_receipt_check
+        if (check := permanent_receipt_check(refused)) is not None:
+            refused.refused_check = check  # the proof survives for the producer's log
+            _permanent_receipt_refusals[sid] = refused
+        raise
 
 
 def publish_local_session(authority, sid, prepared, *, route_proof=None):
@@ -446,15 +466,40 @@ def reset_local_session(store, old_entry, session_id, now, display_name):
     return entry
 
 
+# Receipts this process has seen refused by a FINAL lineage check (t_a4202026). The store rows
+# behind such a refusal do not change on their own, so a second restore would answer identically:
+# the background completion path keeps the marked refusal here and answers every later wake from
+# it — one WARNING per session per process, then quiet. A gateway restart clears it and may
+# re-check once. Direct callers (a viewer's touch, startup recovery) still get the refusal raised.
+_permanent_receipt_refusals: dict = {}
+
+
+def permanent_receipt_refusal(session_id):
+    """The marked permanent refusal recorded for *session_id* in this process, else None.
+    Read-only and cheap: wake producers consult it before falling through to a path that
+    rewinds forever. The stored exception keeps its original raise-site traceback, so the
+    producer's log names the same check the first refusal did."""
+    return _permanent_receipt_refusals.get(session_id)
+
+
 def restore_completion_route(runner, session_key):
     """Background work that outlived its local session reports after a restart: boot left that ended
     session unrestored, so restore it first, as ``authorize`` does on a viewer's first touch, and its
-    completion is noted on it as before. Anything else is left to the delivery's own checks."""
+    completion is noted on it as before. Anything else is left to the delivery's own checks.
+
+    A receipt refused by a FINAL check (``wake.PERMANENT_RECEIPT_CHECKS``) is recorded and never
+    re-attempted in this process: the stored rows behind it do not change on their own, and the old
+    suppress-without-record turned one dead receipt into ~36 restores and WARNINGs a minute, forever
+    (t_a4202026). One WARNING per session per process, then quiet — ADR-239's ``announce()`` pattern
+    on the llmbox side; a gateway restart clears the record and may re-check once. Transient refusals
+    are NOT recorded: they may clear, and stay today's suppress-and-let-the-producer-retry."""
     from gateway.run import _parse_session_key
     from gateway.session_authorities import active_authority
     authority, parsed = active_authority(runner), _parse_session_key(session_key) or {}
     if authority is None or parsed.get('platform') != Platform.LOCAL.value or parsed['chat_id'] in authority.sessions:
         return
+    if parsed['chat_id'] in _permanent_receipt_refusals:
+        return  # the restore and its WARNING ran once in this process, not once per producer wake
     with contextlib.suppress(AuthorityRefusal):
         restore_local_session(authority, parsed['chat_id'])
 

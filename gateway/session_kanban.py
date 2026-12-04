@@ -42,9 +42,14 @@ def build_kanban_policy(connection, params, config):
                 raise AuthorityRefusal('stale_kanban_claim')
             context = kb.build_worker_context(conn, task.id)
             skills = list(task.skills or ())
+            advisory_skills: list[str] = []
             if kb._retry_status_for_run(conn, task.id, task.current_run_id) == 'review':
-                # Same rule as the dispatcher's review lane: the reviewer always loads sdlc-review.
-                skills = list(dict.fromkeys([*skills, 'sdlc-review']))
+                # Same rule as the dispatcher's review lane: the reviewer always loads sdlc-review —
+                # but it is ADVISORY guidance, so the injected name is recorded as such: a reviewer
+                # profile that cannot resolve it runs the review DEGRADED (board-visible warning)
+                # instead of dying. Skills the CARD pinned stay the author's demand: never advisory.
+                advisory_skills = [s for s in ('sdlc-review',) if s not in skills]
+                skills = list(dict.fromkeys([*skills, *advisory_skills]))
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise AuthorityRefusal('invalid_kanban_claim') from exc
     cwd = task.workspace_path
@@ -52,7 +57,8 @@ def build_kanban_policy(connection, params, config):
     policy = kanban_launch_policy(task, cwd, config, private)
     context = dict(params, workspace=cwd, branch=task.branch_name, tenant=task.tenant,
         profile=task.assignee, workspaces_root=str(kb.workspaces_root(board=board).resolve()),
-        skills=skills, goal_mode=task.goal_mode, goal_max_turns=task.goal_max_turns,
+        skills=skills, advisory_skills=advisory_skills, goal_mode=task.goal_mode,
+        goal_max_turns=task.goal_max_turns,
         goal_text='\n\n'.join(p for p in (task.title, task.body) if p), context=context,
         max_runtime_seconds=task.max_runtime_seconds, accept_hooks=True)
     context['db'] = str(path)
@@ -300,6 +306,9 @@ def _run_worker_turns(agent, frame, history):
         return result
     except Exception as exc:
         code = turn_exit_code(None, kanban_worker=True, **credential_failure_flags(exc))
+        # The diagnosis rides into worker_result even though the run never reached a reply:
+        # last_output='' is what made every one of these crashes read as flaky infra.
+        last_output = _failure_output(exc)
         raise
     finally:
         _record_worker_result(context, code, last_output)
@@ -312,7 +321,8 @@ def record_start_failure(frame, exc):
     if context is None:
         return
     from hermes_cli.turn_exit import credential_failure_flags, turn_exit_code
-    _record_worker_result(context, turn_exit_code(None, kanban_worker=True, **credential_failure_flags(exc)), '')
+    _record_worker_result(context, turn_exit_code(None, kanban_worker=True, **credential_failure_flags(exc)),
+                          _failure_output(exc))
 
 
 def _record_worker_result(context, code, last_output):
@@ -408,12 +418,52 @@ def _stored_conversation(agent):
     return [message.as_openai_message() for message in store.messages.read_conversation(agent.session_id)]
 
 
+def _record_skill_degradation(context, missing):
+    """Run-scoped ``worker_warning`` row: the lane injected guidance skills this profile cannot
+    resolve and the run proceeds without them. Best-effort — a board write that cannot land must
+    never kill the review that was only trying to report being degraded."""
+    try:
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+        with connect_closing(Path(context['db'])) as conn, kb.write_txn(conn):
+            kb._append_event(conn, context['task_id'], 'worker_warning',
+                {'reason': 'advisory_skills_missing', 'missing': list(missing),
+                 'profile': context.get('profile'), 'claim_lock': context['claim_lock']},
+                run_id=context['run_id'])
+    except Exception:
+        import logging
+        logging.getLogger(__name__).exception(
+            'kanban worker_warning: could not record advisory skill degradation')
+
+
+def _failure_output(exc) -> str:
+    """One-line diagnosis of a pre-first-turn crash, for ``worker_result.last_output``: an empty
+    output left the board seeing a bare ``worker_lost`` while the cause sat in the profile's worker
+    log (the blindness of the t_7ba31621 crash storm). Redacted and tail-cut like the success
+    path's reply."""
+    from hermes_cli import kanban_db as kb
+    return kb.redact_review_value(f'{type(exc).__name__}: {exc}')[-500:]
+
+
 def _run_task_turns(agent, frame, history, context):
     from agent.skill_commands import build_preloaded_skills_prompt
     skills, loaded, missing = build_preloaded_skills_prompt(context['skills'], task_id=agent.session_id)
-    if missing and not loaded:
-        raise ValueError('kanban_skills_unavailable')
-    prompt = '\n\n'.join(p for p in (skills, context['context'], frame['text']) if p)
+    advisory = set(context.get('advisory_skills') or ())
+    # A skill the CARD pinned is its author's demand; a skill the review lane injected is guidance.
+    # Only an all-missing outcome that includes a demanded skill is fatal — and the text names the
+    # identifiers and the profile so the board reads WHICH skill died WHERE, instead of a bare label
+    # whose evidence lived only in the profile's worker log (the t_7ba31621 crash storm).
+    demanded = [s for s in missing if s not in advisory]
+    if demanded and not loaded:
+        raise ValueError(
+            f"kanban_skills_unavailable: skills={demanded} profile={context.get('profile')}")
+    degraded = [s for s in missing if s in advisory]
+    if degraded:
+        _record_skill_degradation(context, degraded)
+    note = '' if not degraded else (
+        f"[kanban] Advisory guidance skill(s) {', '.join(degraded)} could not be resolved for "
+        f"profile {context.get('profile')!r}: this run proceeds WITHOUT them.")
+    prompt = '\n\n'.join(p for p in (skills, note, context['context'], frame['text']) if p)
     result = agent.run_conversation(prompt, conversation_history=history, turn_author=KANBAN_TURN_AUTHOR)
 
     def recover(nudge):
