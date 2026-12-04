@@ -456,6 +456,17 @@ def _reset_foreground_exit_fence():
 
 
 @pytest.fixture(autouse=True)
+def _reset_profile_list_cache():
+    """The roster walk cache is process-wide with a TTL: drop it around every test so
+    profile.yaml writes and fake list walks cannot leak across test boundaries."""
+    if (mod := sys.modules.get("hermes_cli.profiles")) is not None:
+        mod.invalidate_profile_list_cache()
+    yield
+    if (mod := sys.modules.get("hermes_cli.profiles")) is not None:
+        mod.invalidate_profile_list_cache()
+
+
+@pytest.fixture(autouse=True)
 def _neutralize_kanban_memory_guard(request, monkeypatch):
     """Pin the kanban dispatcher's memory guard to "no data" for every test.
 

@@ -60,6 +60,10 @@ def home(tmp_path, monkeypatch):
     (h / "profiles" / "ops").mkdir(parents=True)
     monkeypatch.setenv("HERMES_HOME", str(h))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    # Floor zeroed: this file pins immediate visibility; the bounded-staleness
+    # contract lives in test_profile_roster_recompute_floor.py.
+    from tui_gateway import profile_roster_cache as _cache
+    monkeypatch.setattr(_cache, "_MIN_RECOMPUTE_SECONDS", 0.0)
     return h
 
 
