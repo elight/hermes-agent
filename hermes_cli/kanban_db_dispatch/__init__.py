@@ -3,6 +3,12 @@
 Split out of ``hermes_cli.kanban_db``; origin-resident helpers are reached
 late-bound via ``_kb`` (import-cycle breaking) so monkeypatching
 ``kanban_db.<name>`` keeps working.
+
+Folder layout: ``suppression.py`` builds the why-nothing-spawned explanation
+of the stuck-dispatcher warning (``describe_suppression``, per-board cap-held
+attribution, the cap-source honesty summary) and records in-tick cap
+overrides; its surface is re-exported here because callers (the gateway
+watchers, the CLI) use this module's names.
 """
 
 from __future__ import annotations
@@ -28,6 +34,14 @@ from typing import TYPE_CHECKING
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 from hermes_cli._startup_fast import project_root_str
 from hermes_cli.kanban_worker_log import open_task_worker_log as _open_worker_log
+# Facade surface (t_69607cbc): the suppression topic module. Safe at import
+# time — suppression.py imports nothing from hermes_cli (no cycle).
+from hermes_cli.kanban_db_dispatch.suppression import (
+    describe_suppression,
+    dispatch_cap_summary,
+    format_suppression_block,
+    record_cap_override,
+)
 from hermes_cli.kanban_review_staleness import warn_stale_reviews
 # Crash-text grammar lives in its own module (t_d63d98a8; FILE_LINES: dispatch may only shrink).
 from hermes_cli.kanban_worker_error import WORKER_OUTPUT_SEP, error_fingerprint as _error_fingerprint
@@ -143,25 +157,6 @@ class DispatchResult:
     """Memory pressure that restricted this tick: ``"critical"`` (no new
     workers), ``"elevated"`` (at most one), ``None`` (no restriction).
     Reclaim/promotion bookkeeping still ran; deferred tasks stay queued."""
-
-
-def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
-    """Compatibility re-export; implementation lives in
-    :mod:`hermes_cli.kanban_dispatch_suppression` (moved under the FILE_LINES
-    ratchet, t_69607cbc). Callers may keep importing it from here."""
-    from hermes_cli.kanban_dispatch_suppression import describe_suppression as _impl
-
-    return _impl(results)
-
-
-# Facade re-exports (t_69607cbc): the module is the attribute path callers use
-# (gateway/kanban_watchers.py), so the multi-line warning block and the
-# cap-source honesty summary resolve here too. Safe at module top:
-# kanban_dispatch_suppression imports nothing from hermes_cli.
-from hermes_cli.kanban_dispatch_suppression import (
-    dispatch_cap_summary,
-    format_suppression_block,
-)
 
 
 # Bounded registry of recently-reaped worker exits, filled by the reap loop in
@@ -1933,15 +1928,7 @@ def _dispatch_lane_task(
     # Per-profile cap: one profile's local model / API quota / browser pool
     # must not be overwhelmed by a fan-out even with global headroom.
     if per_profile_cap is not None:
-        if assignee and per_profile_cap != configured_cap:
-            # An external patch (a monkey-patching plugin) rewrote the cap
-            # mid-tick. Legitimate tools exist (cross-board caps), but the
-            # boot line's configured value then describes nothing real —
-            # record it so the stuck warning and dispatch JSON name the
-            # effective cap instead of lying (t_69607cbc).
-            entry = (assignee, configured_cap, per_profile_cap)
-            if entry not in result.cap_overrides:
-                result.cap_overrides.append(entry)
+        record_cap_override(result, assignee, configured_cap, per_profile_cap)
         current = per_profile_running.get(assignee, 0)
         if current >= per_profile_cap:
             result.skipped_per_profile_capped.append((task_id, assignee, current))

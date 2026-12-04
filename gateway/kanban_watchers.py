@@ -314,10 +314,7 @@ class GatewayKanbanWatchersMixin:
                     # Multi-line block: summary clause + per-board cap-held
                     # attribution (the counter itself is host-wide and cannot
                     # name the board; t_69607cbc). Rate limit unchanged.
-                    from hermes_cli.kanban_dispatch_suppression import (
-                        format_suppression_block,
-                    )
-                    held = format_suppression_block(res for _slug, res in (results or []))
+                    held = _kbd.format_suppression_block(res for _slug, res in (results or []))
                     logger.warning(
                         "kanban dispatcher stuck: ready queue non-empty for "
                         "%d consecutive ticks but 0 workers spawned.%s Check "

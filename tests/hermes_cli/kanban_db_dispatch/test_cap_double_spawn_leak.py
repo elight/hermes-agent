@@ -163,7 +163,7 @@ def test_cap_override_plugin_path_spawns_two_and_reports(
     kb = isolated_kanban_home_with_profiles
     from hermes_cli import kanban_db_connect as kbc
     from hermes_cli import kanban_db_dispatch as kbd
-    from hermes_cli.kanban_dispatch_suppression import describe_suppression
+    from hermes_cli.kanban_db_dispatch.suppression import describe_suppression
 
     with kbc.connect_closing() as conn:
         kb.create_board(slug="default", name="Test")

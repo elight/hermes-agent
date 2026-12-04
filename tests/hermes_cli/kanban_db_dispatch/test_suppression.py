@@ -9,11 +9,12 @@ cap-source lines for diagnostics/boot log.
 """
 
 from hermes_cli.kanban_db_dispatch import DispatchResult
-from hermes_cli.kanban_dispatch_suppression import (
+from hermes_cli.kanban_db_dispatch.suppression import (
     attribute_held,
     describe_suppression,
     dispatch_cap_summary,
     format_suppression_block,
+    record_cap_override,
 )
 
 

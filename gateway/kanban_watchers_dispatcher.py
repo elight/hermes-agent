@@ -113,7 +113,7 @@ def _resolve_dispatcher_settings(kanban_cfg: dict, kb: Any) -> _DispatcherSettin
     per_profile_cap = _positive_int_setting(kanban_cfg, "max_in_progress_per_profile")
     try:
         home_cfg_path = str(kb.kanban_home().parent / "config.yaml")
-    except Exception:
+    except (OSError, RuntimeError, ValueError):
         home_cfg_path = "the home config.yaml"
     logger.info(
         "kanban dispatcher: max_in_progress_per_profile=%s from %s (HOME profile "

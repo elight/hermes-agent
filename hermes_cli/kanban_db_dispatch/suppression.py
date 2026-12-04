@@ -1,14 +1,15 @@
 """Why a dispatcher tick with a non-empty ready queue spawned nothing.
 
-Home of ``describe_suppression`` (moved out of ``kanban_db_dispatch`` under
-the FILE_LINES ratchet, t_69607cbc) and its per-board attribution. The
-gateway's "dispatcher stuck" warning is host-wide — ``bad_ticks`` resets on
-ANY board's spawn and ``ready_nonempty()`` ORs all boards — so the clause
-this module builds must carry the per-board attribution the counter itself
-lacks, and must name the per-profile cap when the cap is the binding
-constraint. Before t_69607cbc the cap bucket (``skipped_per_profile_capped``)
-was reported nowhere, so a queue held back by a legitimate cap printed the
-same misleading "check profile health" line as a genuinely broken one.
+Topic module of ``hermes_cli.kanban_db_dispatch`` (t_69607cbc): home of
+``describe_suppression``, its per-board attribution, the cap-source honesty
+summary, and the in-tick cap-override recorder. The gateway's "dispatcher
+stuck" warning is host-wide — ``bad_ticks`` resets on ANY board's spawn and
+``ready_nonempty()`` ORs all boards — so the clause this module builds must
+carry the per-board attribution the counter itself lacks, and must name the
+per-profile cap when the cap is the binding constraint. Before t_69607cbc the
+cap bucket (``skipped_per_profile_capped``) was reported nowhere, so a queue
+held back by a legitimate cap printed the same misleading "check profile
+health" line as a genuinely broken one.
 """
 
 from __future__ import annotations
@@ -148,6 +149,26 @@ def format_suppression_block(results: Iterable) -> str:
     for line in attribute_held(results):
         lines.append("\n  " + line)
     return "".join(lines)
+
+
+def record_cap_override(result, assignee: Optional[str], configured_cap: Optional[int],
+                        effective_cap: int) -> None:
+    """Record an in-tick rewrite of the effective per-profile cap.
+
+    An external patch (a monkey-patching plugin) can hand the lane a
+    ``per_profile_cap`` that differs from what the home config said
+    (``configured_cap``). Legitimate tools exist (cross-board caps, e.g.
+    kanban-one-card), but the boot line's configured value then describes
+    nothing real — record it so the stuck warning and the dispatch JSON name
+    the effective cap instead of lying (t_69607cbc). ``result`` is the tick's
+    ``DispatchResult``; kept duck-typed so this module imports nothing from
+    the dispatcher package.
+    """
+    if not assignee or effective_cap == configured_cap:
+        return
+    entry = (assignee, configured_cap, effective_cap)
+    if entry not in result.cap_overrides:
+        result.cap_overrides.append(entry)
 
 
 def _positive_int(value) -> Optional[int]:

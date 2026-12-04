@@ -636,18 +636,18 @@ def _dispatch_cap_lines(home_cfg) -> list[str]:
     fleet ships (t_69607cbc); the wording is deliberately "detected", not
     "confirmed active in the dispatcher".
     """
-    from hermes_cli.kanban_dispatch_suppression import dispatch_cap_summary
+    from hermes_cli.kanban_db_dispatch.suppression import dispatch_cap_summary
 
     try:
         home_path = str(kb.kanban_home().parent / "config.yaml")
-    except Exception:
+    except (OSError, RuntimeError, ValueError):
         home_path = "the home config.yaml"
     wrapped = bool(getattr(kbd._dispatch_lane_task, "_kanban_one_card", False))
     if not wrapped:
         try:
             wrapped = (kb.kanban_home().parent / "plugins" / "kanban-one-card").is_dir()
-        except Exception:
-            pass
+        except (OSError, RuntimeError, ValueError):
+            wrapped = False
     cfg = home_cfg.get("kanban", {}) if isinstance(home_cfg, dict) else {}
     return dispatch_cap_summary(cfg, home_config_path=home_path, lane_wrapped=wrapped)
 
