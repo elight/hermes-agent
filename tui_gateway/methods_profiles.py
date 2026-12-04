@@ -273,11 +273,13 @@ def _(rid, params: dict) -> dict:
     """List Hermes profiles. ``include_sessions`` (default true) adds ``last_session`` /
     ``worker_session`` / ``canonical_session`` so a roster paints previews without N calls."""
     from hermes_cli.isolated_scope import scope_to_launch_profile
-    from hermes_cli.profiles import list_profiles
+    from hermes_cli.profiles import list_profiles_cached
     include_sessions = is_truthy_value(params.get("include_sessions", True))
     out = []
-    # Roster polls this every 5s: ``skill_count`` is the last known value, refreshed off-request.
-    for p in scope_to_launch_profile(list_profiles(lazy_skill_count=True), lambda info: info.name):
+    # Roster polls this every 5s: ``skill_count`` is the last known value, refreshed
+    # off-request, and the whole walk is single-flight + TTL-cached (list_profiles_cached)
+    # so N connections cost ONE liveness/session-field pass per TTL, not N per 5s.
+    for p in scope_to_launch_profile(list_profiles_cached(), lambda info: info.name):
         row = {"name": p.name, "path": str(p.path), "is_default": bool(p.is_default), "model": p.model,
                "provider": p.provider, "description": p.description or "",
                "display_name": p.display_name or "", "skill_count": p.skill_count or 0,

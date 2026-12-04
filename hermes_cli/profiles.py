@@ -1015,6 +1015,71 @@ def list_profiles(*, lazy_skill_count: bool = False) -> list[ProfileInfo]:
     return profiles
 
 
+# --- Cached roster walk for POLLED callers (GET /api/profiles, profiles.list) ---------
+#
+# Every Bots connection polls profiles.list every 5s, and each walk resolves gateway
+# liveness (flock + /proc identity) and session fields for EVERY profile home — ~365-420 ms
+# over 14 homes on the 2026-12-04 serve box. Three concurrent clients alone saturated the
+# 8-worker RPC pool and session resume timed out behind the roster traffic. Concurrent
+# polled callers now share ONE walk (single-flight) and later callers inside the TTL get a
+# copy. Mutations (create/delete/rename) invalidate; profile.yaml/meta writes are bounded
+# by the TTL because the roster writer lives behind an import boundary.
+
+def _profile_list_ttl_from_env(default: float) -> float:
+    """Tolerant float parse — a typo in the env must not kill the CLI at import."""
+    raw = (os.environ.get("HERMES_PROFILE_LIST_TTL_S") or "").strip()
+    try:
+        return float(raw) if raw else default
+    except ValueError:
+        return default
+
+
+_PROFILE_LIST_TTL_S = _profile_list_ttl_from_env(5.0)
+_PROFILE_LIST_CACHE: dict = {"value": None, "expires": 0.0, "busy": False, "gen": 0}
+_PROFILE_LIST_COND = threading.Condition()
+
+
+def invalidate_profile_list_cache() -> None:
+    """Drop the cached roster walk (call after any mutation it would show)."""
+    with _PROFILE_LIST_COND:
+        _PROFILE_LIST_CACHE["value"] = None
+        _PROFILE_LIST_CACHE["expires"] = 0.0
+        _PROFILE_LIST_CACHE["gen"] += 1  # a walk that started before this must not re-cache
+        _PROFILE_LIST_COND.notify_all()
+
+
+def list_profiles_cached(*, ttl: float | None = None) -> list[ProfileInfo]:
+    """``list_profiles(lazy_skill_count=True)`` for polled callers: one walk serves all
+    concurrent callers, results are reused inside *ttl*, and the returned list is a copy
+    callers may sort/filter/mutate freely. ``ttl <= 0`` bypasses the cache entirely."""
+    eff_ttl = _PROFILE_LIST_TTL_S if ttl is None else float(ttl)
+    if eff_ttl <= 0:
+        return list_profiles(lazy_skill_count=True)
+    with _PROFILE_LIST_COND:
+        while True:
+            if (_PROFILE_LIST_CACHE["value"] is not None
+                    and time.monotonic() < _PROFILE_LIST_CACHE["expires"]):
+                return list(_PROFILE_LIST_CACHE["value"])
+            if not _PROFILE_LIST_CACHE["busy"]:
+                break
+            _PROFILE_LIST_COND.wait()
+        _PROFILE_LIST_CACHE["busy"] = True
+        started_gen = _PROFILE_LIST_CACHE["gen"]
+    value = None
+    try:
+        value = list_profiles(lazy_skill_count=True)
+    finally:
+        with _PROFILE_LIST_COND:
+            _PROFILE_LIST_CACHE["busy"] = False
+            # A mutation invalidated while we walked: answer THIS caller from the fresh
+            # value but do not re-cache a roster that is already stale.
+            if value is not None and _PROFILE_LIST_CACHE["gen"] == started_gen:
+                _PROFILE_LIST_CACHE["value"] = value
+                _PROFILE_LIST_CACHE["expires"] = time.monotonic() + eff_ttl
+            _PROFILE_LIST_COND.notify_all()
+    return list(value)
+
+
 #: One signature/result per home: the webhook and
 #: api-server callers run :func:`profiles_to_serve` per inbound request, so the reader
 #: must not re-parse a profile's config.yaml every time.
@@ -1427,6 +1492,7 @@ def create_profile(
     # A running multiplexer enumerates profiles/ at boot: ask it to serve this one now (it also
     # rescans periodically, so a missed signal only delays serving).
     _notify_multiplexer(canon)
+    invalidate_profile_list_cache()
     return profile_dir
 
 
@@ -1791,6 +1857,7 @@ def delete_profile(name: str, yes: bool = False) -> Path:
 
     if remove_error is not None:
         raise delete_failed_error(canon, profile_dir, remove_error) from remove_error
+    invalidate_profile_list_cache()
     print(f"\nProfile '{canon}' deleted.")
     if not identity_settled:
         # Filesystem work and runtime teardown are done; the durable identity is not. Report the
@@ -2306,6 +2373,7 @@ def rename_profile(old_name: str, new_name: str) -> Path:
     _maybe_register_gateway_service(new_canon)
     if service_removed:
         print(f"⚠ The gateway service was removed. Reinstall it with: hermes -p {new_canon} gateway install")
+    invalidate_profile_list_cache()
     return new_dir
 
 

@@ -67,7 +67,14 @@ def dispatch(req: dict, transport: Optional[Transport] = None) -> dict | None:
         if isinstance(normalized, dict):
             return normalized
         if normalized[1] not in _LONG_HANDLERS:
-            return handle_request(req)
+            # Inline lane: no queue, so the wall time here IS the starvation signal — a cheap
+            # RPC stuck inline stalls the loop the same way #126680 measured on the pool.
+            from tui_gateway import rpc_metrics
+            _t0 = time.monotonic()
+            try:
+                return handle_request(req)
+            finally:
+                rpc_metrics.record(normalized[1], "inline", 0.0, time.monotonic() - _t0)
         from hermes_cli.backend_retirement import retirement
 
         # Reserve BEFORE enqueueing: a queued handler has accepted work even though no worker runs yet.
@@ -78,15 +85,23 @@ def dispatch(req: dict, transport: Optional[Transport] = None) -> dict | None:
             owner = normalized[2].get("owner")
             if normalized[1] in _CONNECTOR_RPC_METHODS and isinstance(owner, dict) and owner.get("type") == "session":
                 ctx.run(_capture_connector_rpc_owner, normalized[2])
+            _method = normalized[1]
+            _t_submit = time.monotonic()
 
             def run():
+                from tui_gateway import rpc_metrics
+                _t_start = time.monotonic()
                 try:
-                    resp = _handle_admitted_request(req)
-                except Exception as exc:
-                    logger.exception("pool RPC handler failed for method=%r id=%r", normalized[1], req.get("id"))
-                    resp = _err(req.get("id"), -32000, f"handler error: {exc}")
-                if resp is not None:
-                    t.write(resp)
+                    try:
+                        resp = _handle_admitted_request(req)
+                    except Exception as exc:
+                        logger.exception("pool RPC handler failed for method=%r id=%r", normalized[1], req.get("id"))
+                        resp = _err(req.get("id"), -32000, f"handler error: {exc}")
+                    if resp is not None:
+                        t.write(resp)
+                finally:
+                    # run_ms includes the response write: that is what occupies a pool worker.
+                    rpc_metrics.record(_method, "pool", _t_start - _t_submit, time.monotonic() - _t_start)
             future = _pool.submit(lambda: ctx.run(run))
         except BaseException:
             retirement.release()
