@@ -646,6 +646,7 @@ gateway:
     smart_deny_heading: "⚠️ **Slim WEIER — eienaar-oorskrywing vir een bewerking:**"
     timed_out_notice: "⌛ Goedkeuring het na {window} uitgetel — die opdrag is NIE uitgevoer nie. Vra my om weer te probeer as jy dit steeds wil hê, of verhoog approvals.timeout in config.yaml."
     timed_out_card_body: "{notice}\n```\n{command}\n```"
+    restart_cancelled_notice: "⚠️ Goedkeuringsversoek `{request_id}` van die vorige loop is GEKANSELLEER: Hermes het terwyl dit gewag het, herbegin en die opdrag is NIE uitgevoer nie. Niks is hangende nie — vra weer as jy dit steeds wil hê."
     action_once: "Eenmalig toelaat"
     action_session: "Sessie toelaat"
     action_always: "Altyd toelaat"

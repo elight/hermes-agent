@@ -646,6 +646,7 @@ gateway:
     smart_deny_heading: "⚠️ **智慧拒絕 — 擁有者覆寫僅限單次操作：**"
     timed_out_notice: "⌛ 批准已逾時（{window}）— 指令「未」執行。如果你仍需要，請再要求我試一次，或在 config.yaml 中提高 approvals.timeout。"
     timed_out_card_body: "{notice}\n```\n{command}\n```"
+    restart_cancelled_notice: "⚠️ 上一次執行的批准請求 `{request_id}` 已取消：Hermes 在等待期間重新啟動，指令「未」執行。目前沒有待批事項——如果你仍需要，請重新發起請求。"
     action_once: "允許一次"
     action_session: "允許本次工作階段"
     action_always: "永久允許"

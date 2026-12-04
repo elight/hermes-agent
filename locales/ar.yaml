@@ -646,6 +646,7 @@ gateway:
     smart_deny_heading: "⚠️ **رفض ذكي — تجاوز المالك لعملية واحدة:**"
     timed_out_notice: "⌛ انتهت مهلة الموافقة بعد {window} — لم يُنفَّذ الأمر. اطلب منّي المحاولة مجددًا إن كنت لا تزال تريده، أو ارفع قيمة approvals.timeout في config.yaml."
     timed_out_card_body: "{notice}\n```\n{command}\n```"
+    restart_cancelled_notice: "⚠️ أُلغيت بطاقة الموافقة على الطلب `{request_id}` من التشغيل السابق: أُعيد تشغيل Hermes أثناء الانتظار ولم يُنفَّذ الأمر. لا شيء معلَّق — اطلب من جديد إن كنت لا تزال تريده."
     action_once: "السماح مرة"
     action_session: "السماح للجلسة"
     action_always: "السماح دائمًا"

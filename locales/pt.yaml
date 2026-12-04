@@ -646,6 +646,7 @@ gateway:
     smart_deny_heading: "⚠️ **NEGAR inteligente — exceção do proprietário para uma operação:**"
     timed_out_notice: "⌛ A aprovação expirou após {window} — o comando NÃO foi executado. Peça para eu tentar novamente se ainda quiser, ou aumente approvals.timeout em config.yaml."
     timed_out_card_body: "{notice}\n```\n{command}\n```"
+    restart_cancelled_notice: "⚠️ A solicitação de aprovação `{request_id}` da execução anterior foi CANCELADA: o Hermes reiniciou enquanto esperava e o comando NÃO foi executado. Nada está pendente — peça de novo se ainda quiser."
     action_once: "Permitir uma vez"
     action_session: "Permitir na sessão"
     action_always: "Sempre permitir"
