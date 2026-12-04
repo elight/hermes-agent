@@ -131,6 +131,17 @@ def conn(healer_home: Path):
         connection.close()
 
 
+@pytest.fixture(autouse=True)
+def _fresh_healer_log_gates() -> None:
+    """The repeat-suppression gate (t_4e83d94a) is module-level and would
+    otherwise leak WARNING memory across tests. Clean slate per test. The
+    getattr chain keeps this file runnable against pre-fix sources, which
+    is how the RED leg of the dedup fix is proven."""
+    reset = getattr(getattr(heal, "_ARCHIVED_PARENT_GATE", None), "reset", None)
+    if reset is not None:
+        reset()
+
+
 def _close_run_releasing_claim(conn, task_id: str, outcome: str, **kw):
     """Close the active run through the kernel's own ``_end_run``, then
     release the claim lock — on a real crash/complete the worker path that
@@ -1427,6 +1438,88 @@ def test_archived_parent_blocks_release_forever(conn, caplog) -> None:
     assert kb.get_task(conn, child).status == "blocked"
     assert any(ln.startswith("heal_archived_parent ") and "task=" + child in ln
                for ln in log_lines(caplog))
+
+
+def _gated_lines(caplog, level: int) -> list[str]:
+    """heal_archived_parent lines at exactly *level* (the repeat-suppression
+    gate, t_4e83d94a, moves unchanged repeats from WARNING to DEBUG)."""
+    return [r.getMessage() for r in caplog.records
+            if r.levelno == level
+            and r.getMessage().startswith("heal_archived_parent ")]
+
+
+def test_archived_parent_warns_once_across_ticks(conn, caplog) -> None:
+    """t_4e83d94a: a card blocked on an archived parent cannot self-heal, so
+    the healer re-sights the identical unchanged state every dispatcher tick.
+    The state is news ONCE: 20 unchanged ticks must yield exactly 1 WARNING
+    and the remaining 19 at DEBUG. Pre-fix code logs 20 WARNINGs — this test
+    fails there, which is what makes it able to catch the defect."""
+    parent = new_task(conn, title="parent")
+    child = new_task(conn, title="child", parents=[parent])
+    kb.add_comment(conn, parent, "ops", "test fixture parent\n\ndeliverable: none")
+    kb.complete_task(conn, parent, summary="done")
+    assert kb.archive_task(conn, parent)
+    crash_park(conn, child, ERR_WORKER_LOST)
+
+    with caplog.at_level(logging.DEBUG, logger="hermes.kanban.healer"):
+        for i in range(20):
+            res = heal.heal_board(conn, board=_BOARD, now=10 ** 12 + i)
+            assert [a["task_id"] for a in res.archived_parent] == [child]
+        warns = _gated_lines(caplog, logging.WARNING)
+        debugs = _gated_lines(caplog, logging.DEBUG)
+
+    assert len(warns) == 1, f"unchanged state warned {len(warns)}x, want 1"
+    assert len(debugs) == 19, f"unchanged repeats logged {len(debugs)}x at DEBUG, want 19"
+    child_row = kb.get_task(conn, child)
+    assert child_row is not None and child_row.status == "blocked"  # decision unchanged
+
+
+def test_archived_parent_state_change_warns_again(conn, caplog) -> None:
+    """Acceptance rule: WARNING once when the state first appears OR CHANGES.
+    Setup identical to test_archived_parent_blocks_release_forever: the link
+    exists first, the parent archives (its recompute_ready promotes the
+    to-do child to ready), then the child crash-parks behind the archived
+    parent — exactly the production stuck card. Flipping the parent back to
+    'done' changes the state: the card leaves the archived_parent class (the
+    crash ladder picks it up instead — its own lines, and every heal here
+    runs at one fixed instant, 180 s short of the first rung, so the ladder
+    never fires inside a logging test). Flipping the parent to 'archived'
+    again is news: a fresh WARNING."""
+    parent = new_task(conn, title="parent")
+    child = new_task(conn, title="child", parents=[parent])
+    kb.add_comment(conn, parent, "ops", "test fixture parent\n\ndeliverable: none")
+    kb.complete_task(conn, parent, summary="done")
+    assert kb.archive_task(conn, parent)
+    crash_park(conn, child, ERR_WORKER_LOST)
+
+    def set_parent_status(status: str) -> None:
+        # The healer's rule reads exactly one thing: p.status. Flip that
+        # (raw UPDATE: no recompute_ready, so the child stays put).
+        conn.execute("UPDATE tasks SET status = ? WHERE id = ?", (status, parent))
+
+    with caplog.at_level(logging.WARNING, logger="hermes.kanban.healer"):
+        # Appears: WARNING 1 (two ticks, one warning).
+        res = heal.heal_board(conn, board=_BOARD, now=10 ** 12)
+        res = heal.heal_board(conn, board=_BOARD, now=10 ** 12)
+        assert [a["task_id"] for a in res.archived_parent] == [child]
+        assert len(_gated_lines(caplog, logging.WARNING)) == 1
+
+        # Changes: parent unarchived -> no longer sighted, nothing announced
+        # (the ladder only sights the park at this instant; 180 s until rung 1).
+        set_parent_status("done")
+        res = heal.heal_board(conn, board=_BOARD, now=10 ** 12)
+        assert res.archived_parent == []
+        assert res.retried == []
+        assert len(_gated_lines(caplog, logging.WARNING)) == 1
+
+        # Re-appears: news again -> WARNING 2.
+        set_parent_status("archived")
+        res = heal.heal_board(conn, board=_BOARD, now=10 ** 12)
+        assert [a["task_id"] for a in res.archived_parent] == [child]
+        assert len(_gated_lines(caplog, logging.WARNING)) == 2
+
+    child_row = kb.get_task(conn, child)
+    assert child_row is not None and child_row.status == "blocked"  # never touched
 
 
 # ---------------------------------------------------------------------------
