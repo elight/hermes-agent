@@ -1036,9 +1036,25 @@ def _cmd_block(args: argparse.Namespace) -> int:
                 return f"{tid} → triage (unblock loop detected — {verdict}){suffix}"
             return f"Blocked {tid}{suffix}"
 
-        op = _commented(conn, reason, author, "BLOCKED", lambda tid: kb.block_task(
-            conn, tid, reason=reason, kind=kind, expected_run_id=_worker_run_id_for(tid)))
-        return _bulk_apply(ids, op, ok_msg, lambda tid: f"cannot block {tid}")
+        force = bool(getattr(args, "force", False))
+        fence_fail: dict[str, str] = {}
+
+        def _do_block(tid):
+            # The §3(a) fence: claim-less block of a live worker's card raises
+            # instead of closing its run. Translate into a per-task failure
+            # with the operator recipe (same shape as _cmd_complete's hint).
+            try:
+                return kb.block_task(conn, tid, reason=reason, kind=kind,
+                                     expected_run_id=_worker_run_id_for(tid), force=force)
+            except kb.BlockLiveClaimError:
+                fence_fail[tid] = (
+                    f"cannot block {tid}: a live worker is running it. Wait for the worker, "
+                    f"`hermes kanban reclaim {tid}` to release it, or re-run with --force "
+                    f"to close its run and block anyway.")
+                return False
+
+        op = _commented(conn, reason, author, "BLOCKED", _do_block)
+        return _bulk_apply(ids, op, ok_msg, lambda tid: fence_fail.get(tid) or f"cannot block {tid}")
 
 
 def _cmd_schedule(args: argparse.Namespace) -> int:
@@ -1047,9 +1063,24 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
     ids = _bulk_ids(args)
     suffix = f": {reason}" if reason else ""
     with kbc.connect_closing() as conn:
-        op = _commented(conn, reason, author, "SCHEDULED", lambda tid: kb.schedule_task(
-            conn, tid, reason=reason, expected_run_id=_worker_run_id_for(tid)))
-        return _bulk_apply(ids, op, lambda tid: f"Scheduled {tid}{suffix}", lambda tid: f"cannot schedule {tid}")
+        force = bool(getattr(args, "force", False))
+        fence_fail: dict[str, str] = {}
+
+        def _do_schedule(tid):
+            # Same §3(a) fence translation as _cmd_block.
+            try:
+                return kb.schedule_task(conn, tid, reason=reason,
+                                        expected_run_id=_worker_run_id_for(tid), force=force)
+            except kb.BlockLiveClaimError:
+                fence_fail[tid] = (
+                    f"cannot schedule {tid}: a live worker is running it. Wait for the worker, "
+                    f"`hermes kanban reclaim {tid}` to release it, or re-run with --force "
+                    f"to close its run and park it anyway.")
+                return False
+
+        op = _commented(conn, reason, author, "SCHEDULED", _do_schedule)
+        return _bulk_apply(ids, op, lambda tid: f"Scheduled {tid}{suffix}",
+                           lambda tid: fence_fail.get(tid) or f"cannot schedule {tid}")
 
 
 def _cmd_unblock(args: argparse.Namespace) -> int:

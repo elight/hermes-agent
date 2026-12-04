@@ -263,6 +263,43 @@ def test_unverified_row_pid_holds_the_whole_row_as_before(conn):
             p.wait()
 
 
+def test_bound_interpreter_is_reaped_even_when_the_broker_already_exited(conn):
+    """The incident shape (t_6b58ad7b run 462): the broker is gone by reap
+    time and only the bound interpreter is alive — the dead row pid must not
+    short-circuit the sweep, the bound pid must still die, and the event must
+    book both outcomes."""
+    broker, bound = _sleeper(), _sleeper()
+    signals = []
+
+    def signal_fn(pid, sig):
+        signals.append((pid, sig))
+        os.kill(pid, sig)
+
+    try:
+        tid, run_id = _completed_card_with_worker(conn, broker)
+        _record_worker_bound(conn, tid, run_id, bound.pid,
+                             started_at=_fingerprint(bound.pid))
+        broker.kill()
+        broker.wait()
+
+        assert kbd.reap_terminal_workers(conn, signal_fn=signal_fn) == [tid]
+        assert bound.wait(timeout=10) is not None
+        assert [p for p, _ in signals] == [bound.pid]  # dead broker never signalled
+        assert conn.execute("SELECT worker_pid FROM task_runs WHERE id=?",
+                            (run_id,)).fetchone()["worker_pid"] is None
+        events = _reap_event_payloads(conn, tid, run_id)
+        assert len(events) == 1
+        assert events[0]["pid"] == broker.pid and events[0]["terminated"] is True
+        pids = events[0]["pids"]
+        assert pids[str(broker.pid)]["terminated"] is True
+        assert pids[str(bound.pid)]["terminated"] is True
+    finally:
+        for p in (broker, bound):
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+
+
 def test_tasks_worker_pid_of_the_same_run_is_reaped_too(conn):
     """Partial-state guard: a task row still pointing at this closed run with
     a live pid contributes it to the kill set (the union liveness checks use)."""

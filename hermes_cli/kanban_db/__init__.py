@@ -2547,6 +2547,39 @@ class LiveClaimError(ValueError):
         )
 
 
+class BlockLiveClaimError(LiveClaimError):
+    """``block_task``/``schedule_task`` refused: the task is ``running`` under a
+    live claim and the caller neither owns its run (``expected_run_id``) nor
+    passed ``force``. Parking anyway would close the worker's run row with a
+    healthy-class outcome and blind every ``running``-only detection lane — the
+    2026-12-04 cluster's unauthenticated door (kernel path map H1/H3).
+    Subclasses ``LiveClaimError`` so handlers that catch the completion fence
+    catch this one too."""
+
+    def __init__(self, task_id: str, *, verb: str = "block") -> None:
+        self.task_id = task_id
+        ValueError.__init__(self, (
+            f"{task_id} is running under a live worker claim; pass expected_run_id "
+            "(worker ownership) or force=True (explicit operator override) instead of "
+            f"{verb}ing the live run's card"
+        ))
+
+
+def _ownership_stamp(expected_run_id: Optional[int], current_run_id) -> dict:
+    """Provenance stamped onto every accepted park payload (§3(a), t_a6219277):
+    which run the caller claimed, and whether that matches the card's current
+    run. ``matched`` = the author of the live run parked its own card; ``none``
+    = unattributed (claim-less operator/library write); ``mismatched`` = a
+    ``force`` override that named a foreign run — the only way a mismatch can
+    land at all, since a non-forced mismatch fails the run-guard CAS. The
+    orphan-detector lane must trust these stamps, never text forensics."""
+    if expected_run_id is None:
+        return {"owner_run_id": None, "ownership": "none"}
+    claimed = int(expected_run_id)
+    matched = current_run_id is not None and claimed == int(current_run_id)
+    return {"owner_run_id": claimed, "ownership": "matched" if matched else "mismatched"}
+
+
 def _claim_is_live(trow) -> bool:
     """True when a ``running`` task's claim still protects a run: the worker process
     it spawned exists (PID + start-time fingerprint). A claim whose worker is gone,
@@ -3047,6 +3080,7 @@ def edit_task(
 def block_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
     kind: Optional[str] = None, expected_run_id: Optional[int] = None,
+    force: bool = False,
 ) -> bool:
     """``running``/``ready`` -> ``blocked`` (or ``todo`` / ``triage``, see
     :func:`_route_block`). ``kind='dependency'`` with no incomplete parent is
@@ -3061,15 +3095,34 @@ def block_task(
     audit event is appended, while status, failure evidence and the terminal
     runs stay exactly as the breaker left them. A typed block, a card with a
     live run, or a kind-less call on a blocked card are still refused.
+
+    Ownership (``running``-claim fence, §3(a) — the 2026-12-04 cluster's
+    unauthenticated door): ``expected_run_id`` is the authoring worker's own
+    run id, the same run the block closes, and CAS-guards ``current_run_id``
+    so a stale worker cannot park a card a live successor holds. A caller with
+    *neither* proof over a task under a live claim raises
+    :class:`BlockLiveClaimError` instead of closing that run with a
+    healthy-class ``blocked`` outcome (mirrors :func:`complete_task`).
+    ``force=True`` is the explicit operator override (dashboard drag, kernel
+    parks): it skips the run-guard CAS, and the payload then stamps the true
+    relationship. Every accepted payload carries ``owner_run_id``/
+    ``ownership`` provenance (see :func:`_ownership_stamp`).
     """
     if kind is not None and kind not in VALID_BLOCK_KINDS:
         raise ValueError(f"block kind must be one of {sorted(VALID_BLOCK_KINDS)} or None")
+    if expected_run_id is None and not force and _prefence_live_claim(conn, task_id):
+        raise BlockLiveClaimError(task_id)
     with write_txn(conn):
         cur_row = conn.execute(
-            "SELECT status, block_kind, block_recurrences FROM tasks WHERE id = ?", (task_id,),
+            "SELECT status, claim_lock, worker_pid, worker_started_at, current_run_id, "
+            "block_kind, block_recurrences FROM tasks WHERE id = ?", (task_id,),
         ).fetchone()
         if cur_row is None:
             return False
+        # Authoritative live-claim fence inside the txn (same race-closing
+        # double-check as complete_task: the pre-read can go stale).
+        if expected_run_id is None and not force and _claim_is_live(cur_row):
+            raise BlockLiveClaimError(task_id)
         # The breaker (``_record_task_failure``) parks cards ``blocked`` with no
         # ``block_kind`` and no ``blocked`` event -- the policy is the
         # supervisor's, not the kernel's -- but the transition guard below only
@@ -3090,6 +3143,7 @@ def block_task(
                 return False
             _append_event(conn, task_id, "blocked", {
                 "kind": kind, "reason": reason, "classified_in_place": True,
+                **_ownership_stamp(expected_run_id, cur_row["current_run_id"]),
             })
             return True
         source_status = _retry_status_for_run(conn, task_id) if cur_row["status"] == "running" else "ready"
@@ -3120,7 +3174,13 @@ def block_task(
                    AND status IN ('running', 'ready')
                 """
         params = (*params, task_id)
-        if expected_run_id is not None:
+        # H2: the authoring worker's block closes its own run, so CAS on it —
+        # a stale worker cannot park a card a live successor holds (its UPDATE
+        # matches zero rows and the caller gets False, not a silent overwrite).
+        # force=True is the operator override: it names no run to honour, so
+        # the CAS is skipped and the payload stamps the true relationship
+        # (``mismatched`` when a foreign run was named anyway).
+        if expected_run_id is not None and not force:
             sql += " AND current_run_id = ?"
             params = (*params, int(expected_run_id))
         if conn.execute(sql, params).rowcount != 1:
@@ -3128,6 +3188,7 @@ def block_task(
         run_id = _end_or_synthesize_run(
             conn, task_id, outcome="blocked", status="blocked", summary=reason, synthesize=bool(reason),
         )
+        payload.update(_ownership_stamp(expected_run_id, cur_row["current_run_id"]))
         _append_event(conn, task_id, event_kind, payload, run_id=run_id)
         blocked_task = get_task(conn, task_id)
     _fire_task_hook("kanban_task_blocked", blocked_task, task_id, run_id, reason=reason)
@@ -3813,11 +3874,28 @@ def delete_task(conn: sqlite3.Connection, task_id: str) -> bool:
 
 def schedule_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
-    expected_run_id: Optional[int] = None,
+    expected_run_id: Optional[int] = None, force: bool = False,
 ) -> bool:
     """Park in ``scheduled`` (waiting on time, not a human; not dispatchable)
-    until ``unblock_task`` re-gates it."""
+    until ``unblock_task`` re-gates it.
+
+    Same ownership discipline as :func:`block_task` (§3(a)): an unauthenticated
+    park of a task under a live claim raises :class:`BlockLiveClaimError`;
+    ``force=True`` is the operator override and skips the run-guard CAS; every
+    accepted ``scheduled`` payload carries ``owner_run_id``/``ownership``
+    provenance (see :func:`_ownership_stamp`).
+    """
+    if expected_run_id is None and not force and _prefence_live_claim(conn, task_id):
+        raise BlockLiveClaimError(task_id, verb="park")
     with write_txn(conn):
+        cur_row = conn.execute(
+            "SELECT status, claim_lock, worker_pid, worker_started_at, current_run_id "
+            "FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone()
+        if cur_row is None:
+            return False
+        if expected_run_id is None and not force and _claim_is_live(cur_row):
+            raise BlockLiveClaimError(task_id, verb="park")
         params: list[Any] = [task_id]
         sql = """
             UPDATE tasks
@@ -3828,7 +3906,7 @@ def schedule_task(
              WHERE id = ?
                AND status IN ('todo', 'ready', 'running', 'blocked')
         """
-        if expected_run_id is not None:
+        if expected_run_id is not None and not force:
             sql += " AND current_run_id = ?"
             params.append(int(expected_run_id))
         if conn.execute(sql, params).rowcount != 1:
@@ -3836,7 +3914,10 @@ def schedule_task(
         run_id = _end_or_synthesize_run(
             conn, task_id, outcome="scheduled", status="scheduled", summary=reason, synthesize=bool(reason),
         )
-        _append_event(conn, task_id, "scheduled", {"reason": reason}, run_id=run_id)
+        _append_event(conn, task_id, "scheduled",
+                      {"reason": reason,
+                       **_ownership_stamp(expected_run_id, cur_row["current_run_id"])},
+                      run_id=run_id)
         return True
 
 
