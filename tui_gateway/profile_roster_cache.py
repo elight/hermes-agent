@@ -25,7 +25,15 @@ and clients retried, multiplying the load. So an untrustworthy signature now reu
 value for up to ``HERMES_ROSTER_MIN_RECOMPUTE_SECONDS`` (default 2.0), and concurrent recomputes of
 one profile collapse into one (single-flight: the others wait on the in-flight read instead of
 racing it). Freshness is therefore bounded, not immediate: a roster preview can be up to one floor
-old. ``invalidate()`` overrides the floor for callers that know better.
+old. ``invalidate()`` overrides the floor for callers that know better — and since t_bd031f52 production
+HAS such callers: ``session.resume`` (activation), the prompt-turn settle (save), and the
+``session.title``/``archive``/``delete``/handoff RPCs each drop the profile's entry right after they
+write its store, so the next poll reflects THIS process's own writes. Writes made by other processes
+(a kanban worker, a CLI run against the profile) stay floor-bound — that bounded staleness is the
+design, not an oversight. The whole-roster TTL cache (``hermes_cli/profiles/roster_cache.py``) is
+deliberately NOT dropped by these seams: a session write changes no column of the roster walk
+(name/path/model/liveness), only this profile's derived fields, so dropping it would re-walk every
+profile to update one row.
 
 Only DERIVED values live here. The raw readers keep their uncached contract: ``_read_profile_yaml``
 is also used by the ui_meta CAS writer, which reads that document, mutates it and writes it back, and
@@ -38,6 +46,7 @@ cache declared there would be written to one copy and read from another.
 from __future__ import annotations
 
 import copy
+import logging
 import threading
 import time
 from pathlib import Path
@@ -45,6 +54,8 @@ from typing import Any, Callable, Optional
 
 from tui_gateway._env import env_float
 from utils import mtime_is_racy
+
+_log = logging.getLogger(__name__)
 
 # Each keyed by resolved profile path. One entry per profile the roster has painted; a removed
 # profile leaves one stale entry, so a cache is dropped whole once it grows past any plausible fleet.
@@ -178,13 +189,39 @@ def cached_ui_meta_fields(profile_dir: str | Path, compute: Callable[[], dict]) 
 
 
 def invalidate(profile_path: str | Path | None = None) -> None:
-    """Drop one profile's caches, or all of them. For tests, for mutation hooks, and as the
-    override when a caller must see the store's current state right now (the floor otherwise
-    bounds staleness)."""
-    for cache in (_SESSION_CACHE, _UI_META_CACHE):
-        if profile_path is None:
+    """Drop one profile's caches, or all of them. Tests and mutation hooks call this directly;
+    production write seams use :func:`invalidate_after_store_write`. Also the override when a
+    caller must see the store's current state right now (the floor otherwise bounds staleness).
+
+    A path is dropped under its GIVEN spelling AND its resolved spelling: callers derive the same
+    home different ways (roster row path, ``ProfileScope.profile_dir``, ``HERMES_HOME``), and a
+    symlinked home must not silently turn targeted invalidation into a no-op."""
+    if profile_path is None:
+        for cache in (_SESSION_CACHE, _UI_META_CACHE):
             cache.clear()
-        else:
-            cache.pop(str(profile_path), None)
-    for key in [key for key in _READER_SESSION_CACHE if profile_path is None or key[0] == str(profile_path)]:
+        _READER_SESSION_CACHE.clear()
+        return
+    spellings = {str(profile_path)}
+    try:
+        spellings.add(str(Path(profile_path).expanduser().resolve(strict=False)))
+    except (OSError, RuntimeError):  # exotic unresolvable path: only the given spelling can hit
+        pass
+    for cache in (_SESSION_CACHE, _UI_META_CACHE):
+        for key in spellings:
+            cache.pop(key, None)
+    for key in [k for k in _READER_SESSION_CACHE if k[0] in spellings]:
         _READER_SESSION_CACHE.pop(key, None)
+
+
+def invalidate_after_store_write(profile_path: str | Path) -> None:
+    """Production seam: call after THIS process has written a profile's session store (activated,
+    saved or mutated a session in it) so the next ``profiles.list`` poll reflects the write instead
+    of waiting out the recompute floor — see the module docstring for the wired seams and what
+    stays bounded.
+
+    Never raises: preview freshness must not break a turn or an RPC that already succeeded, and a
+    miss here degrades exactly to the bounded floor staleness this cache exists to provide."""
+    try:
+        invalidate(profile_path)
+    except Exception:  # noqa: BLE001 — deliberate catch-all; the fallback is the documented staleness bound
+        _log.debug("roster preview invalidation failed for %s", profile_path, exc_info=True)

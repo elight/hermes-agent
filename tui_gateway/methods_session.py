@@ -5,6 +5,7 @@ helpers (``_sessions``, ``_ok``, ``_err``, ...) bare; module-level helpers are p
 server.py the same way (tests monkeypatching ``server.X`` still intercept)."""
 
 import contextlib
+import functools
 
 from .method_ctx import HandlerRegistry, bind_module
 
@@ -942,7 +943,29 @@ def _resume_eager(ctx: _Resume) -> dict:
         auto_continue=_maybe_schedule_auto_continue(sid, session, ctx.target) if session else None)
 
 
+def _invalidate_previews_on_activation(fn):
+    """Drop the activated profile's roster-preview entry after a SUCCESSFUL ``session.resume``.
+
+    Activation is the moment a chat is opened for work, and its legs write the store (queue-row
+    retirement, materialization, stranded adoption); whoever wrote last expects the roster preview
+    to be current on return. The targeted drop makes the very next ``profiles.list`` poll reflect
+    the store — ``invalidate_after_store_write`` overrides the recompute floor
+    (``tui_gateway/profile_roster_cache.py``). A rejected activation wrote nothing and must NOT
+    drop it: a 4001 retry storm would then pay a full store recompute per retry."""
+    @functools.wraps(fn)
+    def wrapped(rid, params: dict) -> dict:
+        resp = fn(rid, params)
+        if isinstance(resp, dict) and "result" in resp:
+            # Late import: rebound bodies resolve names on server.py's globals (method_ctx.bind_module).
+            from tui_gateway.profile_roster_cache import invalidate_after_store_write
+            invalidate_after_store_write(
+                _profile_home((params.get("profile") or "").strip() or None) or _launch_home())
+        return resp
+    return wrapped
+
+
 @method("session.resume")
+@_invalidate_previews_on_activation
 def _(rid, params: dict) -> dict:
     if not (target := params.get("session_id", "")):
         return _err(rid, 4006, "session_id required")
@@ -1093,6 +1116,9 @@ def _(rid, params: dict) -> dict:
             return _err(rid, 4023, "cannot delete an active session")
         except Exception as e:
             return _err(rid, 5036, f"delete failed: {e}")
+    if deleted:
+        from tui_gateway.profile_roster_cache import invalidate_after_store_write
+        invalidate_after_store_write(home)  # the row the preview was painted from no longer exists
     return _ok(rid, {"deleted": target}) if deleted else _err(rid, 4007, "session not found")
 
 
@@ -1143,6 +1169,9 @@ def _(rid, params: dict, session: dict, persistence) -> dict:
             return _err(rid, 5007, str(e))
         session["pending_title"] = value if pending else None
         result = {"pending": pending, "title": value}
+    # The write (or the queued apply) moved the store this row previews: next poll shows it.
+    from tui_gateway.profile_roster_cache import invalidate_after_store_write
+    invalidate_after_store_write(persistence.scope.profile_dir)
     _emit_session_info_for_session(params.get("session_id", ""), session)
     return _ok(rid, result)
 
@@ -1176,6 +1205,8 @@ def _(rid, params: dict) -> dict:
                     return _err(rid, 4001, "session not found")
                 change = persistence.sessions.set_archived(key, archived)
             emit_session_deleted(persistence.scope.profile_dir, change.archived_ids, reason="archive", primary=key)
+            from tui_gateway.profile_roster_cache import invalidate_after_store_write
+            invalidate_after_store_write(persistence.scope.profile_dir)
             return _ok(rid, {"archived": archived, "session_key": key})
         except Exception as e:
             return _err(rid, 5007, str(e))
@@ -1316,6 +1347,9 @@ def _(rid, params: dict, session: dict) -> dict:
                 return _err(rid, 4027, "session is already in flight for handoff — wait for it to settle, then retry")
         except Exception as e:
             return _err(rid, 5007, str(e))
+    # The queued watcher transfers the row (and may have just titled it): refresh previews first.
+    from tui_gateway.profile_roster_cache import invalidate_after_store_write
+    invalidate_after_store_write(session.get("profile_home") or _launch_home())
     return _ok(rid, {"queued": True, "session_key": key, "platform": platform_name, "home_name": home.name})
 
 
