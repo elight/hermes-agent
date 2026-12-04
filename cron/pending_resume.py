@@ -17,7 +17,14 @@ runs only when the attempt executed nothing.)
 Doctrine enforced here:
 - the gate is strictly ``turn_exit_reason == "pending_tool_result"``; interrupted runs,
   lost fire-claim ownership, 402/429 and persistence/disk failures have settled
-  dispositions and must never be auto-resumed (hermes-cron-ops);
+  dispositions and must never be auto-resumed (hermes-cron-ops). The exit reason alone
+  is NOT sufficient to exclude the persistence class: a tool-result persistence failure
+  mints ``session_persistence_failed`` with the tool row still in the in-memory
+  transcript (``agent/turn_tool_round.py``), and the silent-stop block in
+  ``agent/turn_finalizer.py`` overwrites that reason with ``pending_tool_result``
+  without inspecting it — so the gate also rejects turns flagged
+  ``_incremental_persistence_failed`` on the agent (per-turn flag, set only by the
+  tool-result persistence failure path in ``agent/tool_executor.py``);
 - hard cap: one resume attempt per cron fire (the job-dict flag survives the engine-wake
   retry loop, which may call the seam more than once per fire);
 - the resume turn carries its own wall-clock bound — the shared watchdog catches only
@@ -51,11 +58,15 @@ RESUME_WARNING_LINE = (
 
 
 def is_pending_tool_result(result: Any) -> bool:
-    """Strict gate. This exact exit reason is minted only by ``agent/turn_finalizer.py``
-    when the durable transcript still ends at a tool row and the model never followed up
-    with text. The settled-disposition classes never carry it: ``interrupted`` mints its
-    own reason, fire-claim loss and persistence/disk failures raise before any result
-    exists, and quota/auth/API failures exit as ``api_error``."""
+    """Strict gate on the exit reason ALONE. This exact reason is minted by
+    ``agent/turn_finalizer.py`` when the durable transcript still ends at a tool row and
+    the model never followed up with text. Not sufficient by itself: a tool-result
+    persistence failure mints ``session_persistence_failed`` with the tool row in the
+    in-memory tail and this same block re-mints it as ``pending_tool_result``, so callers
+    must also reject turns flagged ``_incremental_persistence_failed`` on the agent.
+    The other settled-disposition classes never carry this reason: ``interrupted`` mints
+    its own, fire-claim loss raises before any result exists, and quota/auth/API
+    failures exit as ``api_error``."""
     return (
         isinstance(result, dict)
         and str(result.get("turn_exit_reason") or "") == PENDING_TOOL_RESULT
@@ -82,25 +93,36 @@ class _ResumeTurnAgent:
 
     Its ``run_conversation`` binds the completed transcript as ``conversation_history``
     (the model sees the finished tool results and can only summarize — nothing is
-    re-dispatched) and the original prompt as ``title_user_message`` (titling must key
-    on the job prompt, not on the word "continue"). Every other attribute — activity
-    summary, interrupt, session id, close — reaches the real agent, so the watchdog,
-    the fire-claim abort path, and teardown keep operating on one agent."""
+    re-dispatched). No title seed is passed: cron agents are in ``_UNTITLED_PLATFORMS``
+    (``agent/turn_context.py``), so turn-start auto-titling never runs on either turn,
+    and the scheduler titles the cron session after the run
+    (``cron/scheduler.py::_finalize_cron_session``). ``hard_interrupt`` is declared on
+    the class rather than left to ``__getattr__`` because
+    ``agent/interrupt_compat.py`` feature-detects the hard ABI with
+    ``inspect.getattr_static`` and would silently downgrade the resume deadline to a
+    soft ``interrupt()`` otherwise. Every other attribute — activity summary, interrupt,
+    session id, close — reaches the real agent, so the watchdog, the fire-claim abort
+    path, and teardown keep operating on one agent."""
 
-    __slots__ = ("_agent", "_history", "_title")
+    __slots__ = ("_agent", "_history")
 
-    def __init__(self, agent: Any, history: list, title: Any):
+    def __init__(self, agent: Any, history: list):
         self._agent = agent
         self._history = history
-        self._title = title
 
     def run_conversation(self, message, task_id=None):
         return self._agent.run_conversation(
-            message,
-            task_id=task_id,
-            conversation_history=self._history,
-            title_user_message=self._title,
+            message, task_id=task_id, conversation_history=self._history
         )
+
+    def hard_interrupt(
+        self, message: Optional[str] = None, *, tool_reason: Optional[str] = None
+    ):
+        # Agents predating the hard ABI keep the pre-fix behavior: soft interrupt().
+        hard = getattr(self._agent, "hard_interrupt", None)
+        if callable(hard):
+            return hard(message, tool_reason=tool_reason)
+        return self._agent.interrupt(message)
 
     def __getattr__(self, name):
         return getattr(self._agent, name)
@@ -191,11 +213,11 @@ def resume_after_pending_tool_result(
     """One auto-resume rung for a cron fire whose turn died silent. Returns the
     ``(result, final_response)`` pair the scheduler's ``_run_once`` must produce.
 
-    Not the silent-stop class, or the cap already spent → book exactly as today (the
-    verdict raises for failed results, which is how cron books the failure). Silent-stop
-    class → replay the transcript with one ``continue``; final text arrives → deliver it
-    under ``RESUME_WARNING_LINE`` and book ok; anything else (silent again, timed out,
-    resume turn raised) → book the original failure."""
+    Not the silent-stop class, persistence-flagged, or the cap already spent → book
+    exactly as today (the verdict raises for failed results, which is how cron books
+    the failure). Silent-stop class → replay the transcript with one ``continue``;
+    final text arrives → deliver it under ``RESUME_WARNING_LINE`` and book ok; anything
+    else (silent again, timed out, resume turn raised) → book the original failure."""
     from cron.scheduler import _final_response_from_result
 
     def _book_original_failure():
@@ -203,6 +225,17 @@ def resume_after_pending_tool_result(
         return _final_response_from_result(result, job_id, job_name, AIAgent)
 
     if not is_pending_tool_result(result) or job.get(RESUME_ATTEMPTED_FLAG):
+        return result, _book_original_failure()
+    if getattr(agent, "_incremental_persistence_failed", False):
+        # The persistence-failed variant of the silent stop: turn_finalizer re-minted
+        # ``session_persistence_failed`` as ``pending_tool_result`` (module docstring).
+        # The transcript is not canonical, so a resume is neither safe nor useful, and
+        # persistence/disk has a settled disposition — book exactly as today.
+        logger.warning(
+            "Job '%s': silent stop on a turn whose session persistence failed; "
+            "not auto-resuming (persistence/disk has a settled disposition)",
+            job_name,
+        )
         return result, _book_original_failure()
     job[RESUME_ATTEMPTED_FLAG] = (
         True  # hard cap: one resume per fire, before anything else
@@ -222,7 +255,7 @@ def resume_after_pending_tool_result(
         PENDING_TOOL_RESULT,
         RESUME_MESSAGE,
     )
-    resume_agent = _ResumeTurnAgent(agent, history, result.get("user_message"))
+    resume_agent = _ResumeTurnAgent(agent, history)
     try:
         resume = _run_turn_bounded(
             resume_agent,

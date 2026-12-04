@@ -40,7 +40,6 @@ def _silent_result(turn_exit_reason: str = "pending_tool_result") -> dict:
         "final_response": "",
         "turn_exit_reason": turn_exit_reason,
         "error": SILENT_ERROR,
-        "user_message": "write today's brief",
         "messages": [
             {"role": "user", "content": "write today's brief"},
             {"role": "assistant", "content": "", "tool_calls": [{"id": "t1"}]},
@@ -70,15 +69,19 @@ def _resume_silent_result() -> dict:
 
 
 class _FakeAgent:
-    """Only what the cron resume path touches: run_conversation, interrupt, and a tool
-    execution counter that a pure transcript resume must never move."""
+    """Only what the cron resume path touches: run_conversation, both interrupt ABIs,
+    and a tool execution counter that a pure transcript resume must never move."""
 
     def __init__(self, scripted: list):
         self.scripted = list(scripted)
         self.calls: list[tuple] = []  # (message, kwargs) per run_conversation
         self.tool_executions = 0
         self.interrupts: list = []
+        self.hard_interrupts: list = []
         self.session_id = "sess-cron-1"
+        # Mirrors the real per-turn flag (agent/tool_executor.py sets it only on a
+        # tool-result persistence failure; agent/conversation_loop.py resets it).
+        self._incremental_persistence_failed = False
 
     def run_conversation(self, message, **kwargs):
         self.calls.append((message, kwargs))
@@ -86,6 +89,9 @@ class _FakeAgent:
 
     def interrupt(self, message=None, tool_reason=None):
         self.interrupts.append(message)
+
+    def hard_interrupt(self, message=None, *, tool_reason=None):
+        self.hard_interrupts.append((message, tool_reason))
 
 
 def _fake_watchdog(
@@ -231,6 +237,23 @@ def test_other_exit_reason_never_resumes(tmp_path, monkeypatch):
     assert [m for m, _ in agent.calls] == ["write today's brief"]
 
 
+def test_persistence_flagged_silent_stop_is_never_resumed(tmp_path, monkeypatch):
+    """A tool-result persistence failure mints ``session_persistence_failed`` with the
+    tool row still in the in-memory transcript tail (agent/turn_tool_round.py), and the
+    silent-stop block in agent/turn_finalizer.py re-mints that reason as
+    ``pending_tool_result`` without inspecting it — so the exit reason alone cannot tell
+    the classes apart. The per-turn ``_incremental_persistence_failed`` flag is the
+    distinguishing signal; persistence/disk failures are settled doctrine and must never
+    be auto-resumed. (Minting stays agent-code's business; the gate hardens cron-side.)"""
+    agent = _FakeAgent([_silent_result(), _resume_ok_result()])
+    agent._incremental_persistence_failed = True
+    with pytest.raises(RuntimeError) as ei:
+        _run_fire(tmp_path, monkeypatch, agent, {})
+    assert SILENT_ERROR in str(ei.value)  # booked exactly as today
+    assert [m for m, _ in agent.calls] == ["write today's brief"]  # zero resume calls
+    assert agent.tool_executions == 0
+
+
 # ------------------------------------------------------------- wall-clock bound
 
 
@@ -268,8 +291,13 @@ def test_resume_deadline_interrupts_and_books_original_failure(tmp_path, monkeyp
         )
     assert time.monotonic() - started < 5
     assert SILENT_ERROR in str(ei.value)
-    # The bound fired: a hard interrupt was requested against the resume turn.
-    assert agent.interrupts == ["Cron auto-resume deadline"]
+    # The bound fired and landed on the agent's HARD-interrupt ABI: a
+    # __getattr__-delegating wrapper must not silently downgrade to legacy interrupt()
+    # (agent/interrupt_compat.py feature-detects with inspect.getattr_static).
+    assert agent.hard_interrupts == [
+        ("Cron auto-resume deadline", "cron auto-resume deadline")
+    ]
+    assert agent.interrupts == []
 
 
 def test_deadline_setting_parses_and_clamps(monkeypatch):
@@ -285,12 +313,30 @@ def test_deadline_setting_parses_and_clamps(monkeypatch):
 
 def test_resume_agent_delegates_history_and_pure_message():
     agent = _FakeAgent([_resume_ok_result()])
-    view = pr._ResumeTurnAgent(agent, [{"role": "user", "content": "hi"}], "title seed")
+    view = pr._ResumeTurnAgent(agent, [{"role": "user", "content": "hi"}])
     got = view.run_conversation("continue", task_id="t1")
     assert got == _resume_ok_result()
     message, kwargs = agent.calls[0]
     assert message == "continue"
     assert kwargs["conversation_history"] == [{"role": "user", "content": "hi"}]
-    assert kwargs["title_user_message"] == "title seed"
+    # No title binding: cron agents sit in _UNTITLED_PLATFORMS (agent/turn_context.py),
+    # so turn-start auto-titling never runs on either turn, and cron session titles are
+    # scheduler-owned after the run (cron/scheduler.py::_finalize_cron_session).
+    assert "title_user_message" not in kwargs
     # Attribute delegation: watchdog/teardown see the real agent through the view.
     assert view.session_id == "sess-cron-1"
+
+
+def test_resume_agent_advertises_hard_interrupt_abi():
+    """``request_hard_interrupt`` probes with ``inspect.getattr_static``
+    (agent/interrupt_compat.py): a class that only reaches ``hard_interrupt`` through
+    ``__getattr__`` fails the probe and the caller silently downgrades to the legacy
+    soft ``interrupt()``. The wrapper must declare the method on the class."""
+    import inspect
+
+    assert callable(inspect.getattr_static(pr._ResumeTurnAgent, "hard_interrupt"))
+    agent = _FakeAgent([])
+    view = pr._ResumeTurnAgent(agent, [])
+    view.hard_interrupt("stop", tool_reason="deadline")
+    assert agent.hard_interrupts == [("stop", "deadline")]
+    assert agent.interrupts == []
