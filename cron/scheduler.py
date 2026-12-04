@@ -533,7 +533,8 @@ from cron.execution_identity import enter_cron_execution, exit_cron_execution
 from cron.executions import (
     FIRER_FINISHED_STATES, _TERMINAL_STATES, HANDOFF_ADOPTION_GRACE_SECONDS, create_execution, finish_execution,
     get_execution, mark_execution_handoff_pending, mark_execution_running,
-    recover_interrupted_executions, settle_unstarted_execution, terminalize_dead_owner)
+    recover_interrupted_executions, settle_unacked_claims, settle_unstarted_execution,
+    terminalize_dead_owner, UNACKED_CLAIM_SHUTDOWN_REASON)
 from cron.scheduler_liveness import ExecutionProgressStamper, _inactivity_watchdog_loop
 from cron.scheduler_bookkeeping import _BoundedCronSessionDB, _classify_delivery_outcome
 from cron.cancellation import (CancelRequest, _CancelEventLike, _CombinedCancelEvent, cancel_reason,
@@ -1159,6 +1160,13 @@ def mark_running_jobs_interrupted(
                     marked.append(job_id)
         except Exception as e:
             logger.warning("Failed to mark job %s interrupted: %s", job_id, e)
+    # Claims that never started ran nothing: there is nothing to interrupt, but their terminal
+    # ``missed`` receipt must be written now rather than riding into the next scheduler as
+    # dead-owner recovery's problem (t_2c353f83). Idempotent across shutdown phases.
+    try:
+        settle_inflight_unacked_claims()
+    except Exception as e:
+        logger.warning("Failed to settle never-started cron claims: %s", e, exc_info=True)
     return marked
 
 
@@ -1186,6 +1194,46 @@ def _consume_interrupted_flag(job_id: str, token: Optional[object] = None) -> bo
             _interrupted_job_ids.discard(key)
             hit = True
         return hit
+
+
+def settle_inflight_unacked_claims() -> list[str]:
+    """File this process's cron claims that never started as terminal ``missed``.
+
+    Run at the tail of ``mark_running_jobs_interrupted`` (gateway shutdown): the kill sweep just
+    ended runs that had STARTED; a dispatch claim that never won its ``started`` CAS ran nothing
+    (``started_at`` is written strictly before any user code), so it needs a terminal receipt,
+    not an interrupt — and ``interrupted`` would be a lie. Without this the claim rides into
+    the next scheduler as dead-owner recovery's problem, and a restart that never gets a clean
+    window (the update fence's deferred self-restart, episode 2) left those rows reading
+    ``unknown`` with false side-effect doubt. Sweeps every profile home this gateway holds
+    in-flight claims for (multiplex), then the active scope. Best-effort: a ledger failure
+    must not delay shutdown, and the next scheduler's dead-owner sweep is the backstop.
+    """
+    homes: dict[str, Optional[Path]] = {}
+    with _running_lock:
+        keys = list(_running_since)
+    for key in keys:
+        home = _inflight_home_path(key[0])
+        homes.setdefault(hermes_home_key(home), home)
+    settled: list[str] = []
+    sweep: list[Optional[Path]] = list(homes.values())
+    if hermes_home_key(_get_hermes_home()) not in homes:
+        # The active cron scope too: a claim made before/independent of in-flight
+        # registration (single-profile gateways live here entirely).
+        sweep.append(None)
+    for home in sweep:
+        try:
+            if home is None:
+                settled.extend(settle_unacked_claims(UNACKED_CLAIM_SHUTDOWN_REASON))
+            else:
+                with use_cron_store(home):
+                    settled.extend(settle_unacked_claims(UNACKED_CLAIM_SHUTDOWN_REASON))
+        except Exception as exc:
+            logger.debug("settle never-started claims (home=%s): %s", home, exc, exc_info=True)
+    if settled:
+        logger.info("Shutdown: settled %d never-started cron claim(s) as missed: %s",
+                    len(settled), ", ".join(sorted(set(settled))))
+    return settled
 
 
 def _cron_inactivity_seconds() -> float:
