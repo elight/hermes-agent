@@ -10,8 +10,16 @@ recomputes even while the floor is still running (invalidate overrides floor).
 Seams pinned through the server's dispatch table (handlers wrapped at registration
 by ``profile_roster_cache.install_preview_invalidation``):
 * ``session.resume`` (activation: retires queue rows, materializes/adopts rows);
+* the create/branch family (``session.create`` / ``session.branch_stored`` /
+  ``session.branch`` / ``session.branch_whole``): seeded children and branch rows persist
+  IN-CALL (#93959), so the row the RPC just wrote must be the preview on the next poll;
+* ``session.undo`` / ``session.compress`` / ``session.foreign.import`` (in-call store
+  mutation of preview-visible content — truncation, compaction/rotation, imported rows;
+  foreign.import registers late and self-wraps via ``wrap_preview_mutating``);
 * the prompt-turn settle (save: every finished turn flushed messages/title);
 * ``session.archive`` / ``session.delete`` (mutations that change what previews).
+Completeness is test-enforced: every name in ``_PREVIEW_MUTATING_METHODS`` must carry the
+wrapper in the live dispatch table.
 Error responses must NOT invalidate (no stampede on rejected calls), and a
 write that no seam observed stays floor-bound staleness — that is the bounded
 contract, pinned in ``test_profile_roster_recompute_floor.py``.
@@ -248,6 +256,49 @@ def test_delete_of_the_latest_session_clears_the_preview_next_poll(gateway):
     assert "result" in resp, f"delete failed: {resp}"
 
     assert _row(mod, "bob")["last_session"] is None
+
+
+# ── create/branch: the seeded child row persists IN-CALL and must preview ──
+
+
+def test_branch_stored_shows_the_branch_row_the_floor_would_hide(gateway, monkeypatch):
+    """``session.branch_stored`` seeds its child row synchronously (#93959: the
+    renderer's post-create resume reads the DB), so the branch is the newest row
+    the moment the RPC answers. Only the wired invalidation can beat the 60 s
+    floor held by this fixture — round-2 blocker: this family was the frozenset's
+    own completeness rule violated."""
+    mod, _default_db, home = gateway
+    # The lazy record must not spawn a real agent build on a 0.05 s timer.
+    monkeypatch.setattr(mod, "_schedule_agent_build", lambda sid, delay=0.05: None)
+    monkeypatch.setattr(mod, "_schedule_session_cap_enforcement", lambda: None)
+    bob = home / "profiles" / "bob"
+    _seed(bob, "20261204_000013_m", "parent chat", "the parent's last message")
+    assert _row(mod, "bob")["last_session"]["id"] == "20261204_000013_m"
+
+    resp = mod._methods["session.branch_stored"](2, {
+        "parent_session_id": "20261204_000013_m", "profile": "bob", "source": "tui"})
+    assert "result" in resp, f"branch_stored failed: {resp}"
+    assert resp["result"]["messages_omitted"] is True
+
+    # Newest-last-active puts the branch first; the floor would keep serving the
+    # parent. The id, not a title, because the seed row's title is server-derived.
+    last = _row(mod, "bob")["last_session"]
+    assert last["id"] == resp["result"]["stored_session_id"]
+    assert last["id"] != "20261204_000013_m"
+
+
+# ── completeness: the frozenset's claim is test-enforced ─────────────────
+
+
+def test_every_preview_mutating_rpc_is_wrapped_in_the_dispatch_table(gateway):
+    """``_PREVIEW_MUTATING_METHODS`` states its own completeness rule; this pins
+    it against the LIVE dispatch table. A name that does not exist, or one whose
+    module registers after the install sweep and forgets to self-wrap
+    (``session.foreign.import`` is exactly that module), fails here."""
+    mod, _default_db, _home = gateway
+    unwired = [name for name in cache._PREVIEW_MUTATING_METHODS
+               if not getattr(mod._methods.get(name), "_previews_invalidated", False)]
+    assert not unwired, f"preview-mutating RPCs not wrapped in server._methods: {sorted(unwired)}"
 
 
 # ── the bounded-contract guard: an unwired write is NOT immediately visible ─

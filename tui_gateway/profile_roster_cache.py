@@ -26,10 +26,12 @@ value for up to ``HERMES_ROSTER_MIN_RECOMPUTE_SECONDS`` (default 2.0), and concu
 one profile collapse into one (single-flight: the others wait on the in-flight read instead of
 racing it). Freshness is therefore bounded, not immediate: a roster preview can be up to one floor
 old. ``invalidate()`` overrides the floor for callers that know better — and since t_bd031f52 production
-HAS such callers: :func:`install_preview_invalidation` wraps the five session-mutation RPCs
-(``session.resume`` activation, ``title``/``archive``/``delete``, handoff) in the server's dispatch
-table, so a SUCCESSFUL call drops the profile's entry on the response path, and the prompt-turn
-settle drops it separately because its write lands AFTER ``prompt.submit`` answered. The next poll
+HAS such callers: :func:`install_preview_invalidation` wraps every session-mutation RPC whose
+success means this process just wrote a profile's session store (activation/delete/title/archive,
+handoff, create + the three branch methods, undo, compress, foreign import — the audited set is
+``_PREVIEW_MUTATING_METHODS``) in the server's dispatch table, so a SUCCESSFUL call drops the
+profile's entry on the response path, and the prompt-turn settle drops it separately because its
+write lands AFTER ``prompt.submit`` answered. The next poll
 therefore reflects THIS process's own writes. Writes made by other processes
 (a kanban worker, a CLI run against the profile) stay floor-bound — that bounded staleness is the
 design, not an oversight. The whole-roster TTL cache (``hermes_cli/profiles/roster_cache.py``) is
@@ -231,9 +233,30 @@ def invalidate_after_store_write(profile_path: str | Path) -> None:
 
 # Session-mutation RPCs whose SUCCESSFUL response means a profile's session store just moved.
 # Adding an RPC that can change last_session / worker_session / canonical_session means adding
-# its name here.
-_PREVIEW_MUTATING_METHODS = frozenset(
-    {"session.resume", "session.delete", "session.title", "session.archive", "handoff.request"})
+# its name here — and the wiring test asserts every name here is actually wrapped in the live
+# dispatch table, so a late-registering module that forgets to self-wrap fails the suite.
+# Audited against the full registry; the exclusions are deliberate: ``session.activate`` touches
+# only the in-memory last_active, ``session.save`` is a read-only export, cwd.set / set_hidden /
+# message.react / handoff.fail / spawn_tree.save write columns, reaction rows, coordination rows
+# or JSON files that the three preview fields never read, and close/interrupt add no store write
+# beyond the turn the prompt-turn settle seam already drops.
+_PREVIEW_MUTATING_METHODS = frozenset({
+    "session.resume", "session.delete", "session.title", "session.archive", "handoff.request",
+    # The create/branch families persist rows IN-CALL: seeded children and remote drafts write at
+    # create time (#93959), and _persist_branch writes the branch row + title into the PARENT's
+    # profile store before answering.
+    "session.create", "session.branch_stored", "session.branch", "session.branch_whole",
+    # Rewind commits the row truncation before memory is installed: preview text and message
+    # counts of the newest row change on the response.
+    "session.undo",
+    # Compaction commits its history transaction in-call, and a rotated commit ends the parent
+    # row and starts a child — last_session's id flips on the response.
+    "session.compress",
+    # Opens the profile store as WRITER and imports the browser session's rows before answering.
+    # Self-wraps in methods_session_foreign.register: this module registers AFTER methods_profiles
+    # in the server's import tail, so the install sweep below cannot see the handler yet.
+    "session.foreign.import",
+})
 
 
 def invalidate_for_session_rpc(params: dict, *, method: str = "") -> None:
@@ -268,17 +291,24 @@ def _wrap_mutation(name: str, handler):
     return wrapped
 
 
+def wrap_preview_mutating(server, name: str) -> None:
+    """Wrap one named handler in ``server._methods`` (idempotent; a name not registered yet is
+    skipped — a module that registers AFTER ``methods_profiles`` must call this from its own
+    ``register``; ``session.foreign.import`` is the one that does)."""
+    handler = server._methods.get(name)
+    if handler is not None and not getattr(handler, "_previews_invalidated", False):
+        server._methods[name] = _wrap_mutation(name, handler)
+
+
 def install_preview_invalidation(server) -> None:
     """Wrap the session-mutation RPCs in ``server._methods`` so a successful call drops the
     affected profile's preview entries: the next ``profiles.list`` poll recomputes instead of
     waiting out the recompute floor (t_bd031f52, PR #114 round-1 Defect 2).
 
-    One dispatch choke point rather than five call-site sprinkles: ``methods_session.py`` sits
+    One dispatch choke point rather than call-site sprinkles: ``methods_session.py`` sits
     at its FILE_LINES cap, the frozenset is the whole auditable seam, and internal callers that
     route through ``_methods`` (e.g. onboarding's resume) get the same guarantee. Called from
-    ``methods_profiles.register`` — the module that READS this cache — which the server's import
-    tail runs after every session-method module has registered its handlers."""
+    ``methods_profiles.register`` — the module that READS this cache; handlers registered after
+    that point self-wrap through :func:`wrap_preview_mutating`."""
     for name in _PREVIEW_MUTATING_METHODS:
-        handler = server._methods.get(name)
-        if handler is not None and not getattr(handler, "_previews_invalidated", False):
-            server._methods[name] = _wrap_mutation(name, handler)
+        wrap_preview_mutating(server, name)
