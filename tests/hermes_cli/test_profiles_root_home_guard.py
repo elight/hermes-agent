@@ -72,6 +72,58 @@ def test_mkdir_under_hermes_home_refuses_profiles_root(poisoned):
     assert _entries_under(poisoned) == set()
 
 
+def test_mkdir_under_hermes_home_refuses_container_child_with_container_guidance(poisoned):
+    """A poisoned boot must never advise creating a profile inside the container.
+
+    ``hermes_logging.setup_logging`` and ``skills_hub.ensure_hub_dirs`` mkdir
+    ``<container>/logs`` and ``<container>/skills`` at boot; those children
+    shape-match as named profile homes, and the named-profile assert answered
+    ``Create the profile explicitly before using it.`` — repair advice that
+    creates the very junk profile (``profiles/logs``) this guard hunts
+    (t_f8003eef). Under a poisoned boot the only advice is the container's.
+    """
+    from hermes_constants import ProfilesRootContainerError
+
+    for child in ("logs", "skills/.hub"):  # direct and deep container-derived targets
+        with pytest.raises(ProfilesRootContainerError) as excinfo:
+            mkdir_under_hermes_home(poisoned / child)
+
+        message = str(excinfo.value)
+        for hint in _GUIDANCE:
+            assert hint in message, f"refusal lacks repair guidance {hint!r}: {message}"
+        assert "Create the profile explicitly" not in message, (
+            f"container-derived path got junk-profile advice: {message}"
+        )
+    assert _entries_under(poisoned) == set()
+
+
+def test_deleted_profile_guidance_unchanged_outside_poisoned_boot(tmp_path, monkeypatch):
+    """Precision: the named-profile message must survive everywhere but a poisoned boot.
+
+    A live worker's home is ``<root>/profiles/worker`` — acting on a *deleted*
+    sibling's subtree must keep the tombstone advice verbatim, so ``-p`` flows
+    and tombstone guidance cannot regress with the container guard.
+    """
+    from hermes_constants import mark_named_profile_deleted
+
+    home = tmp_path / ".hermes"
+    profiles = home / "profiles"
+    worker = profiles / "worker"
+    worker.mkdir(parents=True)
+    (worker / "config.yaml").write_text("persona: worker\n", encoding="utf-8")
+    ghost = profiles / "ghost"
+    ghost.mkdir()
+    mark_named_profile_deleted(ghost)
+    monkeypatch.setenv("HERMES_HOME", str(worker))
+
+    with pytest.raises(FileNotFoundError) as excinfo:
+        mkdir_under_hermes_home(ghost / "logs")
+    message = str(excinfo.value)
+    assert "Named profile home does not exist" in message, message
+    assert "Create the profile explicitly" in message, message
+    assert not (ghost / "logs").exists()
+
+
 def test_mkdir_under_hermes_home_still_creates_under_a_real_named_profile(tmp_path, monkeypatch):
     """Precision: the guard must refuse the container, not everything shaped like it."""
     home = tmp_path / ".hermes"
@@ -165,6 +217,14 @@ def test_poisoned_cli_boot_creates_nothing_under_profiles(tmp_path):
     combined = proc.stdout + proc.stderr
     assert "profiles container" in combined, (
         f"boot neither refused loudly nor said why (exit {proc.returncode}):\n{combined[-2000:]}"
+    )
+    # Review round 1 (t_8f8033d8): boot legs that mkdir container children
+    # (<container>/logs, <container>/skills) used to answer with the named-profile
+    # advice right after the correct refusal — an operator following it creates a
+    # junk profile inside the poisoned container. One refusal, one repair.
+    assert "Create the profile explicitly" not in combined, (
+        "poisoned boot advised creating a profile inside the container, "
+        f"contradicting the container refusal:\n{combined[-2000:]}"
     )
     assert "Traceback" not in combined, f"refusal surfaced as a raw trace-back:\n{combined[-2000:]}"
     assert proc.returncode != 0, "poisoned boot must exit non-zero"

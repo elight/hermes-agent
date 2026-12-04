@@ -515,9 +515,21 @@ def clear_named_profile_deleted(profile_home: str | Path) -> None:
 
 def assert_named_profile_home_live(path: str | Path) -> Path | None:
     """Refuse missing or tombstoned named profile homes; return the named home owning *path*
-    (``None`` for a default or custom home), so a caller acting on it never classifies twice."""
+    (``None`` for a default or custom home), so a caller acting on it never classifies twice.
+
+    Under a poisoned boot (``HERMES_HOME=<root>/profiles``) the boot's own derived
+    subdirs (``logs``, ``skills/.hub``) shape-match as named profiles; "create the
+    profile" there would mint a junk profile inside the container, so the container
+    refusal is raised instead. Legitimate ``-p``/tombstone flows keep their message.
+    """
     home = named_profile_home(path)
     if home is not None and (named_profile_is_deleted(home) or not home.exists()):
+        active_home = get_hermes_home()
+        if home.parent == active_home and is_profiles_root_container(active_home):
+            # The path is a child of the very container this process calls home: it is
+            # a skeleton leg of the leak, never a profile the operator meant to use.
+            # Only the container repair may be offered (t_f8003eef).
+            raise ProfilesRootContainerError(profiles_root_refusal(active_home))
         raise FileNotFoundError(
             f"Named profile home does not exist: {home}. "
             "Create the profile explicitly before using it."
@@ -532,7 +544,9 @@ def mkdir_under_hermes_home(path: str | Path) -> Path:
     a descendant then raises ``FileNotFoundError``, and the home as *path* is left missing for the
     caller's write to fail. Default and custom homes keep ``parents=True``. The profiles container
     itself (``<root>/profiles``) is refused like a never-materializable home: it is a directory
-    of homes, and a skeleton in it becomes six accidental profiles (kanban t_f8003eef).
+    of homes, and a skeleton in it becomes six accidental profiles (kanban t_f8003eef). Children
+    of a poisoned container home (``<container>/logs``, ``<container>/skills/.hub``) take the same
+    refusal through :func:`assert_named_profile_home_live` — never "create this profile" advice.
     """
     target = Path(path)
     if is_profiles_root_container(target):
