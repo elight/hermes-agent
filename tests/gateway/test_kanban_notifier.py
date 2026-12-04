@@ -61,6 +61,7 @@ def _create_completed_subscription(summary="done once"):
     try:
         tid = kb.create_task(conn, title="notify once", assignee="worker")
         kbn.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="chat-1")
+        kb.add_comment(conn, tid, "fixture", "deliverable: none")
         kb.complete_task(conn, tid, summary=summary)
         return tid
     finally:
@@ -110,6 +111,7 @@ def test_kanban_notifier_replays_telegram_dm_topic_delivery_metadata(tmp_path, m
                 "thread_id": "20197",
             },
         )
+        kb.add_comment(conn, tid, "fixture", "deliverable: none")
         kb.complete_task(conn, tid, summary="done")
     finally:
         conn.close()
@@ -188,6 +190,7 @@ def test_non_dispatch_gateway_claims_only_its_profile_subscriptions(
             chat_id="default-chat",
             notifier_profile="default",
         )
+        kb.add_comment(conn, foreign_tid, "fixture", "deliverable: none")
         kb.complete_task(conn, foreign_tid, summary="default done")
 
         owned_tid = kb.create_task(
@@ -200,6 +203,7 @@ def test_non_dispatch_gateway_claims_only_its_profile_subscriptions(
             chat_id="writer-chat",
             notifier_profile="writer",
         )
+        kb.add_comment(conn, owned_tid, "fixture", "deliverable: none")
         kb.complete_task(conn, owned_tid, summary="writer done")
     finally:
         conn.close()
@@ -232,6 +236,7 @@ def test_legacy_subscription_requires_confirmed_dispatcher_lock_owner(
             platform="telegram",
             chat_id="legacy-chat",
         )
+        kb.add_comment(conn, task_id, "fixture", "deliverable: none")
         kb.complete_task(conn, task_id, summary="legacy done")
     finally:
         conn.close()
@@ -382,6 +387,7 @@ def test_notifier_subscription_survives_done_reopen_until_archive(
             notifier_profile="reviewer",
             delivery_mode="notify+wake",
         )
+        kb.add_comment(conn, tid, "fixture", "deliverable: none")
         assert kb.complete_task(conn, tid, summary="first completion")
     finally:
         conn.close()
@@ -480,6 +486,7 @@ def test_notifier_wakeup_uses_subscription_chat_type(tmp_path, monkeypatch):
             chat_type="dm",
             delivery_mode="notify+wake",
         )
+        kb.add_comment(conn, tid, "fixture", "deliverable: none")
         kb.complete_task(conn, tid, summary="done")
     finally:
         conn.close()
@@ -539,10 +546,12 @@ def test_kanban_notifier_isolates_per_subscription_failure(tmp_path, monkeypatch
     try:
         tid_bad = kb.create_task(conn, title="bad task", assignee="worker")
         kbn.add_notify_sub(conn, task_id=tid_bad, platform="telegram", chat_id="chat-bad")
+        kb.add_comment(conn, tid_bad, "fixture", "deliverable: none")
         kb.complete_task(conn, tid_bad, summary="done")
 
         tid_good = kb.create_task(conn, title="good task", assignee="worker")
         kbn.add_notify_sub(conn, task_id=tid_good, platform="telegram", chat_id="chat-good")
+        kb.add_comment(conn, tid_good, "fixture", "deliverable: none")
         kb.complete_task(conn, tid_good, summary="done")
     finally:
         conn.close()
@@ -715,6 +724,7 @@ def _review_handoff_task(
         )
         kb.claim_task(conn, tid)
         run_id = kb.get_task(conn, tid).current_run_id
+        kb.add_comment(conn, tid, "fixture", "deliverable: none")
         assert kb.request_review(
             conn, tid, summary=summary, expected_run_id=run_id,
         ) is True
