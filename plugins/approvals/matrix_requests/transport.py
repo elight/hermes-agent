@@ -97,14 +97,15 @@ def _profile_env() -> dict:
     env: dict[str, str] = {}
     try:
         path = MatrixClient.profile_env_path()
-        for line in Path(path).read_text(encoding="utf-8").splitlines():
+        for line in Path(path).read_text(encoding="utf-8-sig").splitlines():
             line = line.strip()
             if not line or line.startswith("#") or "=" not in line:
                 continue
             key, _, value = line.partition("=")
             env[key.strip()] = value.strip().strip('"').strip("'")
-    except Exception:
-        pass
+    except (OSError, UnicodeDecodeError):
+        logger.debug("matrix-requests: profile .env unreadable; using os.environ only",
+                     exc_info=True)
     return env
 
 
@@ -117,12 +118,15 @@ def resolve_room_id(cfg: dict | None = None) -> str:
     try:
         import json
 
-        doc = json.loads(registry.room_file_path().read_text(encoding="utf-8"))
+        doc = json.loads(registry.room_file_path().read_text(encoding="utf-8-sig"))
         room = str((doc or {}).get("room_id") or "").strip()
         if room:
             return room
-    except Exception:
-        pass
+    except (OSError, ValueError):
+        # Missing/unparsable room file is a normal config state; the registry
+        # meta lookup below and the final raise cover both outcomes.
+        logger.debug("matrix-requests: room file unreadable; trying registry meta",
+                     exc_info=True)
     room = str(registry.meta_get("room_id", "") or "").strip()
     if room:
         return room

@@ -76,9 +76,11 @@ def tool_requests_post(kind: str = "", question: str = "", card_id: str = "",
             raise transport.TransportConfigError(f"read-back of {root} returned no content")
         reaction = client.send_reaction(room, root, "❓")
     except (MatrixError, transport.TransportConfigError) as exc:
+        error_text = str(exc)[:300]  # bind before the lambda: `exc` unbinds at block exit
         registry.update(entry["request_id"],
-                        lambda e: e.update(state="expired",
-                                           verdict={"kind": "delivery-failed", "error": str(exc)[:300]}))
+                        lambda e, err=error_text: e.update(
+                            state="expired",
+                            verdict={"kind": "delivery-failed", "error": err}))
         return json.dumps({"ok": False, "request_id": entry["request_id"],
                            "error": f"delivery failed (request marked expired): {exc}"})
     entry = registry.update(entry["request_id"],

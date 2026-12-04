@@ -15,8 +15,8 @@ Entry states::
 """
 from __future__ import annotations
 
-import fcntl
 import json
+import logging
 import os
 import time
 import uuid
@@ -26,6 +26,8 @@ from pathlib import Path
 SCHEMA_VERSION = 1
 TERMINAL_STATES = frozenset({"done", "expired"})
 LIVE_STATES = ("open", "answered")
+
+logger = logging.getLogger("matrix_requests.registry")
 
 
 def home() -> Path:
@@ -37,6 +39,10 @@ def home() -> Path:
 
         return get_hermes_home()
     except Exception:
+        # Deliberate catch-all: the plugin must stay importable from stdlib-only
+        # scripts where the hermes package is not on sys.path.
+        logger.debug("requests registry: hermes_constants unavailable; using ~/.hermes",
+                     exc_info=True)
         return Path.home() / ".hermes"
 
 
@@ -64,14 +70,16 @@ def _write(path: Path, data: dict) -> None:
 @contextmanager
 def _locked_mutate():
     """Read the registry, yield it, and save on clean exit if mutated."""
+    import fcntl  # POSIX-only: lazy so this module imports cleanly on Windows
+
     path = registry_path()
     lock_path = path.with_name(path.name + ".lock")
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(lock_path, "w") as lock_file:
+    with open(lock_path, "w", encoding="utf-8") as lock_file:
         fcntl.flock(lock_file, fcntl.LOCK_EX)
         try:
             try:
-                data = json.loads(path.read_text(encoding="utf-8"))
+                data = json.loads(path.read_text(encoding="utf-8-sig"))
                 if not isinstance(data, dict) or "entries" not in data:
                     data = _empty()
             except (FileNotFoundError, ValueError):
@@ -87,7 +95,7 @@ def _locked_mutate():
 def load() -> dict:
     path = registry_path()
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
         return data if isinstance(data, dict) and "entries" in data else _empty()
     except (FileNotFoundError, ValueError):
         return _empty()
@@ -178,6 +186,10 @@ def find(match, states: tuple[str, ...] | None = None) -> list[dict]:
             if match(entry):
                 out.append(dict(entry))
         except Exception:
+            # Deliberate catch-all boundary: one malformed entry (or caller
+            # predicate bug) must not abort the whole scan of the shared file.
+            logger.warning("requests registry: match predicate failed for entry %s",
+                           entry.get("request_id", "?"), exc_info=True)
             continue
     out.sort(key=lambda e: e.get("created_at", 0))
     return out

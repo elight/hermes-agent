@@ -33,10 +33,7 @@ LIVE = registry.LIVE_STATES + ("orphaned",)
 
 
 def _orphan_after() -> int:
-    try:
-        cfg = transport.plugin_config()
-    except Exception:
-        cfg = {}
+    cfg = transport.plugin_config()  # total: returns {} when config is unreadable
     try:
         return max(300, int(cfg.get("orphan_after_seconds") or 3600))
     except (TypeError, ValueError):
@@ -70,14 +67,10 @@ def scan(now: float | None = None) -> tuple[list[str], bool]:
     try:
         room = transport.resolve_room_id()
         client = transport.build_client()
-    except Exception:
+    except (transport.TransportConfigError, MatrixError):
         client = None  # registry marking still proceeds; posting cannot
 
-    authority = ""
-    try:
-        authority = transport.resolve_authority()
-    except Exception:
-        pass
+    authority = transport.resolve_authority()  # total: falls back to DEFAULT_EVAN
 
     actions: list[str] = []
     transport_ok = True

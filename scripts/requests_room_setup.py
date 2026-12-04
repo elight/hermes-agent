@@ -34,14 +34,14 @@ TOPIC = ("Requests an agent needs from the authority. One request = one "
 
 
 def _existing_room() -> str:
+    fallback = str(registry.meta_get("room_id", "") or "").strip()
     try:
-        doc = json.loads(registry.room_file_path().read_text(encoding="utf-8"))
-        room = str((doc or {}).get("room_id") or "").strip()
-        if room:
-            return room
-    except Exception:
-        pass
-    return str(registry.meta_get("room_id", "") or "").strip()
+        doc = json.loads(registry.room_file_path().read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        print(f"NOTE: existing room file unreadable ({exc}); falling back to registry meta")
+        return fallback
+    room = str((doc or {}).get("room_id") or "").strip()
+    return room or fallback
 
 
 def setup(evan: str, force: bool) -> int:

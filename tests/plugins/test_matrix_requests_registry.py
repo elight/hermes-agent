@@ -86,6 +86,27 @@ def test_corrupt_registry_fails_closed_to_empty_and_recovers(tmp_path):
     json.loads(path.read_text(encoding="utf-8"))  # must be valid JSON again
 
 
+def test_load_tolerates_utf8_bom(tmp_path):
+    """Windows tooling BOMs files it touches; utf-8 reads would lose the registry."""
+    rid = _make()["request_id"]
+    path = registry.registry_path()
+    path.write_bytes(b"\xef\xbb\xbf" + path.read_bytes())
+    doc = registry.load()
+    assert rid in doc["entries"], "BOM-prefixed registry must still load"
+    new_rid = _make()["request_id"]
+    assert registry.get(new_rid) is not None  # mutate path reads under the lock too
+
+
+def test_find_survives_malformed_entry():
+    """One malformed entry must not abort the whole scan (cron/bridge read path)."""
+    _make(question="good")
+    with registry._locked_mutate() as data:
+        data["entries"]["req-bad"] = {"state": "broken"}  # no 'question' key
+    hits = registry.find(lambda e: "missing" in e["question"])
+    assert hits == []
+    assert len(registry.find(lambda e: e.get("state") == "open")) == 1
+
+
 def test_registry_is_shared_across_process_views(tmp_path):
     """The registry is one shared document; a fresh read sees foreign writes."""
     rid = _make(owner_profile="other-bot")["request_id"]

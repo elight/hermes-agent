@@ -44,7 +44,7 @@ class MatrixClient:
     def from_env_file(cls, env_path: Path) -> MatrixClient:
         creds: dict[str, str] = {}
         try:
-            for line in Path(env_path).read_text(encoding="utf-8").splitlines():
+            for line in Path(env_path).read_text(encoding="utf-8-sig").splitlines():
                 line = line.strip()
                 if not line or line.startswith("#") or "=" not in line:
                     continue
