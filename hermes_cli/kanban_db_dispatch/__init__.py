@@ -3,6 +3,12 @@
 Split out of ``hermes_cli.kanban_db``; origin-resident helpers are reached
 late-bound via ``_kb`` (import-cycle breaking) so monkeypatching
 ``kanban_db.<name>`` keeps working.
+
+Folder layout: ``suppression.py`` builds the why-nothing-spawned explanation
+of the stuck-dispatcher warning (``describe_suppression``, per-board cap-held
+attribution, the cap-source honesty summary) and records in-tick cap
+overrides; its surface is re-exported here because callers (the gateway
+watchers, the CLI) use this module's names.
 """
 
 from __future__ import annotations
@@ -28,8 +34,17 @@ from typing import TYPE_CHECKING
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 from hermes_cli._startup_fast import project_root_str
 from hermes_cli.kanban_worker_log import open_task_worker_log as _open_worker_log
+# Facade surface (t_69607cbc): the suppression topic module. Safe at import
+# time — suppression.py imports nothing from hermes_cli (no cycle).
+from hermes_cli.kanban_db_dispatch.suppression import (
+    describe_suppression,
+    dispatch_cap_summary,
+    format_suppression_block,
+    record_cap_override,
+)
 from hermes_cli.kanban_review_staleness import warn_stale_reviews
-from hermes_cli import kanban_skill_guard as _skill_guard
+# Crash-text grammar lives in its own module (t_d63d98a8; FILE_LINES: dispatch may only shrink).
+from hermes_cli.kanban_worker_error import WORKER_OUTPUT_SEP, error_fingerprint as _error_fingerprint
 
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import Task
@@ -105,6 +120,19 @@ class DispatchResult:
     """``(task_id, assignee, current_running_count)`` deferred because the
     assignee is at ``kanban.max_in_progress_per_profile``. Picked up on a later
     tick; separate bucket so dashboards show "profile busy" vs "stuck"."""
+    board: Optional[str] = None
+    """Board slug this tick dispatched. The gateway's stuck-warning counter is
+    host-wide (``bad_ticks`` resets on ANY board's spawn, ``ready_nonempty()``
+    ORs all boards), so suppression attribution needs the board this result
+    came from (t_69607cbc)."""
+    cap_overrides: list[tuple[str, Optional[int], int]] = field(default_factory=list)
+    """``(assignee, configured_cap, effective_cap)`` triples recorded when an
+    external patch (a plugin) changed the effective per-profile cap in-tick;
+    ``configured_cap`` is None when the home config sets no cap at all.
+    t_69607cbc: a fleet override (kanban-one-card, per-profile
+    ``kanban.max_in_flight_per_profile``) made the boot log's
+    ``max_in_progress_per_profile=1`` fiction for some profiles; this bucket
+    names the override in the stuck warning and the dispatch JSON."""
     crashed: list[str] = field(default_factory=list)
     """Task ids reclaimed because their worker PID disappeared."""
     auto_blocked: list[str] = field(default_factory=list)
@@ -129,37 +157,6 @@ class DispatchResult:
     """Memory pressure that restricted this tick: ``"critical"`` (no new
     workers), ``"elevated"`` (at most one), ``None`` (no restriction).
     Reclaim/promotion bookkeeping still ran; deferred tasks stay queued."""
-
-
-def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
-    """One line naming why the tick(s) held ready work back, or ``""``.
-
-    ``active_pr=1, recent_success=2, rate_limited=1, skipped_locked=1,
-    memory_pressure=critical`` — the respawn-guard reasons counted per task
-    plus the tick-level holds. Feeds the "dispatcher stuck" warnings of the
-    CLI daemon and the embedded gateway dispatcher, which otherwise report a
-    bare zero-spawn count while ``hermes kanban tail`` is the only place the
-    guard reason is written (#111910).
-    """
-    counts: dict[str, int] = {}
-    ids: dict[str, list[str]] = {}
-    pressure: Optional[str] = None
-    for res in results:
-        if res is None:
-            continue
-        for task_id, reason in res.respawn_guarded:
-            counts[reason] = counts.get(reason, 0) + 1
-            ids.setdefault(reason, []).append(task_id)
-        if res.rate_limited:
-            counts["rate_limited"] = counts.get("rate_limited", 0) + len(res.rate_limited)
-        if res.skipped_locked:
-            counts["skipped_locked"] = counts.get("skipped_locked", 0) + 1
-        if res.memory_pressure:
-            pressure = res.memory_pressure
-    parts = [f"{k}={v}" + (f"[{','.join(ids[k])}]" if k in ids else "") for k, v in sorted(counts.items())]
-    if pressure:
-        parts.append(f"memory_pressure={pressure}")
-    return ", ".join(parts)
 
 
 # Bounded registry of recently-reaped worker exits, filled by the reap loop in
@@ -236,6 +233,9 @@ def _exit_code_kind(code: int) -> tuple[str, int]:
     return ("nonzero_exit", code)
 
 
+_EXIT_TRAILER_RE = re.compile(
+    r"^" + re.escape(KANBAN_WORKER_EXIT_TRAILER) + r"(\d+)\s*$", re.MULTILINE,
+)
 
 
 def _worker_log_exit_code(task_id: str, board: Optional[str] = None) -> Optional[int]:
@@ -900,6 +900,114 @@ def reconcile_orphaned_running(conn: sqlite3.Connection) -> list[str]:
     return reconciled
 
 
+# ~96% of "clean exit without a terminal tool call" tasks complete on a later
+# run, so a protocol violation gets a bounded retry before the breaker trips.
+# The budget is a violation-only STREAK (``_protocol_violation_streak``),
+# independent of ``consecutive_failures``: other failure kinds neither consume
+# nor extend it. Per-task ``max_retries`` overrides it.
+_PROTOCOL_VIOLATION_FAILURE_LIMIT = 3
+
+# Closed runs to walk when counting the streak; it trips at a handful anyway.
+_PROTOCOL_VIOLATION_SCAN_LIMIT = 50
+
+
+def _protocol_violation_streak(conn: sqlite3.Connection, task_id: str) -> int:
+    """Count the task's trailing run of clean-exit protocol violations.
+
+    Walks closed runs newest-first (including the one ``detect_crashed_workers``
+    just closed). ``rate_limited`` runs are neutral and skipped (a quota wall
+    says nothing about the task); any other closed run breaks the streak, so
+    the budget counts ONLY protocol violations. Violations are recognized by the
+    ``protocol_violation`` run-metadata marker, with the error text as fallback
+    for runs recorded before the marker existed.
+    """
+    streak = 0
+    rows = conn.execute(
+        "SELECT outcome, error, metadata FROM task_runs "
+        "WHERE task_id = ? AND ended_at IS NOT NULL "
+        "ORDER BY id DESC LIMIT ?",
+        (task_id, _PROTOCOL_VIOLATION_SCAN_LIMIT),
+    ).fetchall()
+    for row in rows:
+        outcome = row["outcome"] or ""
+        if outcome == "rate_limited":
+            continue
+        head = (row["error"] or "").partition(WORKER_OUTPUT_SEP)[0]  # never the worker's own words
+        if outcome == "crashed" and (
+                _kb._json_dict(row["metadata"]).get("protocol_violation") or "protocol violation" in head):
+            streak += 1
+            continue
+        break
+    return streak
+
+
+# WORKER_OUTPUT_SEP itself moved to kanban_worker_error (imported above,
+# t_d63d98a8); _PROTOCOL_VIOLATION_ERROR stays: it is dispatch's own text.
+_PROTOCOL_VIOLATION_ERROR = (
+    # Worker subprocess returned 0 but its task is still ``running`` in the DB — it exited without calling
+    # ``kanban_complete`` / ``kanban_block`` / ``kanban_request_review``. Overwhelmingly the work itself succeeded and only the
+    # paperwork was skipped, so a retry usually completes; the corrective sentence below is surfaced to the
+    # retry worker via the prior-attempt error in ``build_worker_context`` (guidance approach from #61817).
+    # Keep this short: ``_record_task_failure`` caps the stored error at 500 chars and the worker's own
+    # last output (``_worker_final_output``, up to 400 chars) is appended after it — a longer preamble
+    # truncates away the worker's explanation, which is the part the board and the retry worker need.
+    "worker exited cleanly (rc=0) without kanban_complete, kanban_block "
+    "or kanban_request_review — protocol violation. "
+    "If the prior run already did the work, verify it and "
+    "report it via kanban_complete (or kanban_request_review); "
+    "a run without a terminal kanban call counts as failed no "
+    "matter what it did."
+)
+
+
+# Rich panel/rule chrome around the rendered response, and the CLI's own preamble lines.
+_LOG_CHROME = re.compile(r"[─━═╭╮╰╯│┃┌┐└┘]+|☤\s*Hermes")
+
+
+def _exit_summary_marker() -> str:
+    """The CLI exit-summary header (``cli_session_mixin.show_exit_summary``), in the active language."""
+    from agent.i18n import t
+    return t("cli.session.exit_resume_hint")
+
+
+def _log_noise_prefixes() -> tuple[str, ...]:
+    from agent.i18n import t
+    return ("session_id:", "Query:", t("cli.chat.initializing_agent"))
+
+
+def _worker_final_output(task_id: str, board: Optional[str] = None) -> str:
+    """Best-effort read of a dead worker's last printed text, for the board diagnostic.
+
+    A ``chat -q`` worker's stdout/stderr are redirected to its per-task log
+    (``_default_spawn``), so when it exits without a terminal board call the
+    reason is usually sitting there: the model's own explanation of why it could
+    not comply (#88603), or the rendered provider error (#46593). The reap used to
+    discard it in favour of a canned message on every retry. Trims the CLI exit
+    summary, rule lines and the ``session_id:`` trailer; returns "" (never raises)
+    on a missing/empty log.
+
+    ``board`` must come from the dispatching tick: ambient current-board resolution
+    is wrong for every board but the one the dispatcher thread happens to call
+    "current", so the log would silently not be found.
+    """
+    try:
+        raw = _kb.read_worker_log(task_id, tail_bytes=4000, board=board)
+    except Exception:
+        return ""
+    if not raw:
+        return ""
+    raw = _EXIT_TRAILER_RE.sub("", raw)
+    cut = raw.rfind(_exit_summary_marker())
+    if cut != -1:
+        raw = raw[:cut]
+    lines = []
+    for ln in raw.splitlines():
+        ln = _LOG_CHROME.sub("", ln).strip()
+        if ln and not ln.startswith(_log_noise_prefixes()):
+            lines.append(ln)
+    return " ".join(lines)[-400:]
+
+
 @dataclass
 class _DeadWorker:
     """How ``detect_crashed_workers`` should book one dead worker."""
@@ -1163,23 +1271,6 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
                 release_claim=False,
                 end_run=False,
                 event_payload_extra={"pid": pid, "claimer": claimer, "terminal_provider": True},
-            )
-        elif (skill_reason := _skill_guard.skill_preload_death(conn, tid, claimer)) is not None:
-            # All-missing skill preloads die identically before turn one: every
-            # retry re-burns a full board slot to reach the same ValueError
-            # (observed storm: ten deaths on one card in seven hours). Park on
-            # the FIRST death, sticky, naming the missing ids — a misconfigured
-            # card to fix, not infrastructure to retry (see kanban_skill_guard).
-            tripped = _record_task_failure(
-                conn, tid,
-                error=f"skill preload unavailable — {skill_reason}",
-                outcome="crashed",
-                force_trip=True,
-                release_claim=False,
-                end_run=False,
-                event_payload_extra={
-                    "pid": pid, "claimer": claimer, "skill_preload_unavailable": True,
-                },
             )
         else:
             is_systemic = fp_counts.get(_error_fingerprint(error_text), 0) >= 3
@@ -1806,6 +1897,7 @@ def _dispatch_lane_task(
     spawn_fn,
     per_profile_cap: Optional[int],
     per_profile_running: dict[str, int],
+    configured_cap: Optional[int] = None,
 ) -> bool:
     """Guard, claim, resolve the workspace and spawn one ready/review row.
     Returns True when a spawn slot was consumed (real or ``dry_run``); every
@@ -1836,6 +1928,7 @@ def _dispatch_lane_task(
     # Per-profile cap: one profile's local model / API quota / browser pool
     # must not be overwhelmed by a fan-out even with global headroom.
     if per_profile_cap is not None:
+        record_cap_override(result, assignee, configured_cap, per_profile_cap)
         current = per_profile_running.get(assignee, 0)
         if current >= per_profile_cap:
             result.skipped_per_profile_capped.append((task_id, assignee, current))
@@ -2085,7 +2178,7 @@ def _dispatch_once_locked(
     call ``spawn_fn(task, workspace_path, board) -> Optional[int]``, recording
     the PID so later ticks catch crashes before the TTL. Cap semantics:
     :func:`_tick_spawn_budget`."""
-    result = DispatchResult()
+    result = DispatchResult(board=board)
     _run_reclaim_phase(
         conn, result, stale_timeout_seconds=stale_timeout_seconds,
         failure_limit=failure_limit, reconcile_orphans=reconcile_orphans, board=board,
@@ -2135,6 +2228,7 @@ def _dispatch_once_locked(
         dry_run=dry_run, ttl_seconds=ttl_seconds, board=board,
         failure_limit=failure_limit, spawn_fn=spawn_fn,
         per_profile_cap=per_profile_cap, per_profile_running=per_profile_running,
+        configured_cap=max_in_progress_per_profile if per_profile_cap is not None else None,
     )
     default_assignee = _resolve_default_assignee(default_assignee)
     spawned = 0
@@ -2642,18 +2736,3 @@ from hermes_cli import kanban_db_workspace as _kbw
 # is re-exported too: ``kanban_db_healer`` reads the pattern off this module
 # (kanban_db_healer.py, ``_is_quota_wall``).
 from hermes_cli.kanban_db_respawn_guard import _RESPAWN_BLOCKER_RE, check_respawn_guard
-# The dead-worker crash-text cluster (fingerprints, protocol-violation streak,
-# worker final output) moved to ``hermes_cli/kanban_db/crash_text.py`` (same
-# file-line ratchet remedy; that module may only shrink). Re-exported LAST for
-# the same reason as the respawn-guard pair: ``kanban_db_dispatch`` must be
-# fully populated before the ``kanban_db`` package imports from it, and the
-# tests read/patch these names off this module.
-from hermes_cli.kanban_db.crash_text import (
-    WORKER_OUTPUT_SEP,
-    _EXIT_TRAILER_RE,
-    _PROTOCOL_VIOLATION_ERROR,
-    _PROTOCOL_VIOLATION_FAILURE_LIMIT,
-    _error_fingerprint,
-    _protocol_violation_streak,
-    _worker_final_output,
-)

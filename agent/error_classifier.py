@@ -1156,7 +1156,31 @@ _STAGES: Sequence[Callable[[_Ctx], Optional[Verdict]]] = (
 )
 
 
-def _unwrap_relay_envelope(status: Optional[int], body: Any) -> tuple[Optional[int], Optional[int]]:
+# A relay that could not parse its upstream's answer carries the refusal in prose instead of
+# a body field: the claude-sub-bound gateway wrote "first upstream attempt: status 429,"
+# inside the 502's message with the plan wall in the same sentence (2026-11-17, 2026-12-02).
+# A number near "status"/"upstream" is weaker evidence than a structured field, so the prose
+# unwrap requires corroboration that the sentence really describes this account's quota
+# window: the hour-window grammar, the clock-form reset (retry_utils owns that grammar), or
+# a named day/week/month window. Without one, the envelope keeps its own verdict — v1
+# unwraps statuses, not prose, and a gateway page quoting someone else's quota must not be
+# able to close a healthy path.
+_PROSE_NESTED_STATUS_RE = re.compile(r'\b(?:status|upstream)\s+(4\d{2})\b')
+_HOUR_WINDOW_RE = re.compile(r'\b\d+-hour limit\b')
+
+
+def _prose_nested_quota_status(error_msg: str) -> Optional[int]:
+    """The nested 4xx a relay's own prose names, but only when a quota signature backs it."""
+    from agent.retry_utils import RESET_CLOCK_RE  # late import: retry_utils owns reset grammars
+    found = _PROSE_NESTED_STATUS_RE.search(error_msg)
+    if found is None:
+        return None
+    corroborated = (_HOUR_WINDOW_RE.search(error_msg) or RESET_CLOCK_RE.search(error_msg)
+                    or any(p in error_msg for p in _QUOTA_WINDOW_PATTERNS))
+    return int(found.group(1)) if corroborated else None
+
+
+def _unwrap_relay_envelope(status: Optional[int], body: Any, error_msg: str) -> tuple[Optional[int], Optional[int]]:
     """Read a relay's 5xx envelope for the refusal it carried; return ``(to_classify, envelope)``.
 
     claude-sub wraps its upstream's 429 inside an HTTP 502, so classifying the envelope turned a
@@ -1166,6 +1190,9 @@ def _unwrap_relay_envelope(status: Optional[int], body: Any) -> tuple[Optional[i
     if status is None or not 500 <= status < 600:
         return status, None
     nested = _status_code_from_body(body)
+    if nested is None:
+        # No structured field — the relay may have named the refusal in its own prose.
+        nested = _prose_nested_quota_status(error_msg)
     if nested is None or nested == status or not 400 <= nested < 500:
         return status, None
     return nested, status
@@ -1191,9 +1218,10 @@ def classify_api_error(
         name = type(error).__name__
         status_code = 429 if name == "RateLimitError" else 401 if "authenticationerror" in name.lower() else None
     # A relay's envelope is unwrapped BEFORE classifying, so a wrapped quota lands on ``billing``.
-    status_code, wrapped_status = _unwrap_relay_envelope(status_code, body)
+    msg = _build_error_msg(error, body)
+    status_code, wrapped_status = _unwrap_relay_envelope(status_code, body, msg)
     c = _Ctx(
-        error, status_code, body, _build_error_msg(error, body), provider, model,
+        error, status_code, body, msg, provider, model,
         approx_tokens, context_length, num_messages, str(base_url or ""),
         anonymous=is_anonymous_request(provider, api_key),
     )

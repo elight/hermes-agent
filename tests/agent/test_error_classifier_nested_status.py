@@ -6,6 +6,8 @@ dead account for an hour (2026-11-20). The nested status is the real verdict; th
 says a relay carried it.
 """
 
+import time
+
 import httpx
 import openai
 import pytest
@@ -99,3 +101,66 @@ def test_a_locked_path_classifies_as_provider_unavailability_that_falls_back():
     assert classified.should_fallback is True
     assert classified.should_rotate_credential is False
     assert classified.error_context["locked_path"] == "claude-sub"
+
+
+# ── prose envelopes: a relay that could not parse upstream names the status in prose ──
+#
+# The claude-sub storm bodies of 2026-11-17 / 2026-12-02 (verbatim in
+# test_error_classifier_observed.py): the relay could not read upstream's answer, so the
+# refusal rode inside prose — "first upstream attempt: status 429," — and the plan window
+# sat in the same sentence. A named number is weaker evidence than a structured field, so
+# the prose unwrap only fires when a quota-window signature corroborates it. A plain
+# gateway page quoting someone else's quota still cannot close a healthy path.
+
+_FIVE_HOUR_WALL = (
+    "Incomplete upstream response (first upstream attempt: status 429, capture incomplete, "
+    "native retries denied: 0, upstream said: This request would exceed your account's rate "
+    "limit. Please try again later.): You've hit your 5-hour limit · resets 12:10pm "
+    "(America/New_York)"
+)
+_MONTHLY_WALL = (
+    "Incomplete upstream response (first upstream attempt: status 429, capture incomplete, "
+    "native retries denied: 0, upstream said: This request would exceed your account's rate "
+    "limit. Please try again later.): You've hit your monthly spend limit · raise it at "
+    "https://claude.ai/settings/usage?from=cc_cli_limit_message · your 5-hour limit resets "
+    "3:20am (America/New_York)"
+)
+
+
+def _relay_prose(inner_message: str):
+    return _error(502, {"error": {"message": inner_message, "type": "claude_error"}})
+
+
+def test_prose_named_429_with_a_plan_window_unwraps_and_names_the_reset():
+    classified = _classify(_relay_prose(_FIVE_HOUR_WALL))
+    assert classified.reason is FailoverReason.rate_limit
+    assert classified.error_context.get("wrapped_status") == 502
+    # The wall-clock line must arm a real cooldown, not just land on the right bucket.
+    reset_at = classified.error_context.get("reset_at")
+    assert reset_at is not None and time.time() < reset_at <= time.time() + 3 * 86400
+
+
+def test_prose_named_month_wall_without_transient_wording_is_billing():
+    # The prose unwrap hands off to the existing 429 semantics untouched: no transient
+    # signal + a long window reads as billing, exactly as the structured body would.
+    classified = _classify(_relay_prose(
+        "Incomplete upstream response (first upstream attempt: status 429): "
+        "You've hit your monthly usage limit."))
+    assert classified.reason is FailoverReason.billing
+    assert classified.error_context.get("wrapped_status") == 502
+
+
+def test_prose_status_without_a_quota_window_is_still_a_plain_bad_gateway():
+    classified = _classify(_relay_prose(
+        "Incomplete upstream response (first upstream attempt: status 429, capture incomplete)"))
+    assert classified.reason is FailoverReason.server_error
+    assert "wrapped_status" not in classified.error_context
+
+
+def test_prose_naming_a_5xx_status_is_no_unwrap_even_with_a_quota_window():
+    # The prose rule matches only 4xx, like the structured one: 5xx-in-5xx says nothing
+    # about an account.
+    classified = _classify(_relay_prose(
+        "Incomplete upstream response (first upstream attempt: status 503): "
+        "monthly usage limit reached"))
+    assert classified.reason in {FailoverReason.server_error, FailoverReason.overloaded}

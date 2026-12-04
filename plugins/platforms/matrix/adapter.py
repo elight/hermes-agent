@@ -13,7 +13,9 @@ Env vars (config.yaml ``matrix:`` keys alias several — env wins):
   MATRIX_AUTO_THREAD (default true), MATRIX_DM_AUTO_THREAD, MATRIX_DM_MENTION_THREADS,
   MATRIX_SESSION_SCOPE auto|room|thread; MATRIX_MAX_MESSAGE_LENGTH (UTF-8 bytes, default/max 15000),
   MATRIX_MAX_MEDIA_BYTES, MATRIX_ROOM_IDENTITY_TTL_SECONDS; MATRIX_APPROVAL_REQUIRE_SENDER (default
-  true), MATRIX_APPROVAL_TIMEOUT_SECONDS (default 300).
+  true), MATRIX_APPROVAL_TIMEOUT_SECONDS (default 300), MATRIX_APPROVAL_MENTION_HANDLES /
+  approval_mention_handles (comma-separated handles an approval prompt names when the turn
+  itself has no requester; default empty).
 
 Note: any room with <=2 joined members is auto-classified as a DM (see
 ``_resolve_room_identity``), regardless of ``m.direct`` account data or an explicit room name —
@@ -502,6 +504,12 @@ def _extra_csv_set(config, key: str, env_name: str) -> set[str]:
     return _csv_set(_extra_or_secret(config.extra, key, env_name, "", blank_is_unset=False))
 
 
+def _csv_ordered(raw: Any) -> tuple[str, ...]:
+    """Same normalization as ``_csv_set`` but insertion-ordered and deduped (mention order matters)."""
+    parts = raw if isinstance(raw, list) else str(raw or "").split(",")
+    return tuple(dict.fromkeys(p.strip() for p in (str(x) for x in parts) if p.strip()))
+
+
 def _recovery_key_output_path() -> Optional[Path]:
     """MATRIX_RECOVERY_KEY_OUTPUT_FILE via the profile-scoped reader: a bare os.getenv under
     multiplex resolves the default profile's path, writing/finding the wrong profile's file."""
@@ -670,6 +678,10 @@ class MatrixAdapter(BasePlatformAdapter):
     supports_code_blocks = True  # Matrix renders fenced code blocks (HTML/markdown)
     splits_long_messages = True  # send() chunks via truncate_message(max_message_length)
     typed_command_prefix = "!"  # clients reserve typed "/" for local commands; "!command" always reaches Hermes
+    # Mentions here are real notifications (MSC3952 m.mentions + pills), so approval prompts
+    # open with a line-1 mention of the human who must answer (audit 2026-11-28: 173/185 gate
+    # events carried no mention and never pinged anyone).
+    approval_attention_mentions = True
     # Class-level defaults keep object.__new__-built test instances working.
     max_message_length = DEFAULT_MAX_MESSAGE_LENGTH
     _SPLIT_THRESHOLD = DEFAULT_MAX_MESSAGE_LENGTH - 100
@@ -735,6 +747,12 @@ class MatrixAdapter(BasePlatformAdapter):
         # If non-empty, bot ONLY responds in these rooms (whitelist); DMs exempt.
         self._allowed_rooms: set[str] = _extra_csv_set(config, "allowed_rooms", "MATRIX_ALLOWED_ROOMS")
         self._allow_room_mentions: bool = _env_truthy("MATRIX_ALLOW_ROOM_MENTIONS", "false")
+        # Attention-line handles for approval prompts that name no requester (cron/wake turns):
+        # "approval_mention_handles" extra or MATRIX_APPROVAL_MENTION_HANDLES, comma-separated.
+        # Bare "@handle" values resolve against the target room's members at send time; full MXIDs
+        # always resolve. Empty (default) = mention only when the turn itself names a human.
+        self._approval_attention_handles: tuple = _csv_ordered(_extra_or_secret(
+            config.extra, "approval_mention_handles", "MATRIX_APPROVAL_MENTION_HANDLES", ""))
         # Inbound complement: a room-wide @room (MSC3952 m.mentions.room) counts as a mention of
         # this bot. Default on — that is standard @room semantics — but a multi-bot room can turn
         # every room-wide ping into N simultaneous answers, so it is switchable per profile.
@@ -769,6 +787,8 @@ class MatrixAdapter(BasePlatformAdapter):
             "✅": "once", "🌀": "session", "♾️": "always", "♾": "always", "\u267e\ufe0f": "always",
             "\u267e": "always", "❌": "deny", "❎": "deny"}
         self._approval_prompts_by_event: dict[str, _MatrixApprovalPrompt] = {}
+        # Live delivery probes (②): strong refs so the event loop cannot GC a pending read-back.
+        self._approval_delivery_probes: set[asyncio.Task] = set()
         self._approval_prompt_by_session: dict[str, str] = {}
         self._approval_require_sender: bool = _env_truthy("MATRIX_APPROVAL_REQUIRE_SENDER", "true")
         self._approval_timeout_seconds = _env_number("MATRIX_APPROVAL_TIMEOUT_SECONDS", 300, int)
@@ -1541,12 +1561,20 @@ class MatrixAdapter(BasePlatformAdapter):
         return result
 
     _EA_REACTIONS = {"once": "✅", "session": "🌀", "always": "♾️", "deny": "❌"}
+    # How long after the receipt to read an approval card back (② delivery probe). One read,
+    # no polling: it exists to catch the accepted-then-vanished failure, not to babysit rooms.
+    _APPROVAL_DELIVERY_PROBE_DELAY_S = 30.0
     _EA_LEGEND_KEYS = {"once": "platform.matrix.approval.legend_once", "session": "platform.matrix.approval.legend_session",
                        "always": "platform.matrix.approval.legend_always", "deny": "platform.matrix.approval.legend_deny"}
     # Whole sentences per offered tier (the highest tier wins) so translations never splice fragments.
     _EA_TYPED_HINT_KEYS = {"once": "platform.matrix.approval.typed_hint_once",
                            "session": "platform.matrix.approval.typed_hint_session",
                            "always": "platform.matrix.approval.typed_hint_always"}
+
+    @property
+    def approval_attention_handles(self) -> tuple:
+        """Pinned attention handles for approval prompts (config; empty when unset)."""
+        return getattr(self, "_approval_attention_handles", ())
 
     async def _send_exec_approval_prompt(self, prompt: ExecApprovalPrompt) -> SendResult:
         """Reaction-driven approval: the bot seeds one reaction per offered choice."""
@@ -1561,6 +1589,13 @@ class MatrixAdapter(BasePlatformAdapter):
         text = (
             f"{prompt.text}\n\n{hint}"
             f"{t('platform.matrix.approval.legend_intro')}\n" + "\n".join(t(self._EA_LEGEND_KEYS[c]) for c in choices))
+        # Attention line on line 1 (audit 2026-11-28: cards opening with ⚠ never pinged the
+        # human who had to answer). Turn identity first; else the adapter's pinned handles;
+        # else nothing — an unmentioned card posts exactly as before. The send path resolves
+        # these tokens into m.mentions + pills like any other outbound mention.
+        _tokens = tuple(getattr(prompt, "attention", ()) or ()) or self._approval_attention_handles
+        if _tokens:
+            text = " ".join(_tokens) + "\n\n" + text
         reactions = tuple(self._EA_REACTIONS[c] for c in choices)
         session_key, chat_id = prompt.session_key, prompt.chat_id
 
@@ -1572,8 +1607,63 @@ class MatrixAdapter(BasePlatformAdapter):
             return _MatrixApprovalPrompt(
                 session_key=session_key, chat_id=chat_id, message_id=message_id, requester_user_id=requester,
                 expires_at=expires_at, request_id=prompt.request_id, offered=tuple(choices))
-        return await self._send_reaction_prompt(
+        result = await self._send_reaction_prompt(
             chat_id, text, prompt.metadata, _make, self._approval_prompts_by_event, reactions, "approval")
+        if result.success and result.message_id:
+            # 200 is a receipt, not delivered-for-good: read the card back once. If it vanished
+            # (redacted, room gone), the gate must still be visible — see _approval_delivery_probe.
+            try:
+                self._schedule_approval_delivery_probe(chat_id, result.message_id, prompt.request_id)
+            except Exception:
+                logger.warning("Exec approval %s: delivery probe could not be armed",
+                               prompt.request_id, exc_info=True)
+        return result
+
+    async def _approval_delivery_probe(self, chat_id: str, event_id: str, request_id: str) -> None:
+        """Read the receipted approval card back exactly once. Matrix's HTTP 200 is not
+        delivered-for-good: the fleet post-mortem found cards accepted at 16:00 and never
+        seen again, with the humans staring at a live card for 100 minutes. If the event is
+        decisively unreadable (404/403), say so LOUDLY and post a plain-text, mention-bearing
+        fallback. Anything short of decisive (5xx, network) warns but never re-sends: a
+        duplicate card on a flaky homeserver is worse than a warning.
+
+        Classification follows this file's own doctrine (see _is_permanent_matrix_auth_error):
+        mautrix's ``get_event`` returns the deserialized ``Event`` itself on success and raises
+        ``MatrixRequestError`` carrying ``errcode``/``http_status`` for every non-2xx — so the
+        exception carries the verdict. There is no ``response.status_code`` on this client;
+        reading one here would have classified every healthy card as inconclusive and every
+        real 404 as a shrug.
+        """
+        prompt = None
+        try:
+            await asyncio.sleep(self._APPROVAL_DELIVERY_PROBE_DELAY_S)
+            prompt = self._approval_prompts_by_event.get(event_id)
+            if prompt is None:
+                return  # answered or expired: the card stopping to matter is expected, not a death
+            await self._client.get_event(chat_id, event_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # never break the gateway over a probe; classify what we can
+            status = getattr(exc, "http_status", None)
+            if status in (403, 404):
+                logger.warning("Exec approval %s card vanished from %s (event %s -> HTTP %s) — posting plain-text fallback",
+                               request_id, chat_id, event_id, status, exc_info=True)
+                requester = str(getattr(prompt, "requester_user_id", "") or "")
+                tokens = [requester] if requester.startswith("@") else list(self._approval_attention_handles or ())
+                body = t("platform.matrix.approval.vanished_notice", request_id=request_id)
+                try:
+                    await self.send(chat_id, (" ".join(tokens) + "\n\n" + body) if tokens else body)
+                except Exception:
+                    logger.warning("Exec approval %s vanished-notice fallback failed",
+                                   request_id, exc_info=True)
+            else:
+                logger.warning("Exec approval %s delivery probe inconclusive for %s (event %s): %s",
+                               request_id, chat_id, event_id, exc, exc_info=True)
+
+    def _schedule_approval_delivery_probe(self, chat_id: str, event_id: str, request_id: str) -> None:
+        task = asyncio.create_task(self._approval_delivery_probe(chat_id, event_id, request_id))
+        self._approval_delivery_probes.add(task)
+        task.add_done_callback(self._approval_delivery_probes.discard)
 
     async def send_model_picker(
         self, chat_id: str, providers: list, current_model: str, current_provider: str, session_key: str,

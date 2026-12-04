@@ -11,7 +11,9 @@ is proven against the real population, not invented samples.
 
 from __future__ import annotations
 
+import json
 import logging
+import re
 import time
 from pathlib import Path
 
@@ -55,6 +57,56 @@ ERR_QUOTA_WALL = (
     "pid 3656542 exited rate-limited (quota wall) — requeued without counting "
     "a failure"
 )
+# t_fe07a02e live victim, board island-of-misfit-cards task t_69607cbc,
+# VERBATIM last_failure_error (read-only, 2026-12-03). The wrapper is a
+# plain crash; the tail is the worker's own status prose describing CODE
+# ("warning still rate-limited at 300 s"). The healer's substring quota
+# test matched that prose: 38/38 passes 19:31–20:29Z UTC logged
+# ``heal_quota ... action=left_blocked`` and refused the crash ladder.
+ERR_PROSE_RATE_LIMITED = (
+    "pid 2226931 exited with code 1 Worker's last output: \" on an "
+    "origin/main baseline worktree** (same command, same venv, pass delta "
+    "exactly +17 = my new tests); proof posted as a PR comment. - "
+    "Constraints honoured: cap=1 default untouched, firecrawl untouched, "
+    "warning still rate-limited at 300 s. Now waiting on Levi's review; "
+    "will fix and re-request if he sends it back. Kanban owner refused: "
+    "Kanban owner silent for 187s: Gateway draining: update_paused\""
+)
+# The same poison through the OTHER guard: worker prose quoting tokens the
+# dispatcher's _RESPAWN_BLOCKER_RE matches (403, forbidden) while describing
+# a spec finding, not this run's death.
+ERR_PROSE_BLOCKER_TOKENS = (
+    "pid 2226999 exited with code 1 Worker's last output: \"the spec says "
+    "anonymous callers get 403 and the body word 'forbidden' — my tests "
+    "assert exactly that pair; this run died of an assertion, not auth\""
+)
+# A quota wall with no crash grammar at all: whole text is the diagnosis.
+ERR_LEGACY_QUOTA = (
+    "429 rate limit exceeded; upstream says try again in 60 s"
+)
+# Blocked-card pair reviewed live 2026-12-03 (review round-2, finding 1):
+# their tails open with ``Session: local-<64 hex>`` — 79 characters, a whole
+# fingerprint window — and the real cause only starts after it. The 8-hex
+# tokens in the 2026-12-01 census (ERR_WORKER_LOST) hid this completely.
+ERR_REAL_SAVE_FAIL = (  # t_a98faace, island-of-misfit-cards, gave_up 04:49 UTC
+    "pid 4165190 exited with code 1 [managed worker lost: "
+    "managed_worker_failed] Worker's last output: \"Session: local-"
+    "0c1d0c8e1972feb048c0550bd115f7e52c8a56b7965b4880c17195acd848136e "
+    "\u26a0\ufe0f No reply: Hermes couldn't save this conversation, so it "
+    "stopped rather than lose your messages. Possible causes: the drive is "
+    "out of room, or another Hermes process is holding the database. Close "
+    "other Hermes windows, run `hermes -p code-monkey doctor` to check "
+    "storage, then send your message again.\""
+)
+ERR_REAL_INTERRUPTED = (  # t_c37b6afe, same wrapper, same window, other cause
+    "pid 18149 exited with code 1 [managed worker lost: "
+    "managed_worker_failed] Worker's last output: 'Session: local-"
+    "70236a64ed0775c95d686716119ac5980e3857d71067a6f331198e344a81d9a7 "
+    "Operation interrupted: waiting for model response (6.0s elapsed). "
+    "Session: local-6824f8ce8bb58bdbcb7fd4a4818b1da0775a321a33054c139caa"
+    "404f9b3992de Kanban owner refused: Kanban execution unknown; "
+    "retained by owner'"
+)
 
 _BOARD = "test-board"
 
@@ -77,6 +129,17 @@ def conn(healer_home: Path):
         yield connection
     finally:
         connection.close()
+
+
+@pytest.fixture(autouse=True)
+def _fresh_healer_log_gates() -> None:
+    """The repeat-suppression gate (t_4e83d94a) is module-level and would
+    otherwise leak WARNING memory across tests. Clean slate per test. The
+    getattr chain keeps this file runnable against pre-fix sources, which
+    is how the RED leg of the dedup fix is proven."""
+    reset = getattr(getattr(heal, "_ARCHIVED_PARENT_GATE", None), "reset", None)
+    if reset is not None:
+        reset()
 
 
 def _close_run_releasing_claim(conn, task_id: str, outcome: str, **kw):
@@ -674,6 +737,309 @@ def test_group_release_spares_deliberately_retyped_members(conn, caplog) -> None
                for ln in log_lines(caplog))
 
 
+# ---------------------------------------------------------------------------
+# Recency gate on shared-failure clustering (card t_d63d98a8). The live
+# counter-example (t_3def6189): the healer's FIRST sweep (2026-12-03
+# 00:52:53) opened one 16-member incident from crash parks spanning 4 prior
+# days — no live shared fault at all; every park predated the healer's own
+# boot. An old park is evidence of an OLD fault: it must never count toward
+# the shared-failure threshold. Window = kanban.healer
+# .shared_failure_window_hours, default 24.
+# ---------------------------------------------------------------------------
+
+def test_stale_parks_outside_the_window_do_not_open_a_group(conn) -> None:
+    """Four identically-fingerprinted parks aged 4 days (the false
+    incident's shape) open NOTHING; the cards ride per-card ladders
+    instead. Real clock, because the gate compares parks to wall time."""
+    ids = [new_task(conn, title=f"stale park {i}") for i in range(4)]
+    for tid in ids:
+        crash_park(conn, tid, ERR_WORKER_LOST)
+    aged = time.time() - 4 * 86400
+    conn.execute(
+        "UPDATE task_events SET created_at = ?"
+        " WHERE kind IN ('crashed', 'gave_up')",
+        (aged,),
+    )
+    conn.commit()
+
+    res = heal.heal_board(conn, board=_BOARD, now=time.time())
+    assert res.groups_opened == []
+    assert conn.execute(
+        "SELECT count(*) FROM healer_groups").fetchone()[0] == 0
+    # Blast radius is NOT why they wait — age is: each rides its own ladder.
+    assert sorted(s["task_id"] for s in res.scheduled) == sorted(ids)
+
+
+def test_fresh_parks_inside_the_window_open_the_group(conn) -> None:
+    """The counter-test: the same population with fresh parks still opens
+    the incident — the gate filters age, it does not disable clustering.
+    One of four parks is aged out of the window, so the incident counts
+    three members and its roster names only the fresh ones; the stale card
+    shares the fingerprint and is paused under the open incident (blast
+    radius), not driven by a per-card ladder."""
+    ids = [new_task(conn, title=f"fresh park {i}") for i in range(4)]
+    for tid in ids:
+        crash_park(conn, tid, ERR_WORKER_LOST)
+    stale = ids[0]
+    conn.execute(
+        "UPDATE task_events SET created_at = ? WHERE task_id = ?"
+        " AND kind IN ('crashed', 'gave_up')",
+        (time.time() - 3 * 86400, stale),
+    )
+    conn.commit()
+
+    res = heal.heal_board(conn, board=_BOARD, now=time.time())
+    assert len(res.groups_opened) == 1
+    opened = res.groups_opened[0]
+    assert sorted(opened["members"]) == sorted(ids[1:])
+    assert stale not in opened["members"]
+    assert heal._get_state(conn, stale)["phase"] == "paused"
+    for tid in ids[1:]:
+        assert heal._get_state(conn, tid)["phase"] == "paused"
+
+
+def test_recency_window_is_configurable(conn) -> None:
+    """The window is config (``kanban.healer.shared_failure_window_hours``):
+    three parks aged 3 days open nothing at the 24h default but DO open the
+    incident when the operator widens the window to a week."""
+    ids = [new_task(conn, title=f"week-old park {i}") for i in range(3)]
+    for tid in ids:
+        crash_park(conn, tid, ERR_WORKER_LOST)
+    aged = time.time() - 3 * 86400
+    conn.execute(
+        "UPDATE task_events SET created_at = ?"
+        " WHERE kind IN ('crashed', 'gave_up')",
+        (aged,),
+    )
+    conn.commit()
+
+    assert heal.heal_board(conn, board=_BOARD, now=time.time()).groups_opened == []
+    wide = heal.HealerConfig(shared_failure_window_hours=24 * 7)
+    res = heal.heal_board(conn, board=_BOARD, now=time.time(), config=wide)
+    assert len(res.groups_opened) == 1
+    assert sorted(res.groups_opened[0]["members"]) == sorted(ids)
+
+
+def _spawn_fail_park(conn, task_id: str, error: str) -> None:
+    """Park ``task_id`` the way a host-refused spawn parks it — the live
+    t_c09f1c38 shape, and #93's fresh-victim shape: a ``spawn_failed`` run
+    closes, then an explicit ``blocked`` follows. This shape books NO
+    ``crashed``/``gave_up`` event — round-2 finding 2: a crash-kind-only
+    park anchor saw these parks as eternally fresh (no stamp → benefit of
+    the doubt) and 6 four-day-old parks counted toward a live incident."""
+    assert kb.claim_task(conn, task_id) is not None
+    kbd._record_task_failure(conn, task_id, error, outcome="spawn_failed",
+                             release_claim=True, end_run=True,
+                             infrastructure=True)
+    assert kb.block_task(conn, task_id, reason="host still refuses my spawn",
+                         kind="needs_input")
+
+
+def _age_park(conn, task_id: str, age_s: float) -> None:
+    """Age a park by ``age_s`` — the WHOLE park: every park-evidence stamp
+    (crash/spawn/block events AND closed runs). Aging only
+    ``crashed``/``gave_up`` would leave a spawn-refusal park looking fresh,
+    which is exactly what this card's fix must prevent."""
+    aged = time.time() - age_s
+    conn.execute(
+        "UPDATE task_events SET created_at = ? WHERE task_id = ?"
+        " AND kind IN ('crashed', 'gave_up', 'spawn_failed', 'blocked')",
+        (aged, task_id),
+    )
+    conn.execute(
+        "UPDATE task_runs SET ended_at = ? WHERE task_id = ?"
+        " AND ended_at IS NOT NULL",
+        (aged, task_id),
+    )
+    conn.commit()
+
+
+def test_spawn_refusal_parks_age_out_without_crash_events(conn) -> None:
+    """Round-2 finding 2, live shape: three systemd-scope spawn-refusal
+    parks aged 4 days book no ``crashed``/``gave_up`` event at all — under
+    the crash-kind-only anchor they were stamped missing, granted the
+    benefit of the doubt, and re-minted a live incident (the reviewer's
+    probe over the real 6-card burst). Park evidence includes the spawn
+    refusal and the run end; aged, they open NOTHING."""
+    ids = [new_task(conn, title=f"aged spawn-refusal park {i}")
+           for i in range(3)]
+    for tid in ids:
+        _spawn_fail_park(conn, tid, ERR_SYSTEMD_SCOPE)
+        kinds = {r["kind"] for r in conn.execute(
+            "SELECT kind FROM task_events WHERE task_id = ?", (tid,))}
+        assert not kinds & {"crashed", "gave_up"}, (
+            "premise: a spawn-refusal park books no crash event")
+        _age_park(conn, tid, 4 * 86400)
+
+    res = heal.heal_board(conn, board=_BOARD, now=time.time())
+    assert res.groups_opened == []
+    assert conn.execute(
+        "SELECT count(*) FROM healer_groups").fetchone()[0] == 0
+
+
+def test_fresh_spawn_refusal_parks_open_the_group(conn) -> None:
+    """The other side of the anchor fix: brand-new spawn-refusal parks DO
+    count and open the incident — fixing finding 2 must not quietly make
+    crash-event-less parks unclusterable."""
+    ids = [new_task(conn, title=f"fresh spawn-refusal park {i}")
+           for i in range(3)]
+    for tid in ids:
+        _spawn_fail_park(conn, tid, ERR_SYSTEMD_SCOPE)
+
+    res = heal.heal_board(conn, board=_BOARD, now=time.time())
+    assert len(res.groups_opened) == 1
+    assert sorted(res.groups_opened[0]["members"]) == sorted(ids)
+
+
+def test_park_older_than_the_event_stream_anchors_on_the_run_end(conn) -> None:
+    """A park whose park events predate the event stream (events pruned,
+    closed runs remain) anchors on the newest ``task_runs.ended_at``: a run
+    that ended 4 days ago is not fresh evidence, even with no park event
+    left to read."""
+    ids = [new_task(conn, title=f"pre-stream park {i}") for i in range(3)]
+    for tid in ids:
+        _spawn_fail_park(conn, tid, ERR_SYSTEMD_SCOPE)
+        conn.execute(
+            "DELETE FROM task_events WHERE task_id = ?"
+            " AND kind IN ('spawn_failed', 'blocked')", (tid,))
+        conn.execute(
+            "UPDATE task_runs SET ended_at = ? WHERE task_id = ?"
+            " AND ended_at IS NOT NULL",
+            (time.time() - 4 * 86400, tid),
+        )
+    conn.commit()
+
+    res = heal.heal_board(conn, board=_BOARD, now=time.time())
+    assert res.groups_opened == []
+
+
+def test_park_without_any_timestamped_evidence_keeps_the_benefit_of_the_doubt(conn) -> None:
+    """Guardrail for finding 2: NO timestamped evidence is not evidence of
+    age. A legacy-shaped card — blocked, crash stamp, its events and runs
+    long gone — stays clusterable. The clock-trust rule that keeps
+    ``_park_anchor`` honest applies unchanged: absence stamps nothing."""
+    ids = [new_task(conn, title=f"stampless park {i}") for i in range(3)]
+    for tid in ids:
+        crash_park(conn, tid, ERR_WORKER_LOST)
+        conn.execute("DELETE FROM task_events WHERE task_id = ?", (tid,))
+        conn.execute("DELETE FROM task_runs WHERE task_id = ?", (tid,))
+    conn.commit()
+
+    res = heal.heal_board(conn, board=_BOARD, now=time.time())
+    assert len(res.groups_opened) == 1
+    assert sorted(res.groups_opened[0]["members"]) == sorted(ids)
+
+
+# ---------------------------------------------------------------------------
+# The dead-worker wrapper must never hide what the worker died of (card
+# t_d63d98a8). The 80-char fingerprint cut landed INSIDE the crash wrapper
+# ("pid N exited ... [owner note] Worker's last output: '<tail>'"), so every
+# lost-managed-worker death shared one fingerprint no matter the cause —
+# that is what grouped t_3def6189's 16 unrelated parks into one incident.
+# Fingerprint = wrapper class + worker tail; same wrapper different tails
+# split, same wrapper same tail group.
+# ---------------------------------------------------------------------------
+
+def _crash_error(note: str, tail: str, pid: int = 3743635) -> str:
+    """One crash park in the verbatim production shape: dispatcher death
+    clause, owner note in brackets, worker tail appended as repr()."""
+    return (f"pid {pid} exited with code 1 [{note}] "
+            f"Worker's last output: {tail!r}")
+
+
+def test_same_wrapper_different_tails_fingerprint_apart() -> None:
+    # The three real distinct causes from the false incident (t_3def6189),
+    # all wrapped identically — they must never share a fingerprint again.
+    note = "managed worker lost: managed_worker_failed"
+    fps = {
+        kbd._error_fingerprint(_crash_error(note,
+            "Gateway inaccessible: service_identity_unavailable", pid=111)),
+        kbd._error_fingerprint(_crash_error(note,
+            "Kanban execution unknown; retained by owner", pid=222)),
+        kbd._error_fingerprint(_crash_error(note,
+            "The drive is out of room", pid=333)),
+    }
+    assert len(fps) == 3, ("one fingerprint per cause — never one "
+                           "fingerprint for every worker death")
+
+
+def test_same_wrapper_and_tail_group_together() -> None:
+    note = "managed worker lost: managed_worker_failed"
+    tail = ("Session: local-d596ecd3 Kanban owner refused: Kanban execution "
+            "unknown; retained by owner Session: local-8b1d6728")
+    assert kbd._error_fingerprint(ERR_WORKER_LOST) == kbd._error_fingerprint(
+        _crash_error(note, tail, pid=3799001)), (
+        "same wrapper AND same tail is one group (pid normalisation)")
+
+
+def test_rotating_session_ids_still_group() -> None:
+    # Real worker tails embed 'Session: local-<token>' lines that rotate
+    # every run (ERR_WORKER_LOST's tail carries two). A run identifier is
+    # not a cause: the same fault on two cards must not become two
+    # incidents.
+    note = "managed worker lost: managed_worker_failed"
+    assert kbd._error_fingerprint(_crash_error(note,
+        "Session: local-d596ecd3 Kanban execution unknown; retained by owner"
+    )) == kbd._error_fingerprint(_crash_error(note,
+        "Session: local-8b1d6728 Kanban execution unknown; retained by owner"
+    ))
+
+
+def test_wrapper_class_splits_identical_tails() -> None:
+    # The card's decision keeps the wrapper class as a SECONDARY component:
+    # a lost-managed-worker booking and an owner-admission booking with the
+    # same last words are different recovery paths and group apart.
+    tail = "Kanban owner refused: Kanban execution unknown; retained by owner"
+    assert kbd._error_fingerprint(_crash_error(
+        "managed worker lost: managed_worker_failed", tail,
+    )) != kbd._error_fingerprint(_crash_error(
+        "owner admission settled interrupted", tail, pid=3743878,
+    ))
+
+
+def test_plain_errors_keep_the_old_fingerprint_rule() -> None:
+    # Error text without the crash wrapper grammar (no ``pid N`` head) is
+    # untouched by the fix — the systemd-scope cluster depends on the plain
+    # first-80 rule, and its string has no wrapper at all.
+    assert kbd._error_fingerprint(ERR_SYSTEMD_SCOPE) == ERR_SYSTEMD_SCOPE[:80].lower().strip()
+    assert kbd._error_fingerprint(ERR_BUDGET) == ERR_BUDGET[:80].lower().strip()
+    # pid/timestamp normalisation still holds outside the wrapper:
+    assert kbd._error_fingerprint("spawn failed pid 4242 at 1732345678") == \
+        kbd._error_fingerprint("spawn failed pid 99 at 1700000001")
+
+
+def test_real_sized_session_tokens_do_not_eat_the_tail_window() -> None:
+    """Round-2 finding 1, live pair verbatim. Both tails open with
+    ``Session: local-<64 hex>`` — 79 characters — and the cause starts
+    after the window round-1 cut at. The 14 collapsed live cards (the
+    t_3def6189 false incident under a new key) die here: NORMALIZE FIRST,
+    truncate second, so the window is spent on the cause."""
+    fp_save = kbd._error_fingerprint(ERR_REAL_SAVE_FAIL)
+    fp_intr = kbd._error_fingerprint(ERR_REAL_INTERRUPTED)
+    assert fp_save != fp_intr, (
+        "two causes of death hidden behind a 64-hex session token must "
+        "never share a key")
+    assert "<session>" in fp_save and "no reply" in fp_save
+    assert "<session>" in fp_intr and "waiting for model response" in fp_intr
+    assert not fp_save.endswith("session: <session>")
+    assert not fp_intr.endswith("session: <session>")
+
+
+def test_64hex_token_rotation_groups_one_cause() -> None:
+    """Rotation guard at the real token size: the same cause behind two
+    different 64-hex session tokens stays ONE fingerprint — normalizing
+    before truncating must not turn every run into its own incident."""
+    note = "managed worker lost: managed_worker_failed"
+    tail_a = ("Session: local-" + "a" * 64
+              + " Kanban owner refused: Kanban execution unknown; "
+                "retained by owner")
+    tail_b = ("Session: local-" + "b" * 64
+              + " Kanban owner refused: Kanban execution unknown; "
+                "retained by owner")
+    assert kbd._error_fingerprint(_crash_error(note, tail_a, pid=11)) == \
+        kbd._error_fingerprint(_crash_error(note, tail_b, pid=22))
+
+
 def test_group_member_fingerprint_drift_stays_paused(conn, caplog) -> None:
     """Review round-3, shared-group lens: a member whose crash text drifts
     while its incident is open must NOT escape onto a fresh per-card ladder
@@ -808,6 +1174,148 @@ def test_released_group_rearms_only_on_fresh_crash_evidence(conn, caplog) -> Non
     assert res.groups_opened == []
 
 
+def _legacy_fingerprint(error_text: str) -> str:
+    """The pre-t_d63d98a8 fingerprint rule (first-80 cut, then normalize) —
+    the key EVERY deployed ``healer_groups`` row carries. Duplicated here on
+    purpose so the transition tests keep speaking the old language even if
+    the healer's frozen copy is ever moved."""
+    fp = re.sub(r"\bpid \d+\b", "pid N", error_text[:80])
+    fp = re.sub(r"\b\d{10,}\b", "<TS>", fp)
+    return fp.lower().strip()
+
+
+def _seed_group(conn, fingerprint, members, problem_task_id, opened_at,
+                released_at) -> None:
+    """Write a ``healer_groups`` row directly — the state a PREVIOUS healer
+    build left behind, whatever key rule that build used."""
+    conn.execute(
+        "INSERT INTO healer_groups (fingerprint, board, problem_task_id,"
+        " opened_at, members, released_at) VALUES (?, ?, ?, ?, ?, ?)",
+        (fingerprint, _BOARD, problem_task_id, opened_at,
+         json.dumps(list(members)), released_at),
+    )
+    conn.commit()
+
+
+def test_fingerprint_rekey_honours_a_released_legacy_group(conn, caplog) -> None:
+    """Round-2 finding 3, live truth: after the deploy, every existing
+    ``healer_groups`` row is keyed by the OLD first-80 rule, invisible to a
+    new-key cluster. A human has released the incident; its members are
+    parked inside the recency window but their parks PREDATE the release —
+    dead evidence under #93's rule. The re-key must not resurrect the
+    incident; only a crash run that ended after ``released_at`` and
+    re-fingerprints to the new key re-arms it, once."""
+    t0 = time.time()
+    ids = [new_task(conn, title=f"legacy released {i}") for i in range(3)]
+    for tid in ids:
+        crash_park(conn, tid, ERR_WORKER_LOST)
+        _age_park(conn, tid, 2 * 3600.0)  # inside the window, pre-release
+    legacy = _legacy_fingerprint(ERR_WORKER_LOST)
+    new_fp = kbd._error_fingerprint(ERR_WORKER_LOST)
+    assert legacy != new_fp, "premise: the deploy re-keys this cluster"
+    _seed_group(conn, legacy, ids, new_task(conn, title="old incident"),
+                t0 - 7200, t0 - 3600)
+
+    res = heal.heal_board(conn, board=_BOARD, now=t0)
+    assert res.groups_opened == []
+    assert [r["fingerprint"] for r in res.groups_rearm_refused] == [new_fp]
+    assert res.groups_rearm_refused[0]["members"] == sorted(ids)
+    assert res.groups_rearm_refused[0]["released_at"] == t0 - 3600
+    assert "heal_group_rearm_refused board=test-board" in "\n".join(
+        log_lines(caplog))
+    assert conn.execute(
+        "SELECT count(*) FROM healer_groups").fetchone()[0] == 1
+
+    # A genuine crash AFTER the release — its run's own error text, #93's
+    # evidence rule — re-arms under the NEW key, roster and all.
+    fresh = ids[0]
+    assert kb.unblock_task(conn, fresh)
+    assert kb.claim_task(conn, fresh) is not None
+    kbd._record_task_failure(conn, fresh, ERR_WORKER_LOST, outcome="crashed",
+                             release_claim=True, end_run=True,
+                             infrastructure=True)
+    kb.block_task(conn, fresh, reason="crashed again after release",
+                  kind="needs_input")
+    res = heal.heal_board(conn, board=_BOARD, now=t0 + 60)
+    assert len(res.groups_opened) == 1
+    opened = res.groups_opened[0]
+    assert opened["fingerprint"] == new_fp != legacy
+    assert sorted(opened["members"]) == sorted(ids)
+
+
+def test_fingerprint_rekey_does_not_duplicate_an_open_legacy_group(conn) -> None:
+    """The other half of the finding-3 truth table: the OLD incident is
+    still OPEN when the deploy lands. Its members (parks fresh, stamps
+    unchanged) re-cluster under the new key — that must NOT mint a parallel
+    problem card; they stay paused under the open group, which their
+    ``healer_task_state`` rows already point at via the legacy key."""
+    ids = [new_task(conn, title=f"legacy open {i}") for i in range(3)]
+    for tid in ids:
+        crash_park(conn, tid, ERR_WORKER_LOST)
+    legacy = _legacy_fingerprint(ERR_WORKER_LOST)
+    _seed_group(conn, legacy, ids, new_task(conn, title="incident still open"),
+                time.time() - 86400, None)
+    # The pre-deploy pass had already paused them under the old key:
+    for tid in ids:
+        heal._upsert_state(conn, tid, fingerprint=legacy, phase="paused",
+                           attempts=0, delay_s=0.0, next_retry_at=None,
+                           last_action_at=time.time(), now=time.time())
+
+    res = heal.heal_board(conn, board=_BOARD, now=time.time())
+    assert res.groups_opened == []
+    assert res.scheduled == []
+    assert conn.execute(
+        "SELECT count(*) FROM healer_groups WHERE released_at IS NULL"
+    ).fetchone()[0] == 1
+    for tid in ids:
+        state = heal._get_state(conn, tid)
+        assert state is not None and state["phase"] == "paused"
+
+
+def test_legacy_key_group_releases_wrapped_members_on_card_done(conn) -> None:
+    """Round-4 blocker — the deploy transition's missing truth-table row.
+    Every deployed ``healer_groups`` row carries the LEGACY key, but
+    ``_release_groups`` compared the NEW fingerprint rule against it, so
+    completing an open legacy incident card post-deploy released ZERO
+    wrapped members and stamped ``released_at`` anyway (live: 2 open
+    legacy-key wrapped groups with 7 releasable members on
+    island-of-misfit-cards — exactly the t_3def6189 population). The fix
+    accepts either era's key at the release gate: members still carrying
+    the group's key under EITHER rule release together; a member whose
+    current error matches neither era keeps its own story and stays held."""
+    ids = [new_task(conn, title=f"legacy release {i}") for i in range(2)]
+    for tid in ids:
+        crash_park(conn, tid, ERR_WORKER_LOST)
+    # Roster member that re-crashed with a DIFFERENT cause after the
+    # incident opened: it has its own story now and must stay held.
+    diverged = new_task(conn, title="legacy release diverged")
+    crash_park(conn, diverged, ERR_ADMISSION)
+    legacy = _legacy_fingerprint(ERR_WORKER_LOST)
+    new_fp = kbd._error_fingerprint(ERR_WORKER_LOST)
+    assert legacy != new_fp, "premise: the deploy re-keys this cluster"
+    assert _legacy_fingerprint(ERR_ADMISSION) != legacy
+    assert kbd._error_fingerprint(ERR_ADMISSION) != legacy
+    problem = new_task(conn, title="legacy incident to close")
+    _seed_group(conn, legacy, ids + [diverged], problem,
+                time.time() - 86400, None)
+
+    kb.add_comment(conn, problem, "ops", "host fixed\n\ndeliverable: none")
+    assert kb.complete_task(conn, problem, summary="host fixed")
+    res = heal.heal_board(conn, board=_BOARD, now=time.time() + 60)
+
+    assert [sorted(r["members"]) for r in res.groups_released] == [sorted(ids)]
+    assert res.groups_released[0]["held"] == [diverged]
+    for tid in ids:
+        assert kb.get_task(conn, tid).status in ("ready", "todo")
+    assert kb.get_task(conn, diverged).status == "blocked"
+    # The stamp only lands when the release actually happened — the row's
+    # release is real, not the round-3 silent no-op.
+    assert conn.execute(
+        "SELECT released_at FROM healer_groups WHERE fingerprint = ?",
+        (legacy,),
+    ).fetchone()[0] is not None
+
+
 def test_state_table_upgrades_without_last_event_id(conn) -> None:
     """A board database that already carries the pre-watermark
     ``healer_task_state`` table (a pre-review probe created empty tables on
@@ -932,6 +1440,88 @@ def test_archived_parent_blocks_release_forever(conn, caplog) -> None:
                for ln in log_lines(caplog))
 
 
+def _gated_lines(caplog, level: int) -> list[str]:
+    """heal_archived_parent lines at exactly *level* (the repeat-suppression
+    gate, t_4e83d94a, moves unchanged repeats from WARNING to DEBUG)."""
+    return [r.getMessage() for r in caplog.records
+            if r.levelno == level
+            and r.getMessage().startswith("heal_archived_parent ")]
+
+
+def test_archived_parent_warns_once_across_ticks(conn, caplog) -> None:
+    """t_4e83d94a: a card blocked on an archived parent cannot self-heal, so
+    the healer re-sights the identical unchanged state every dispatcher tick.
+    The state is news ONCE: 20 unchanged ticks must yield exactly 1 WARNING
+    and the remaining 19 at DEBUG. Pre-fix code logs 20 WARNINGs — this test
+    fails there, which is what makes it able to catch the defect."""
+    parent = new_task(conn, title="parent")
+    child = new_task(conn, title="child", parents=[parent])
+    kb.add_comment(conn, parent, "ops", "test fixture parent\n\ndeliverable: none")
+    kb.complete_task(conn, parent, summary="done")
+    assert kb.archive_task(conn, parent)
+    crash_park(conn, child, ERR_WORKER_LOST)
+
+    with caplog.at_level(logging.DEBUG, logger="hermes.kanban.healer"):
+        for i in range(20):
+            res = heal.heal_board(conn, board=_BOARD, now=10 ** 12 + i)
+            assert [a["task_id"] for a in res.archived_parent] == [child]
+        warns = _gated_lines(caplog, logging.WARNING)
+        debugs = _gated_lines(caplog, logging.DEBUG)
+
+    assert len(warns) == 1, f"unchanged state warned {len(warns)}x, want 1"
+    assert len(debugs) == 19, f"unchanged repeats logged {len(debugs)}x at DEBUG, want 19"
+    child_row = kb.get_task(conn, child)
+    assert child_row is not None and child_row.status == "blocked"  # decision unchanged
+
+
+def test_archived_parent_state_change_warns_again(conn, caplog) -> None:
+    """Acceptance rule: WARNING once when the state first appears OR CHANGES.
+    Setup identical to test_archived_parent_blocks_release_forever: the link
+    exists first, the parent archives (its recompute_ready promotes the
+    to-do child to ready), then the child crash-parks behind the archived
+    parent — exactly the production stuck card. Flipping the parent back to
+    'done' changes the state: the card leaves the archived_parent class (the
+    crash ladder picks it up instead — its own lines, and every heal here
+    runs at one fixed instant, 180 s short of the first rung, so the ladder
+    never fires inside a logging test). Flipping the parent to 'archived'
+    again is news: a fresh WARNING."""
+    parent = new_task(conn, title="parent")
+    child = new_task(conn, title="child", parents=[parent])
+    kb.add_comment(conn, parent, "ops", "test fixture parent\n\ndeliverable: none")
+    kb.complete_task(conn, parent, summary="done")
+    assert kb.archive_task(conn, parent)
+    crash_park(conn, child, ERR_WORKER_LOST)
+
+    def set_parent_status(status: str) -> None:
+        # The healer's rule reads exactly one thing: p.status. Flip that
+        # (raw UPDATE: no recompute_ready, so the child stays put).
+        conn.execute("UPDATE tasks SET status = ? WHERE id = ?", (status, parent))
+
+    with caplog.at_level(logging.WARNING, logger="hermes.kanban.healer"):
+        # Appears: WARNING 1 (two ticks, one warning).
+        res = heal.heal_board(conn, board=_BOARD, now=10 ** 12)
+        res = heal.heal_board(conn, board=_BOARD, now=10 ** 12)
+        assert [a["task_id"] for a in res.archived_parent] == [child]
+        assert len(_gated_lines(caplog, logging.WARNING)) == 1
+
+        # Changes: parent unarchived -> no longer sighted, nothing announced
+        # (the ladder only sights the park at this instant; 180 s until rung 1).
+        set_parent_status("done")
+        res = heal.heal_board(conn, board=_BOARD, now=10 ** 12)
+        assert res.archived_parent == []
+        assert res.retried == []
+        assert len(_gated_lines(caplog, logging.WARNING)) == 1
+
+        # Re-appears: news again -> WARNING 2.
+        set_parent_status("archived")
+        res = heal.heal_board(conn, board=_BOARD, now=10 ** 12)
+        assert [a["task_id"] for a in res.archived_parent] == [child]
+        assert len(_gated_lines(caplog, logging.WARNING)) == 2
+
+    child_row = kb.get_task(conn, child)
+    assert child_row is not None and child_row.status == "blocked"  # never touched
+
+
 # ---------------------------------------------------------------------------
 # Dry run: reports intent, writes nothing
 # ---------------------------------------------------------------------------
@@ -1051,6 +1641,75 @@ def test_census_population_classifies_every_group(conn) -> None:
     # And the classifier wrote nothing, as it must.
     assert conn.execute("SELECT count(*) FROM healer_task_state").fetchone()[0] == 0
     assert conn.execute("SELECT count(*) FROM healer_groups").fetchone()[0] == 0
+
+
+# ---------------------------------------------------------------------------
+# t_fe07a02e: the quota guard reads the dispatcher's diagnosis, never the
+# worker's quoted words. Live victim: t_69607cbc refused its crash ladder
+# 38/38 passes because the worker's own status prose said "rate-limited".
+# ---------------------------------------------------------------------------
+
+def _classify_one(conn, tid: str) -> tuple:
+    groups = {row["id"]: heal.classify_blocked(conn, dict(row))
+              for row in conn.execute(heal._BLOCKED_SCAN_SQL)}
+    return groups[tid]
+
+
+def test_prose_rate_limit_wording_in_tail_is_crash_not_quota(conn) -> None:
+    """The exact t_69607cbc poison: a plain crash whose WORKER TAIL quotes
+    quota-ish prose is a crash. The tail is evidence for humans and for
+    grouping, never a diagnosis (same doctrine as the respawn guard's
+    ``_RESPAWN_STAMP_SUPERSEDED``: a crash's stamped text is not a quota
+    wall, whatever words it contains)."""
+    tid = new_task(conn, title="prose-poisoned crash")
+    crash_park(conn, tid, ERR_PROSE_RATE_LIMITED)
+    group, fp, latest = _classify_one(conn, tid)
+    assert group == "crash"
+    assert latest == "gave_up"
+    assert fp == heal._error_fingerprint(ERR_PROSE_RATE_LIMITED)
+
+
+def test_prose_blocker_tokens_in_tail_is_crash_not_quota(conn) -> None:
+    """Same rule for the shared ``_RESPAWN_BLOCKER_RE`` path: 403/forbidden
+    quoted in worker prose must not park the card in the quota lane."""
+    tid = new_task(conn, title="prose 403 poison")
+    crash_park(conn, tid, ERR_PROSE_BLOCKER_TOKENS)
+    assert _classify_one(conn, tid)[0] == "crash"
+
+
+def test_guard_boundary_wrapper_and_legacy_still_classify(conn) -> None:
+    """The fix narrows the guard's region; it must not lose real walls.
+    A dispatcher-booked wall (canonical wrapper wording) and a legacy
+    non-crash-grammar stamp (whole text IS the diagnosis) both stay quota."""
+    t_wall = new_task(conn, title="real wall")
+    crash_park(conn, t_wall, ERR_QUOTA_WALL)
+    assert _classify_one(conn, t_wall)[0] == "quota"
+    t_legacy = new_task(conn, title="legacy stamp")
+    crash_park(conn, t_legacy, ERR_LEGACY_QUOTA)
+    assert _classify_one(conn, t_legacy)[0] == "quota"
+
+
+def test_prose_poisoned_card_orders_no_quota_and_ladders(conn) -> None:
+    """End-to-end for the victim shape: a real heal pass arms the crash
+    ladder for the prose-poisoned card and never orders the quota lane."""
+    tid = new_task(conn, title="victim shape")
+    crash_park(conn, tid, ERR_PROSE_RATE_LIMITED)
+    res = heal.heal_board(conn)
+    assert any(s["task_id"] == tid for s in res.scheduled)
+    assert not any(q["task_id"] == tid for q in res.quota)
+
+
+def test_prose_poisoned_card_with_explicit_block_is_deliberate(conn) -> None:
+    """The ordering trap: the quota branch runs BEFORE the deliberate
+    branch, so the prose poison used to outrank the worker's explicit
+    needs_input block. With the tail off the guard's region, the explicit
+    block wins, as it does for every other crash-shaped text."""
+    tid = new_task(conn, title="prose poison then deliberate block")
+    crash_park(conn, tid, ERR_PROSE_RATE_LIMITED)
+    kb.block_task(conn, tid, reason="needs input", kind="needs_input")
+    group, _, latest = _classify_one(conn, tid)
+    assert group == "deliberate"
+    assert latest == "blocked"
 
 
 def test_dry_run_on_legacy_board_without_healer_tables_changes_nothing(conn):
