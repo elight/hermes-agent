@@ -751,6 +751,7 @@ def _read_profiles():
     try:
         # Polled by the Desktop on every focus/roster tick: never walk skill trees
         # in-request, and share one TTL-cached walk with the profiles.list RPC.
+        # Same single-flight + TTL roster walk as the profiles.list RPC (roster_cache).
         profiles = [_profile_to_dict(p) for p in profiles_mod.list_profiles_cached()]
     except Exception:
         _log.exception("GET /api/profiles failed; falling back to profile directory scan")

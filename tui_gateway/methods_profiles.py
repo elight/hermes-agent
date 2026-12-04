@@ -273,7 +273,7 @@ def _(rid, params: dict) -> dict:
     """List Hermes profiles. ``include_sessions`` (default true) adds ``last_session`` /
     ``worker_session`` / ``canonical_session`` so a roster paints previews without N calls."""
     from hermes_cli.isolated_scope import scope_to_launch_profile
-    from hermes_cli.profiles import list_profiles_cached
+    from hermes_cli.profiles.roster_cache import list_profiles_cached
     include_sessions = is_truthy_value(params.get("include_sessions", True))
     out = []
     # Roster polls this every 5s: ``skill_count`` is the last known value, refreshed

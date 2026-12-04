@@ -20,6 +20,7 @@ import tui_gateway.server as srv
 from persistence_assembly import open_persistence, profile_scope
 from tui_gateway import profile_roster_cache as cache
 from tests.fixtures.storage_seed import seed_messages, seed_session
+from tests.waiting import wait_until
 
 
 @pytest.fixture(autouse=True)
@@ -155,6 +156,7 @@ def test_concurrent_recomputes_collapse_into_one(tmp_path, monkeypatch):
     entered = threading.Event()
     calls = []
     results = []
+    attempts = []
 
     def compute():
         calls.append(1)
@@ -163,13 +165,17 @@ def test_concurrent_recomputes_collapse_into_one(tmp_path, monkeypatch):
         return {"n": len(calls)}
 
     def go():
+        attempts.append(1)  # crossed into the cache; blocked callers never reach compute
         results.append(cache.cached_session_fields(tmp_path, compute))
 
     workers = [threading.Thread(target=go) for _ in range(3)]
     for w in workers:
         w.start()
-    assert entered.wait(5)
-    time.sleep(0.1)  # the other two must be waiting on the flight, not computing
+    # Condition-based (HX013): wait until all three callers have entered the cache.
+    # One is computing (entered); the others are parked on the flight lock, so a
+    # racy second compute would already have appended to `calls`.
+    wait_until(lambda: len(attempts) == 3 and entered.is_set(),
+               what="all three callers to reach the cache")
     assert len(calls) == 1
     gate.set()
     for w in workers:

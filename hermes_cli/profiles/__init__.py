@@ -34,6 +34,9 @@ from hermes_cli.config_backend import (
     config_cache_version, config_cache_version_or_none, config_exists, require_file_tooling)
 from hermes_cli.profiles_cache import _PROFILE_FILE_CACHE, _cached_profile_read, json_safe_dumps
 from hermes_cli._startup_fast import project_root_str
+from hermes_cli.profiles.roster_cache import (  # re-export: mutation sites + polled callers keep this path
+    invalidate_profile_list_cache, list_profiles_cached)
+from hermes_cli.profiles.standalone import profile_is_standalone  # re-export: existing callers keep this import path
 
 logger = logging.getLogger(__name__)
 
@@ -1013,139 +1016,6 @@ def list_profiles(*, lazy_skill_count: bool = False) -> list[ProfileInfo]:
             profiles.append(_profile_info(entry.name, entry, is_default=False, alias_name=alias_name,
                                           lazy_skill_count=lazy_skill_count))
     return profiles
-
-
-# --- Cached roster walk for POLLED callers (GET /api/profiles, profiles.list) ---------
-#
-# Every Bots connection polls profiles.list every 5s, and each walk resolves gateway
-# liveness (flock + /proc identity) and session fields for EVERY profile home — ~365-420 ms
-# over 14 homes on the 2026-12-04 serve box. Three concurrent clients alone saturated the
-# 8-worker RPC pool and session resume timed out behind the roster traffic. Concurrent
-# polled callers now share ONE walk (single-flight) and later callers inside the TTL get a
-# copy. Mutations (create/delete/rename) invalidate; profile.yaml/meta writes are bounded
-# by the TTL because the roster writer lives behind an import boundary.
-
-def _profile_list_ttl_from_env(default: float) -> float:
-    """Tolerant float parse — a typo in the env must not kill the CLI at import."""
-    raw = (os.environ.get("HERMES_PROFILE_LIST_TTL_S") or "").strip()
-    try:
-        return float(raw) if raw else default
-    except ValueError:
-        return default
-
-
-_PROFILE_LIST_TTL_S = _profile_list_ttl_from_env(5.0)
-_PROFILE_LIST_CACHE: dict = {"value": None, "expires": 0.0, "busy": False, "gen": 0}
-_PROFILE_LIST_COND = threading.Condition()
-
-
-def invalidate_profile_list_cache() -> None:
-    """Drop the cached roster walk (call after any mutation it would show)."""
-    with _PROFILE_LIST_COND:
-        _PROFILE_LIST_CACHE["value"] = None
-        _PROFILE_LIST_CACHE["expires"] = 0.0
-        _PROFILE_LIST_CACHE["gen"] += 1  # a walk that started before this must not re-cache
-        _PROFILE_LIST_COND.notify_all()
-
-
-def list_profiles_cached(*, ttl: float | None = None) -> list[ProfileInfo]:
-    """``list_profiles(lazy_skill_count=True)`` for polled callers: one walk serves all
-    concurrent callers, results are reused inside *ttl*, and the returned list is a copy
-    callers may sort/filter/mutate freely. ``ttl <= 0`` bypasses the cache entirely."""
-    eff_ttl = _PROFILE_LIST_TTL_S if ttl is None else float(ttl)
-    if eff_ttl <= 0:
-        return list_profiles(lazy_skill_count=True)
-    with _PROFILE_LIST_COND:
-        while True:
-            if (_PROFILE_LIST_CACHE["value"] is not None
-                    and time.monotonic() < _PROFILE_LIST_CACHE["expires"]):
-                return list(_PROFILE_LIST_CACHE["value"])
-            if not _PROFILE_LIST_CACHE["busy"]:
-                break
-            _PROFILE_LIST_COND.wait()
-        _PROFILE_LIST_CACHE["busy"] = True
-        started_gen = _PROFILE_LIST_CACHE["gen"]
-    value = None
-    try:
-        value = list_profiles(lazy_skill_count=True)
-    finally:
-        with _PROFILE_LIST_COND:
-            _PROFILE_LIST_CACHE["busy"] = False
-            # A mutation invalidated while we walked: answer THIS caller from the fresh
-            # value but do not re-cache a roster that is already stale.
-            if value is not None and _PROFILE_LIST_CACHE["gen"] == started_gen:
-                _PROFILE_LIST_CACHE["value"] = value
-                _PROFILE_LIST_CACHE["expires"] = time.monotonic() + eff_ttl
-            _PROFILE_LIST_COND.notify_all()
-    return list(value)
-
-
-#: One signature/result per home: the webhook and
-#: api-server callers run :func:`profiles_to_serve` per inbound request, so the reader
-#: must not re-parse a profile's config.yaml every time.
-_STANDALONE_MEMO: dict[str, tuple[Optional[tuple], Optional[bool]]] = {}
-_STANDALONE_WARNED = False
-
-_STANDALONE_DEFAULT_WARNING = (
-    "gateway.standalone is ignored on the default profile: it is the host gateway")
-
-
-def profile_is_standalone(home: Path) -> bool:
-    """Does ``home``'s own config.yaml opt this profile out of the host multiplexer
-    (``gateway.standalone: true``)? Memoised by file signature. The DEFAULT profile is
-    never standalone — it IS the host — and warns once per process if the key is set there."""
-    global _STANDALONE_WARNED
-    from hermes_yaml import YAMLError
-
-    home = Path(home)
-    cfg_path = home / "config.yaml"
-    key = str(home)
-    try:
-        signature = config_cache_version(cfg_path)
-    except FileNotFoundError:
-        signature = None
-    except OSError as exc:
-        signature = ("stat-error", exc.errno)
-        if _STANDALONE_MEMO.get(key) != (signature, False):
-            logger.warning("Cannot read gateway.standalone from %s (%s); treating as not standalone",
-                           cfg_path, type(exc).__name__)
-        _STANDALONE_MEMO[key] = (signature, False)
-        return False
-    cached = _STANDALONE_MEMO.get(key)
-    if cached is not None and cached[0] == signature and cached[1] is not None:
-        return cached[1]
-    value = None
-    if signature is not None:
-        from hermes_cli.config import read_user_config_raw
-        try:
-            cfg = read_user_config_raw(cfg_path) or {}
-        except (YAMLError, OSError, UnicodeError) as exc:
-            if cached is None or cached[0] != signature:
-                logger.warning("Cannot read gateway.standalone from %s (%s); treating as not standalone",
-                               cfg_path, type(exc).__name__)
-            # Access can recover without changing the signature. None retains the
-            # warning receipt without caching a transient failure as config.
-            _STANDALONE_MEMO[key] = (signature, False if isinstance(exc, YAMLError) else None)
-            return False
-        if isinstance(cfg.get("gateway"), dict):
-            value = cfg["gateway"].get("standalone")
-    result = _standalone_truthy(value)
-    if home == _get_default_hermes_home():
-        if result and not _STANDALONE_WARNED:
-            logger.warning(_STANDALONE_DEFAULT_WARNING)
-            _STANDALONE_WARNED = True
-        result = False
-    _STANDALONE_MEMO[key] = (signature, result)
-    return result
-
-
-def _standalone_truthy(value: object) -> bool:
-    """``gateway.standalone`` truthiness via the shared bool parser; only the
-    ``gateway:`` section's ``standalone`` key is read (no top-level alias)."""
-    from gateway.config import _bool_token
-    if isinstance(value, str):
-        return _bool_token(value) is True
-    return bool(value)
 
 
 def parked_marker_path(home: Path) -> Path:

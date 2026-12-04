@@ -40,6 +40,11 @@ _SAMPLES: dict[tuple[str, str], dict] = {}
 # fires when a sample arrives more than the interval after the first one — an idle period
 # emits nothing, and the flush always contains at least the sample that triggered it.
 _WINDOW_FIRST: float | None = None
+# How many record() calls tripped the safety net. A silent swallow would hide degraded
+# accounting; this counter rides every drain() snapshot instead. Incremented without the
+# lock deliberately: a lost update on a failure counter is acceptable, a lock inside the
+# emergency path is not (record() can fail while holding _LOCK, and _LOCK is not reentrant).
+_FAILED = 0
 
 
 def _stat(method, lane) -> dict:
@@ -68,7 +73,7 @@ def _format_window(window_s: float) -> str:
 
 def record(method, lane, queue_s, run_s) -> None:
     """Account for one completed RPC; never raises (see module docstring)."""
-    global _WINDOW_FIRST
+    global _WINDOW_FIRST, _FAILED
     try:
         queue_ms = max(0.0, float(queue_s) * 1000.0)
         run_ms = max(0.0, float(run_s) * 1000.0)
@@ -93,8 +98,8 @@ def record(method, lane, queue_s, run_s) -> None:
             logger.warning("slow rpc %s[%s] queue=%.0fms run=%.0fms", method, lane, queue_ms, run_ms)
         if summary:
             logger.info(summary)
-    except Exception:
-        pass
+    except Exception:  # health: allow BLE001 -- last-resort boundary: telemetry must never fail an RPC reply that already succeeded
+        _FAILED += 1  # degraded accounting is counted, not silenced (see drain())
 
 
 def drain() -> dict:
@@ -103,6 +108,7 @@ def drain() -> dict:
     with _LOCK:
         now = time.monotonic()
         snapshot = {"window_s": (now - _WINDOW_FIRST) if _WINDOW_FIRST is not None else 0.0,
+                    "record_failures": _FAILED,
                     "methods": [dict(s) for s in _SAMPLES.values()]}
         _SAMPLES.clear()
         _WINDOW_FIRST = None  # an empty window starts fresh at the next sample
