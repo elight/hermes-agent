@@ -45,6 +45,12 @@ def home(tmp_path, monkeypatch):
     h = tmp_path / ".hermes"
     (h / "profiles" / "ops").mkdir(parents=True)
     monkeypatch.setenv("HERMES_HOME", str(h))
+    # build_alias_map() scans Path.home()/.local/bin for `hermes*` wrappers — a dev box
+    # has a node shim there whose realpath lands inside ~/.hermes, and the real-home
+    # guard refuses to READ it (PATH dirs are exempt for metadata stats only). Aliases
+    # are meaningless under a tmp HERMES_HOME; point the scan at an empty dir.
+    # (Same isolation #114 landed for test_profiles_list_session_field_cache.py.)
+    monkeypatch.setattr("hermes_cli.profiles._get_wrapper_dir", lambda: tmp_path / "wrappers")
     # Floor zeroed: this file pins immediate visibility; the bounded-staleness
     # contract lives in test_profile_roster_recompute_floor.py.
     from tui_gateway import profile_roster_cache as _cache
