@@ -16,7 +16,7 @@ import pytest
 
 
 @pytest.fixture
-def hermes_env(tmp_path, monkeypatch):
+def hermes_env(tmp_path, monkeypatch, request):
     home = tmp_path / ".hermes"
     home.mkdir()
     (home / "scripts").mkdir()
@@ -27,7 +27,11 @@ def hermes_env(tmp_path, monkeypatch):
     import importlib
     import hermes_constants
     import cron.jobs
+    from tests._fixtures.module_state import snapshot_for_restore
 
+    # Undo the reload on teardown so later tests keep their import-time
+    # module identities (see tests/_fixtures/module_state).
+    request.addfinalizer(snapshot_for_restore(hermes_constants, cron.jobs))
     importlib.reload(hermes_constants)
     importlib.reload(cron.jobs)
     return home

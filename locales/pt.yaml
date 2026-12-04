@@ -646,6 +646,7 @@ gateway:
     smart_deny_heading: "⚠️ **NEGAR inteligente — exceção do proprietário para uma operação:**"
     timed_out_notice: "⌛ A aprovação expirou após {window} — o comando NÃO foi executado. Peça para eu tentar novamente se ainda quiser, ou aumente approvals.timeout em config.yaml."
     timed_out_card_body: "{notice}\n```\n{command}\n```"
+    restart_cancelled_notice: "⚠️ A solicitação de aprovação `{request_id}` da execução anterior foi CANCELADA: o Hermes reiniciou enquanto esperava e o comando NÃO foi executado. Nada está pendente — peça de novo se ainda quiser."
     action_once: "Permitir uma vez"
     action_session: "Permitir na sessão"
     action_always: "Sempre permitir"
@@ -1396,6 +1397,7 @@ platform:
       legend_session: "🌀 = aprovar para esta sessão"
       legend_always: "♾️ = aprovar sempre"
       legend_deny: "❎ = negar"
+      vanished_notice: "⚠️ O cartão de aprovação da solicitação `{request_id}` não sobreviveu nesta sala (foi aceito e depois ficou ilegível). Nada foi executado. Você ainda pode responder com `!approve` (executar uma vez) ou `!deny`; caso contrário, esta aprovação expirará sozinha."
       invalid_reaction: "Essa reação não é válida para esta solicitação de aprovação."
       expired: "Esta solicitação de aprovação expirou. Execute o comando novamente se ainda quiser aprová-lo."
     picker:

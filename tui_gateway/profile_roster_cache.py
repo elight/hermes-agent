@@ -1,4 +1,4 @@
-"""Memos for ``profiles.list``'s per-profile fields, each keyed on the file(s) it derives from.
+"""Caches for ``profiles.list``'s per-profile fields, each keyed on the file(s) it derives from.
 
 The Bots roster polls ``profiles.list`` every 5s PER CONNECTION, and two groups of fields on every
 row are recomputed from disk each time even though nothing has changed:
@@ -13,8 +13,19 @@ nothing to recompute: an idle fleet re-derived identical rows every five seconds
 
 Signatures carry each file's ``(mtime_ns, size)`` so a write landing inside one mtime tick still
 invalidates; ``profile.yaml`` also carries its inode, because the atomic writers rename a temp file
-into place. A profile missing the file a memo keys on is never cached — reading it costs nothing,
-and one written later must be picked up.
+into place. A profile with no store at all is never cached — reading nothing costs nothing, and one
+written later must be picked up.
+
+**The recompute floor** (t_6b58ad7b). A store that is being written keeps its mtime inside the
+racy window, so its signature can never settle and signature-keyed freshness degrades to
+re-reading it on every poll from every connection: on the 2026-12-04 serve box an active gateway
+moved every profile's ``state.db`` constantly, every 5s poll recomputed everything, and
+``profiles.list`` (≈39% of serve's CPU) starved the 8-worker RPC pool — session resume timed out
+and clients retried, multiplying the load. So an untrustworthy signature now reuses the previous
+value for up to ``HERMES_ROSTER_MIN_RECOMPUTE_SECONDS`` (default 2.0), and concurrent recomputes of
+one profile collapse into one (single-flight: the others wait on the in-flight read instead of
+racing it). Freshness is therefore bounded, not immediate: a roster preview can be up to one floor
+old. ``invalidate()`` overrides the floor for callers that know better.
 
 Only DERIVED values live here. The raw readers keep their uncached contract: ``_read_profile_yaml``
 is also used by the ui_meta CAS writer, which reads that document, mutates it and writes it back, and
@@ -27,21 +38,49 @@ cache declared there would be written to one copy and read from another.
 from __future__ import annotations
 
 import copy
+import threading
+import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from tui_gateway._env import env_float
 from utils import mtime_is_racy
 
 # Each keyed by resolved profile path. One entry per profile the roster has painted; a removed
-# profile leaves one stale entry, so a memo is dropped whole once it grows past any plausible fleet.
-_SESSION_CACHE: dict[str, tuple[tuple, dict]] = {}
-_UI_META_CACHE: dict[str, tuple[tuple, dict]] = {}
+# profile leaves one stale entry, so a cache is dropped whole once it grows past any plausible fleet.
+# Entries are ``(signature, fields, monotonic_ts)`` — the ts feeds the recompute floor.
+_SESSION_CACHE: dict[str, tuple[tuple, dict, float]] = {}
+_UI_META_CACHE: dict[str, tuple[tuple, dict, float]] = {}
 # The canonical gateway's rows also depend on who reads them (its owner filter): keyed by
 # (profile path, reader).
-_READER_SESSION_CACHE: dict[tuple, tuple[tuple, dict]] = {}
+_READER_SESSION_CACHE: dict[tuple, tuple[tuple, dict, float]] = {}
 _MAX_ENTRIES = 512
 
 _STORE_FILES = ("state.db", "state.db-wal")
+
+# Floor: seconds a previous value may serve while the store's signature cannot be trusted (it keeps
+# moving). Parsed at import, like the other gateway knobs; tests patch the attribute.
+_MIN_RECOMPUTE_SECONDS = env_float("HERMES_ROSTER_MIN_RECOMPUTE_SECONDS", 2.0)
+
+# Sentinel signature for "a store exists but moved inside the racy window": its value is still
+# usable for the floor window, but VOLATILE == VOLATILE must never read as "fresh".
+VOLATILE = ("volatile",)
+
+# Single-flight: one compute per cache key at a time; the others wait and reuse. Keyed by
+# id(cache) — the caches are module-lifetime dicts, so their ids are stable.
+_FLIGHT_LOCKS: dict[int, dict] = {}
+_FLIGHT_LOCKS_LOCK = threading.Lock()
+
+
+def _flight_lock(cache: dict, key) -> threading.Lock:
+    with _FLIGHT_LOCKS_LOCK:
+        per_cache = _FLIGHT_LOCKS.setdefault(id(cache), {})
+        lock = per_cache.get(key)
+        if lock is None:
+            if len(per_cache) >= _MAX_ENTRIES:
+                per_cache.clear()  # a dropped lock only costs a duplicated read
+            per_cache[key] = lock = threading.Lock()
+        return lock
 
 
 def _file_parts(path: Path, *, with_inode: bool = False) -> Optional[tuple]:
@@ -52,35 +91,59 @@ def _file_parts(path: Path, *, with_inode: bool = False) -> Optional[tuple]:
     return (path.name, stat.st_mtime_ns, stat.st_size) + ((stat.st_ino,) if with_inode else ())
 
 
-def _cached(cache: dict, key: str, signature: Optional[tuple], compute: Callable[[], dict],
-            copier: Callable[[dict], dict]) -> dict[str, Any]:
-    """``compute()``'s fields, reused while *signature* holds. No signature means no cache."""
+def _usable(hit, signature, floor: float, now: float) -> bool:
+    """May this hit be served instead of recomputing? True on a trustworthy signature match,
+    or while the floor hides an untrustworthy (volatile / changed) signature."""
+    if hit is None:
+        return False
+    sig, _fields, at = hit
+    if signature != VOLATILE and sig == signature:
+        return True
+    return floor > 0 and (now - at) < floor
+
+
+def _cached(cache: dict, key, signature: Optional[tuple], compute: Callable[[], dict],
+            copier: Callable[[dict], dict], floor: Optional[float] = None) -> dict[str, Any]:
+    """``compute()``'s fields, reused while *signature* holds or (for a store that keeps
+    moving) for up to *floor* seconds. No signature — no store to key on — means no cache:
+    the read is nearly free and a store created later must not hide behind the floor."""
     if signature is None:
         return compute()
+    fl = _MIN_RECOMPUTE_SECONDS if floor is None else floor
     hit = cache.get(key)
-    if hit is not None and hit[0] == signature:
+    if hit is not None and _usable(hit, signature, fl, time.monotonic()):
         return copier(hit[1])
-    fields = compute()
-    if len(cache) >= _MAX_ENTRIES:
-        cache.clear()
-    cache[key] = (signature, copier(fields))
-    return fields
+    with _flight_lock(cache, key):
+        # Double-check: the flight we waited on may have just produced this entry.
+        hit = cache.get(key)
+        if hit is not None and _usable(hit, signature, fl, time.monotonic()):
+            return copier(hit[1])
+        fields = compute()
+        if len(cache) >= _MAX_ENTRIES:
+            cache.clear()
+        cache[key] = (signature, copier(fields), time.monotonic())
+        return fields
 
 
 def store_signature(profile_path: str | Path) -> Optional[tuple]:
-    """``(name, mtime_ns, size)`` per session-store file, or None when the profile has no store.
+    """``(name, mtime_ns, size)`` per session-store file; :data:`VOLATILE` while a file's mtime
+    is fresh enough that a same-tick, same-size WAL rewrite could still hide behind it; None
+    when the profile has no store at all.
 
-    The pair the change watcher already trusts for ``sessions.changed``. None too while a file's
-    mtime is fresh enough that a same-tick, same-size WAL rewrite could still hide behind it.
+    The pair the change watcher already trusts for ``sessions.changed``. VOLATILE still feeds the
+    cache above — with the floor, not with freshness — because a busy gateway keeps a store racy
+    forever and freshness alone there means never caching anything.
     """
     base = Path(profile_path)
     parts = [p for p in (_file_parts(base / name) for name in _STORE_FILES) if p is not None]
     # Our own read-only open creates an EMPTY -wal sidecar on a store that never had one; it
     # carries no frames, so it must not read as "the store moved" on the very next poll.
     parts = [p for p in parts if not (p[0].endswith("-wal") and p[2] == 0)]
-    if any(mtime_is_racy(p[1]) for p in parts):
+    if not parts:
         return None
-    return tuple(parts) or None
+    if any(mtime_is_racy(p[1]) for p in parts):
+        return VOLATILE
+    return tuple(parts)
 
 
 def profile_yaml_signature(profile_dir: str | Path) -> Optional[tuple]:
@@ -88,9 +151,12 @@ def profile_yaml_signature(profile_dir: str | Path) -> Optional[tuple]:
     return _file_parts(Path(profile_dir) / "profile.yaml", with_inode=True)
 
 
-def cached_session_fields(profile_path: str | Path, compute: Callable[[], dict]) -> dict[str, Any]:
-    """``compute()``'s fields, reused while the profile's session store has not moved."""
-    return _cached(_SESSION_CACHE, str(profile_path), store_signature(profile_path), compute, dict)
+def cached_session_fields(profile_path: str | Path, compute: Callable[[], dict],
+                          signature: Optional[tuple] = None) -> dict[str, Any]:
+    """``compute()``'s fields, reused while the profile's session store has not moved (plus the
+    recompute floor for a store that keeps moving). *signature* is a test seam."""
+    sig = store_signature(profile_path) if signature is None else signature
+    return _cached(_SESSION_CACHE, str(profile_path), sig, compute, dict)
 
 
 def cached_reader_session_fields(profile_path: str | Path, reader: tuple,
@@ -103,14 +169,18 @@ def cached_reader_session_fields(profile_path: str | Path, reader: tuple,
 def cached_ui_meta_fields(profile_dir: str | Path, compute: Callable[[], dict]) -> dict[str, Any]:
     """``compute()``'s fields, reused while the profile's ``profile.yaml`` has not changed.
 
-    Copied deeply: ``ui_meta`` is a nested mapping the caller hands to a client.
+    Copied deeply: ``ui_meta`` is a nested mapping the caller hands to a client. No floor:
+    ``profile.yaml`` signatures are trustworthy (inode-inclusive) and rewrite rarely, so the
+    churn this floor exists to damp cannot happen here; single-flight still applies.
     """
     return _cached(_UI_META_CACHE, str(profile_dir), profile_yaml_signature(profile_dir),
-                   compute, copy.deepcopy)
+                   compute, copy.deepcopy, floor=0.0)
 
 
 def invalidate(profile_path: str | Path | None = None) -> None:
-    """Drop one profile's memos, or all of them. For tests and for a caller that knows better."""
+    """Drop one profile's caches, or all of them. For tests, for mutation hooks, and as the
+    override when a caller must see the store's current state right now (the floor otherwise
+    bounds staleness)."""
     for cache in (_SESSION_CACHE, _UI_META_CACHE):
         if profile_path is None:
             cache.clear()

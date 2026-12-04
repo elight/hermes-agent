@@ -13,7 +13,9 @@ Env vars (config.yaml ``matrix:`` keys alias several — env wins):
   MATRIX_AUTO_THREAD (default true), MATRIX_DM_AUTO_THREAD, MATRIX_DM_MENTION_THREADS,
   MATRIX_SESSION_SCOPE auto|room|thread; MATRIX_MAX_MESSAGE_LENGTH (UTF-8 bytes, default/max 15000),
   MATRIX_MAX_MEDIA_BYTES, MATRIX_ROOM_IDENTITY_TTL_SECONDS; MATRIX_APPROVAL_REQUIRE_SENDER (default
-  true), MATRIX_APPROVAL_TIMEOUT_SECONDS (default 300).
+  true), MATRIX_APPROVAL_TIMEOUT_SECONDS (default 300), MATRIX_APPROVAL_MENTION_HANDLES /
+  approval_mention_handles (comma-separated handles an approval prompt names when the turn
+  itself has no requester; default empty).
 
 Note: any room with <=2 joined members is auto-classified as a DM (see
 ``_resolve_room_identity``), regardless of ``m.direct`` account data or an explicit room name —
@@ -353,6 +355,14 @@ _STARTUP_GRACE_SECONDS = 5  # ignore messages older than this many seconds befor
 
 _OUTBOUND_MENTION_RE = re.compile(r"(?<![\w/])(@[0-9A-Za-z._=/-]+:[0-9A-Za-z.-]+(?::\d+)?)")
 
+# Bare handles (``@evan``) carry no domain, so they can only be resolved against the target
+# room's members. The lookbehind keeps e-mails and the inside of markdown link URLs out of
+# range. The lookahead rejects a full MXID (``:domain`` — already handled) but allows a
+# sentence-final or clause-leading colon (``@evan: done``), and never lets the capture end
+# on punctuation (``thanks @evan.`` resolves ``evan``, not ``evan.``).
+_BARE_OUTBOUND_MENTION_RE = re.compile(r"(?<![\w/:#])@([0-9A-Za-z._=-]+?)(?![\w/-]|[:.][\w.-])")
+_BARE_MENTION_MEMBERS_TTL_SECONDS = 300.0
+
 _E2EE_INSTALL_HINT = "Install with: pip install 'mautrix[encryption]' asyncpg aiosqlite  (requires libolm C library)"
 
 _MATRIX_IMAGE_FILENAME_EXTS = frozenset({
@@ -492,6 +502,12 @@ def _thread_root(relates_to: dict) -> Optional[str]:
 def _extra_csv_set(config, key: str, env_name: str) -> set[str]:
     """Resolve a room/user list: scoped env var → config.extra[key] → empty."""
     return _csv_set(_extra_or_secret(config.extra, key, env_name, "", blank_is_unset=False))
+
+
+def _csv_ordered(raw: Any) -> tuple[str, ...]:
+    """Same normalization as ``_csv_set`` but insertion-ordered and deduped (mention order matters)."""
+    parts = raw if isinstance(raw, list) else str(raw or "").split(",")
+    return tuple(dict.fromkeys(p.strip() for p in (str(x) for x in parts) if p.strip()))
 
 
 def _recovery_key_output_path() -> Optional[Path]:
@@ -662,6 +678,10 @@ class MatrixAdapter(BasePlatformAdapter):
     supports_code_blocks = True  # Matrix renders fenced code blocks (HTML/markdown)
     splits_long_messages = True  # send() chunks via truncate_message(max_message_length)
     typed_command_prefix = "!"  # clients reserve typed "/" for local commands; "!command" always reaches Hermes
+    # Mentions here are real notifications (MSC3952 m.mentions + pills), so approval prompts
+    # open with a line-1 mention of the human who must answer (audit 2026-11-28: 173/185 gate
+    # events carried no mention and never pinged anyone).
+    approval_attention_mentions = True
     # Class-level defaults keep object.__new__-built test instances working.
     max_message_length = DEFAULT_MAX_MESSAGE_LENGTH
     _SPLIT_THRESHOLD = DEFAULT_MAX_MESSAGE_LENGTH - 100
@@ -727,6 +747,21 @@ class MatrixAdapter(BasePlatformAdapter):
         # If non-empty, bot ONLY responds in these rooms (whitelist); DMs exempt.
         self._allowed_rooms: set[str] = _extra_csv_set(config, "allowed_rooms", "MATRIX_ALLOWED_ROOMS")
         self._allow_room_mentions: bool = _env_truthy("MATRIX_ALLOW_ROOM_MENTIONS", "false")
+        # Attention-line handles for approval prompts that name no requester (cron/wake turns):
+        # "approval_mention_handles" extra or MATRIX_APPROVAL_MENTION_HANDLES, comma-separated.
+        # Bare "@handle" values resolve against the target room's members at send time; full MXIDs
+        # always resolve. Empty (default) = mention only when the turn itself names a human.
+        self._approval_attention_handles: tuple = _csv_ordered(_extra_or_secret(
+            config.extra, "approval_mention_handles", "MATRIX_APPROVAL_MENTION_HANDLES", ""))
+        # Inbound complement: a room-wide @room (MSC3952 m.mentions.room) counts as a mention of
+        # this bot. Default on — that is standard @room semantics — but a multi-bot room can turn
+        # every room-wide ping into N simultaneous answers, so it is switchable per profile.
+        self._room_mention_wake: bool = self._extra_truthy(
+            config, "room_mention_wake", "MATRIX_ROOM_MENTION_WAKE", "true")
+        # Bare-handle mention resolution: per-room member cache (MSC3952 mentions need full MXIDs).
+        self._bare_mention_members: dict[str, dict[str, float | dict[str, list[str]]]] = {}
+        self._bare_mention_members_ttl_seconds = _env_number(
+            "MATRIX_BARE_MENTION_TTL_SECONDS", _BARE_MENTION_MEMBERS_TTL_SECONDS, float)
         # Extra-first: the YAML bridge seeds these into extra and skips the env write under a
         # multiplexed secondary scope, where os.environ holds the DEFAULT profile's flags.
         self._auto_thread: bool = self._extra_truthy(config, "auto_thread", "MATRIX_AUTO_THREAD", "true")
@@ -752,6 +787,8 @@ class MatrixAdapter(BasePlatformAdapter):
             "✅": "once", "🌀": "session", "♾️": "always", "♾": "always", "\u267e\ufe0f": "always",
             "\u267e": "always", "❌": "deny", "❎": "deny"}
         self._approval_prompts_by_event: dict[str, _MatrixApprovalPrompt] = {}
+        # Live delivery probes (②): strong refs so the event loop cannot GC a pending read-back.
+        self._approval_delivery_probes: set[asyncio.Task] = set()
         self._approval_prompt_by_session: dict[str, str] = {}
         self._approval_require_sender: bool = _env_truthy("MATRIX_APPROVAL_REQUIRE_SENDER", "true")
         self._approval_timeout_seconds = _env_number("MATRIX_APPROVAL_TIMEOUT_SECONDS", 300, int)
@@ -1255,6 +1292,7 @@ class MatrixAdapter(BasePlatformAdapter):
         for chunk in self.truncate_message(
                 self.format_message(content), self.max_message_length, len_fn=self.message_len_fn):
             msg_content = self._build_text_message_content(chunk)
+            await self._resolve_bare_mentions(chat_id, msg_content, chunk)
             self._apply_relation_metadata(msg_content, reply_to=reply_to, metadata=metadata)
             try:
                 last_event_id = await self._send_room_message(chat_id, msg_content)
@@ -1322,6 +1360,7 @@ class MatrixAdapter(BasePlatformAdapter):
                 "ignored_user_pattern_count": len(self._ignored_user_patterns),
                 "require_mention": self._require_mention, "free_response_room_count": len(self._free_rooms),
                 "allow_room_mentions": self._allow_room_mentions, "process_notices": self._process_notices,
+                "room_mention_wake": self._room_mention_wake,
                 "allow_public_rooms": _env_truthy("MATRIX_ALLOW_PUBLIC_ROOMS")},
             "media": {"max_media_bytes": self._max_media_bytes}}
 
@@ -1339,6 +1378,7 @@ class MatrixAdapter(BasePlatformAdapter):
     async def edit_message(self, chat_id: str, message_id: str, content: str, *, finalize: bool = False) -> SendResult:
         formatted = self.format_message(content)
         new_content = self._build_text_message_content(formatted)
+        await self._resolve_bare_mentions(chat_id, new_content, formatted)
         msg_content: dict[str, Any] = {"msgtype": "m.text", "body": f"* {formatted}", "m.new_content": new_content}
         if "m.mentions" in new_content:
             msg_content["m.mentions"] = new_content["m.mentions"]
@@ -1521,12 +1561,20 @@ class MatrixAdapter(BasePlatformAdapter):
         return result
 
     _EA_REACTIONS = {"once": "✅", "session": "🌀", "always": "♾️", "deny": "❌"}
+    # How long after the receipt to read an approval card back (② delivery probe). One read,
+    # no polling: it exists to catch the accepted-then-vanished failure, not to babysit rooms.
+    _APPROVAL_DELIVERY_PROBE_DELAY_S = 30.0
     _EA_LEGEND_KEYS = {"once": "platform.matrix.approval.legend_once", "session": "platform.matrix.approval.legend_session",
                        "always": "platform.matrix.approval.legend_always", "deny": "platform.matrix.approval.legend_deny"}
     # Whole sentences per offered tier (the highest tier wins) so translations never splice fragments.
     _EA_TYPED_HINT_KEYS = {"once": "platform.matrix.approval.typed_hint_once",
                            "session": "platform.matrix.approval.typed_hint_session",
                            "always": "platform.matrix.approval.typed_hint_always"}
+
+    @property
+    def approval_attention_handles(self) -> tuple:
+        """Pinned attention handles for approval prompts (config; empty when unset)."""
+        return getattr(self, "_approval_attention_handles", ())
 
     async def _send_exec_approval_prompt(self, prompt: ExecApprovalPrompt) -> SendResult:
         """Reaction-driven approval: the bot seeds one reaction per offered choice."""
@@ -1541,6 +1589,13 @@ class MatrixAdapter(BasePlatformAdapter):
         text = (
             f"{prompt.text}\n\n{hint}"
             f"{t('platform.matrix.approval.legend_intro')}\n" + "\n".join(t(self._EA_LEGEND_KEYS[c]) for c in choices))
+        # Attention line on line 1 (audit 2026-11-28: cards opening with ⚠ never pinged the
+        # human who had to answer). Turn identity first; else the adapter's pinned handles;
+        # else nothing — an unmentioned card posts exactly as before. The send path resolves
+        # these tokens into m.mentions + pills like any other outbound mention.
+        _tokens = tuple(getattr(prompt, "attention", ()) or ()) or self._approval_attention_handles
+        if _tokens:
+            text = " ".join(_tokens) + "\n\n" + text
         reactions = tuple(self._EA_REACTIONS[c] for c in choices)
         session_key, chat_id = prompt.session_key, prompt.chat_id
 
@@ -1552,8 +1607,63 @@ class MatrixAdapter(BasePlatformAdapter):
             return _MatrixApprovalPrompt(
                 session_key=session_key, chat_id=chat_id, message_id=message_id, requester_user_id=requester,
                 expires_at=expires_at, request_id=prompt.request_id, offered=tuple(choices))
-        return await self._send_reaction_prompt(
+        result = await self._send_reaction_prompt(
             chat_id, text, prompt.metadata, _make, self._approval_prompts_by_event, reactions, "approval")
+        if result.success and result.message_id:
+            # 200 is a receipt, not delivered-for-good: read the card back once. If it vanished
+            # (redacted, room gone), the gate must still be visible — see _approval_delivery_probe.
+            try:
+                self._schedule_approval_delivery_probe(chat_id, result.message_id, prompt.request_id)
+            except Exception:
+                logger.warning("Exec approval %s: delivery probe could not be armed",
+                               prompt.request_id, exc_info=True)
+        return result
+
+    async def _approval_delivery_probe(self, chat_id: str, event_id: str, request_id: str) -> None:
+        """Read the receipted approval card back exactly once. Matrix's HTTP 200 is not
+        delivered-for-good: the fleet post-mortem found cards accepted at 16:00 and never
+        seen again, with the humans staring at a live card for 100 minutes. If the event is
+        decisively unreadable (404/403), say so LOUDLY and post a plain-text, mention-bearing
+        fallback. Anything short of decisive (5xx, network) warns but never re-sends: a
+        duplicate card on a flaky homeserver is worse than a warning.
+
+        Classification follows this file's own doctrine (see _is_permanent_matrix_auth_error):
+        mautrix's ``get_event`` returns the deserialized ``Event`` itself on success and raises
+        ``MatrixRequestError`` carrying ``errcode``/``http_status`` for every non-2xx — so the
+        exception carries the verdict. There is no ``response.status_code`` on this client;
+        reading one here would have classified every healthy card as inconclusive and every
+        real 404 as a shrug.
+        """
+        prompt = None
+        try:
+            await asyncio.sleep(self._APPROVAL_DELIVERY_PROBE_DELAY_S)
+            prompt = self._approval_prompts_by_event.get(event_id)
+            if prompt is None:
+                return  # answered or expired: the card stopping to matter is expected, not a death
+            await self._client.get_event(chat_id, event_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # never break the gateway over a probe; classify what we can
+            status = getattr(exc, "http_status", None)
+            if status in (403, 404):
+                logger.warning("Exec approval %s card vanished from %s (event %s -> HTTP %s) — posting plain-text fallback",
+                               request_id, chat_id, event_id, status, exc_info=True)
+                requester = str(getattr(prompt, "requester_user_id", "") or "")
+                tokens = [requester] if requester.startswith("@") else list(self._approval_attention_handles or ())
+                body = t("platform.matrix.approval.vanished_notice", request_id=request_id)
+                try:
+                    await self.send(chat_id, (" ".join(tokens) + "\n\n" + body) if tokens else body)
+                except Exception:
+                    logger.warning("Exec approval %s vanished-notice fallback failed",
+                                   request_id, exc_info=True)
+            else:
+                logger.warning("Exec approval %s delivery probe inconclusive for %s (event %s): %s",
+                               request_id, chat_id, event_id, exc, exc_info=True)
+
+    def _schedule_approval_delivery_probe(self, chat_id: str, event_id: str, request_id: str) -> None:
+        task = asyncio.create_task(self._approval_delivery_probe(chat_id, event_id, request_id))
+        self._approval_delivery_probes.add(task)
+        task.add_done_callback(self._approval_delivery_probes.discard)
 
     async def send_model_picker(
         self, chat_id: str, providers: list, current_model: str, current_provider: str, session_key: str,
@@ -2784,6 +2894,92 @@ class MatrixAdapter(BasePlatformAdapter):
         protected, _ = self._protect_outbound_mention_regions(text)
         return bool(re.search(r"(?<![\w/])@room(?![\w:.-])", protected))
 
+    def _bare_mention_handles(self, text: str) -> list[str]:
+        """Bare ``@handle`` localparts in *text*, outside code spans and existing links.
+
+        ``room`` is excluded: it belongs to the separately gated ``@room`` room-mention,
+        never to per-user resolution.
+        """
+        protected, _ = self._protect_outbound_mention_regions(text)
+        return [h for h in dict.fromkeys(_BARE_OUTBOUND_MENTION_RE.findall(protected))
+                if h.lower() != "room"]
+
+    async def _room_members_by_localpart(self, room_id: str) -> dict[str, list[str]]:
+        """Cached localpart → MXIDs for *room_id* (TTL; stale cache kept on API failure)."""
+        cached = self._bare_mention_members.get(room_id)
+        cached_map: dict[str, list[str]] = dict((cached or {}).get("by_localpart", {}))  # type: ignore[arg-type]
+        if cached and time.monotonic() - float(cached["ts"]) < self._bare_mention_members_ttl_seconds:  # type: ignore[arg-type]
+            return cached_map
+        by_localpart: dict[str, list[str]] = {}
+        fetched = False
+        client = getattr(self, "_client", None)
+        if client is not None and hasattr(client, "joined_members"):
+            try:
+                resp = await client.joined_members(room_id)
+                fetched = True
+            except Exception:
+                logger.exception("matrix: joined_members failed for %s; keeping cached members", room_id)
+                resp = None
+            for mxid in (getattr(resp, "members", None) or {}) if fetched else ():
+                localpart, sep, _domain = str(mxid)[1:].partition(":")
+                if sep and mxid != self._user_id and mxid != getattr(client, "mxid", None):
+                    by_localpart.setdefault(localpart.lower(), []).append(str(mxid))
+        # Never negative-cache a failed first fetch: a transient API error must not suppress
+        # mentions for the whole TTL once the endpoint recovers. A successful fetch that finds
+        # no other members IS cached (empty map).
+        if fetched:
+            if len(self._bare_mention_members) > 256:  # opportunistic cap; rooms rarely churn
+                now = time.monotonic()
+                for rid in [k for k, v in self._bare_mention_members.items()
+                            if now - float(v["ts"]) >= self._bare_mention_members_ttl_seconds]:
+                    self._bare_mention_members.pop(rid, None)
+            self._bare_mention_members[room_id] = {"ts": time.monotonic(), "by_localpart": by_localpart}
+            return by_localpart
+        return cached_map
+
+    async def _resolve_bare_mentions(self, chat_id: str, msg_content: dict[str, Any], text: str) -> None:
+        """Turn bare ``@handle`` text into real mentions (MSC3952 ``m.mentions`` + pill link).
+
+        Clients and push rules only notify on ``m.mentions.user_ids`` (or a legacy matrix.to
+        link); literal ``@name`` text never pings anyone. A bare handle resolves only when it
+        matches exactly one *joined* member of the target room (never the sender), so a typo
+        or a member-less handle stays literal text instead of firing a bogus notification.
+        """
+        handles = self._bare_mention_handles(text)
+        if not handles:
+            return
+        by_localpart = await self._room_members_by_localpart(chat_id)
+        resolved: dict[str, str] = {}
+        for handle in handles:
+            candidates = by_localpart.get(handle.lower(), [])
+            if len(candidates) == 1:
+                resolved[handle.lower()] = candidates[0]
+        if not resolved:
+            return
+        ids = msg_content.setdefault("m.mentions", {}).setdefault("user_ids", [])
+        for mxid in dict.fromkeys(resolved.values()):
+            if mxid not in ids:
+                ids.append(mxid)
+        # Rewrite only OUTSIDE protected spans: the same handle may also appear inside a code
+        # span or link URL, and that occurrence must stay literal (substitute on the masked
+        # text, then restore the placeholders verbatim).
+        protected, placeholders = self._protect_outbound_mention_regions(text)
+        linked = _BARE_OUTBOUND_MENTION_RE.sub(
+            lambda m: f"[{m.group(0)}](https://matrix.to/#/{resolved[m.group(1).lower()]})"
+            if m.group(1).lower() in resolved else m.group(0), protected)
+        for idx, original in enumerate(placeholders):
+            linked = linked.replace(f"\x00MENTION_PROTECTED{idx}\x00", original)
+        if linked != text:
+            msg_content["body"] = linked
+            html = self._markdown_to_html(self._inject_outbound_mention_links(linked))
+            if html and html != linked and _content_bytes({**msg_content, "format": "org.matrix.custom.html", "formatted_body": html}) <= _MAX_CONTENT_BYTES:
+                msg_content["format"] = "org.matrix.custom.html"
+                msg_content["formatted_body"] = html
+            elif "formatted_body" in msg_content:
+                # Body changed but new HTML doesn't fit: drop the stale pre-rewrite HTML so
+                # clients never render a formatted_body that contradicts the plain body.
+                del msg_content["format"], msg_content["formatted_body"]
+
     def _inject_outbound_mention_links(self, text: str) -> str:
         """Wrap outbound Matrix mentions in markdown links outside code spans."""
         if not text:
@@ -2836,10 +3032,17 @@ class MatrixAdapter(BasePlatformAdapter):
         return not body.startswith("/") and not self._content_mentions_bot(body, content)
 
     def _content_mentions_bot(self, body: str, content: dict) -> bool:
-        """``_is_bot_mentioned`` fed from an event's content (MSC3952 ``m.mentions`` is authoritative)."""
+        """``_is_bot_mentioned`` fed from an event's content (MSC3952 ``m.mentions`` is
+        authoritative). With ``room_mention_wake`` on (default), a room-wide ``@room``
+        (``m.mentions.room == true``) counts too — the flag means "address this message to
+        everyone in the room". With it off the room flag is ignored, as before; send-side
+        ``allow_room_mentions`` is unrelated."""
         mentions = content.get("m.mentions") or {}
-        return self._is_bot_mentioned(
-            body, content.get("formatted_body"), mentions.get("user_ids") if isinstance(mentions, dict) else None)
+        if not isinstance(mentions, dict):
+            mentions = {}
+        if self._room_mention_wake and mentions.get("room") is True:
+            return True
+        return self._is_bot_mentioned(body, content.get("formatted_body"), mentions.get("user_ids"))
 
     def _user_localpart(self) -> str:
         """``@bot:server`` -> ``bot``; empty when the user ID has no server part."""
@@ -3101,6 +3304,7 @@ def interactive_setup() -> None:
 
 _YAML_BRIDGE = (  # (yaml key, env var, kind) for apply_yaml_bridge
     ("require_mention", "MATRIX_REQUIRE_MENTION", "lower"), ("process_notices", "MATRIX_PROCESS_NOTICES", "lower"),
+    ("room_mention_wake", "MATRIX_ROOM_MENTION_WAKE", "lower"),
     ("session_scope", "MATRIX_SESSION_SCOPE", "lower"), ("auto_thread", "MATRIX_AUTO_THREAD", "lower"),
     ("dm_mention_threads", "MATRIX_DM_MENTION_THREADS", "lower"),
     ("allowed_users", "MATRIX_ALLOWED_USERS", "csv"), ("free_response_rooms", "MATRIX_FREE_RESPONSE_ROOMS", "csv"),

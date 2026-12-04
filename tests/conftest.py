@@ -456,6 +456,17 @@ def _reset_foreground_exit_fence():
 
 
 @pytest.fixture(autouse=True)
+def _reset_profile_list_cache():
+    """The roster walk cache is process-wide with a TTL: drop it around every test so
+    profile.yaml writes and fake list walks cannot leak across test boundaries."""
+    if (mod := sys.modules.get("hermes_cli.profiles")) is not None:
+        mod.invalidate_profile_list_cache()
+    yield
+    if (mod := sys.modules.get("hermes_cli.profiles")) is not None:
+        mod.invalidate_profile_list_cache()
+
+
+@pytest.fixture(autouse=True)
 def _neutralize_kanban_memory_guard(request, monkeypatch):
     """Pin the kanban dispatcher's memory guard to "no data" for every test.
 
@@ -1107,7 +1118,7 @@ def _relocate_basetemp_outside_operator_home(config) -> None:
     # $HOME (123 ``hermes-pytest-basetemp-*`` dirs piled up there in a day, one per
     # test file the per-file runner spawned). It is removed when this pytest exits
     # and, for runs that were killed before that, swept once it is 24h idle.
-    safe = Path(tempfile.mkdtemp(prefix="b-", dir=_pytest_disk_temp_root(native)))
+    safe = Path(tempfile.mkdtemp(prefix="b-", dir=_pytest_scratch_temp_root(native)))
     assert not safe.resolve().is_relative_to(native), (
         f"pytest basetemp {safe} still resolves inside the operator's Hermes home {native}; "
         "refusing to run the suite against the live install (pass --basetemp outside it)"
@@ -1117,19 +1128,19 @@ def _relocate_basetemp_outside_operator_home(config) -> None:
     config._hermes_relocated_basetemp = safe
 
 
-def _pytest_disk_temp_root(native: Path) -> Path:
-    """The root for relocated basetemps: the disk-backed runner root when the host has
-    one (``scripts/run_tests_parallel.py::_runner_scratch_root``), else a plain (not
-    dot-prefixed — hidden-dir search tests would see every fixture as hidden) sibling of
-    the native home. Entries idle for a day are swept on the way in."""
-    from hermes_constants_scratch import prune_idle_entries
+def _pytest_scratch_temp_root(native: Path) -> Path:
+    """The root for relocated basetemps: the suite scratch root (``scripts/suite_scratch.py``)
+    — tmpfs-backed when the host can afford the churn, disk root with a free-space floor
+    otherwise — plain-named (not dot-prefixed; hidden-dir search tests would see every
+    fixture as hidden) and shared with the runner's per-attempt roots as one prunable tree
+    (t_766f760e replaced the old always-disk ``/var/tmp/hermes-pytest`` rule, whose churn
+    helped drive hermes-vm to ENOSPC). Dead suite scratch is swept on the way in: this
+    lane's ``r-*``/``b-*`` prefixes at the same bounds the runner uses, plus migration
+    sweeps of the legacy pre-per-uid disk root. Foreign directories are never visible."""
+    from scripts import suite_scratch
 
-    if os.name != "nt" and os.path.isdir("/var/tmp"):  # no-tmp: ok — disk-backed FHS root
-        root = Path("/var/tmp/hermes-pytest")  # no-tmp: ok — /var/tmp is disk-backed by FHS, never tmpfs
-    else:
-        root = native.parent / "hermes-pytest"
-    root.mkdir(parents=True, exist_ok=True)
-    prune_idle_entries(root, 24, frozenset())
+    root = suite_scratch.scratch_root()
+    suite_scratch.gc_suite_scratch([root], 2.0, idle_session_hours=24.0)
     return root
 
 
@@ -1150,6 +1161,17 @@ def _processes_with_hermes_home_under(roots) -> list[int]:
     import psutil
 
     resolved = [Path(r).resolve() for r in roots if r]
+    # Lexical pre-filter, then resolve only real candidates. On a shared host every live
+    # gateway/worker names a HERMES_HOME inside the operator's real home; realpath-ing all
+    # of them is wasted work that the home-I/O guard rightly refuses (it took down a
+    # teardown once a gateway was running, t_766f760e). A home that only resolves INTO a
+    # root via a symlink is skipped — a reaper miss, never a wrong signal.
+    candidates = {str(root): str(root) + os.sep for root in resolved}
+    for r in roots:  # unresolved forms too: a symlinked temp prefix (macOS) must still match
+        if r:
+            a = os.path.abspath(str(r))
+            candidates.setdefault(a, a + os.sep)
+    candidate_pairs = list(candidates.items())
     me = os.getpid()
     found = []
     for proc in psutil.process_iter():
@@ -1160,6 +1182,9 @@ def _processes_with_hermes_home_under(roots) -> list[int]:
         except (psutil.Error, OSError):
             continue
         if not home:
+            continue
+        lexical = os.path.abspath(home)
+        if not any(lexical == exact or lexical.startswith(prefix) for exact, prefix in candidate_pairs):
             continue
         try:
             path = Path(home).resolve()

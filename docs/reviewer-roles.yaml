@@ -1,0 +1,47 @@
+# Reviewer role mapping — canonical content (wiring card t_25a0538e).
+#
+# Maps the four review-fan-out roles to Hermes profiles, the role skills they load,
+# and the review prompts the fan-out delivers. Prompt wording mirrors the prompt-map
+# table inside the architect skills (t_6f772896 artifacts). Profile names besides
+# `principal-engineer` are the tentative names from t_a15f7e2f; renaming a profile
+# changes only the `profile` value and the signed tag in `prompt`, never the method
+# in the skills.
+#
+# Deployment: the live copy of this table goes under `kanban.reviewer_roles` in
+# config.yaml. The review fan-out / auditor (card t_1f2a243c) consumes and may
+# extend the schema; production config edits are the principal engineer's action.
+# Comment grammar: docs/reviewer-comment-format.md; machine proof:
+# hermes_cli/review_format_check.py. A review comment that is missing or fails the
+# checker counts as a dead review and is retried (auditor owns the retry knob).
+version: 1
+roles:
+  architect1:
+    profile: principal-engineer
+    skills: [architect1-review]
+    prompt: >-
+      Architecture review of card {task_id} (implementation pass). Load the
+      architect1-review skill and run it in full under Starting strategy A
+      (callers-upward). Post exactly one review comment in the shared format
+      (docs/reviewer-comment-format.md), signed [principal-engineer].
+  architect2:
+    profile: architect2
+    skills: [architect2-review]
+    prompt: >-
+      Architecture review of card {task_id} (implementation pass). Load the
+      architect2-review skill and run it in full under Starting strategy B
+      (precedent-first). Post exactly one review comment in the shared format
+      (docs/reviewer-comment-format.md), signed [architect2].
+  correctness:
+    profile: correctness
+    skills: [correctness-review]
+    prompt: >-
+      Correctness review of card {task_id}: load the correctness-review skill and
+      run it in full. Post exactly one review comment in the shared format
+      (docs/reviewer-comment-format.md), signed [correctness].
+  test:
+    profile: test
+    skills: [test-review]
+    prompt: >-
+      Test review of card {task_id}: load the test-review skill and run it in
+      full. Post exactly one review comment in the shared format
+      (docs/reviewer-comment-format.md), signed [test].
