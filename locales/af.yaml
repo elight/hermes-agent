@@ -646,6 +646,7 @@ gateway:
     smart_deny_heading: "⚠️ **Slim WEIER — eienaar-oorskrywing vir een bewerking:**"
     timed_out_notice: "⌛ Goedkeuring het na {window} uitgetel — die opdrag is NIE uitgevoer nie. Vra my om weer te probeer as jy dit steeds wil hê, of verhoog approvals.timeout in config.yaml."
     timed_out_card_body: "{notice}\n```\n{command}\n```"
+    restart_cancelled_notice: "⚠️ Goedkeuringsversoek `{request_id}` van die vorige loop is GEKANSELLEER: Hermes het terwyl dit gewag het, herbegin en die opdrag is NIE uitgevoer nie. Niks is hangende nie — vra weer as jy dit steeds wil hê."
     action_once: "Eenmalig toelaat"
     action_session: "Sessie toelaat"
     action_always: "Altyd toelaat"
@@ -1396,6 +1397,7 @@ platform:
       legend_session: "🌀 = vir hierdie sessie goedkeur"
       legend_always: "♾️ = altyd goedkeur"
       legend_deny: "❎ = weier"
+      vanished_notice: "⚠️ Die goedkeuringskaart vir versoek `{request_id}` het nie in hierdie kamer oorgeleef nie (dit is aanvaar en daarna onleesbaar geword). Niets is uitgevoer nie. Jy kan steeds met `!approve` (voer een keer uit) of `!deny` antwoord; anders loop hierdie goedkoping vanself uit."
       invalid_reaction: "Daardie reaksie is nie geldig vir hierdie goedkeuringsprompt nie."
       expired: "Hierdie goedkeuringsprompt het verval. Voer die opdrag weer uit as jy dit steeds wil goedkeur."
     picker:

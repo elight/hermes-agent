@@ -3,13 +3,17 @@
 Scope: the **test** Hermes instance on this VM and the `deploy/` tooling that
 rebuilds it. Production is not described here on purpose; see "Never touch"
 below. The test env exists so the ship rule has a real step 3: branch -> review
--> **deploy the branch here** -> QA -> merge main -> deploy production.
+-> **deploy the branch here** -> QA -> merge main -> deploy production. The
+process behind those last arrows — rolling the fork's `main` forward onto a new
+upstream release and deploying the result — is owned by
+[`docs/upstream-roll-forward.md`](../docs/upstream-roll-forward.md). This
+document stays on test-env mechanics; it does not duplicate that process.
 
 ## The pieces
 
 | Thing | Where |
 |---|---|
-| Canonical clone | `/home/claude/work/hermes-agent` (shared; never a deploy target) |
+| Canonical clone | `/home/claude/repos/elight/hermes-agent` (shared; never a deploy target; measured 2026-12-03 UTC: `origin` = the elight fork, `upstream` = NousResearch) |
 | Test checkout | `/home/claude/work/hermes-agent-test` — a git **worktree** of the canonical clone, detached at the deployed ref |
 | Systemd user unit | `hermes-test-serve.service`, versioned at `deploy/systemd/hermes-test-serve.service`; `deploy-test.sh` installs it |
 | Listener | `127.0.0.1:10119` — loopback only |
@@ -32,9 +36,9 @@ clone's object store and costs only its working files.
 - `hermes-webui.service` (:9120).
 - `/home/claude/.hermes/config.yaml` and `~/.hermes/.env` — the default profile's config/secrets.
 - `/home/claude/.hermes/hermes-agent` — production's checkout. `deploy-test.sh` refuses it explicitly.
-- `/home/claude/work/hermes-agent` — the canonical clone's own checkout, shared by every
-  worktree on the box. `deploy-test.sh` refuses it too; it only ever runs
-  `git worktree add` there.
+- `/home/claude/repos/elight/hermes-agent` — the canonical clone's own checkout,
+  shared by every worktree on the box. `deploy-test.sh` refuses it too; it only
+  ever runs `git worktree add` there.
 
 ## Deploy loop
 
@@ -201,7 +205,7 @@ scripts/run-in-hermes-env python deploy/qa_gateway.py \
 systemctl --user status hermes-test-serve --no-pager     # active (running)
 curl -sw '%{http_code}\n' -o /dev/null http://127.0.0.1:10119/api/health   # 200
 curl -sk -o /dev/null -w '%{http_code}\n' https://llmbox.tail291e4.ts.net:10119/api/health  # 200
-git -C /home/claude/work/hermes-agent worktree list      # /home/claude/work/hermes-agent-test appears
+git -C /home/claude/repos/elight/hermes-agent worktree list  # /home/claude/work/hermes-agent-test appears
 deploy/deploy-test.sh && deploy/deploy-test.sh           # 0 twice, sha printed each time
 ```
 
@@ -241,6 +245,23 @@ under `/api/` redirects to the login without a session cookie.
 - **Disk pressure.** This VM has run at 99%; that is why the test checkout is a
   worktree (shared object store) instead of a clone, and why nothing in this
   program makes a second clone.
+- **Canonical-clone move (2026-11-29) and the test-slot drift it exposed
+  (measured 2026-12-03 ~23:05 UTC).** The canonical clone lives at
+  `/home/claude/repos/elight/hermes-agent`; the pre-move path
+  `/home/claude/work/hermes-agent` no longer exists, and every copy of it in
+  `deploy/` was corrected 2026-12-03 (card t_704fb54c). Two live conditions
+  from that period, both observable on the slot right now: the test checkout's
+  HEAD sits on an orphaned branch `ship3-main` that has **no commits**, so
+  `git -C /home/claude/work/hermes-agent-test rev-parse HEAD` echoes the
+  literal string `HEAD` instead of a sha and the probe's head check fails as
+  `head=HEAD != pinned …` (see `SOAK.log`, 2026-12-03T11:00:52Z); and
+  `~/.hermes/tools/test-deploy/` was swept, so the self-healed script copies
+  (and with them the cron probe's target) are missing. The current SHA of the
+  test env is therefore read from `SOAK.json` (the `commit` field) or the
+  `deploy-test: deployed sha:` line a deploy prints — never from
+  `rev-parse HEAD` while the branch is orphaned. One `deploy-test.sh` run
+  clears both conditions: it detaches HEAD at the deployed ref and re-installs
+  the tools copies. Nobody has deployed since the drift began.
 
 ## Recovery
 
