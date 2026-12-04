@@ -18,6 +18,8 @@ from typing import Any
 from typing import Iterator
 from typing import Optional
 
+from hermes_cli.kanban_worker_error import is_drain_window_error
+
 # ---------------------------------------------------------------------------
 # Respawn guard constants
 # ---------------------------------------------------------------------------
@@ -171,7 +173,9 @@ def check_respawn_guard(
 
     Called per ready/review row before any claim attempt. Priority order:
     ``"infrastructure_cooldown"`` (latest run is a ``spawn_failed`` the host
-    refused — no restart-safe scope — within the cooldown; never counted),
+    refused — no restart-safe scope — or a gateway update/drain-window
+    ``crashed``/``reclaimed`` booking (t_f686a76e), within the cooldown;
+    never counted),
     ``"rate_limit_cooldown"`` (latest run ``rate_limited`` within the cooldown;
     checked BEFORE ``blocker_auth`` because the requeue stamps a quota-flavored
     ``last_failure_error`` that would otherwise park the task forever — that
@@ -217,14 +221,21 @@ def check_respawn_guard(
     #    in seconds — which is exactly the stampede this spacing exists to prevent.
     rl_cooldown = _kb._resolve_rate_limit_cooldown_seconds()
     latest_run = conn.execute(
-        "SELECT outcome, ended_at, metadata FROM task_runs "
+        "SELECT outcome, ended_at, metadata, error FROM task_runs "
         "WHERE task_id = ? AND ended_at IS NOT NULL "
         "ORDER BY ended_at DESC, id DESC LIMIT 1",  # runs end on whole seconds: the later insert wins a tie
         (task_id,),
     ).fetchone()
     infrastructure = (latest_run is not None
                       and latest_run["outcome"] in ("spawn_failed", "crashed")
-                      and bool(_kb._json_dict(latest_run["metadata"]).get("infrastructure")))
+                      and bool(_kb._json_dict(latest_run["metadata"]).get("infrastructure"))) or (
+        # Drain-window crash/reclaim bookings share the cooldown (t_f686a76e):
+        # the road was closed; the card did not fail. The text classifier covers
+        # the bookings that carry no infrastructure metadata flag (owner-recovery
+        # reclaim rows), which the flag branch above cannot see.
+        latest_run is not None
+        and latest_run["outcome"] in ("crashed", "reclaimed")
+        and is_drain_window_error(latest_run["error"] or ""))
     ended_at = _kb._to_epoch(latest_run["ended_at"]) if latest_run is not None and infrastructure else None
     if rl_cooldown > 0 and ended_at is not None and (now - ended_at) < rl_cooldown:
         return "infrastructure_cooldown"
