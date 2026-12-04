@@ -4048,7 +4048,7 @@ from hermes_cli.kanban_db_kickback import (
 # line cap and may only shrink; moved code keeps its caps — see
 # kanban_db/task_skills.py for the precedent). Imported last so ``LiveClaimError``
 # (parking's fence base) is defined; the public names stay re-exported here.
-from hermes_cli.kanban_db.parking import (  # noqa: E402
+from hermes_cli.kanban_db.parking import (
     BlockLiveClaimError,
     block_task,
     schedule_task,
