@@ -7,7 +7,8 @@ where THIS process activates, saves or mutates a profile's session store each
 drop that profile's preview entry, so the very next ``profiles.list`` poll
 recomputes even while the floor is still running (invalidate overrides floor).
 
-Seams pinned through the real RPC handlers:
+Seams pinned through the server's dispatch table (handlers wrapped at registration
+by ``profile_roster_cache.install_preview_invalidation``):
 * ``session.resume`` (activation: retires queue rows, materializes/adopts rows);
 * the prompt-turn settle (save: every finished turn flushed messages/title);
 * ``session.archive`` / ``session.delete`` (mutations that change what previews).

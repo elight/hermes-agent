@@ -717,3 +717,8 @@ def _unlink_asset_files(assets_dir, asset) -> int:
 
 def register(server) -> None:
     bind_module(globals(), server)
+    # Roster preview freshness: wire the session-mutation RPCs to drop the preview cache after
+    # they write a profile's store. Safe here: the server's import tail registers every
+    # session-method module before this one (see profile_roster_cache.install_preview_invalidation).
+    from tui_gateway.profile_roster_cache import install_preview_invalidation
+    install_preview_invalidation(server)

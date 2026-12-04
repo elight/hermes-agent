@@ -26,9 +26,11 @@ value for up to ``HERMES_ROSTER_MIN_RECOMPUTE_SECONDS`` (default 2.0), and concu
 one profile collapse into one (single-flight: the others wait on the in-flight read instead of
 racing it). Freshness is therefore bounded, not immediate: a roster preview can be up to one floor
 old. ``invalidate()`` overrides the floor for callers that know better — and since t_bd031f52 production
-HAS such callers: ``session.resume`` (activation), the prompt-turn settle (save), and the
-``session.title``/``archive``/``delete``/handoff RPCs each drop the profile's entry right after they
-write its store, so the next poll reflects THIS process's own writes. Writes made by other processes
+HAS such callers: :func:`install_preview_invalidation` wraps the five session-mutation RPCs
+(``session.resume`` activation, ``title``/``archive``/``delete``, handoff) in the server's dispatch
+table, so a SUCCESSFUL call drops the profile's entry on the response path, and the prompt-turn
+settle drops it separately because its write lands AFTER ``prompt.submit`` answered. The next poll
+therefore reflects THIS process's own writes. Writes made by other processes
 (a kanban worker, a CLI run against the profile) stay floor-bound — that bounded staleness is the
 design, not an oversight. The whole-roster TTL cache (``hermes_cli/profiles/roster_cache.py``) is
 deliberately NOT dropped by these seams: a session write changes no column of the roster walk
@@ -223,5 +225,60 @@ def invalidate_after_store_write(profile_path: str | Path) -> None:
     miss here degrades exactly to the bounded floor staleness this cache exists to provide."""
     try:
         invalidate(profile_path)
-    except Exception:  # noqa: BLE001 — deliberate catch-all; the fallback is the documented staleness bound
+    except Exception:  # health: allow BLE001 -- deliberate never-raises seam; the fallback is the documented floor-bounded staleness
         _log.debug("roster preview invalidation failed for %s", profile_path, exc_info=True)
+
+
+# Session-mutation RPCs whose SUCCESSFUL response means a profile's session store just moved.
+# Adding an RPC that can change last_session / worker_session / canonical_session means adding
+# its name here.
+_PREVIEW_MUTATING_METHODS = frozenset(
+    {"session.resume", "session.delete", "session.title", "session.archive", "handoff.request"})
+
+
+def invalidate_for_session_rpc(params: dict, *, method: str = "") -> None:
+    """Resolve which profile store a session-mutation RPC just wrote and drop its entries.
+
+    Resolution mirrors the handlers' own store choice: an explicit ``profile`` (registry path),
+    else the live session's ``profile_home``, else the launch home. Never raises — same contract
+    as :func:`invalidate_after_store_write`."""
+    try:
+        from tui_gateway.server import _launch_home, _profile_home, _sessions
+        home = _profile_home((params.get("profile") or "").strip() or None)
+        if home is None:
+            session = _sessions.get(str(params.get("session_id") or ""))
+            home = (session.get("profile_home") or "") if isinstance(session, dict) else ""
+            home = Path(home) if home else _launch_home()
+        invalidate_after_store_write(home)
+    except Exception:  # health: allow BLE001 -- preview freshness must never break an RPC that already succeeded; a miss degrades to the bounded floor
+        _log.debug("roster preview invalidation skipped after %s", method or "session RPC", exc_info=True)
+
+
+def _wrap_mutation(name: str, handler):
+    """Dispatch wrapper: invalidate on a SUCCESSFUL response only. A rejected call wrote
+    nothing, and invalidating per-retry would let a 4001 storm recompute a store it never
+    touched. Rejections carry ``error``; only successes carry ``result``."""
+    def wrapped(rid, params: dict, *args, **kwargs):
+        resp = handler(rid, params, *args, **kwargs)
+        if isinstance(resp, dict) and "result" in resp and isinstance(params, dict):
+            invalidate_for_session_rpc(params, method=name)
+        return resp
+    wrapped.__name__ = name.replace(".", "_")
+    wrapped._previews_invalidated = True  # idempotency marker: re-registering cannot double-wrap
+    return wrapped
+
+
+def install_preview_invalidation(server) -> None:
+    """Wrap the session-mutation RPCs in ``server._methods`` so a successful call drops the
+    affected profile's preview entries: the next ``profiles.list`` poll recomputes instead of
+    waiting out the recompute floor (t_bd031f52, PR #114 round-1 Defect 2).
+
+    One dispatch choke point rather than five call-site sprinkles: ``methods_session.py`` sits
+    at its FILE_LINES cap, the frozenset is the whole auditable seam, and internal callers that
+    route through ``_methods`` (e.g. onboarding's resume) get the same guarantee. Called from
+    ``methods_profiles.register`` — the module that READS this cache — which the server's import
+    tail runs after every session-method module has registered its handlers."""
+    for name in _PREVIEW_MUTATING_METHODS:
+        handler = server._methods.get(name)
+        if handler is not None and not getattr(handler, "_previews_invalidated", False):
+            server._methods[name] = _wrap_mutation(name, handler)
