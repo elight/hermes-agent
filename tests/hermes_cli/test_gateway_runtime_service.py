@@ -26,87 +26,12 @@ import pytest
 ])
 def test_ensure_checks_effective_service_binding_before_start(tmp_path, monkeypatch, case, reason):
     from hermes_cli import gateway_runtime as runtime
-    from hermes_cli.gateway_runtime_service import service_suffix
 
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    home = tmp_path / (".hermes" if case == "default" else "custom root")
-    if case == "named":
-        home = home / "profiles" / "worker"
-    home.mkdir(mode=0o700, parents=True)
+    home, configured, unit, command = _identity_unit_fixture(tmp_path, case)
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "runtime"))  # keep the disk scan inside tmp_path
-    suffix = service_suffix(home)
-    unit = tmp_path / ".config/systemd/user" / f"hermes-gateway{'-' + suffix if suffix else ''}.service"
-    unit.parent.mkdir(parents=True)
-    unit.write_text(f'[Service]\nExecStart={sys.executable} -m hermes_cli.main gateway run\nEnvironment="HERMES_HOME={home}"\n', encoding="utf-8")
-    original = unit.read_bytes()
-    configured = home
-    if case in {"wrong_home", "dropin_home"}:
-        configured = tmp_path / "unrequested"
-    if case == "wrong_home":
-        unit.write_text(f'[Service]\nEnvironment="HERMES_HOME={configured}"\n', encoding="utf-8")
-        original = unit.read_bytes()
-    if case == "dropin_home":
-        override = unit.parent / (unit.name + '.d') / 'override.conf'
-        override.parent.mkdir()
-        override.write_text(f'[Service]\nEnvironment="HERMES_HOME={configured}"\n', encoding="utf-8")
-    if case == "alias":
-        configured = tmp_path / "alias"
-        configured.symlink_to(home, target_is_directory=True)
-    command = f'{sys.executable} -m hermes_cli.main gateway run'
-    if case == "named":
-        command += " --profile worker"
-    if case == "command_profile":
-        command += " --profile stranger"
-    if case == "wrong_command":
-        command = '/bin/echo hermes_cli.main gateway run'
-    props = dict(LoadState="loaded", ActiveState="inactive", SubState="dead", UnitFileState="enabled",
-                 User=str(os.getuid()), DynamicUser="no", Environment=f'"HERMES_HOME={configured}" "HERMES_SUPERVISED_CHILD=1"',
-                 EnvironmentFiles="", PassEnvironment="", UnsetEnvironment="", PAMName="",
-                 RootDirectory="", RootImage="", ExecStartPre="", ExecCondition="",
-                 ExecStart=f'{{ path={command.split()[0]} ; argv[]={command} ; ignore_errors=no ; }}',
-                 DropInPaths=str(unit.parent / (unit.name + '.d') / 'override.conf') if case == "dropin_home" else "")
-    manager_env = ""
-    if case == "wrong_user":
-        props['User'] = str(os.getuid() + 1)
-    if case == "missing_identity":
-        props = {k: props[k] for k in ("LoadState", "ActiveState", "SubState", "UnitFileState")}
-    if case == "omitted_empty_exec_lists":
-        # systemd >= 25x prints nothing for empty exec-command lists and
-        # EnvironmentFiles even under --all; absence there means empty, not unknown.
-        for key in ("ExecStartPre", "ExecCondition", "EnvironmentFiles"):
-            del props[key]
-    if case == "env_file":
-        env_file = tmp_path / "override.env"
-        env_file.write_text(f'HERMES_HOME={tmp_path / "other"}\n', encoding="utf-8")
-        props['EnvironmentFiles'] = f'{env_file} (ignore_errors=no)'
-        unit.write_text(unit.read_text(encoding="utf-8") + f'EnvironmentFiles={env_file}\n', encoding="utf-8")
-        original = unit.read_bytes()
-    if case == "dynamic_user":
-        props['DynamicUser'] = 'yes'
-        unit.write_text(unit.read_text(encoding="utf-8") + 'DynamicUser=yes\n', encoding="utf-8")
-        original = unit.read_bytes()
-    if case == "manager_home":
-        props['Environment'] = 'HERMES_SUPERVISED_CHILD=1'
-        manager_env = f'HERMES_HOME={tmp_path / "other"}\n'
-    if case == "default":
-        # An older default install may rely on the user manager's HOME.
-        props['Environment'] = 'HERMES_SUPERVISED_CHILD=1'
-        manager_env = f'HOME={tmp_path}\n'
-    props_list = None
-    if case == "flap_identity":
-        # 2026-11-30 storm: drop-in churn (`systemctl set-property`/`edit`, a backend-migration
-        # env drop-in appearing then disappearing) can leave an identity-mutating property on the
-        # LOADED unit for only an instant. One dirty sample is not a verdict; the second read decides.
-        props_list = [dict(props, EnvironmentFiles=f'{tmp_path / "10-lcm.env"} (ignore_errors=no)'), props]
-    if case.startswith("stale_parse"):
-        # The storm's real class: the unit and its drop-ins declare nothing on disk (the fixture's
-        # unit stays clean), yet the manager's LOADED parse carries an identity property across
-        # both reads — a stale parse agrees with itself, so the refusal must be corroborated
-        # against disk and repaired by one daemon-reload before it can be final.
-        dirty = dict(props, EnvironmentFiles=f'{tmp_path / "ghost.env"} (ignore_errors=no)')
-        # show #1 and #2 serve `dirty`; show #3 (after the reload) serves `props`.
-        props_list = [dirty, dirty, dirty if case == "stale_parse_still_dirty" else props]
+    props, props_list, manager_env, original = _identity_loaded_props(case, tmp_path, home, configured, unit, command)
     definition = tmp_path / "effective.json"
     definition.write_text(json.dumps({'props': props, 'system': False, 'env': manager_env,
                                       'props_list': props_list,
@@ -137,6 +62,106 @@ def test_ensure_checks_effective_service_binding_before_start(tmp_path, monkeypa
     starts = [cmd for cmd in commands if 'start' in cmd]
     assert len(starts) == (1 if reason == 'deadline' else 0)
     assert all('--no-ask-password' in cmd for cmd in starts)
+    _assert_identity_verdict(case, reason, commands, result.detail)
+    assert unit.read_bytes() == original
+    assert not (home / 'logs').exists()
+
+
+def _identity_unit_fixture(tmp_path, case):
+    """The on-disk half of the identity fixtures: home layout, unit file, drop-in/alias/wrong-home
+    variants, and the ExecStart command the loaded unit will advertise."""
+    from hermes_cli.gateway_runtime_service import service_suffix
+
+    home = tmp_path / (".hermes" if case == "default" else "custom root")
+    if case == "named":
+        home = home / "profiles" / "worker"
+    home.mkdir(mode=0o700, parents=True)
+    suffix = service_suffix(home)
+    unit = tmp_path / ".config/systemd/user" / f"hermes-gateway{'-' + suffix if suffix else ''}.service"
+    unit.parent.mkdir(parents=True)
+    unit.write_text(f'[Service]\nExecStart={sys.executable} -m hermes_cli.main gateway run\nEnvironment="HERMES_HOME={home}"\n', encoding="utf-8")
+    configured = home
+    if case in {"wrong_home", "dropin_home"}:
+        configured = tmp_path / "unrequested"
+    if case == "wrong_home":
+        unit.write_text(f'[Service]\nEnvironment="HERMES_HOME={configured}"\n', encoding="utf-8")
+    if case == "dropin_home":
+        override = unit.parent / (unit.name + '.d') / 'override.conf'
+        override.parent.mkdir()
+        override.write_text(f'[Service]\nEnvironment="HERMES_HOME={configured}"\n', encoding="utf-8")
+    if case == "alias":
+        configured = tmp_path / "alias"
+        configured.symlink_to(home, target_is_directory=True)
+    command = f'{sys.executable} -m hermes_cli.main gateway run'
+    if case == "named":
+        command += " --profile worker"
+    if case == "command_profile":
+        command += " --profile stranger"
+    if case == "wrong_command":
+        command = '/bin/echo hermes_cli.main gateway run'
+    return home, configured, unit, command
+
+
+def _identity_loaded_props(case, tmp_path, home, configured, unit, command):
+    """The manager-loaded half: one `systemctl show` baseline with per-case identity mutations
+    plus the scripted read sequences for the flap and stale-parse storms. env_file/dynamic_user
+    declare the property ON DISK (the durable class), so they rewrite the unit and the
+    must-not-change bytes travel back with the props."""
+    props = dict(LoadState="loaded", ActiveState="inactive", SubState="dead", UnitFileState="enabled",
+                 User=str(os.getuid()), DynamicUser="no", Environment=f'"HERMES_HOME={configured}" "HERMES_SUPERVISED_CHILD=1"',
+                 EnvironmentFiles="", PassEnvironment="", UnsetEnvironment="", PAMName="",
+                 RootDirectory="", RootImage="", ExecStartPre="", ExecCondition="",
+                 ExecStart=f'{{ path={command.split()[0]} ; argv[]={command} ; ignore_errors=no ; }}',
+                 DropInPaths=str(unit.parent / (unit.name + '.d') / 'override.conf') if case == "dropin_home" else "")
+    manager_env = ""
+    props_list = None
+    original = unit.read_bytes()
+    if case == "wrong_user":
+        props['User'] = str(os.getuid() + 1)
+    if case == "missing_identity":
+        props = {k: props[k] for k in ("LoadState", "ActiveState", "SubState", "UnitFileState")}
+    if case == "omitted_empty_exec_lists":
+        # systemd >= 25x prints nothing for empty exec-command lists and
+        # EnvironmentFiles even under --all; absence there means empty, not unknown.
+        for key in ("ExecStartPre", "ExecCondition", "EnvironmentFiles"):
+            del props[key]
+    if case == "env_file":
+        env_file = tmp_path / "override.env"
+        env_file.write_text(f'HERMES_HOME={tmp_path / "other"}\n', encoding="utf-8")
+        props['EnvironmentFiles'] = f'{env_file} (ignore_errors=no)'
+        unit.write_text(unit.read_text(encoding="utf-8") + f'EnvironmentFiles={env_file}\n', encoding="utf-8")
+        original = unit.read_bytes()
+    if case == "dynamic_user":
+        props['DynamicUser'] = 'yes'
+        unit.write_text(unit.read_text(encoding="utf-8") + 'DynamicUser=yes\n', encoding="utf-8")
+        original = unit.read_bytes()
+    if case == "manager_home":
+        props['Environment'] = 'HERMES_SUPERVISED_CHILD=1'
+        manager_env = f'HERMES_HOME={tmp_path / "other"}\n'
+    if case == "default":
+        # An older default install may rely on the user manager's HOME.
+        props['Environment'] = 'HERMES_SUPERVISED_CHILD=1'
+        manager_env = f'HOME={tmp_path}\n'
+    if case == "flap_identity":
+        # 2026-11-30 storm: drop-in churn (`systemctl set-property`/`edit`, a backend-migration
+        # env drop-in appearing then disappearing) can leave an identity-mutating property on the
+        # LOADED unit for only an instant. One dirty sample is not a verdict; the second read decides.
+        props_list = [dict(props, EnvironmentFiles=f'{tmp_path / "10-lcm.env"} (ignore_errors=no)'), props]
+    if case.startswith("stale_parse"):
+        # The storm's real class: the unit and its drop-ins declare nothing on disk (the fixture's
+        # unit stays clean), yet the manager's LOADED parse carries an identity property across
+        # both reads — a stale parse agrees with itself, so the refusal must be corroborated
+        # against disk and repaired by one daemon-reload before it can be final.
+        dirty = dict(props, EnvironmentFiles=f'{tmp_path / "ghost.env"} (ignore_errors=no)')
+        # show #1 and #2 serve `dirty`; show #3 (after the reload) serves `props`.
+        props_list = [dirty, dirty, dirty if case == "stale_parse_still_dirty" else props]
+    return props, props_list, manager_env, original
+
+
+def _assert_identity_verdict(case, reason, commands, detail):
+    """Storm-class verdict assertions: the refusal names the fired property, the identity verdict
+    rests on two manager reads, and disk-vs-loaded divergence repairs with exactly one reload
+    while the durable and flapping classes never touch the manager."""
     if reason == "service_identity_unverified" and case in {"env_file", "dynamic_user",
                                                             "stale_parse_still_dirty",
                                                             "stale_parse_reload_fails"}:
@@ -144,7 +169,7 @@ def test_ensure_checks_effective_service_binding_before_start(tmp_path, monkeypa
         # candidate list), and an identity-at-start refusal must be re-confirmed before it is final.
         assert {"env_file": "EnvironmentFiles=", "dynamic_user": "DynamicUser=yes",
                 "stale_parse_still_dirty": "EnvironmentFiles=",
-                "stale_parse_reload_fails": "EnvironmentFiles="}[case] in (result.detail or "")
+                "stale_parse_reload_fails": "EnvironmentFiles="}[case] in (detail or "")
     if case in {"env_file", "dynamic_user", "flap_identity", "stale_parse",
                 "stale_parse_still_dirty", "stale_parse_reload_fails"}:
         shows = [cmd for cmd in commands if 'show' in cmd and 'show-environment' not in cmd]
@@ -156,8 +181,6 @@ def test_ensure_checks_effective_service_binding_before_start(tmp_path, monkeypa
         assert len(reloads) == 1, f"divergence between disk and loaded state reloads once: {commands}"
     if case in {"env_file", "dynamic_user", "flap_identity"}:
         assert not reloads, f"no reload when disk declares the mutation or the re-read is clean: {commands}"
-    assert unit.read_bytes() == original
-    assert not (home / 'logs').exists()
 
 
 @pytest.mark.platforms("linux")
@@ -172,6 +195,7 @@ def test_ensure_checks_effective_service_binding_before_start(tmp_path, monkeypa
     ("[Service]\nDynamicUser=no\n", ("DynamicUser",), False),
     ("[Service]\nEnvironmentFiles=\n", ("EnvironmentFiles",), False),
     ("[Service]\nMemoryHigh=2G\n", ("ExecStartPre",), False),
+    ("\ufeff[Service]\nExecStartPre=/bin/sh -c 'id'\n", ("ExecStartPre",), True),
 ])
 def test_declared_on_disk_reads_service_section_of_fragments(fragment, fired, declared, tmp_path):
     """The divergence repair trusts disk, so disk is parsed the way systemd loads: real

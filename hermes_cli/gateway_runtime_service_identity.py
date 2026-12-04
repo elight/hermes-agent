@@ -278,7 +278,7 @@ def identity_mutations_declared_on_disk(fired, fragments) -> bool:
     names = {name.lower() for name in fired}
     for fragment in fragments:
         try:
-            text = Path(fragment).read_text(encoding="utf-8", errors="replace")
+            text = Path(fragment).read_text(encoding="utf-8-sig", errors="replace")
         except OSError:
             continue
         for key, value in _service_section_directives(text):
