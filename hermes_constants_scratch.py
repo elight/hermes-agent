@@ -60,7 +60,10 @@ def _open_prune_log(log_file: Path | None) -> logging.Logger:
     if log_file is None:
         return logger
     try:
-        log_file.parent.mkdir(parents=True, exist_ok=True)
+        # Guarded creation: a prune of a poisoned (profiles-container) or deleted named home
+        # must not mkdir its way back into existence; the warning below is the record.
+        from hermes_constants import mkdir_under_hermes_home
+        mkdir_under_hermes_home(log_file.parent)
     except OSError as exc:
         logger.warning("scratch prune: cannot create %s: %s", log_file.parent, exc)
         return logger

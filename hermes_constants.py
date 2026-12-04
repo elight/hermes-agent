@@ -356,6 +356,39 @@ def _is_hermes_profiles_root(profiles_dir: Path) -> bool:
         return False
 
 
+class ProfilesRootContainerError(FileNotFoundError):
+    """Refusal to create anything at/under ``<root>/profiles`` when it is the active home.
+
+    A distinct type (still a ``FileNotFoundError`` for older ``except`` clauses) so CLI verbs can
+    report the refusal instead of trace-backing over it.
+    """
+
+
+def is_profiles_root_container(path: str | Path) -> bool:
+    """True when *path* is exactly ``<root>/profiles`` — the profile container, never a home.
+
+    A leaked ``HERMES_HOME=<root>/profiles`` (a worker spawn env missing the profile leg) used
+    to materialize the home skeleton inside the container, and entries like ``logs`` or
+    ``skills`` were then served as accidental profiles (kanban t_f8003eef: six of them).
+    Every site that materializes a home shape checks this predicate and refuses the container.
+    """
+    candidate = Path(path)
+    return candidate.name == "profiles" and _is_hermes_profiles_root(candidate)
+
+
+def profiles_root_refusal(path: str | Path) -> str:
+    """Repair guidance shared by every profiles-container refusal.
+
+    Tests pin the substrings ``profiles container`` and ``HERMES_HOME``: a refusal that only
+    names a path sends the next engineer hunting.
+    """
+    return (
+        f"HERMES_HOME points at the profiles container ({path}), which holds profile homes "
+        f"and is never one itself. Unset HERMES_HOME for the default profile, or pick an "
+        f"existing one: pass -p <name>, or set HERMES_HOME={Path(path) / '<name>'}."
+    )
+
+
 def named_profile_home(path: str | Path) -> Path | None:
     """Return ``<root>/profiles/<name>`` when *path* is that home or under it.
 
@@ -497,9 +530,13 @@ def mkdir_under_hermes_home(path: str | Path) -> Path:
 
     A named home is never created, even when a delete or rename lands after the liveness check:
     a descendant then raises ``FileNotFoundError``, and the home as *path* is left missing for the
-    caller's write to fail. Default and custom homes keep ``parents=True``.
+    caller's write to fail. Default and custom homes keep ``parents=True``. The profiles container
+    itself (``<root>/profiles``) is refused like a never-materializable home: it is a directory
+    of homes, and a skeleton in it becomes six accidental profiles (kanban t_f8003eef).
     """
     target = Path(path)
+    if is_profiles_root_container(target):
+        raise ProfilesRootContainerError(profiles_root_refusal(target))
     home = assert_named_profile_home_live(target)
     # Lazy so this module still imports alone; hermes_dir_acl (stdlib only) ships beside it in every
     # closure that creates home dirs, and a missing copy fails loudly instead of silently skipping the
@@ -1101,6 +1138,11 @@ def get_scratch_dir(home: str | Path | None = None, *, prune: bool = True) -> Pa
     """
     base = Path(home) if home is not None else get_hermes_home()
     scratch = base / "cache" / "scratch"
+    if is_profiles_root_container(base):
+        # A leaked HERMES_HOME=<root>/profiles must not receive the scratch skeleton. This
+        # runs from the boot hook, before any config-load refusal can fire, and it was one of
+        # the two legs that created <root>/profiles/cache on the incident boot (t_f8003eef).
+        return scratch
     try:
         scratch.mkdir(parents=True, exist_ok=True)
         if sys.platform != "win32":
@@ -1172,8 +1214,14 @@ def apply_scratch_tmp_env(env: MutableMapping[str, str]) -> bool:
         if value and value != ours:
             return False
     home = env.get("HERMES_HOME", "").strip()
+    home_path = _expand_hermes_home(home) if home else get_process_hermes_home()
+    if is_profiles_root_container(home_path):
+        # The poisoned spawn env gets no temp retarget: pointing TMPDIR at a scratch dir
+        # inside the profiles container is what materialized <root>/profiles/cache at boot
+        # (t_f8003eef). The child keeps the OS default temp dir instead.
+        return False
     try:
-        scratch = str(get_scratch_dir(_expand_hermes_home(home) if home else get_process_hermes_home()))
+        scratch = str(get_scratch_dir(home_path))
     except (RuntimeError, OSError):
         # No HERMES_HOME and no resolvable user home (a child env built from nothing on
         # Windows): there is no scratch dir to point at; the child keeps the OS default.
