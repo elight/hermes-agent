@@ -1,11 +1,24 @@
-"""Dead-worker crash text: fingerprints, protocol-violation streaks, worker output.
+"""Dead-worker crash text: exit trailer, protocol-violation streaks, worker output.
 
-Moved verbatim out of ``hermes_cli.kanban_db_dispatch`` per the health ratchet's
-FILE_LINES remedy (that module is over its line cap and may only shrink; moved
-code keeps its caps). ``kanban_db_dispatch`` re-imports every name below, so
-existing ``kbd.<name>`` reads and monkeypatching in tests are unchanged. This
-module is NOT imported by ``hermes_cli.kanban_db.__init__`` — only the dispatch
-lane pulls it, keeping the board package's import surface unchanged.
+Moved out of ``hermes_cli.kanban_db_dispatch.__init__`` per the health ratchet's
+FILE_LINES remedy (the facade sits at its cap and may only shrink; moved code
+keeps its caps). The facade re-imports the names below at its top, so existing
+``kanban_db_dispatch.<name>`` reads and monkeypatching are unchanged.
+
+Lives inside the dispatch package — NOT under ``hermes_cli.kanban_db`` — because
+``kanban_db/__init__`` imports ``kanban_db_dispatch`` at its bottom: a submodule
+of the board package pulled in at dispatch's top would fire that init mid-import.
+As a child of THIS package the import is inert.
+
+``_kb`` (the board package) is imported lazily inside the two functions below,
+not at module top: a top-level import here would still fire ``kanban_db``'s
+init while this package's init is mid-import, and late binding through the
+module attribute also preserves tests that monkeypatch ``kanban_db.<name>``.
+
+The error-fingerprint grammar (``WORKER_OUTPUT_SEP``, ``error_fingerprint``) is
+NOT here: it lives in ``hermes_cli.kanban_worker_error`` (t_d63d98a8) so the
+healer's shared-failure sweep groups crashes with exactly this dispatcher
+grammar.
 """
 
 from __future__ import annotations
@@ -15,23 +28,12 @@ import sqlite3
 from typing import Optional
 
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
-
-# NOTE: ``hermes_cli.kanban_db`` is imported lazily inside the functions below,
-# not at module top. ``kanban_db/__init__`` imports ``kanban_db_dispatch`` at
-# its bottom, dispatch imports this module at its top, and a top-level import
-# here would fire the package's init while dispatch is still mid-import.
+from hermes_cli.kanban_worker_error import WORKER_OUTPUT_SEP
 
 
 _EXIT_TRAILER_RE = re.compile(
     r"^" + re.escape(KANBAN_WORKER_EXIT_TRAILER) + r"(\d+)\s*$", re.MULTILINE,
 )
-
-
-def _error_fingerprint(error_text: str) -> str:
-    """Normalize an error message (strip PIDs, timestamps) so same-root-cause errors group."""
-    fp = re.sub(r'\bpid \d+\b', 'pid N', error_text[:80])
-    fp = re.sub(r'\b\d{10,}\b', '<TS>', fp)
-    return fp.lower().strip()
 
 
 # ~96% of "clean exit without a terminal tool call" tasks complete on a later
@@ -55,7 +57,7 @@ def _protocol_violation_streak(conn: sqlite3.Connection, task_id: str) -> int:
     ``protocol_violation`` run-metadata marker, with the error text as fallback
     for runs recorded before the marker existed.
     """
-    from hermes_cli import kanban_db as _kb  # deferred; see module NOTE
+    from hermes_cli import kanban_db as _kb  # late-bound; see module docstring
     streak = 0
     rows = conn.execute(
         "SELECT outcome, error, metadata FROM task_runs "
@@ -76,7 +78,9 @@ def _protocol_violation_streak(conn: sqlite3.Connection, task_id: str) -> int:
     return streak
 
 
-WORKER_OUTPUT_SEP = " Worker's last output: "  # dead-worker error text: our words, then the worker's
+# _PROTOCOL_VIOLATION_ERROR is dispatch's own text, so it lives in the dispatch
+# package (this topic module); the SHARED stitch grammar lives in
+# kanban_worker_error (t_d63d98a8).
 _PROTOCOL_VIOLATION_ERROR = (
     # Worker subprocess returned 0 but its task is still ``running`` in the DB — it exited without calling
     # ``kanban_complete`` / ``kanban_block`` / ``kanban_request_review``. Overwhelmingly the work itself succeeded and only the
@@ -124,7 +128,7 @@ def _worker_final_output(task_id: str, board: Optional[str] = None) -> str:
     is wrong for every board but the one the dispatcher thread happens to call
     "current", so the log would silently not be found.
     """
-    from hermes_cli import kanban_db as _kb  # deferred; see module NOTE
+    from hermes_cli import kanban_db as _kb  # late-bound; see module docstring
     try:
         raw = _kb.read_worker_log(task_id, tail_bytes=4000, board=board)
     except Exception:

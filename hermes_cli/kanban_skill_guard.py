@@ -355,3 +355,37 @@ def skill_preload_death(
     if not is_skill_preload_failure(last_output):
         return None
     return last_output[-300:]
+
+
+def park_skill_preload_death(
+    conn: sqlite3.Connection,
+    task_id: str,
+    pid: Optional[int],
+    claimer: Optional[str],
+    record_failure,
+) -> Optional[bool]:
+    """Book a poison crash as park-once; ``None`` when this death is not the poison.
+
+    The dispatcher's crash-accounting seam (``kanban_db_dispatch._account_crashes``
+    elif): on a marker match, books via *record_failure* with ``force_trip`` —
+    the same shape as ``terminal_provider``, because a retry cannot heal a
+    misconfigured ``skills=`` — and returns the breaker verdict. ``sticky`` is
+    implied by the force-trip park: ``recompute_ready`` must not resume the card
+    before the operator fixes the preload (precedent 88a1c1f4b1).
+
+    *record_failure* is ``kanban_db_dispatch._record_task_failure`` passed by the
+    caller: keeps this module import-light (no cycle into the dispatcher) and
+    keeps the dispatcher's monkeypatch seam authoritative in tests.
+    """
+    reason = skill_preload_death(conn, task_id, claimer)
+    if reason is None:
+        return None
+    return record_failure(
+        conn, task_id,
+        error=f"skill preload unavailable — {reason}",
+        outcome="crashed",
+        force_trip=True,
+        release_claim=False,
+        end_run=False,
+        event_payload_extra={"pid": pid, "claimer": claimer, "skill_preload_unavailable": True},
+    )
