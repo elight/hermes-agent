@@ -1457,6 +1457,7 @@ platform:
       legend_session: "🌀 = approve for this session"
       legend_always: "♾️ = approve always"
       legend_deny: "❎ = deny"
+      vanished_notice: "⚠️ The approval card for request `{request_id}` did not survive in this room (it was accepted, then became unreadable). Nothing has been run. You can still answer with `!approve` (execute once) or `!deny`; otherwise this gate times out on its own."
       invalid_reaction: "That reaction is not valid for this approval prompt."
       expired: "This approval prompt has expired. Run the command again if you still want to approve it."
     picker:

@@ -1397,6 +1397,7 @@ platform:
       legend_session: "🌀 = für diese Sitzung genehmigen"
       legend_always: "♾️ = dauerhaft genehmigen"
       legend_deny: "❎ = ablehnen"
+      vanished_notice: "⚠️ Die Genehmigungskarte für die Anfrage `{request_id}` hat diesen Raum nicht überlebt (sie wurde angenommen und war danach nicht mehr lesbar). Es wurde nichts ausgeführt. Sie können weiterhin mit `!approve` (einmal ausführen) oder `!deny` antworten; anderenfalls läuft diese Genehmigung nach einer Weile von selbst ab."
       invalid_reaction: "Diese Reaktion ist für diese Genehmigungsabfrage nicht gültig."
       expired: "Diese Genehmigungsabfrage ist abgelaufen. Führen Sie den Befehl erneut aus, wenn Sie ihn weiterhin genehmigen möchten."
     picker:

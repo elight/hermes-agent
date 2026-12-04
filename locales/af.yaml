@@ -1397,6 +1397,7 @@ platform:
       legend_session: "🌀 = vir hierdie sessie goedkeur"
       legend_always: "♾️ = altyd goedkeur"
       legend_deny: "❎ = weier"
+      vanished_notice: "⚠️ Die goedkeuringskaart vir versoek `{request_id}` het nie in hierdie kamer oorgeleef nie (dit is aanvaar en daarna onleesbaar geword). Niets is uitgevoer nie. Jy kan steeds met `!approve` (voer een keer uit) of `!deny` antwoord; anders loop hierdie goedkoping vanself uit."
       invalid_reaction: "Daardie reaksie is nie geldig vir hierdie goedkeuringsprompt nie."
       expired: "Hierdie goedkeuringsprompt het verval. Voer die opdrag weer uit as jy dit steeds wil goedkeur."
     picker:

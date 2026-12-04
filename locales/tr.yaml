@@ -1397,6 +1397,7 @@ platform:
       legend_session: "🌀 = bu oturum için onayla"
       legend_always: "♾️ = her zaman onayla"
       legend_deny: "❎ = reddet"
+      vanished_notice: "⚠️ `{request_id}` isteğinin onay kartı bu odada kalmadı (kabul edildi, sonra okunamaz hâle geldi). Hiçbir şey çalıştırılmadı. Hâlâ `!approve` (bir kez çalıştır) veya `!deny` ile yanıtlayabilirsiniz; yanıtlanmazsa bu onay kendi kendine zaman aşımına uğrar."
       invalid_reaction: "Bu tepki, bu onay istemi için geçerli değil."
       expired: "Bu onay isteminin süresi doldu. Yine de onaylamak istiyorsanız komutu yeniden çalıştırın."
     picker:

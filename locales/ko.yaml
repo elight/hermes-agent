@@ -1397,6 +1397,7 @@ platform:
       legend_session: "🌀 = 이 세션 동안 승인"
       legend_always: "♾️ = 항상 승인"
       legend_deny: "❎ = 거부"
+      vanished_notice: "⚠️ 요청 `{request_id}`의 승인 카드가 이 방에서 사라졌어요 (접수된 뒤에 읽을 수 없게 되었어요). 실행된 게 없어요. 계속 `!approve`(한 번 실행)이나 `!deny`로 답할 수 있고, 답하지 않으면 이 승인은 자동으로 만료돼요."
       invalid_reaction: "이 승인 요청에는 사용할 수 없는 반응이에요."
       expired: "이 승인 요청은 만료됐어요. 여전히 승인하려면 명령을 다시 실행해 주세요."
     picker:
