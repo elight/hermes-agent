@@ -36,7 +36,7 @@ ROLE_SKILLS = {
     "architect1-review": "principal-engineer",
     "architect2-review": "architect2",
     "correctness-review": "correctness",
-    "test-review": "test",
+    "test-review": "test-viewer",
 }
 
 STRATEGY_MARKER = "### Strategy"
@@ -176,13 +176,17 @@ def test_skill_points_at_canonical_spec(skill: str):
 # checker --body-file read utf-8 -> utf-8-sig (BOM footgun); the three role skills
 # drop related_skills: [requesting-code-review] (auto-fix semantics contradict the
 # read-only reviewer contract; empty list matches the shipped test-review shape).
+# Re-pinned at t_b1bf1bd3 (Evan's ruling 2026-12-04): the Test seat's profile is
+# renamed test -> test-viewer (`test` is a reserved profile name in
+# hermes_cli/profiles.py); re-tag follows profile (skill tags, architect routing
+# rows, spec seat table). Method and grammar unchanged.
 APPROVED_SHA256 = {
-    "docs/reviewer-comment-format.md": "8dbf346b822c75edabc448db0ea441855d429d08bacb1f7adb0d346e0466cd23",
+    "docs/reviewer-comment-format.md": "7d1328afc87d9ce60f27673c96332e6751698b2edb750775fdb13bf01bed2d07",
     "hermes_cli/review_format_check.py": "ca6fac83759b712a62a24505918a299b751477a2c24f6fcccc356fdba6c49381",
-    "optional-skills/review/architect1-review/SKILL.md": "f9eba00c41a0a7777a7b4e20a555a81a4f5fd204ea27bf4482c1f5e4f8feb8fd",
-    "optional-skills/review/architect2-review/SKILL.md": "8887e810fe5c4107cf4aeb205f0b1d252a14734a3752c095ca443b195de10224",
+    "optional-skills/review/architect1-review/SKILL.md": "0f2b956045450a2e611a195eed2ee7f27527621280ecba7d5689c508f46d6eab",
+    "optional-skills/review/architect2-review/SKILL.md": "f5ce1ab56c8996d4ac012253808bef875699d1b9886524ef20224fd472279bf7",
     "optional-skills/review/correctness-review/SKILL.md": "4d73d11e8250157aaaa95a3bda1bd9b9fdb7859140b119ccd29af2da28ae973f",
-    "optional-skills/review/test-review/SKILL.md": "e3a420f363305e98b712ef2c1875385fc45d9d04187896551a1275d4ad960408",
+    "optional-skills/review/test-review/SKILL.md": "2deecc8e8e7312d9beb0c6f58d668e1562e5250b78ad731c430a92c6e57342ac",
 }
 
 
@@ -227,7 +231,9 @@ def test_mapping_roles_and_profiles(mapping: dict):
     assert roles["architect1"]["profile"] == "principal-engineer"
     assert roles["architect2"]["profile"] == "architect2"
     assert roles["correctness"]["profile"] == "correctness"
-    assert roles["test"]["profile"] == "test"
+    # Evan's ruling 2026-12-04: `test` is a reserved profile name; the Test
+    # seat's profile is `test-viewer` (role key stays `test`).
+    assert roles["test"]["profile"] == "test-viewer"
 
 
 def test_mapping_skills_resolve_and_prompts_sign(mapping: dict):

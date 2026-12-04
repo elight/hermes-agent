@@ -39,9 +39,12 @@ roles:
       run it in full. Post exactly one review comment in the shared format
       (docs/reviewer-comment-format.md), signed [correctness].
   test:
-    profile: test
+    # Evan's ruling 2026-12-04: `test` is a reserved Hermes profile name
+    # (hermes_cli/profiles.py), so the seat profile is `test-viewer`; the
+    # signed tag follows the profile name.
+    profile: test-viewer
     skills: [test-review]
     prompt: >-
       Test review of card {task_id}: load the test-review skill and run it in
       full. Post exactly one review comment in the shared format
-      (docs/reviewer-comment-format.md), signed [test].
+      (docs/reviewer-comment-format.md), signed [test-viewer].

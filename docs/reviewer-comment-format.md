@@ -18,7 +18,7 @@ reviewer roles post one comment each when a card enters the review lane:
 | Architect 1 | `principal-engineer` | Levi. Keeps its existing profile name. |
 | Architect 2 | `architect2` | Tentative name; if Evan renames it, only the tag changes, never the grammar. |
 | Correctness | `correctness` | Tentative name, same rule. |
-| Test | `test` | Tentative name, same rule. |
+| Test | `test-viewer` | Renamed by Evan 2026-12-04 (`test` is a reserved Hermes profile name); same rule otherwise. |
 
 The auditor is 100% code, no LLM (Evan's rule). A comment that fails any check
 below counts as a reviewer death: the auditor retries that reviewer per the
