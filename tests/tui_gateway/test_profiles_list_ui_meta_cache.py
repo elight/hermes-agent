@@ -26,6 +26,11 @@ def _clear_memo():
 @pytest.fixture
 def home(tmp_path, monkeypatch) -> Path:
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    # build_alias_map() scans Path.home()/.local/bin for hermes* wrappers — an un-isolatable
+    # directory that on a developer box holds shims (node) whose realpath lands inside
+    # ~/.hermes, which the real-home test guard refuses to READ. Aliases are meaningless
+    # under a temporary HERMES_HOME, so point the scan at an empty temp directory.
+    monkeypatch.setattr("hermes_cli.profiles._get_wrapper_dir", lambda: tmp_path / "wrappers")
     (tmp_path / "config.yaml").write_text("model:\n  provider: openai\n", encoding="utf-8")
     bob = tmp_path / "profiles" / "bob"
     bob.mkdir(parents=True)

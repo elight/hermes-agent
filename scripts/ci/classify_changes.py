@@ -433,6 +433,7 @@ _SHARED_HUBS = frozenset({
     "hermes_cli/__init__.py",
     "hermes_cli/config.py",
     "hermes_cli/profiles.py",
+    "hermes_cli/profiles/__init__.py",  # hub since profiles.py became a package (t_6b58ad7b)
     "hermes_cli/version_info.py",
     "utils/__init__.py",
     "persistence_assembly.py",
