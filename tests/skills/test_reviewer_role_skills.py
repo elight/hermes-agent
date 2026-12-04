@@ -180,12 +180,17 @@ def test_skill_points_at_canonical_spec(skill: str):
 # renamed test -> test-viewer (`test` is a reserved profile name in
 # hermes_cli/profiles.py); re-tag follows profile (skill tags, architect routing
 # rows, spec seat table). Method and grammar unchanged.
+# Re-pinned again at t_b1bf1bd3 review round 2 (principal-engineer, 2026-12-04):
+# completes the same rename where it was missed — spec sections 2.4/2.5 examples and
+# section 3 rows retagged, checker EXAMPLES verbatim pairs mirrored, and
+# correctness-review's two lane references renamed. No grammar, method, or role-key
+# changes.
 APPROVED_SHA256 = {
-    "docs/reviewer-comment-format.md": "7d1328afc87d9ce60f27673c96332e6751698b2edb750775fdb13bf01bed2d07",
-    "hermes_cli/review_format_check.py": "ca6fac83759b712a62a24505918a299b751477a2c24f6fcccc356fdba6c49381",
+    "docs/reviewer-comment-format.md": "7a1108671271943a10a4698d62eca353dbc4c488e4994d3d28d00bc1e3a9198e",
+    "hermes_cli/review_format_check.py": "dcbdb6b33e90a7a270da030a5dbd25d43e3d67c745944d34a6084e0910dfeedd",
     "optional-skills/review/architect1-review/SKILL.md": "0f2b956045450a2e611a195eed2ee7f27527621280ecba7d5689c508f46d6eab",
     "optional-skills/review/architect2-review/SKILL.md": "f5ce1ab56c8996d4ac012253808bef875699d1b9886524ef20224fd472279bf7",
-    "optional-skills/review/correctness-review/SKILL.md": "4d73d11e8250157aaaa95a3bda1bd9b9fdb7859140b119ccd29af2da28ae973f",
+    "optional-skills/review/correctness-review/SKILL.md": "bbb1e6445263c90fa5448ea606bbae49d5e3a6c50e635044dfa8ddd4edfc932e",
     "optional-skills/review/test-review/SKILL.md": "2deecc8e8e7312d9beb0c6f58d668e1562e5250b78ad731c430a92c6e57342ac",
 }
 
