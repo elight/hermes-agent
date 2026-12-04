@@ -13,7 +13,9 @@ Env vars (config.yaml ``matrix:`` keys alias several — env wins):
   MATRIX_AUTO_THREAD (default true), MATRIX_DM_AUTO_THREAD, MATRIX_DM_MENTION_THREADS,
   MATRIX_SESSION_SCOPE auto|room|thread; MATRIX_MAX_MESSAGE_LENGTH (UTF-8 bytes, default/max 15000),
   MATRIX_MAX_MEDIA_BYTES, MATRIX_ROOM_IDENTITY_TTL_SECONDS; MATRIX_APPROVAL_REQUIRE_SENDER (default
-  true), MATRIX_APPROVAL_TIMEOUT_SECONDS (default 300).
+  true), MATRIX_APPROVAL_TIMEOUT_SECONDS (default 300), MATRIX_APPROVAL_MENTION_HANDLES /
+  approval_mention_handles (comma-separated handles an approval prompt names when the turn
+  itself has no requester; default empty).
 
 Note: any room with <=2 joined members is auto-classified as a DM (see
 ``_resolve_room_identity``), regardless of ``m.direct`` account data or an explicit room name —
@@ -502,6 +504,12 @@ def _extra_csv_set(config, key: str, env_name: str) -> set[str]:
     return _csv_set(_extra_or_secret(config.extra, key, env_name, "", blank_is_unset=False))
 
 
+def _csv_ordered(raw: Any) -> tuple[str, ...]:
+    """Same normalization as ``_csv_set`` but insertion-ordered and deduped (mention order matters)."""
+    parts = raw if isinstance(raw, list) else str(raw or "").split(",")
+    return tuple(dict.fromkeys(p.strip() for p in (str(x) for x in parts) if p.strip()))
+
+
 def _recovery_key_output_path() -> Optional[Path]:
     """MATRIX_RECOVERY_KEY_OUTPUT_FILE via the profile-scoped reader: a bare os.getenv under
     multiplex resolves the default profile's path, writing/finding the wrong profile's file."""
@@ -670,6 +678,10 @@ class MatrixAdapter(BasePlatformAdapter):
     supports_code_blocks = True  # Matrix renders fenced code blocks (HTML/markdown)
     splits_long_messages = True  # send() chunks via truncate_message(max_message_length)
     typed_command_prefix = "!"  # clients reserve typed "/" for local commands; "!command" always reaches Hermes
+    # Mentions here are real notifications (MSC3952 m.mentions + pills), so approval prompts
+    # open with a line-1 mention of the human who must answer (audit 2026-11-28: 173/185 gate
+    # events carried no mention and never pinged anyone).
+    approval_attention_mentions = True
     # Class-level defaults keep object.__new__-built test instances working.
     max_message_length = DEFAULT_MAX_MESSAGE_LENGTH
     _SPLIT_THRESHOLD = DEFAULT_MAX_MESSAGE_LENGTH - 100
@@ -735,6 +747,12 @@ class MatrixAdapter(BasePlatformAdapter):
         # If non-empty, bot ONLY responds in these rooms (whitelist); DMs exempt.
         self._allowed_rooms: set[str] = _extra_csv_set(config, "allowed_rooms", "MATRIX_ALLOWED_ROOMS")
         self._allow_room_mentions: bool = _env_truthy("MATRIX_ALLOW_ROOM_MENTIONS", "false")
+        # Attention-line handles for approval prompts that name no requester (cron/wake turns):
+        # "approval_mention_handles" extra or MATRIX_APPROVAL_MENTION_HANDLES, comma-separated.
+        # Bare "@handle" values resolve against the target room's members at send time; full MXIDs
+        # always resolve. Empty (default) = mention only when the turn itself names a human.
+        self._approval_attention_handles: tuple = _csv_ordered(_extra_or_secret(
+            config.extra, "approval_mention_handles", "MATRIX_APPROVAL_MENTION_HANDLES", ""))
         # Inbound complement: a room-wide @room (MSC3952 m.mentions.room) counts as a mention of
         # this bot. Default on — that is standard @room semantics — but a multi-bot room can turn
         # every room-wide ping into N simultaneous answers, so it is switchable per profile.
@@ -1548,6 +1566,11 @@ class MatrixAdapter(BasePlatformAdapter):
                            "session": "platform.matrix.approval.typed_hint_session",
                            "always": "platform.matrix.approval.typed_hint_always"}
 
+    @property
+    def approval_attention_handles(self) -> tuple:
+        """Pinned attention handles for approval prompts (config; empty when unset)."""
+        return getattr(self, "_approval_attention_handles", ())
+
     async def _send_exec_approval_prompt(self, prompt: ExecApprovalPrompt) -> SendResult:
         """Reaction-driven approval: the bot seeds one reaction per offered choice."""
         if not self._client:
@@ -1561,6 +1584,13 @@ class MatrixAdapter(BasePlatformAdapter):
         text = (
             f"{prompt.text}\n\n{hint}"
             f"{t('platform.matrix.approval.legend_intro')}\n" + "\n".join(t(self._EA_LEGEND_KEYS[c]) for c in choices))
+        # Attention line on line 1 (audit 2026-11-28: cards opening with ⚠ never pinged the
+        # human who had to answer). Turn identity first; else the adapter's pinned handles;
+        # else nothing — an unmentioned card posts exactly as before. The send path resolves
+        # these tokens into m.mentions + pills like any other outbound mention.
+        _tokens = tuple(getattr(prompt, "attention", ()) or ()) or self._approval_attention_handles
+        if _tokens:
+            text = " ".join(_tokens) + "\n\n" + text
         reactions = tuple(self._EA_REACTIONS[c] for c in choices)
         session_key, chat_id = prompt.session_key, prompt.chat_id
 
