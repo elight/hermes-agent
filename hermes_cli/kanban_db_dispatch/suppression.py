@@ -39,18 +39,28 @@ def _format_groups(groups: dict[str, dict[str, list[tuple[str, int]]]]) -> str:
     parts: list[str] = []
     for board, by_assignee in groups.items():
         # Highest-hold first; ties keep insertion order (deterministic).
-        ranked = sorted(by_assignee.items(), key=lambda kv: -len(kv[1]))
-        named = []
-        for assignee, entries in ranked[:_MAX_GROUPS]:
-            ids = [tid for tid, _n in entries[:_MAX_IDS_PER_GROUP]]
-            more = len(entries) - len(ids)
-            tail = f",+{more}" if more > 0 else ""
-            named.append(f"{assignee}={len(entries)}[{','.join(ids)}{tail}]")
-        extra = len(ranked) - _MAX_GROUPS
-        if extra > 0:
-            named.append(f"+{extra} more")
-        parts.append(f"{board}: {', '.join(named)}")
+        parts.append(f"{board}: {_format_board(by_assignee)}")
     return "; ".join(parts)
+
+
+def _format_board(by_assignee: dict) -> str:
+    """One board's ``assignee=N[ids]`` groups, highest-hold first.
+
+    Ties keep insertion order (deterministic). No board prefix — callers
+    place it (t_69607cbc review smoke: the old shared template prefixed
+    here AND in ``attribute_held``, doubling the slug in the warning).
+    """
+    ranked = sorted(by_assignee.items(), key=lambda kv: -len(kv[1]))
+    named = []
+    for assignee, entries in ranked[:_MAX_GROUPS]:
+        ids = [tid for tid, _n in entries[:_MAX_IDS_PER_GROUP]]
+        more = len(entries) - len(ids)
+        tail = f",+{more}" if more > 0 else ""
+        named.append(f"{assignee}={len(entries)}[{','.join(ids)}{tail}]")
+    extra = len(ranked) - _MAX_GROUPS
+    if extra > 0:
+        named.append(f"+{extra} more")
+    return ", ".join(named)
 
 
 def attribute_held(results: list) -> list[str]:
@@ -59,7 +69,7 @@ def attribute_held(results: list) -> list[str]:
     lines: list[str] = []
     for board, by_assignee in groups.items():
         total = sum(len(v) for v in by_assignee.values())
-        lines.append(f"held {total} on {board}: {_format_groups({board: by_assignee})}")
+        lines.append(f"held {total} on {board}: {_format_board(by_assignee)}")
     return lines
 
 

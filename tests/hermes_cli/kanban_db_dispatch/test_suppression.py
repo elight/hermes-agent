@@ -118,7 +118,10 @@ def test_format_block_shape():
     res = _result(board="island", skipped_per_profile_capped=[("t_1", "ops", 1)])
     block = format_suppression_block([res])
     assert block.startswith(" Last tick held back: per_profile_capped=1 (ops=1 on island).")
-    assert "\n  held 1 on island: island: ops=1[t_1]" in block
+    assert "\n  held 1 on island: ops=1[t_1]" in block
+    # No doubled board slug (review smoke 2026-12-04): the slug appears once
+    # per line, never "island: island:".
+    assert "island: island:" not in block
 
 
 # ── diagnostics honesty: effective cap + config source ───────────────────
