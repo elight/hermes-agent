@@ -23,6 +23,7 @@ from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_healer as heal
+from hermes_cli.kanban_worker_error import is_drain_window_error
 
 # ---------------------------------------------------------------------------
 # Real error strings, copied verbatim from live blocked cards 2026-12-01.
@@ -56,6 +57,12 @@ ERR_BUDGET = (
 ERR_QUOTA_WALL = (
     "pid 3656542 exited rate-limited (quota wall) — requeued without counting "
     "a failure"
+)
+# Real-crash stand-in used by crash_park to recreate a PRE-fix park on text
+# the post-t_f686a76e breaker books as infrastructure and never parks on.
+_LEGACY_TRIP_TEXT = (
+    "pid 1 exited with code 1 [legacy park stand-in] — breaker trip driven "
+    "to recreate the pre-fix kernel's park shape"
 )
 # t_fe07a02e live victim, board island-of-misfit-cards task t_69607cbc,
 # VERBATIM last_failure_error (read-only, 2026-12-03). The wrapper is a
@@ -117,6 +124,12 @@ def healer_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     home = tmp_path / ".hermes"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
+    # The crash ladder advances a FAKE clock while the respawn guard's
+    # cooldowns read the wall clock; a drain-stamped booking re-arms the
+    # infrastructure cooldown on every lap, so the ladder would defer
+    # forever. Zero it here (the cooldown-defers-retry test mocks the guard
+    # directly, so that behaviour keeps its own coverage). t_f686a76e.
+    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "0")
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     kb.init_db()
     return home
@@ -164,7 +177,31 @@ def crash_park(conn, task_id: str, error: str) -> None:
     Drives the counter to ``DEFAULT_FAILURE_LIMIT`` (2), NOT 1: a park with
     a counter below the default limit is auto-released by the kernel's own
     ``recompute_ready`` on any completion, which no production breaker park
-    ever is (the breaker only trips at counter >= limit)."""
+    ever is (the breaker only trips at counter >= limit).
+
+    Drain-window text (t_f686a76e) is booked as infrastructure: a fresh
+    breaker will never park a card on it. Passing such text here means the
+    test heals a PRE-FIX park — the real population sitting on boards today.
+    Simulate that legacy shape: trip on a real-crash stand-in, then stamp
+    the recorded park text where the pre-fix kernel wrote it.
+    """
+    tripped = _drive_breaker(conn, task_id, error)
+    if not tripped and is_drain_window_error(error):
+        tripped = _drive_breaker(conn, task_id, _LEGACY_TRIP_TEXT)
+        assert tripped, "legacy park simulation did not trip"
+        conn.execute("UPDATE tasks SET last_failure_error = ? WHERE id = ?",
+                     (error[:500], task_id))
+        conn.execute(
+            "UPDATE task_events SET payload = json_set(payload, '$.error', ?)"
+            " WHERE id = (SELECT id FROM task_events WHERE task_id = ?"
+            " AND kind = 'gave_up' ORDER BY id DESC LIMIT 1)",
+            (error[:500], task_id))
+        conn.commit()
+        return
+    assert tripped, "breaker did not trip"
+
+
+def _drive_breaker(conn, task_id: str, error: str) -> bool:
     tripped = False
     for _ in range(3):
         tripped = kbd._record_task_failure(
@@ -172,7 +209,7 @@ def crash_park(conn, task_id: str, error: str) -> None:
         )
         if tripped:
             break
-    assert tripped, "breaker did not trip"
+    return tripped
 
 
 def new_task(conn, title="card", assignee="code-monkey", created_by="principal-engineer", **kw):
