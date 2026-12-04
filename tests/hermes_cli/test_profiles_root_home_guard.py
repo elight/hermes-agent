@@ -7,12 +7,18 @@ skills) accreted identity and were served as profiles. The whole CLI boot path
 must refuse the container instead of mkdir'ing inside it — including the
 import-time scratch hook and the skills hub, which created bare ``cache/``,
 ``logs/`` and ``skills/`` there even after the six names were tombstoned.
+Review round 2 widened the door to its other frames: the dependency-home
+resolver (boot-bootstrap install lock → ``installs/``), the detached
+default-plugins child (``logs/`` + ``cache/`` after CLI exit), and leftover
+container children that used to waive the named-home check.
 """
 
 import json
+import logging
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -20,6 +26,7 @@ import pytest
 from hermes_cli import config as cfg
 from hermes_cli.config_home import HomeInitializationError
 from hermes_constants import (
+    ProfilesRootContainerError,
     apply_scratch_tmp_env,
     get_scratch_dir,
     mkdir_under_hermes_home,
@@ -42,6 +49,29 @@ def poisoned(tmp_path, monkeypatch):
     profiles = home / "profiles"
     profiles.mkdir(parents=True)
     (home / "config.yaml").write_text("persona: hermes\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(profiles))
+    return profiles
+
+
+@pytest.fixture()
+def poisoned_custom(tmp_path, monkeypatch):
+    """The same poison on a custom Hermes root *outside* ``$HOME/.hermes``.
+
+    Review round 2 (t_8f8033d8): the boot-bootstrap install record and the
+    detached default-plugins child resolve via ``pm.environments.
+    dependency_home_root()``, whose custom-root rule returns ``HERMES_HOME``
+    itself whenever the path is not a named-profile shape — for a poisoned
+    custom root that IS the container, so the boot lock mkdir'd
+    ``installs/`` and the child created ``logs/`` + ``cache/`` inside it.
+    Only this fixture's shape (root not under the native home) exercises
+    that rule; the ``poisoned`` fixture resolves back to the native root.
+    """
+    native = tmp_path / "native-home"  # $HOME: no .hermes underneath it
+    root = tmp_path / "acct"  # custom Hermes root, marker file makes it a home
+    profiles = root / "profiles"
+    profiles.mkdir(parents=True)
+    (root / "config.yaml").write_text("persona: hermes\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(native))
     monkeypatch.setenv("HERMES_HOME", str(profiles))
     return profiles
 
@@ -174,6 +204,105 @@ def test_scratch_prune_log_refuses_profiles_root(poisoned):
     assert _entries_under(poisoned) == set()
 
 
+# ── Review round 2 (t_8f8033d8): the dependency-home and detached-child legs ─
+
+def test_dependency_home_root_refuses_container_outside_native_home(poisoned_custom):
+    """``dependency_home_root()`` must never hand back the container.
+
+    Its custom-root rule returns ``HERMES_HOME`` itself for any path that is
+    not a named-profile shape — poisoned ``<root>/profiles`` included — and
+    every install-state writer builds on it. The refusal has to come from the
+    resolver so *all* its call sites (boot lock, plugin child, venv sync,
+    plugin state) refuse at once.
+    """
+    from pm.environments import dependency_home_root, install_state_dir, installs_root
+
+    for fn, args in (
+        (dependency_home_root, ()),
+        (installs_root, ()),
+        (install_state_dir, (Path(_REPO_ROOT),)),
+    ):
+        with pytest.raises(ProfilesRootContainerError) as excinfo:
+            fn(*args)
+        message = str(excinfo.value)
+        for hint in _GUIDANCE:
+            assert hint in message, f"refusal lacks repair guidance {hint!r}: {message}"
+    assert _entries_under(poisoned_custom) == set()
+
+
+def test_boot_bootstrap_record_path_refuses_container_and_maybe_run_stays_quiet(
+    poisoned_custom, monkeypatch
+):
+    """The boot-lock leg of every CLI boot must not mkdir ``installs/`` in the container.
+
+    ``main.py`` calls ``maybe_run_boot_bootstrap()`` before dispatch; the
+    record lock used to ``mkdir(parents=True)`` its path under
+    ``dependency_home_root()`` — the container under poison. The single
+    public boot entry may log, but must never raise (gateway/serve/CLI boot
+    contract) and must leave the container untouched.
+    """
+    from hermes_cli import boot_bootstrap as bb
+
+    monkeypatch.setattr(bb, "current_install_identity", lambda _root: "0" * 40)
+
+    with pytest.raises(ProfilesRootContainerError):
+        bb.record_path(Path(_REPO_ROOT))
+
+    bb.maybe_run_boot_bootstrap(Path(_REPO_ROOT))  # must not raise
+    assert "installs" not in _entries_under(poisoned_custom)
+
+
+def test_default_plugins_child_refuses_container_before_mkdir(poisoned_custom, monkeypatch):
+    """The detached installer child must refuse the container by itself.
+
+    It resolves its own root at child start and used to ``mkdir``
+    ``<container>/logs`` (its log file) and ``<container>/cache`` (the run
+    result) *after* the CLI had already exited — invisible to a survivors
+    check that only ran at exit.
+    """
+    from hermes_cli import default_plugins as _dp
+    from hermes_cli.default_plugins_ensure import _run_child
+
+    def _refuse(**_kwargs):  # never reached on green bytes; guards the red run
+        return {"installed": [], "owed": []}
+
+    monkeypatch.setattr(_dp, "install_and_record", _refuse)
+    handlers_before = list(logging.root.handlers)
+    try:
+        with pytest.raises(ProfilesRootContainerError):
+            _run_child(run_id="poison-unit")
+    finally:
+        # A red run's logging.basicConfig() leaves a FileHandler on the root
+        # logger pointing into tmp_path; do not leak it to sibling tests.
+        for handler in list(logging.root.handlers):
+            if handler not in handlers_before:
+                logging.root.removeHandler(handler)
+                handler.close()
+    assert _entries_under(poisoned_custom) == set()
+
+
+def test_poisoned_boot_refuses_container_child_that_already_exists(poisoned):
+    """Review round 2, defect B: a leftover child must not waive the guard.
+
+    ``assert_named_profile_home_live`` ran its container check only on the
+    missing/deleted branch, so with ``<container>/logs`` left on disk (the
+    round-1 state, or PE's fixture ``fhG``) mkdir of a *new* child sailed
+    through and created ``<container>/sessions``. The container conjunct is
+    about *where the path lives*, not whether the named home exists — it must
+    run before the existence gate.
+    """
+    (poisoned / "logs").mkdir()
+
+    with pytest.raises(ProfilesRootContainerError) as excinfo:
+        mkdir_under_hermes_home(poisoned / "logs" / "sessions")
+    message = str(excinfo.value)
+    for hint in _GUIDANCE:
+        assert hint in message, f"refusal lacks repair guidance {hint!r}: {message}"
+    assert "Create the profile explicitly" not in message, message
+    assert not (poisoned / "logs" / "sessions").exists()
+    assert _entries_under(poisoned) == {"logs"}
+
+
 # ── Acceptance (2): the normal CLI boot path with a poisoned spawn env ──────
 
 _REPO_ROOT = str(Path(__file__).resolve().parents[2])
@@ -186,9 +315,19 @@ def test_poisoned_cli_boot_creates_nothing_under_profiles(tmp_path):
     directory setup both used to materialize ``cache/``, ``logs/`` and
     ``skills/`` straight into the container before any config-load guard could
     fire.
+
+    Review round 2 (t_8f8033d8): the account root deliberately does NOT live
+    under ``$HOME/.hermes`` — with the fixture home under ``$HOME`` the
+    dependency-home resolver folds the poison back onto the native root and
+    every install-state leg looks clean, which is exactly how the round-1 e2e
+    missed the ``installs/`` (boot lock) and ``logs/``/``cache/`` (detached
+    default-plugins child) leaks. The child starts detached from the CLI and
+    writes ~2 s *after* the CLI exits, so the survivors check settles for a
+    bounded window instead of sampling once at exit.
     """
-    fake_home = tmp_path / "fakehome"
-    root = fake_home / ".hermes"
+    fake_home = tmp_path / "fakehome"  # $HOME: no .hermes under it
+    fake_home.mkdir()
+    root = tmp_path / "acct"  # custom Hermes root outside the native home
     profiles = root / "profiles"
     profiles.mkdir(parents=True)
     (root / "config.yaml").write_text("persona: hermes\n", encoding="utf-8")
@@ -200,6 +339,12 @@ def test_poisoned_cli_boot_creates_nothing_under_profiles(tmp_path):
         "LOGNAME": os.environ.get("USER", "hermes-test"),
         "HERMES_HOME": str(profiles),
         "PYTHONPATH": _REPO_ROOT,
+        # The boot-bootstrap leg only runs when git reports an identity;
+        # trust any checkout so the poisoned boot is exercised (not skipped)
+        # even when CI runs as a different uid than the repo owner.
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "safe.directory",
+        "GIT_CONFIG_VALUE_0": "*",
     }
     env.pop("TMPDIR", None)  # must stay unset: the boot scratch hook is a suspect
     proc = subprocess.run(
@@ -212,7 +357,12 @@ def test_poisoned_cli_boot_creates_nothing_under_profiles(tmp_path):
         check=False,
     )
 
-    survivors = _entries_under(profiles)
+    deadline = time.monotonic() + 6.0
+    while True:
+        survivors = _entries_under(profiles)
+        if survivors or time.monotonic() >= deadline:
+            break
+        time.sleep(0.5)
     assert survivors == set(), f"boot materialized {sorted(survivors)} under the profiles container"
     combined = proc.stdout + proc.stderr
     assert "profiles container" in combined, (

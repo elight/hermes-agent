@@ -23,11 +23,30 @@ def install_key(project_root: Path) -> str:
 
 
 def dependency_home_root() -> Path:
-    """Scope dependency state like a process launched in the active home."""
-    from hermes_constants import get_default_hermes_root, get_hermes_home_override
+    """Scope dependency state like a process launched in the active home.
+
+    The profiles container (``<root>/profiles``) is never a home, so it can
+    never scope dependency state either (kanban t_f8003eef). The custom-root
+    rule in ``get_default_hermes_root`` hands back ``HERMES_HOME`` itself for
+    any non-named-profile shape, and a poisoned ``HERMES_HOME=<root>/profiles``
+    is exactly that shape — the boot-bootstrap install lock then mkdir'd
+    ``installs/`` inside the container. Refusing here, at the resolver, makes
+    every call site (boot lock, detached default-plugins child, venv sync,
+    plugin state) refuse together, with the container's repair guidance.
+    """
+    from hermes_constants import (
+        ProfilesRootContainerError,
+        get_default_hermes_root,
+        get_hermes_home_override,
+        is_profiles_root_container,
+        profiles_root_refusal,
+    )
 
     override = get_hermes_home_override()
-    return get_default_hermes_root(home=override) if override else get_default_hermes_root()
+    root = get_default_hermes_root(home=override) if override else get_default_hermes_root()
+    if is_profiles_root_container(root):
+        raise ProfilesRootContainerError(profiles_root_refusal(root))
+    return root
 
 
 def installs_root() -> Path:

@@ -520,20 +520,24 @@ def assert_named_profile_home_live(path: str | Path) -> Path | None:
     Under a poisoned boot (``HERMES_HOME=<root>/profiles``) the boot's own derived
     subdirs (``logs``, ``skills/.hub``) shape-match as named profiles; "create the
     profile" there would mint a junk profile inside the container, so the container
-    refusal is raised instead. Legitimate ``-p``/tombstone flows keep their message.
+    refusal is raised instead. The container check runs *before* the existence gate:
+    it is about where the path lives, and a leftover ``<container>/logs`` from an
+    earlier boot must not waive the guard for new children (review round 2,
+    t_f8003eef). Legitimate ``-p``/tombstone flows keep their message.
     """
     home = named_profile_home(path)
-    if home is not None and (named_profile_is_deleted(home) or not home.exists()):
+    if home is not None:
         active_home = get_hermes_home()
         if home.parent == active_home and is_profiles_root_container(active_home):
             # The path is a child of the very container this process calls home: it is
             # a skeleton leg of the leak, never a profile the operator meant to use.
             # Only the container repair may be offered (t_f8003eef).
             raise ProfilesRootContainerError(profiles_root_refusal(active_home))
-        raise FileNotFoundError(
-            f"Named profile home does not exist: {home}. "
-            "Create the profile explicitly before using it."
-        )
+        if named_profile_is_deleted(home) or not home.exists():
+            raise FileNotFoundError(
+                f"Named profile home does not exist: {home}. "
+                "Create the profile explicitly before using it."
+            )
     return home
 
 
