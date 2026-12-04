@@ -19,14 +19,20 @@ ROOM = "!room:test"
 
 
 class FakeMatrix:
-    """Records everything sent; serves queued /messages pages."""
+    """Records everything sent; serves queued /messages pages.
 
-    def __init__(self, readbacks=True):
+    ``pages`` (when set) replaces the one-shot ``queue`` for forward polls:
+    each ``messages(direction="f")`` call pops the next page, so a test can
+    make a reply appear on a LATER poll than the first.
+    """
+
+    def __init__(self, readbacks=True, pages=None):
         self.sent = []
         self.reactions = []
         self.redactions = []
         self.readbacks = readbacks
         self.queue = []
+        self.pages = pages
         self._n = 0
 
     def _eid(self, prefix):
@@ -55,15 +61,22 @@ class FakeMatrix:
     def messages(self, room_id, from_token="", direction="b", limit=50):
         if direction == "b":
             return [], "t0"
+        if self.pages is not None:
+            page = self.pages.pop(0) if self.pages else []
+            return page, f"t{self._n + len(page)}"
         page, self.queue = self.queue, []
         return page, "t1"
 
     def thread_reply(self, sender, body, root="$sent1", event_id="$rep1", msgtype="m.text"):
-        self.queue.append({
+        self.queue.append(self.reply_event(sender, body, root, event_id, msgtype))
+
+    @staticmethod
+    def reply_event(sender, body, root="$sent1", event_id="$rep1", msgtype="m.text"):
+        return {
             "event_id": event_id, "sender": sender, "type": "m.room.message",
             "content": {"msgtype": msgtype, "body": body,
                         "m.relates_to": {"rel_type": "m.thread", "event_id": root}},
-        })
+        }
 
 
 @pytest.fixture(autouse=True)
@@ -182,6 +195,50 @@ def test_expiry_is_announced_and_late_verdicts_rejected(monkeypatch):
     expiry = [m for m in fake.sent if "expired" in m["body"].lower()]
     assert expiry and expiry[0]["thread_root"], "expiry note lives on the thread"
     assert "rejected" in expiry[0]["body"] or "Late" in expiry[0]["body"]
+
+
+def test_verdict_arriving_after_the_deadline_is_rejected_in_thread(monkeypatch):
+    """Evan's 'approve' can land after the host window closed (the plugin
+    polls a little longer only to announce expiry). It must NOT flip the
+    emoji — a 👍 nobody can honor is a false receipt. Reject it in-thread,
+    say so, and leave the ❓ off but no 👍 on (card risk: reject post-expiry
+    verdicts and say so in the thread)."""
+    _wait_out_clock(monkeypatch)
+    late = FakeMatrix.reply_event(AUTH, "approve", event_id="$late")
+    # Poll 1 (t=0): nothing. Poll 2 lands at t=110, past the 100s deadline.
+    fake = FakeMatrix(pages=[[], [late]])
+    decision = _present(fake, _request(timeout=100.0), monkeypatch)
+    assert decision.choice == "deny"
+    assert _entry()["state"] == "expired"
+    assert [r["key"] for r in fake.reactions] == ["❓"], "no flip for an un-honored verdict"
+    assert not fake.redactions, "❓ stays redacted-off only via expiry note; never a 👍"
+    notes = [m for m in fake.sent if m["thread_root"] and "approve" in m["body"]]
+    assert notes, "the rejection speaks about the late verdict in-thread"
+    assert "not honored" in notes[0]["body"].lower()
+    assert any("late" in r for r in _entry()["receipts"])
+    replies = _entry()["replies"]
+    assert replies and replies[-1]["text"] == "approve", "Evan's words stay recorded"
+    assert replies[-1].get("rejected") is True
+
+
+def test_verdict_inside_the_accept_margin_is_deterministically_rejected(monkeypatch):
+    """A verdict landing in the final seconds of the window may or may not
+    be in by the host's own clock — a millisecond coin-flip. Reject it
+    deterministically (and say so) instead of a silent host-side discard."""
+    clock = [0.0]
+    monkeypatch.setattr(transport, "_monotonic", lambda: clock[0])
+    monkeypatch.setattr(transport, "_sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+    monkeypatch.setattr(transport, "_plugin_config",
+                        lambda: {"room_id": ROOM, "authority_user_id": AUTH,
+                                 "poll_interval_seconds": 96})
+    edge = FakeMatrix.reply_event(AUTH, "approve", event_id="$edge")
+    # Poll 1 (t=0): nothing. Poll 2 lands at t=96, inside the 5s accept margin
+    # before the 100s deadline.
+    fake = FakeMatrix(pages=[[], [edge]])
+    decision = _present(fake, _request(timeout=100.0), monkeypatch)
+    assert decision.choice == "deny"
+    assert [r["key"] for r in fake.reactions] == ["❓"]
+    assert _entry()["state"] == "expired"
 
 
 def test_delivery_is_not_receipt_readback_failure_raises(monkeypatch):

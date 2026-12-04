@@ -47,6 +47,12 @@ _POLL_INTERVAL_S = 5.0
 # much longer exists ONLY to announce expiry in-thread. Late decisions stay
 # host-rejected regardless.
 _EXPIRY_ANNOUNCE_MARGIN_S = 10.0
+# A verdict landing in the last seconds of the window is a coin-flip: the
+# host's deadline uses the same timeout value but started earlier (before
+# the POST), and the host discards any decision whose completion lands past
+# it — the verdict would flip 👍 in the room and still be denied. Deterministic
+# rejection with an in-thread explanation beats a silent millisecond race.
+_ACCEPT_MARGIN_S = 5.0
 _REDACT_REASON = "verdict delivered"
 
 # Monkeypatch seams for tests.
@@ -256,7 +262,8 @@ def _wait_for_decision(client, request, entry: dict, room: str, root: str, autho
             logger.debug("matrix-requests: poll failed (%s); retrying", exc)
             events = []
         for event in events:
-            decision = _handle_event(client, request, entry, room, root, authority, event)
+            decision = _handle_event(client, request, entry, room, root, authority,
+                                     event, deadline)
             if decision is not None:
                 return decision
         remaining_to_announce = announce_at - _monotonic()
@@ -278,7 +285,7 @@ def _wait_for_decision(client, request, entry: dict, room: str, root: str, autho
 
 
 def _handle_event(client, request, entry: dict, room: str, root: str,
-                  authority: str, event: dict):
+                  authority: str, event: dict, deadline: float):
     content = event.get("content") or {}
     rel = content.get("m.relates_to") or {}
     rel_type = rel.get("rel_type")
@@ -307,10 +314,33 @@ def _handle_event(client, request, entry: dict, room: str, root: str,
     text = str(content.get("body", ""))
 
     kind, scope = verdicts.classify_verdict(text)
-    registry.add_reply(request_id_of(entry), {"event_id": event_id, "text": text[:500],
-                                              "kind": kind, "at": _now()})
+    # A verdict only counts while the host's window can still honor it.
+    # Past the accept margin it is recorded verbatim (Evan's words are
+    # evidence) and rejected in-thread — never flipped, never responded.
+    late = kind != "question" and _monotonic() > deadline - _ACCEPT_MARGIN_S
+    reply = {"event_id": event_id, "text": text[:500], "kind": kind, "at": _now()}
+    if late:
+        reply["rejected"] = True
+    registry.add_reply(request_id_of(entry), reply)
     if kind == "question":
         return None  # counter-question: ❓ stays, wait continues
+    if late:
+        registry.record_event_handled(request_id_of(entry), event_id)
+        registry.update(request_id_of(entry), lambda e: e.update(state="expired"))
+        registry.add_receipt(request_id_of(entry),
+                             f"late {kind} verdict rejected (window closed)")
+        try:
+            client.send_text(
+                room,
+                f"⛔ Late verdict not honored (`{request_id_of(entry)[:12]}`): "
+                f"“{text[:120]}” arrived after the approval window closed — the "
+                "action was already denied and this answer cannot be honored. "
+                "Re-run the command to ask fresh.",
+                thread_root=root, mentions=[authority])
+        except MatrixError:
+            logger.debug("matrix-requests: late-verdict rejection note failed",
+                         exc_info=True)
+        return request.respond("deny")
     if not registry.record_event_handled(entry["request_id"], event_id):
         return None  # another poller already delivered this exact event
 
