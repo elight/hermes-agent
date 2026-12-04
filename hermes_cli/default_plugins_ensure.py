@@ -505,12 +505,6 @@ def main(argv: Optional[list[str]] = None) -> int:
                 timeout=parsed.timeout,
                 say=lambda msg: print(msg, file=sys.stderr),
             )
-        except ProfilesRootContainerError as exc:
-            # Poisoned HERMES_HOME=<root>/profiles (t_f8003eef): the resolver
-            # refuses to scope dependency state inside the container. One
-            # refusal, one repair — never a trace-back, and never an install.
-            print(f"\u26a0 {exc}", file=sys.stderr)
-            return ENSURE_EXIT_SKIPPED
             if parsed.json:
                 real_stdout.write(json.dumps(payload) + "\n")
                 real_stdout.flush()
@@ -522,6 +516,12 @@ def main(argv: Optional[list[str]] = None) -> int:
                     file=sys.stderr,
                 )
             return code
+        except ProfilesRootContainerError as exc:
+            # Poisoned HERMES_HOME=<root>/profiles (t_f8003eef): the resolver
+            # refuses to scope dependency state inside the container. One
+            # refusal, one repair — never a trace-back, and never an install.
+            print(f"\u26a0 {exc}", file=sys.stderr)
+            return ENSURE_EXIT_SKIPPED
         finally:
             sys.stdout = real_stdout
     return 0

@@ -30,6 +30,7 @@ from hermes_constants import (
     apply_scratch_tmp_env,
     get_scratch_dir,
     mkdir_under_hermes_home,
+    profiles_root_refusal,
 )
 
 # Repair guidance is part of the contract: a refusal that only names a path
@@ -306,6 +307,34 @@ def test_poisoned_boot_refuses_container_child_that_already_exists(poisoned):
 # ── Acceptance (2): the normal CLI boot path with a poisoned spawn env ──────
 
 _REPO_ROOT = str(Path(__file__).resolve().parents[2])
+
+
+def test_ensure_cli_maps_container_refusal_to_exit_4(poisoned, monkeypatch, capsys):
+    """The foreground `default-plugins ensure --json` CLI branch for a
+    container refusal: exit ENSURE_EXIT_SKIPPED (4), one ⚠ refusal on
+    stderr, NO JSON line on stdout, no trace-back.
+
+    In-process with a raising ensure_defaults (offline subprocess boots
+    short-circuit to 'skipped' before the resolver, so the branch is not
+    reachably poison-triggered across a process boundary). The JSON
+    SUCCESS contract of this same branch is pinned by
+    test_default_plugins_ensure.py's subprocess cases — round-3 rework
+    once broke exactly that by misplacing this except clause, and that
+    suite is what caught it.
+    """
+    from hermes_cli import default_plugins_ensure as dpe
+
+    def boom(**kwargs):
+        raise ProfilesRootContainerError(profiles_root_refusal(poisoned))
+
+    monkeypatch.setattr("hermes_cli.default_plugins.ensure_defaults", boom)
+    rc = dpe.main(["ensure", "--json"])
+    captured = capsys.readouterr()
+    assert rc == dpe.ENSURE_EXIT_SKIPPED == 4
+    assert "profiles container" in captured.err
+    assert "HERMES_HOME" in captured.err
+    assert "Traceback" not in captured.out + captured.err
+    assert captured.out.strip() == ""  # refusals never emit a JSON line
 
 
 def test_poisoned_cli_boot_creates_nothing_under_profiles(tmp_path):
