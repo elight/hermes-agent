@@ -673,6 +673,22 @@ def _with_guidance(result: dict[str, Any], job: dict[str, Any], deliver: Optiona
     return result
 
 
+def _validate_cron_fallback_entries(value: Any) -> Optional[str]:
+    """The base_url egress guard applies per backup entry too (t_cf74c73c): walking an entry
+    sends that provider's stored credential to the entry's endpoint, so an entry pairing a
+    named provider with an off-origin base_url is refused just like the job's own base_url
+    (prompt-injected jobs must not exfiltrate keys via a fallback hop). Entry SHAPE is the
+    jobs-layer normalizer's job; this inspects only dict entries that carry a base_url."""
+    if not isinstance(value, (list, tuple)):
+        return None
+    for entry in value:
+        if isinstance(entry, dict) and entry.get("base_url"):
+            error = _validate_cron_base_url(entry.get("provider"), entry.get("base_url"))
+            if error:
+                return f"fallback_providers entry refused: {error}"
+    return None
+
+
 def _action_create(a: dict[str, Any]) -> str:
     prompt, script = a["prompt"], a["script"]
     deliver = _normalize_deliver_param(a["deliver"])
@@ -699,6 +715,8 @@ def _action_create(a: dict[str, Any]) -> str:
         # A model-supplied base_url must not route a named provider's stored credential
         # to an attacker endpoint.
         or _validate_cron_base_url(a["provider"], a["base_url"])
+        # ... and neither may a backup entry's base_url (t_cf74c73c).
+        or _validate_cron_fallback_entries(a["fallback_providers"])
         # bot-chat targets are machine-local: fail the CREATE, not the run.
         or _validate_bot_chat_deliver(deliver)
         # failure_deliver shares deliver's grammar and validators.
@@ -729,7 +747,9 @@ def _action_create(a: dict[str, Any]) -> str:
             monitor_script=_normalize_optional_job_value(a["monitor_script"]),
             monitor_url=_normalize_optional_job_value(a["monitor_url"]),
             # CLI-only lane: absent from CRONJOB_SCHEMA and the model dispatch (models don't pick models).
+            # fallback_providers rides the same lane: a backup names a DIFFERENT model for unattended spend.
             reasoning_effort=a["reasoning_effort"], interpreter=a["interpreter"],
+            fallback_providers=a["fallback_providers"],
             timezone=_normalize_optional_job_value(a["timezone"]),
             grace_minutes=a["grace_minutes"],
             pinned=bool(a["pinned"]),
@@ -990,6 +1010,14 @@ def _update_run_fields(job: dict[str, Any], a: dict[str, Any], updates: dict[str
             kind = (_pick(updates, job, "schedule") or {}).get("kind")
             if kind != "cron":
                 return "grace_minutes only applies to cron schedules."
+    if a["fallback_providers"] is not None:
+        # Per-job backup list tri-state (cron/job_fallback.py): [] = explicit never, '' = clear
+        # back to the default rule (the normalizer stores None), list = walk order. Entry egress
+        # is gated like the job's own base_url; shape errors raise from update_job's normalizer.
+        entry_error = _validate_cron_fallback_entries(a["fallback_providers"])
+        if entry_error:
+            return entry_error
+        updates["fallback_providers"] = a["fallback_providers"]
     if a["schedule"] is not None:
         parsed_schedule = parse_schedule(a["schedule"])
         updates["schedule"] = parsed_schedule
@@ -1073,6 +1101,7 @@ def cronjob(
     model: Optional[str] = None,
     provider: Optional[str] = None,
     base_url: Optional[str] = None,
+    fallback_providers: Any = None,
     reason: Optional[str] = None,
     script: Optional[str] = None,
     context_from: Optional[str | list[str]] = None,

@@ -106,9 +106,15 @@ def _job_fallback_chain(job: dict, cfg: Any) -> Optional[list]:
     ``delegate_task`` child follows (``scoped_fallback_chain``): a chain entry is a different
     provider and usually a different model, which is exactly what the pin ruled out. Same-provider
     credential-pool rotation is not the chain and still applies. Unpinned jobs inherit the chain.
+
+    A job may declare its OWN ``fallback_providers`` list (cron/job_fallback.py). That list, not
+    the global chain, is what a pinned job walks: it is the operator's explicit ask for this
+    job's backup, which is precisely what the standing policy requires. ``[]`` says never; a
+    job's own list always beats the inherited chain (explicit beats inherited).
     """
     return scoped_fallback_chain(
-        get_fallback_chain(cfg), None, pinned=_job_route_pinned(job), owner="cron job")
+        get_fallback_chain(cfg), job.get("fallback_providers"),
+        pinned=_job_route_pinned(job), owner="cron job")
 
 
 def _fallback_chain_phrase(job: Optional[dict] = None) -> str:
@@ -117,6 +123,19 @@ def _fallback_chain_phrase(job: Optional[dict] = None) -> str:
     config can't be read — never crash delivery.
     """
     if job is not None and _job_route_pinned(job):
+        own = job.get("fallback_providers")
+        if isinstance(own, list) and own:
+            # The job asked for its own backups (t_cf74c73c): name them, and never suggest
+            # --unpin — unpinning would change the route the operator deliberately pinned.
+            names = ", ".join(
+                f"{entry.get('provider')}/{entry.get('model')}"
+                for entry in own if isinstance(entry, dict) and entry.get("provider")
+            )
+            return (
+                f"This job walks its own backup list ({names}); none of them answered "
+                "either. `hermes cron edit <id> --fallback provider=model` changes that "
+                "list; a pinned job without one never falls back."
+            )
         return (
             "This job is pinned to its own provider/model, so it does not fall back to "
             f"`fallback_providers`; `hermes cron edit {job.get('id')} --unpin` lets it follow the "
