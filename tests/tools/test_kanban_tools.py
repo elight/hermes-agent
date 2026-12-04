@@ -9,6 +9,7 @@ Verifies:
 from __future__ import annotations
 
 import json
+import os
 
 import pytest
 
@@ -453,8 +454,14 @@ def test_schedule_parks_current_worker_with_reason(worker_env):
         assert kb.get_task(conn, worker_env).status == "scheduled"
         run = kb.latest_run(conn, worker_env)
         assert (run.outcome, run.summary) == ("scheduled", reason)
+        # §3(a): every accepted park payload carries ownership provenance; the
+        # pinned worker run owns the run it parks, so the stamp is "matched".
         assert any(
-            event.kind == "scheduled" and event.payload == {"reason": reason}
+            event.kind == "scheduled" and event.payload == {
+                "reason": reason,
+                "owner_run_id": int(os.environ["HERMES_KANBAN_RUN_ID"]),
+                "ownership": "matched",
+            }
             for event in kb.list_events(conn, worker_env)
         )
 
