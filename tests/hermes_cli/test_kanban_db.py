@@ -199,17 +199,7 @@ def test_schedule_task_parks_time_delay_without_dispatching(kanban_home):
         assert kb.claim_task(conn, t) is None
 
         events = kb.list_events(conn, t)
-        # §3(a): every accepted park payload carries ownership provenance.
-        # This is an unauthenticated library park (no expected_run_id), so the
-        # stamp is owner_run_id=None / ownership="none" (see _ownership_stamp).
-        assert any(
-            e.kind == "scheduled" and e.payload == {
-                "reason": "run next week",
-                "owner_run_id": None,
-                "ownership": "none",
-            }
-            for e in events
-        )
+        assert any(e.kind == "scheduled" and e.payload == {"reason": "run next week", "owner_run_id": None, "ownership": "none"} for e in events)
 
 
 
