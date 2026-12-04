@@ -57,6 +57,33 @@ ERR_QUOTA_WALL = (
     "pid 3656542 exited rate-limited (quota wall) — requeued without counting "
     "a failure"
 )
+# t_fe07a02e live victim, board island-of-misfit-cards task t_69607cbc,
+# VERBATIM last_failure_error (read-only, 2026-12-03). The wrapper is a
+# plain crash; the tail is the worker's own status prose describing CODE
+# ("warning still rate-limited at 300 s"). The healer's substring quota
+# test matched that prose: 38/38 passes 19:31–20:29Z UTC logged
+# ``heal_quota ... action=left_blocked`` and refused the crash ladder.
+ERR_PROSE_RATE_LIMITED = (
+    "pid 2226931 exited with code 1 Worker's last output: \" on an "
+    "origin/main baseline worktree** (same command, same venv, pass delta "
+    "exactly +17 = my new tests); proof posted as a PR comment. - "
+    "Constraints honoured: cap=1 default untouched, firecrawl untouched, "
+    "warning still rate-limited at 300 s. Now waiting on Levi's review; "
+    "will fix and re-request if he sends it back. Kanban owner refused: "
+    "Kanban owner silent for 187s: Gateway draining: update_paused\""
+)
+# The same poison through the OTHER guard: worker prose quoting tokens the
+# dispatcher's _RESPAWN_BLOCKER_RE matches (403, forbidden) while describing
+# a spec finding, not this run's death.
+ERR_PROSE_BLOCKER_TOKENS = (
+    "pid 2226999 exited with code 1 Worker's last output: \"the spec says "
+    "anonymous callers get 403 and the body word 'forbidden' — my tests "
+    "assert exactly that pair; this run died of an assertion, not auth\""
+)
+# A quota wall with no crash grammar at all: whole text is the diagnosis.
+ERR_LEGACY_QUOTA = (
+    "429 rate limit exceeded; upstream says try again in 60 s"
+)
 # Blocked-card pair reviewed live 2026-12-03 (review round-2, finding 1):
 # their tails open with ``Session: local-<64 hex>`` — 79 characters, a whole
 # fingerprint window — and the real cause only starts after it. The 8-hex
@@ -1521,6 +1548,75 @@ def test_census_population_classifies_every_group(conn) -> None:
     # And the classifier wrote nothing, as it must.
     assert conn.execute("SELECT count(*) FROM healer_task_state").fetchone()[0] == 0
     assert conn.execute("SELECT count(*) FROM healer_groups").fetchone()[0] == 0
+
+
+# ---------------------------------------------------------------------------
+# t_fe07a02e: the quota guard reads the dispatcher's diagnosis, never the
+# worker's quoted words. Live victim: t_69607cbc refused its crash ladder
+# 38/38 passes because the worker's own status prose said "rate-limited".
+# ---------------------------------------------------------------------------
+
+def _classify_one(conn, tid: str) -> tuple:
+    groups = {row["id"]: heal.classify_blocked(conn, dict(row))
+              for row in conn.execute(heal._BLOCKED_SCAN_SQL)}
+    return groups[tid]
+
+
+def test_prose_rate_limit_wording_in_tail_is_crash_not_quota(conn) -> None:
+    """The exact t_69607cbc poison: a plain crash whose WORKER TAIL quotes
+    quota-ish prose is a crash. The tail is evidence for humans and for
+    grouping, never a diagnosis (same doctrine as the respawn guard's
+    ``_RESPAWN_STAMP_SUPERSEDED``: a crash's stamped text is not a quota
+    wall, whatever words it contains)."""
+    tid = new_task(conn, title="prose-poisoned crash")
+    crash_park(conn, tid, ERR_PROSE_RATE_LIMITED)
+    group, fp, latest = _classify_one(conn, tid)
+    assert group == "crash"
+    assert latest == "gave_up"
+    assert fp == heal._error_fingerprint(ERR_PROSE_RATE_LIMITED)
+
+
+def test_prose_blocker_tokens_in_tail_is_crash_not_quota(conn) -> None:
+    """Same rule for the shared ``_RESPAWN_BLOCKER_RE`` path: 403/forbidden
+    quoted in worker prose must not park the card in the quota lane."""
+    tid = new_task(conn, title="prose 403 poison")
+    crash_park(conn, tid, ERR_PROSE_BLOCKER_TOKENS)
+    assert _classify_one(conn, tid)[0] == "crash"
+
+
+def test_guard_boundary_wrapper_and_legacy_still_classify(conn) -> None:
+    """The fix narrows the guard's region; it must not lose real walls.
+    A dispatcher-booked wall (canonical wrapper wording) and a legacy
+    non-crash-grammar stamp (whole text IS the diagnosis) both stay quota."""
+    t_wall = new_task(conn, title="real wall")
+    crash_park(conn, t_wall, ERR_QUOTA_WALL)
+    assert _classify_one(conn, t_wall)[0] == "quota"
+    t_legacy = new_task(conn, title="legacy stamp")
+    crash_park(conn, t_legacy, ERR_LEGACY_QUOTA)
+    assert _classify_one(conn, t_legacy)[0] == "quota"
+
+
+def test_prose_poisoned_card_orders_no_quota_and_ladders(conn) -> None:
+    """End-to-end for the victim shape: a real heal pass arms the crash
+    ladder for the prose-poisoned card and never orders the quota lane."""
+    tid = new_task(conn, title="victim shape")
+    crash_park(conn, tid, ERR_PROSE_RATE_LIMITED)
+    res = heal.heal_board(conn)
+    assert any(s["task_id"] == tid for s in res.scheduled)
+    assert not any(q["task_id"] == tid for q in res.quota)
+
+
+def test_prose_poisoned_card_with_explicit_block_is_deliberate(conn) -> None:
+    """The ordering trap: the quota branch runs BEFORE the deliberate
+    branch, so the prose poison used to outrank the worker's explicit
+    needs_input block. With the tail off the guard's region, the explicit
+    block wins, as it does for every other crash-shaped text."""
+    tid = new_task(conn, title="prose poison then deliberate block")
+    crash_park(conn, tid, ERR_PROSE_RATE_LIMITED)
+    kb.block_task(conn, tid, reason="needs input", kind="needs_input")
+    group, _, latest = _classify_one(conn, tid)
+    assert group == "deliberate"
+    assert latest == "blocked"
 
 
 def test_dry_run_on_legacy_board_without_healer_tables_changes_nothing(conn):

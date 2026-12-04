@@ -58,6 +58,12 @@ Hard invariants:
 
 * A quota/auth/rate-limit wall is never retried (``_RESPAWN_BLOCKER_RE`` plus
   the rate-limit wording stay off-limits — same doctrine as the dispatcher).
+  On dead-worker crash text a wall is recognised ONLY in the diagnostic
+  wrapper (death clause + spliced owner note); the quoted worker tail is
+  evidence for grouping and humans, never a diagnosis — quoted card prose
+  else fakes a wall forever (live defect t_fe07a02e: t_69607cbc's own
+  status sentence "warning still rate-limited at 300 s" refused its crash
+  ladder 38/38 passes).
 * A card whose parent is archived is never released (Evan's rule: it strands
   the child). Logged as ``heal_archived_parent`` and left alone.
 * Retry state lives in the board database (``healer_task_state`` /
@@ -83,6 +89,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Optional
 
 from hermes_cli import kanban_db as _kb
+from hermes_cli.kanban_worker_error import split_worker_error
 
 logger = logging.getLogger("hermes.kanban.healer")
 
@@ -96,6 +103,9 @@ _BUDGET_MARKER = "iteration budget exhausted"
 #: Quota/auth wording the healer must never retry, mirroring the dispatcher's
 #: own ``_RESPAWN_BLOCKER_RE`` doctrine (a quota wall clears with time, not
 #: with more worker spawns — the dispatcher's rate-limit cooldown owns it).
+#: Matched ONLY against the diagnostic region (``_quota_diagnosis``): these
+#: phrases in the worker's quoted tail are prose about other things, never
+#: a booking (t_fe07a02e).
 _QUOTA_MARKERS = (
     "rate-limited",
     "quota wall",
@@ -445,6 +455,25 @@ def _respawn_blocker_match(error_text: str) -> bool:
     return _kbd._RESPAWN_BLOCKER_RE.search((error_text or "")[:500]) is not None
 
 
+def _quota_diagnosis(error_text: str) -> str:
+    """The ONLY region the quota/auth guards may read (t_fe07a02e).
+
+    A dead-worker stitch has two authors: US (the death clause and the
+    spliced owner note — the diagnosis of how the run was booked) and the
+    WORKER (the quoted last output — its own prose: status sentences,
+    quoted card bodies, test copy). Any guard token can appear in the
+    worker's words as a quotation about something else — "warning still
+    rate-limited at 300 s" described CODE, not a wall, and refused
+    t_69607cbc's crash ladder on every pass. So on crash grammar the
+    guards match the wrapper only; text that does not match the crash
+    grammar is entirely our own diagnostic (rate-limit stamps, host
+    faults) and stays whole. The length cap rides the returned region,
+    so both guard tests see the same bounded window.
+    """
+    wrapper, _tail = split_worker_error(error_text)
+    return (wrapper or error_text or "")[:500]
+
+
 def classify_blocked(conn: sqlite3.Connection, task: dict) -> tuple[str, Optional[str], Optional[str]]:
     """Sort one ``blocked`` row into (group, fingerprint, latest_event_kind).
 
@@ -463,7 +492,14 @@ def classify_blocked(conn: sqlite3.Connection, task: dict) -> tuple[str, Optiona
     lowered = error.lower()
     if _BUDGET_MARKER in lowered:
         return "budget", _error_fingerprint(error), latest
-    if any(m in lowered for m in _QUOTA_MARKERS) or _respawn_blocker_match(error):
+    # The budget marker above stays a WHOLE-TEXT test on purpose: its
+    # canonical producer (the delegation tooling's exit line) lives in the
+    # worker's own words. The quota guards below read the diagnostic
+    # region only — a worker quotation has never booked a quota wall
+    # (t_fe07a02e; the dispatcher books walls structurally, by exit code).
+    diagnosis = _quota_diagnosis(error)
+    if (any(m in diagnosis.lower() for m in _QUOTA_MARKERS)
+            or _respawn_blocker_match(diagnosis)):
         return "quota", _error_fingerprint(error), latest
     if latest == "gave_up":
         return "crash", _error_fingerprint(error), latest
