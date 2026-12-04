@@ -133,6 +133,7 @@ export interface Translations {
     providerPathsLockedBanner?: string;
     providerPathReopen?: string;
     providerPathReopenCliHint?: string;
+    dashboardDeprecatedBanner?: string;
     dismiss?: string;
     /** First-run shared-metrics offer — optional, English fallback. */
     sharedMetricsTitle?: string;
