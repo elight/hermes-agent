@@ -364,7 +364,7 @@ def _record_expired_owed_rows(entries: list[dict]) -> bool:
                 list(expired) if isinstance(expired, list) else []) + entries
             inventory["runtimes"] = keep
             _write_record(path, record)
-    except Exception as exc:
+    except Exception as exc:  # health: allow BLE001 -- deliberate catch-all: any amend failure must leave every row owed, never break an update
         logger.debug("Fleet-restart obligation: owed-row expiry amend refused: %s", exc)
         return False
     return True
@@ -389,8 +389,8 @@ def _void_expired_owed_rows(owed: set[tuple[str, str]] | None,
 
     try:
         voided = voided_owed_rows(inventory)
-    except Exception as exc:  # the probe layer must never break a warning read
-        logger.debug("Owed-restart expiry probe failed; every row stays owed: %s", exc)
+    except Exception:  # health: allow BLE001 -- probe layer must never break a warning read; any error keeps every row owed
+        logger.debug("Owed-restart expiry probe failed; every row stays owed", exc_info=True)
         return owed
     if not voided:
         return owed

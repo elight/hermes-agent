@@ -101,7 +101,7 @@ def profile_is_unrunnable(profile: object) -> tuple[bool, str]:
         from hermes_constants import get_default_hermes_root
 
         profiles_dir = get_default_hermes_root() / "profiles"
-    except Exception:
+    except Exception:  # health: allow BLE001 -- any resolution failure is unknown, not dead: the row stays owed (fail-closed)
         return False, ""  # cannot resolve where profiles live — unknown, not dead
     home = profiles_dir / profile
     try:
