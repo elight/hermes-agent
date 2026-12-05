@@ -36,6 +36,9 @@ from hermes_cli.kanban_skill_guard import (
     validate_task_preload_on_assign,
 )
 from hermes_cli.kanban_db.task_skills import KNOWN_TOOLSET_NAMES, _normalize_task_skills
+from hermes_cli.worker_exit_codes import (  # facade surface: callers import these from this package
+    KANBAN_OWNER_WIRE_LOSS_EXIT_CODE, KANBAN_RATE_LIMIT_EXIT_CODE, KANBAN_TERMINAL_PROVIDER_EXIT_CODE,
+)
 from utils import unlink_files_older_than
 
 _log = logging.getLogger(__name__)
@@ -309,14 +312,8 @@ def _resolve_claim_ttl_seconds(ttl_seconds: Optional[int] = None) -> int:
 # fork -> /proc window can report a fresh worker dead.
 DEFAULT_CRASH_GRACE_SECONDS = 30
 
-# Worker exit "provider rate-limited": released WITHOUT counting a failure (the
-# breaker must never trip on a throttle). 75 == BSD EX_TEMPFAIL.
-KANBAN_RATE_LIMIT_EXIT_CODE = 75
-
-# Worker exit "provider rejected the configuration": credential revoked (401/403), model gone
-# (404), TLS chain broken — a retry cannot fix it, so the dispatcher parks the card blocked on
-# the FIRST occurrence instead of spending ``failure_limit`` identical spawns. 78 == BSD EX_CONFIG.
-KANBAN_TERMINAL_PROVIDER_EXIT_CODE = 78
+# Worker exit codes 75 / 78 / 79 live in ``worker_exit_codes.py`` next to the rest of that
+# vocabulary and are re-exported above; this file is over the FILE_LINES cap and may only shrink.
 
 
 def _resolve_crash_grace_seconds() -> int:
