@@ -194,7 +194,7 @@ class TestGarbageCollection:
         assert not (run_root / "b-dead").exists()
 
     def test_session_bound_roots_survive_the_run_bound(self, arms, tmp_path):
-        # b-* (a session's relocated basetemp) belongs to the *session* bound, not the
+        # b-* (a session's routed basetemp) belongs to the *session* bound, not the
         # per-attempt bound: a long suite with short attempts must not lose its basetemp.
         run_root = tmp_path / "run-root"
         _aged(run_root / "r-x", 1.5)     # past the 1h run bound
