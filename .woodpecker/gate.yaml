@@ -17,6 +17,13 @@
 
 when:
   event: [push, pull_request, manual]
+  # Excluded, not missing: on `nmm` the fast lane would run a diff
+  # against `main` that is exactly the upstream merge, and `.woodpecker/
+  # nmm-suite.yaml` already runs `scripts/check` with that same base as a
+  # subset of the full suite. Two verdicts on one commit is two ways to be
+  # ambiguous. Every other branch, and every PR, keeps the fast lane.
+  branch:
+    exclude: [nmm]
 
 labels:
   role: fast
