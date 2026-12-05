@@ -72,6 +72,7 @@ export const zhHantSettings = {
     plugins: {
       openFolder: '開啟桌面外掛資料夾',
       installModal: {
+        runInBackground: '在背景執行',
         installUncertain:
           'Hermes 已停止等待安裝結果，但外掛可能仍在安裝中。請關閉此視窗，重新掃描外掛清單後再嘗試安裝。',
         installFromGit: '從 Git 安裝',
@@ -131,8 +132,10 @@ export const zhHantSettings = {
       keysTools: '工具',
       keysSettings: '設定',
       mcp: 'MCP',
-      archivedChats: '已封存聊天',
+      archivedChats: '已封存對話',
       sessions: '工作階段',
+      usage: '用量',
+      system: '系統',
       backup: '備份與移轉',
       backupOnly: '備份',
       about: '關於',
@@ -1379,9 +1382,9 @@ export const zhHantSettings = {
         invoices: '發票',
         plan: '方案',
         paymentAndCredits: '支付與額度',
-        usage: '用量'
+        usage: '方案限制'
       },
-      usage: { title: '用量' },
+      usage: { title: '方案限制' },
       buyCredits: {
         customAmount: '自訂儲值金額',
         title: '立即購買額度',
