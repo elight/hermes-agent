@@ -610,6 +610,23 @@ class GatewaySuperseded(RuntimeError):
     can never succeed and must never be re-armed."""
 
 
+# Runs in a one-shot sibling interpreter rooted at this install, where a replayed gateway would
+# boot. The resume pass operates AFTER the code swap, and the update process must import no
+# checkout module in that territory (their paths resolve into the moved tree — the invariant
+# test_update_post_swap_imports guards): the host verdict therefore comes back as JSON from a
+# child instead of an in-process import. The supersession rule is computed against the real
+# outcome constants so host_attach stays the single source of its own semantics.
+_HOST_GUARD_PROBE = """
+import json, sys
+from pathlib import Path
+from gateway.host_attach import ATTACH, REFUSE, decide
+decision = decide(Path(sys.argv[1]), replace=(sys.argv[2] == "1"))
+superseded = decision.outcome == ATTACH or (
+    decision.outcome == REFUSE and not getattr(decision, "transient", False))
+print(json.dumps({"superseded": superseded, "message": decision.message}))
+"""
+
+
 def _host_guard_verdict(entry: dict) -> str | None:
     """Why this paused bare gateway is superseded by the host gateway, or None to replay it anyway.
 
@@ -620,19 +637,32 @@ def _host_guard_verdict(entry: dict) -> str | None:
     the answer. The transient verdicts (an owner whose served set is not published yet, "⏳") stay
     retryable: they are runtime observations, not terms (same ``transient`` distinction that picks
     exit 75 over 78 in ``gateway.run._host_decision_exit_code``), and parking the replay on one
-    would strand the profile."""
-    try:
-        from gateway.host_attach import ATTACH, REFUSE, decide
+    would strand the profile.
 
-        decision = decide(Path(entry["home"]), replace=("--replace" in entry.get("argv", [])))
+    The judgment asks ``gateway.host_attach.decide`` in a sibling process (see
+    ``_HOST_GUARD_PROBE`` for why it must never be an in-process import here). Any probe failure —
+    cannot spawn, timeout, garbage answer — means "no verdict, replay as before", mirroring how
+    ``gateway run`` treats a failed attach probe."""
+    import json
+
+    try:
+        probe = subprocess.run(
+            [sys.executable, "-c", _HOST_GUARD_PROBE, str(entry["home"]),
+             "1" if "--replace" in entry.get("argv", []) else "0"],
+            cwd=str(Path(__file__).resolve().parents[1]),
+            env=_bare_replay_env(str(entry["home"])),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,  # a non-zero probe child is a verdict-shaped fact, not an exception
+        )
+        verdict = json.loads(probe.stdout.splitlines()[-1]) if probe.returncode == 0 else None
     except Exception:  # health: allow BLE001 -- a broken host probe means "replay as before"
         logger.debug("host-gateway supersession probe for PID %s failed", entry.get("pid"), exc_info=True)
         return None
-    if decision.outcome == ATTACH:
-        return decision.message or "the host gateway already serves this profile"
-    if decision.outcome == REFUSE and not decision.transient:
-        return decision.message or "the host gateway owns this host and will not serve this profile"
-    return None
+    if not isinstance(verdict, dict) or not verdict.get("superseded"):
+        return None
+    return str(verdict.get("message") or "the host gateway owns this host and will not serve this profile")
 
 
 def _relaunch_command(entry: dict) -> list[str]:
@@ -649,8 +679,11 @@ def _relaunch_command(entry: dict) -> list[str]:
     store python, bootstrap, isolated mode), preserving everything recorded after the module
     token. Any other command is the operator's own launcher and passes through untouched."""
     argv = [str(arg) for arg in entry["argv"]]
-    for i, arg in enumerate(argv[:-1]):
-        if arg == "-m" and argv[i + 1] == "hermes_cli.main":
+    # The module token must sit at the interpreter position (right after argv[0], or after one
+    # interpreter flag). A deeper ``-m hermes_cli.main`` belongs to an operator launcher's own
+    # arguments; rewriting around it would corrupt a command that worked, not repair a broken one.
+    for i in (1, 2):
+        if i + 1 < len(argv) and argv[i] == "-m" and argv[i + 1] == "hermes_cli.main":
             from hermes_cli._launchers import runtime_command
 
             root = Path(__file__).resolve().parents[1]

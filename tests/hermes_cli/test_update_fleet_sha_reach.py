@@ -15,7 +15,7 @@ import pytest
 
 import hermes_cli.update_host_obligation as host_obligation
 import hermes_cli.update_cmd_fleet as fleet
-import hermes_cli.update_cmd_fleet_sha_reach as sha_reach
+from hermes_cli.update_cmd_fleet import sha_reach
 
 DEAD_SHA = "a6d60eda2aa6d0bf59189a79647ca8e35600a141"
 LIVE_SHA = "6765aaa0591c8c424b2fcd1280011445fbb5aa71"
@@ -82,6 +82,17 @@ def test_missing_object_is_proved_unreachable(monkeypatch):
     )
     _fake_git(monkeypatch, 128, stderr=f"fatal: Not a valid object name {DEAD_SHA}")
     assert sha_reach._ancestry_proof(DEAD_SHA) == "unreachable"
+
+
+def test_a_non_object_name_never_proves_absence(monkeypatch):
+    """``not a valid object name`` proves a lost commit only when the record named something
+    git could have held. A short non-hex token (a hand-written record, a test fixture string)
+    means the name never existed here — that is unknown, and the obligation must stand."""
+    monkeypatch.setattr(
+        "hermes_cli.build_info.get_code_identity", lambda: {"source": "git"}
+    )
+    _fake_git(monkeypatch, 128, stderr="fatal: Not a valid object name old")
+    assert sha_reach._ancestry_proof("old") == "unknown"
 
 
 def test_merge_base_says_yes_is_reachable(monkeypatch):
@@ -286,7 +297,7 @@ def test_newer_head_on_a_dead_sha_quarantines_instead_of_warning_forever(
 ):
     seen = []
     monkeypatch.setattr(
-        "hermes_cli.update_cmd_fleet_sha_reach.quarantine_if_unreachable",
+        "hermes_cli.update_cmd_fleet.sha_reach.quarantine_if_unreachable",
         lambda sha: seen.append(sha) or True,
     )
 
@@ -297,7 +308,7 @@ def test_newer_head_on_a_dead_sha_quarantines_instead_of_warning_forever(
 
 def test_still_dischargeable_debt_stays_with_the_newer_pull(_armed_facade, monkeypatch):
     monkeypatch.setattr(
-        "hermes_cli.update_cmd_fleet_sha_reach.quarantine_if_unreachable",
+        "hermes_cli.update_cmd_fleet.sha_reach.quarantine_if_unreachable",
         lambda sha: False,
     )
 

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import time
 from typing import Literal
 
@@ -26,12 +27,17 @@ logger = logging.getLogger(__name__)
 
 AncestryProof = Literal["reachable", "unreachable", "unknown"]
 
+# A git object id (full or abbreviated). Quarantine-qualifying proof of a lost object requires the
+# record to have named something git could have held in the first place.
+_OBJECT_ID = re.compile(r"\A[0-9a-fA-F]{7,64}\Z")
+
 
 def _ancestry_proof(expected_sha: str) -> AncestryProof:
     """Is *expected_sha* reachable from this checkout's HEAD — asked of git, WITHOUT fail-closed
     collapsing: ``checkout_contains`` reports an unknown probe as ``False``, and an unknown is not
     proof of absence. ``rc == 1`` from ``merge-base --is-ancestor`` is git's definite "no"; a
-    missing object ("not a valid object name") is a stronger no; everything else is unknown."""
+    missing object ("not a valid object name") for an object-id-shaped name is a stronger no;
+    everything else is unknown."""
     from hermes_cli.build_info import get_code_identity
 
     identity = get_code_identity() or {}
@@ -58,17 +64,20 @@ def _ancestry_proof(expected_sha: str) -> AncestryProof:
             # commit's whole history just to answer, and a fetched object is not the local truth.
             env={**noninteractive_git_env(), **NO_LAZY_FETCH_ENV},
         )
-    except Exception as exc:
+    except Exception as exc:  # health: allow BLE001 -- a failed probe is unknown, never proof: an unjudgeable debt keeps its obligation (fail-closed)
         logger.debug("SHA-reachability probe for %s failed: %s", expected_sha[:10], exc)
         return "unknown"
     if result.returncode == 0:
         return "reachable"
     if result.returncode == 1:
         return "unreachable"
-    if "not a valid object name" in (result.stderr or "").lower():
-        return (
-            "unreachable"  # the object itself is gone: no restart could ever serve it
-        )
+    if (
+        _OBJECT_ID.match(expected_sha)
+        and "not a valid object name" in (result.stderr or "").lower()
+    ):
+        return "unreachable"  # the object itself is gone: no restart could ever serve it
+    # ``not a valid object name`` for a NON-object token (a short word, a hand-written record)
+    # proves the name never existed here, not that a commit was lost: unknown, obligation stands.
     return "unknown"
 
 
@@ -83,7 +92,7 @@ def live_runtime_reports(expected_sha: str) -> bool | None:
         from hermes_cli.update_receipt import collect_fleet_versions
 
         fleet = collect_fleet_versions()
-    except Exception as exc:
+    except Exception as exc:  # health: allow BLE001 -- an unreadable fleet returns None: unknown, never proof the debt is safe to quarantine (fail-closed)
         logger.debug("SHA-reachability fleet probe failed: %s", exc)
         return None
     return any(str(row.get("code_sha") or "") == expected_sha for row in fleet or [])
