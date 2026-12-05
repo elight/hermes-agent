@@ -229,3 +229,82 @@ def put(plugin_dir: Path, declaration) -> None:
         return  # Something the JSON model cannot hold: compute it every time.
     _load()[str(plugin_dir)] = {"sig": signature, "json": encoded}
     _persist()
+# ------------------------------------------------------------------
+# Manifest-name rows (discovery): one stat check instead of one manifest parse
+# per plugin tree, per process. Discovery re-derives the same few hundred names on
+# every currency probe because 25 profiles re-walk the same bundled trees;
+# the parse memo in plugin_declarations dedupes within a process but not
+# across spawns. Names arrive in bursts (a whole discovery walk), so their
+# writes are batched: every NAME_FLUSH_ROWS rows and at process exit,
+# whichever comes first. A lost flush costs the next process one re-parse,
+# never a wrong answer.
+# -------------------------------------------------------------------
+
+MANIFEST_NAME_INPUT_NAMES = ("plugin.yaml", "plugin.yml", "plugin.json")
+NAME_FLUSH_ROWS = 16
+_NAME_KEY = "name\0"  # a path can never contain NUL: no collision with declaration keys
+MISS = object()  # get_manifest_name returns this for "no usable row" (a stored None means malformed)
+
+_pending_name_rows = 0
+_atexit_hooked = False
+
+def _name_signature(child: Path) -> str | None:
+    digest = hashlib.sha256()
+    try:
+        root = os.stat(child)
+    except OSError:
+        return None
+    digest.update(f"root\0{root.st_dev}\0{root.st_ino}".encode())
+    for name in MANIFEST_NAME_INPUT_NAMES:
+        if not _entry_facts(digest, name, child / name):
+            return None
+    return digest.hexdigest()
+
+
+def get_manifest_name(child: Path):
+    """The cached discovery name for the tree at *child), or ``MISS``.
+
+    A cached ``None`` is a real answer: the manifest exists and is malformed,
+    and discovery skips that tree exactly as it did when it parsed the file
+    itself.
+    """
+    signature = _name_signature(child)
+    if signature is None:
+        return MISS
+    entry = _load().get(_NAME_KEY + str(child))
+    if entry is None or entry["sig"] != signature:
+        return MISS
+    try:
+        value = json.loads(entry["json"])
+    except ValueError:
+        return MISS
+    return value if value is None or isinstance(value, str) else MISS
+
+
+def put_manifest_name(child: Path, name) -> None:
+    """Store a freshly derived discovery name; batched fail-open row."""
+    global _pending_name_rows, _atexit_hooked
+    if not (name is None or isinstance(name, str)):
+        return
+    signature = _name_signature(child)
+    if signature is None:
+        return
+    _load()[_NAME_KEY + str(child)] = {"sig": signature, "json": json.dumps(name)}
+    _pending_name_rows += 1
+    if _pending_name_rows >= NAME_FLUSH_ROWS:
+        flush()
+        return
+    if not _atexit_hooked:
+        import atexit
+        atexit.register(flush)
+        _atexit_hooked = True
+
+
+def flush() -> None:
+    """Write accumulated name rows to the cache file; fail-open."""
+    global _pending_name_rows
+    if _pending_name_rows and _memory is not None:
+        _pending_name_rows = 0
+        _persist()
+    else:
+        _pending_name_rows = 0

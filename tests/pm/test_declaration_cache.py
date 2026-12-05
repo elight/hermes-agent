@@ -190,3 +190,45 @@ def test_pyproject_without_project_table_keeps_legacy_path(tmp_path, monkeypatch
 
     monkeypatch.setattr(plugin_declarations, "_manifest_cache", {})
     assert read_python_declaration(member) == first
+
+
+def _names_isolated(monkeypatch):
+    monkeypatch.setattr(declaration_cache, "_pending_name_rows", 0)
+    monkeypatch.setattr(declaration_cache, "_atexit_hooked", True)
+
+
+def test_name_row_batches_until_the_flush_threshold(tmp_path, isolated_cache, monkeypatch):
+    """Name rows accumulate in memory and reach the file only in batches."""
+    _names_isolated(monkeypatch)
+    member = _member(tmp_path, "member", "name: mem\n")
+    assert declaration_cache.get_manifest_name(member) is declaration_cache.MISS
+    declaration_cache.put_manifest_name(member, "mem")
+    assert declaration_cache.get_manifest_name(member) == "mem"
+    assert not (isolated_cache / declaration_cache.CACHE_FILE_NAME).exists()
+    declaration_cache.flush()
+    document = json.loads((isolated_cache / declaration_cache.CACHE_FILE_NAME)
+                        .read_text(encoding="utf-8"))
+    row = document["entries"]["name\0" + str(member)]
+    assert json.loads(row["json"]) == "mem"
+
+
+def test_name_row_invalidates_on_a_manifest_edit(tmp_path, isolated_cache, monkeypatch):
+    """A manifest edit moves the watched stat identity: the row is dead."""
+    _names_isolated(monkeypatch)
+    member = _member(tmp_path, "member", "name: mem\n")
+    declaration_cache.put_manifest_name(member, "mem")
+    declaration_cache.flush()
+    (member / "plugin.yaml").write_text("name: mem2\n", encoding="utf-8")
+    assert declaration_cache.get_manifest_name(member) is declaration_cache.MISS
+
+
+def test_malformed_name_answer_crosses_processes(tmp_path, isolated_cache, monkeypatch):
+    """A cached None means malformed manifest: a real answer, not a miss."""
+    _names_isolated(monkeypatch)
+    member = tmp_path / "member"
+    member.mkdir()
+    (member / "plugin.json").write_text("{ not json", encoding="utf-8")
+    declaration_cache.put_manifest_name(member, None)
+    declaration_cache.flush()
+    monkeypatch.setattr(declaration_cache, "_memory", None)
+    assert declaration_cache.get_manifest_name(member) is None
