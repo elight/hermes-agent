@@ -9,9 +9,9 @@ Card: t_08d4ac5f. Code: `scripts/fork_sync_merge.py`. Tests:
 
 | Branch | What it is | Who may move it |
 |---|---|---|
-| `main` | production | only a merge of a PM-passed `nr-merged-main` |
+| `main` | production | only a merge of a PM-passed `nmm` |
 | `upstream-main` | plain mirror of `NousResearch/hermes-agent` `main` | the automation, by **fast-forward only** |
-| `nr-merged-main` | `main` + `upstream-main` | the automation (merge commits), and PRs that fix what upstream broke |
+| `nmm` (short for nr-merged-main) | `main` + `upstream-main` | the automation (merge commits), and PRs that fix what upstream broke |
 
 Two laws the whole design rests on:
 
@@ -19,10 +19,10 @@ Two laws the whole design rests on:
    fast-forward, either someone committed to the mirror or upstream rewrote
    history. Both are human decisions, so the automation refuses and files a
    card (`Exit.NOT_FF`).
-2. **`hermes update` may merge `nr-merged-main` into `main` only when every
-   commit on `main` is already in `nr-merged-main` and the PM passed that exact
+2. **`hermes update` may merge `nmm` into `main` only when every
+   commit on `main` is already in `nmm` and the PM passed that exact
    commit.** `scripts/fork_sync_merge.py plan` prints the two booleans that
-   answer that question (`main_in_target`, `nr_merged_main`).
+   answer that question (`main_in_target`, `nmm`).
 
 ## What each command does
 
@@ -32,9 +32,9 @@ python3 scripts/fork_sync_merge.py <command>
 
 | Command | Effect | Exit codes |
 |---|---|---|
-| `merge-main` | fork `main` → merge into `nr-merged-main` → push | 0 ok/no-op, 10 conflict, 12 target moved under us |
-| `sync-upstream` | fast-forward `upstream-main` from NousResearch `main`, then merge it into `nr-merged-main` | 0, 10, 11 mirror not fast-forwardable, 12 |
-| `check-ci` | if the Woodpecker gate on `nr-merged-main`'s tip failed, file a card | 0, 13 CI failed |
+| `merge-main` | fork `main` → merge into `nmm` → push | 0 ok/no-op, 10 conflict, 12 target moved under us |
+| `sync-upstream` | fast-forward `upstream-main` from NousResearch `main`, then merge it into `nmm` | 0, 10, 11 mirror not fast-forwardable, 12 |
+| `check-ci` | if the Woodpecker gate on `nmm`'s tip failed, file a card | 0, 13 CI failed |
 | `plan` | read-only JSON forecast: gap sizes, and whether merging upstream into fork `main` conflicts | 0 |
 
 Global flags: `--dry-run` (log what would be pushed, write nothing),
@@ -51,11 +51,11 @@ Step 4).
 ## Where the branches come from (bootstrap, one-time)
 
 `sync-upstream` creates `upstream-main` itself when the fork branch is missing
-(`event=mirror_created`). `nr-merged-main` it will **not** invent — the first
+(`event=mirror_created`). `nmm` it will **not** invent — the first
 run says so and stops:
 
 ```
-event=error reason=fork branch nr-merged-main does not exist; bootstrap it first (docs/fork-sync.md)
+event=error reason=fork branch nmm does not exist; bootstrap it first (docs/fork-sync.md)
 ```
 
 What was actually done here, and what it means, is smaller than "merge upstream"
@@ -63,7 +63,7 @@ What was actually done here, and what it means, is smaller than "merge upstream"
 nothing but our own `main`:
 
 ```
-nr-merged-main   e94a8aaca2   == fork main at bootstrap time; upstream NOT yet merged
+nmm   e94a8aaca2   == fork main at bootstrap time; upstream NOT yet merged
 upstream-main    6626c16874   == upstream/main at bootstrap time (mirror, zero commits of ours)
 ```
 
@@ -74,7 +74,7 @@ parentage it does not have. Two consequences, both intended:
 - The first `sync-upstream` tick will try to merge the entire upstream delta at
   once (~4,900 commits when this was written). Do not arm the sync cron before
   the gap is landed in steps.
-- `merge-main` is already useful today: it keeps `nr-merged-main` containing
+- `merge-main` is already useful today: it keeps `nmm` containing
   every commit of `main`, which is the precondition the `hermes update` rule
   checks. It is idempotent, so it is harmless while the upstream work is still
   ahead of us.
@@ -99,7 +99,7 @@ exec python3 /path/to/hermes-agent/scripts/fork_sync_merge.py merge-main
 ```
 
 ```bash
-# Automation A — every push to main lands in nr-merged-main within 15 min
+# Automation A — every push to main lands in nmm within 15 min
 hermes cron create '*/15 * * * *' --name fork-sync-merge-main --no-agent \
   --deliver local --script fork_sync_merge_main.sh
 
@@ -141,20 +141,20 @@ abort, target untouched, one card — but that failure is avoidable noise.
 ## Ship order for this change
 
 The CI lane is the part with a sequencing trap: the poller builds a branch's
-head **as that head was when the build started**, so a `nr-merged-main` commit
-made while `nr-merged-suite.yaml` is still not on `main` gets polled, sees only
+head **as that head was when the build started**, so a `nmm` commit
+made while `nmm-suite.yaml` is still not on `main` gets polled, sees only
 `gate.yaml`, and runs the fast lane. Concretely, this happened during development:
 the bootstrap tip `e94a8aaca2` carries `ci/woodpecker/manual/gate`, not the suite.
 Therefore:
 
 1. merge the PR to `main`;
-2. land something on `main` (any merge commit) so `nr-merged-main` advances onto
+2. land something on `main` (any merge commit) so `nmm` advances onto
    a commit whose tree contains both lane files;
 3. check `gh api repos/elight/hermes-agent/commits/<new-target-tip>/status` and
-   expect the suite context `ci/woodpecker/manual/nr-merged-suite`, not the gate.
+   expect the suite context `ci/woodpecker/manual/nmm-suite`, not the gate.
 
 Step 3 is the only proof that requirement 4 of the card ("Woodpecker runs the
-full suite on every new `nr-merged-main` commit") is live rather than intended.
+full suite on every new `nmm` commit") is live rather than intended.
 
 ## CI: two lanes, one commit each
 
@@ -166,8 +166,8 @@ trusting a timestamp.
 
 | File | Runs on | Label | Content |
 |---|---|---|---|
-| `.woodpecker/gate.yaml` | every branch and PR **except** `nr-merged-main` | `fast` | `scripts/check --base <merge-base>` (~165 s) |
-| `.woodpecker/nr-merged-suite.yaml` | commits on `nr-merged-main` only | `slow` | `scripts/check`, then `scripts/run_tests.sh` — the full suite |
+| `.woodpecker/gate.yaml` | every branch and PR **except** `nmm` | `fast` | `scripts/check --base <merge-base>` (~165 s) |
+| `.woodpecker/nmm-suite.yaml` | commits on `nmm` only | `slow` | `scripts/check`, then `scripts/run_tests.sh` — the full suite |
 
 The split is deliberate. The suite is large (~65,000 collected tests across
 ~1,500 files) and no wall-clock figure for it is quoted here on purpose: the
@@ -181,18 +181,18 @@ The poller publishes the verdict to GitHub as a commit status — measured on
 three recent fork commits, each carrying `ci/woodpecker/manual/gate` with
 `state=success`. That is what makes `check-ci` possible at all.
 
-`nr-merged-main` is *excluded* from the fast lane rather than left to it: on
+`nmm` is *excluded* from the fast lane rather than left to it: on
 that branch the fast lane's diff against `main` is exactly the upstream merge,
 and the suite file runs the same `scripts/check` with the same base as a subset
 of its work. One commit, one verdict.
 
 `check-ci` matches any status context starting `ci/woodpecker/`, so it reports
-the suite lane (`ci/woodpecker/manual/nr-merged-suite`) exactly as it reports
+the suite lane (`ci/woodpecker/manual/nmm-suite`) exactly as it reports
 the gate lane.
 
 ## Branch locks: what GitHub actually enforces
 
-Both `upstream-main` and `nr-merged-main` carry a branch-protection rule:
+Both `upstream-main` and `nmm` carry a branch-protection rule:
 
 ```
 allow_force_pushes = false      allow_deletions = false      enforce_admins = true
@@ -232,7 +232,7 @@ the one that sends `"restrictions": null` explicitly.
 weekly tick and wrong for the first one: when this program started the fork was
 ~4,900 upstream commits behind, and one merge of that size is not reviewable and
 not debuggable when it goes red. The card's rule is a few hundred upstream
-commits per step, each its own PR into `nr-merged-main`, each green in CI.
+commits per step, each its own PR into `nmm`, each green in CI.
 
 A step is a plain merge of a chosen upstream commit, not of the mirror tip:
 
@@ -240,10 +240,10 @@ A step is a plain merge of a chosen upstream commit, not of the mirror tip:
 STEP=<upstream sha a few hundred commits along>
 $SCRIPT --state-dir "$TMPDIR/fork-sync-step" --dry-run plan | python3 -m json.tool
 git -C ~/.hermes/fork-sync/hermes-agent merge-tree --write-tree --no-messages \
-    refs/remotes/origin/nr-merged-main "$STEP"        # rc 0 => this step is clean
+    refs/remotes/origin/nmm "$STEP"        # rc 0 => this step is clean
 ```
 
-`plan`'s `upstream_merges_cleanly` forecasts against `nr-merged-main`, never
+`plan`'s `upstream_merges_cleanly` forecasts against `nmm`, never
 against `upstream-main`: the mirror is not a merge surface, and forecasting
 against it reports "clean" for a gap that will actually conflict. If the step
 conflicts, shrink it until `merge-tree` is clean, then perform the merge on a
@@ -265,10 +265,10 @@ The lines that matter:
 | `noop_already_contains` | target already has the source | none, idempotent |
 | `mirror_created` / `mirror_fast_forwarded` / `mirror_current` | mirror legs of `sync-upstream` | none |
 | `dry_run_merge` / `dry_run_push` | `--dry-run`, nothing written | none |
-| `conflict` | merge aborted, target untouched, card filed | resolve on a PR into `nr-merged-main` |
+| `conflict` | merge aborted, target untouched, card filed | resolve on a PR into `nmm` |
 | `push_rejected_remote_moved` | someone else moved the target mid-tick; lease refused the push; card filed | read the other push, re-run |
 | `mirror_not_ff` | mirror law broken; card filed | human decides which side is wrong |
-| `ci_failed` | gate red on the target tip; card filed | fix on `nr-merged-main` |
+| `ci_failed` | gate red on the target tip; card filed | fix on `nmm` |
 | `ci_ok_or_pending` | no failing Woodpecker context | none (pending stays silent) |
 | `card_cli_missing` | `hermes` not on PATH, the card was **not** filed | fix PATH |
 
@@ -279,11 +279,11 @@ gives one card no matter how many ticks hit it.
 
 **Conflict (exit 10).** The target was left exactly as found; the card lists
 the conflicted paths (read before `git merge --abort`, so the list is real).
-Resolve on a branch off `nr-merged-main`, as a PR, with the full suite green.
+Resolve on a branch off `nmm`, as a PR, with the full suite green.
 Never resolve by deleting one side. Record each file's verdict in
 `docs/fork-patches.md`. The next tick merges cleanly on its own.
 
-**Target moved (exit 12).** A human or another job pushed to `nr-merged-main`
+**Target moved (exit 12).** A human or another job pushed to `nmm`
 while the merge was running. Nothing was written — the push was leased to the
 tip we actually merged onto and the server refused it. Read what landed, then
 re-run the same command: it merges onto the new tip.
@@ -295,7 +295,7 @@ If upstream rewrote history, escalate to Evan — resetting the mirror is his
 call, never the automation's.
 
 **CI red (exit 13).** The card carries the failing contexts, the CI links, and
-both SHAs. Fix on `nr-merged-main` through review; `main` is untouched either
+both SHAs. Fix on `nmm` through review; `main` is untouched either
 way.
 
 ## Push safety, and why the card's wording says "never force push"

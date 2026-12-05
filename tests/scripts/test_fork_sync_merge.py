@@ -116,7 +116,7 @@ class Rig:
 
 
 def build_rig(root: Path, bootstrapped: bool = True) -> Rig:
-    """Rig with upstream-main (mirror) and, if bootstrapped, nr-merged-main on the fork.
+    """Rig with upstream-main (mirror) and, if bootstrapped, nmm on the fork.
 
     Main starts with an edit to a disjoint file (fork.txt); the mirror never
     carries a commit of ours. The conflict appears in the real order of
@@ -124,7 +124,7 @@ def build_rig(root: Path, bootstrapped: bool = True) -> Rig:
     shared.txt green on the target, and only then does advance_main() touch
     that same file. Disjoint main pushes always merge clean, exactly like an
     ordinary push under cron A.
-    ``bootstrapped``: nr-merged-main = main merged with upstream-main@up1.
+    ``bootstrapped``: nmm = main merged with upstream-main@up1.
     """
     rig = Rig(root)
     seed = rig.seed
@@ -143,7 +143,7 @@ def build_rig(root: Path, bootstrapped: bool = True) -> Rig:
         # at bootstrap; the clash is staged later by advance_upstream().
         _git(seed, "checkout", "--quiet", "-B", "nr", main_sha)
         _git(seed, "merge", "--quiet", "--no-ff", "-m", "bootstrap merge", rig.up1_sha)
-        _git(seed, "push", "--quiet", "fork", "refs/heads/nr:refs/heads/nr-merged-main")
+        _git(seed, "push", "--quiet", "fork", "refs/heads/nr:refs/heads/nmm")
     return rig
 
 
@@ -153,13 +153,13 @@ def build_rig(root: Path, bootstrapped: bool = True) -> Rig:
 def test_clean_merge_pushes_merge_commit_containing_main_head(tmp_path):
     rig = build_rig(tmp_path)
     main_sha = rig.advance_main()
-    before = rig.remote_sha("nr-merged-main")
+    before = rig.remote_sha("nmm")
     assert main_sha and before
 
     proc = rig.run("merge-main")
     assert proc.returncode == 0, proc.stderr
 
-    after = rig.remote_sha("nr-merged-main")
+    after = rig.remote_sha("nmm")
     assert after not in (None, before)
     assert _git(rig.fork, "merge-base", "--is-ancestor", main_sha, after) == ""
     assert _git(rig.fork, "merge-base", "--is-ancestor", before, after) == ""
@@ -169,23 +169,23 @@ def test_clean_merge_pushes_merge_commit_containing_main_head(tmp_path):
 
 def test_noop_when_target_already_contains_main(tmp_path):
     rig = build_rig(tmp_path)
-    first = rig.remote_sha("nr-merged-main")
+    first = rig.remote_sha("nmm")
 
     proc = rig.run("merge-main")
     assert proc.returncode == 0
     assert "noop_already_contains" in proc.stdout
-    assert rig.remote_sha("nr-merged-main") == first
+    assert rig.remote_sha("nmm") == first
 
 
 def test_dry_run_logs_intention_and_pushes_nothing(tmp_path):
     rig = build_rig(tmp_path)
     rig.advance_main()
-    before = rig.remote_sha("nr-merged-main")
+    before = rig.remote_sha("nmm")
 
     proc = rig.run("--dry-run", "merge-main")
     assert proc.returncode == 0, proc.stderr
     assert "dry_run_merge" in proc.stdout
-    assert rig.remote_sha("nr-merged-main") == before
+    assert rig.remote_sha("nmm") == before
 
 
 # --- conflict path ----------------------------------------------------------
@@ -199,17 +199,17 @@ def test_conflict_stops_cleanly_target_untouched_and_card_filed(tmp_path):
     rig.advance_upstream("UPSTREAM rewrote shared\n", path="shared.txt")
     assert rig.run("sync-upstream").returncode == 0, "fixture: upstream step must be green"
     main_sha = rig.advance_main("OURS again (fork rewrote shared)\n", path="shared.txt")
-    before = rig.remote_sha("nr-merged-main")
+    before = rig.remote_sha("nmm")
 
     proc = rig.run("merge-main")
     assert proc.returncode == 10, proc.stdout
-    assert rig.remote_sha("nr-merged-main") == before
+    assert rig.remote_sha("nmm") == before
 
     cards = rig.cards(proc)
     assert len(cards) == 1
     card = cards[0]
-    assert card["kind"] == "main->nr-merged-main"
-    assert card["key"] == f"fork-sync:main->nr-merged-main:{main_sha}"
+    assert card["kind"] == "main->nmm"
+    assert card["key"] == f"fork-sync:main->nmm:{main_sha}"
     assert "shared.txt" in card["body"]
     assert main_sha in card["body"]
 
@@ -240,7 +240,7 @@ def test_remote_moved_during_merge_refuses_push(tmp_path):
     rig.advance_upstream("UPSTREAM rewrote shared\n", path="shared.txt")
     assert rig.run("sync-upstream").returncode == 0
     rig.advance_main()
-    base = rig.remote_sha("nr-merged-main")
+    base = rig.remote_sha("nmm")
     assert base
 
     hook = rig.state / ".git" / "hooks" / "pre-push"
@@ -263,7 +263,7 @@ open("rival.txt", "w").write("rival\\n")
 git("add", "rival.txt")
 git("-c", "user.name=Rival", "-c", "user.email=rival@example.invalid",
     "commit", "--quiet", "-m", "rival push")
-git("push", "--quiet", fork, "refs/heads/rival:refs/heads/nr-merged-main")
+git("push", "--quiet", fork, "refs/heads/rival:refs/heads/nmm")
 sys.exit(0)
 """, encoding="utf-8")
     hook.chmod(0o755)
@@ -271,7 +271,7 @@ sys.exit(0)
     proc = rig.run("merge-main")
     assert proc.returncode == 12, proc.stdout
     assert "push_rejected_remote_moved" in proc.stdout
-    rival = rig.remote_sha("nr-merged-main")
+    rival = rig.remote_sha("nmm")
     assert rival and rival != base          # the rival landed...
     # ...and the automation neither overwrote it nor merged into it:
     # the fork tip is exactly the rival commit.
@@ -327,7 +327,7 @@ def _fake_gh(rig: Rig, state: str) -> None:
 def test_check_ci_failure_cards_once_with_sha_key(tmp_path):
     rig = build_rig(tmp_path)
     rig.run("merge-main")
-    target = rig.remote_sha("nr-merged-main")
+    target = rig.remote_sha("nmm")
     _fake_gh(rig, "failure")
 
     proc = rig.run("check-ci")

@@ -1,10 +1,10 @@
-# Full test suite on nr-merged-main (card t_08d4ac5f requirement 4).
+# Full test suite on nmm (card t_08d4ac5f requirement 4).
 #
 # `.woodpecker/gate.yaml` is the fast lane: `scripts/check` in ~165 s, and it is
 # what every PR and every `main` push waits on. That is deliberately *not* the
 # full suite — making PRs wait 40+ minutes for a lint-sized change would train
 # everyone to ignore CI. The full suite belongs on the one branch whose whole
-# job is to absorb upstream damage: `nr-merged-main`, where Nous commits meet
+# job is to absorb upstream damage: `nmm`, where Nous commits meet
 # our 110, and where a breakage is cheap to fix because nothing deploys from it.
 #
 # There is no webhook on this server (ADR-222): a poller on llmbox watches every
@@ -20,7 +20,7 @@
 
 when:
   event: [push, manual]
-  branch: nr-merged-main
+  branch: nmm
 
 labels:
   role: slow

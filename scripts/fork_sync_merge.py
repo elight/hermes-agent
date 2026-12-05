@@ -3,18 +3,19 @@
 
 The branch model this automates (Evan's ruling, 2026-12-05):
 
-- ``main``            production; only moves by merging a PM-passed ``nr-merged-main``.
+- ``main``            production; only moves by merging a PM-passed ``nmm``.
 - ``upstream-main``   plain mirror of NousResearch/hermes-agent ``main``. No commits
                       of ours, ever. It moves only by fast-forward.
-- ``nr-merged-main``  ``main`` merged with ``upstream-main``. Breakages from upstream
+- ``nmm``           ``main`` merged with ``upstream-main`` (short for
+                      nr-merged-main). Breakages from upstream
                       are fixed here, through normal PR review and CI.
 
 Commands (one cron job each; both are safe to run at any time, repeatedly):
 
-    merge-main      fetch fork main, merge it into nr-merged-main, push.
+    merge-main      fetch fork main, merge it into nmm, push.
     sync-upstream   fast-forward the upstream-main mirror from NousResearch main,
-                    then merge it into nr-merged-main, pushing each leg.
-    check-ci        if the gate on nr-merged-main's tip has failed, file a card.
+                    then merge it into nmm, pushing each leg.
+    check-ci        if the gate on nmm's tip has failed, file a card.
     plan            read-only JSON: the current gap and whether merging
                     upstream main into fork main would conflict.
 
@@ -58,7 +59,7 @@ FORK_URL_DEFAULT = "https://github.com/elight/hermes-agent.git"
 UPSTREAM_URL_DEFAULT = "https://github.com/NousResearch/hermes-agent.git"
 MAIN_BRANCH = "main"
 MIRROR_BRANCH = "upstream-main"
-TARGET_BRANCH = "nr-merged-main"
+TARGET_BRANCH = "nmm"
 
 KANBAN_BOARD = "hermes-agent"
 KANBAN_ASSIGNEE = "code-monkey"
@@ -66,7 +67,7 @@ WOODPECKER_CONTEXT_PREFIX = "ci/woodpecker/"
 GIT_TIMEOUT_S = 600
 CARD_TIMEOUT_S = 120
 STATE_DIR_DEFAULT = "~/.hermes/fork-sync/hermes-agent"
-IDENTITY = ("ForkSync automation", "fork-sync@llmbox.local")
+IDENTITY = ("ForkSync automation", "fork-sync@hermes.local")
 
 
 class Exit(IntEnum):
@@ -339,7 +340,7 @@ def cmd_merge_main(git: Git, cfg: Config) -> Exit:
     # ls-remote only names the tip; merge needs the objects in this clone.
     sync_fork_ref(git, cfg.source_branch)
     source_ref = f"refs/remotes/origin/{cfg.source_branch}"
-    return merge_branch(git, cfg, source_ref, source_sha, "main->nr-merged-main")
+    return merge_branch(git, cfg, source_ref, source_sha, "main->nmm")
 
 
 def cmd_sync_upstream(git: Git, cfg: Config) -> Exit:
@@ -372,7 +373,7 @@ def cmd_sync_upstream(git: Git, cfg: Config) -> Exit:
     source_ref = f"refs/remotes/origin/{cfg.mirror_branch}"
     if not cfg.dry_run:
         git.run("update-ref", source_ref, mirror_sha)
-    return merge_branch(git, cfg, source_ref, mirror_sha, "upstream-main->nr-merged-main")
+    return merge_branch(git, cfg, source_ref, mirror_sha, "upstream-main->nmm")
 
 
 def _gh_status(sha: str) -> dict[str, Any]:
@@ -423,7 +424,7 @@ def cmd_plan(git: Git, cfg: Config) -> Exit:
     upstream_sha = fetch_upstream_main(git)
     plan = {
         "fork_main": main_sha,
-        "nr_merged_main": target_sha,
+        "nmm": target_sha,
         "mirror_on_fork": mirror_tip,
         "upstream_main": upstream_sha,
         "mirror_is_ancestor_of_upstream": bool(mirror_tip) and git.contains(mirror_tip, upstream_sha),
@@ -444,7 +445,7 @@ def _count(git: Git, source: str, target: str, other_side: str) -> int:
 
     With no target branch everything on `source` is missing, so count from the
     merge-base with the other side of the fork — the same reference `rev-list
-    a...b` uses, and a real number instead of a shrug when nr-merged-main does
+    a...b` uses, and a real number instead of a shrug when nmm does
     not exist yet.
     """
     if not source:
