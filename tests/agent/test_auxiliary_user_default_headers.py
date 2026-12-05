@@ -69,8 +69,12 @@ class TestAuxClientHonorsUserDefaultHeaders:
         assert headers.get("User-Agent") == "curl/8.7.1"
         assert headers.get("X-Extra") == "1"
 
-    def test_custom_provider_no_override_sends_no_user_agent(self, tmp_path):
-        """Without config, the aux client injects nothing — SDK defaults apply."""
+    def test_custom_provider_no_override_sends_aux_lane_marker(self, tmp_path):
+        """Without a user override the aux custom lane sends the ``hermes-aux/<ver>`` marker.
+
+        This assertion previously demanded no User-Agent at all; the lane marker (t_010dc2b8)
+        is the deliberate replacement — endpoint-side caller attribution (llmbox gpud
+        services/llm-clients.json) needs to name aux traffic apart from chat."""
         _write_config(tmp_path, {
             "model": {
                 "default": "my-custom-model",
@@ -78,6 +82,7 @@ class TestAuxClientHonorsUserDefaultHeaders:
                 "base_url": "http://localhost:8080/v1",
             },
         })
+        from hermes_cli.version_info import hermes_user_agent
         with patch("agent.auxiliary_client.OpenAI") as mock_openai:
             mock_openai.return_value = MagicMock()
             from agent.auxiliary_client import resolve_provider_client
@@ -85,7 +90,7 @@ class TestAuxClientHonorsUserDefaultHeaders:
 
         assert client is not None
         headers = mock_openai.call_args.kwargs.get("default_headers", {}) or {}
-        assert "User-Agent" not in headers
+        assert headers.get("User-Agent") == hermes_user_agent("hermes-aux")
 
     def test_named_custom_provider_honors_override(self, tmp_path):
         """A `custom_providers:` entry's aux calls also honor model.default_headers.
