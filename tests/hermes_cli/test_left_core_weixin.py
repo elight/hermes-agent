@@ -14,6 +14,9 @@ from pathlib import Path
 import pytest
 
 import hermes_cli.left_core_migration as lcm
+from hermes_cli.left_core_migration import homes as lcm_homes
+from hermes_cli.left_core_migration import locks as lcm_locks
+from hermes_cli.left_core_migration import migrate as lcm_migrate
 import hermes_yaml as yaml
 from tests.hermes_cli.plugin_worker_support import (
     isolated_python as isolated_python,  # noqa: PLC0414 -- the self-alias is load-bearing: it suppresses F811 for the pytest fixture parameter shadowing this import
@@ -25,7 +28,7 @@ _CREDS = "WEIXIN_ACCOUNT_ID=acc1\nWEIXIN_TOKEN=tok1\n"
 
 @pytest.fixture(autouse=True)
 def _fresh(monkeypatch):
-    monkeypatch.setattr(lcm, "_attempted", set())
+    monkeypatch.setattr(lcm_migrate, "_attempted", set())
     for name in ("WEIXIN_ACCOUNT_ID", "WEIXIN_TOKEN"):
         monkeypatch.delenv(name, raising=False)
     import hermes_cli.memory_provider_migration as mpm
@@ -237,7 +240,7 @@ def _send_only_home_with_installer_in_flight(tmp_path, *, mode: str = "places"):
     signals = tmp_path / "signals"
     signals.mkdir()
     child = subprocess.Popen([sys.executable, "-c", _INSTALLER_CHILD, str(home), str(signals), mode],
-                             env={**os.environ, "HERMES_HOME": str(home)}, cwd=str(Path(lcm.__file__).parents[1]))
+                             env={**os.environ, "HERMES_HOME": str(home)}, cwd=str(Path(lcm.__file__).parents[2]))
     wait_until(lambda: (signals / "holding").exists(), timeout=60, what="installer child holding the lock")
     return home, signals, child
 
@@ -260,8 +263,8 @@ def _run_send(monkeypatch, home, *, on_wait=None, install=None):
     monkeypatch.setattr(default_plugins, "installer_lock", installer_lock)
     monkeypatch.setattr(send_cmd, "_load_hermes_env", lambda: None)  # the predicate reads the home's .env itself
     monkeypatch.setattr(send_mod, "send_message_tool",
-                        lambda args: (seen.append(lcm._plugins_listed(home, ("weixin",))[0]), '{"success": true}')[1])
-    monkeypatch.setattr(lcm, "_install_into", lambda home, consent=None: install or pytest.fail("installed a second copy"))
+                        lambda args: (seen.append(lcm_homes._plugins_listed(home, ("weixin",))[0]), '{"success": true}')[1])
+    monkeypatch.setattr(lcm_migrate, "_install_into", lambda home, consent=None: install or pytest.fail("installed a second copy"))
     with pytest.raises(SystemExit):
         send_cmd.cmd_send(argparse.Namespace(to="weixin:wxid_x", message="hi", file=None, subject=None,
                                              mentions=None, list_targets=False, json=True, quiet=True))
@@ -326,7 +329,7 @@ def test_a_send_that_outwaits_its_budget_says_the_installer_is_busy(tmp_path, mo
     """Past the bounded wait the send fails, and says why: another process is installing plugins, retry; never
     only the generic unknown-platform error with an install command that would race the running install."""
     from gateway.outbound.targets import unknown_platform_error
-    monkeypatch.setattr(lcm, "_STARTUP_LOCK_WAIT", 1.0)
+    monkeypatch.setattr(lcm_locks, "_STARTUP_LOCK_WAIT", 1.0)
     home, signals, child = _send_only_home_with_installer_in_flight(tmp_path)
     try:
         _run_send(monkeypatch, home, on_wait=lambda: None)
@@ -416,7 +419,7 @@ def test_update_skips_a_profile_whose_default_weixin_was_removed_and_still_migra
         homes.append(home)
     first, second = homes
     monkeypatch.setattr(ps, "dependency_homes", lambda: homes)
-    monkeypatch.setattr(lcm, "_home_consent", lambda home: True)
+    monkeypatch.setattr(lcm_migrate, "_home_consent", lambda home: True)
     real_lock = default_plugins.installer_lock
     entered: list[int] = []
 
@@ -435,7 +438,7 @@ def test_update_skips_a_profile_whose_default_weixin_was_removed_and_still_migra
             (home / "plugins" / name).mkdir(parents=True, exist_ok=True)
             return {"ok": True}
         return install
-    monkeypatch.setattr(lcm, "_install_into", install_into)
+    monkeypatch.setattr(lcm_migrate, "_install_into", install_into)
     said: list[str] = []
     assert lcm.migrate_all_homes(say=said.append) == ["weixin"]
     assert installed == [second]
@@ -446,42 +449,43 @@ def test_update_skips_a_profile_whose_default_weixin_was_removed_and_still_migra
 # on main, Weixin plugin or not: the bundle carried core tools only. It stays out of every listing.
 def test_a_mixed_list_naming_hermes_weixin_keeps_its_core_tools_and_an_unchecked_one_stays_off():
     from hermes_cli import tools_config
+    from tools import toolsets
     config = {"platform_toolsets": {"telegram": ["hermes-weixin", "file"]}}
-    enabled = tools_config._get_platform_tools(config, "telegram")
+    enabled = toolsets._get_platform_tools(config, "telegram")
     assert enabled >= {"file", "terminal", "web"}
     tools_config._save_platform_tools(config, "telegram", enabled - {"terminal"})
     assert "hermes-weixin" not in config["platform_toolsets"]["telegram"]
-    assert "terminal" not in tools_config._get_platform_tools(config, "telegram")
+    assert "terminal" not in toolsets._get_platform_tools(config, "telegram")
 
 
 def test_a_bare_hermes_weixin_row_reads_as_its_core_tools_without_the_plugin():
     from hermes_cli import tools_config
-    from toolsets import TOOLSETS, get_toolset_names
+    from tools import toolsets
+    from tools.toolsets import TOOLSETS, get_toolset_names
     config = {"platform_toolsets": {"telegram": ["hermes-weixin"]}}
-    enabled = tools_config._get_platform_tools(config, "telegram")
+    enabled = toolsets._get_platform_tools(config, "telegram")
     assert enabled >= {"file", "terminal", "web"}
     tools_config._save_platform_tools(config, "telegram", enabled)
-    assert tools_config._get_platform_tools(config, "telegram") >= {"file", "terminal", "web"}
+    assert toolsets._get_platform_tools(config, "telegram") >= {"file", "terminal", "web"}
     assert "hermes-weixin" not in get_toolset_names()
     assert "hermes-weixin" not in TOOLSETS["hermes-gateway"]["includes"]
 
 
 def test_an_mcp_server_named_hermes_weixin_does_not_shadow_the_old_preset(monkeypatch):
-    import toolsets
-    from hermes_cli import tools_config
+    from tools import toolsets
     real = toolsets.resolve_toolset
     monkeypatch.setattr(toolsets, "resolve_toolset",
                         lambda name, *a, **k: ["mcp_tool"] if name == "hermes-weixin" else real(name, *a, **k))
     config = {"platform_toolsets": {"telegram": ["hermes-weixin", "file"]}}
-    assert tools_config._get_platform_tools(config, "telegram") >= {"file", "terminal", "web"}
+    assert toolsets._get_platform_tools(config, "telegram") >= {"file", "terminal", "web"}
 
 
 @pytest.mark.parametrize("collision", [False, True])
 def test_saved_weixin_preset_still_selects_core_tools_at_runtime(monkeypatch, collision):
     from cron.scheduler import _resolve_cron_enabled_toolsets
-    from model_tools import _select_tool_names
+    from tools.toolsets import _select_tool_names
     from tools.registry import ToolRegistry
-    from toolsets import _resolve_toolset_memo
+    from tools.toolsets import _resolve_toolset_memo
 
     registry = ToolRegistry()
     monkeypatch.setattr("tools.registry.registry", registry)
@@ -501,7 +505,7 @@ def test_a_hermes_cli_parent_still_passes_an_explicit_hermes_weixin_request_to_a
     ``hermes-cli`` (the same core tools) could hand a child an explicit ``hermes-weixin`` request. The retired
     bundle still counts as one the parent holds."""
     from types import SimpleNamespace
-    from tools.delegate_tool_toolsets import _resolve_child_toolsets
+    from agent.subagents.toolsets import _resolve_child_toolsets
     parent = SimpleNamespace(enabled_toolsets=["hermes-cli"], disabled_toolsets=[])
     child, _disabled = _resolve_child_toolsets(parent, ["hermes-weixin"], "leaf")
     assert child == ["hermes-weixin"]
@@ -509,7 +513,7 @@ def test_a_hermes_cli_parent_still_passes_an_explicit_hermes_weixin_request_to_a
 
 def test_a_retired_hermes_weixin_parent_still_grants_its_core_toolsets_to_a_child():
     from types import SimpleNamespace
-    from tools.delegate_tool_toolsets import _resolve_child_toolsets
+    from agent.subagents.toolsets import _resolve_child_toolsets
     parent = SimpleNamespace(enabled_toolsets=["hermes-weixin"], disabled_toolsets=[])
     child, _disabled = _resolve_child_toolsets(parent, ["terminal", "web"], "leaf")
     assert child == ["terminal", "web"]

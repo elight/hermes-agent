@@ -1659,8 +1659,8 @@ def test_prose_rate_limit_wording_in_tail_is_crash_not_quota(conn) -> None:
     """The exact t_69607cbc poison: a plain crash whose WORKER TAIL quotes
     quota-ish prose is a crash. The tail is evidence for humans and for
     grouping, never a diagnosis (same doctrine as the respawn guard's
-    ``_RESPAWN_STAMP_SUPERSEDED``: a crash's stamped text is not a quota
-    wall, whatever words it contains)."""
+    ``_blocker_evidence``: a crash's stamped text is not a quota wall
+    unless the latest run's outcome says the stamp is still live)."""
     tid = new_task(conn, title="prose-poisoned crash")
     crash_park(conn, tid, ERR_PROSE_RATE_LIMITED)
     group, fp, latest = _classify_one(conn, tid)

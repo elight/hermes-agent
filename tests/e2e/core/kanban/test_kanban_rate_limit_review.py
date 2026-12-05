@@ -1,5 +1,7 @@
 """A rate-limited implementer run must stay a neutral, once-billed requeue — and must not strand the
-card's later review handoff (#119070).
+card's later review handoff (#119070 — the stale ``last_failure_error`` stamp
+used to park the review spawn as ``blocker_auth``; the guard now judges the
+latest run's own ``error``).
 
 Real processes end to end: every tick is a real ``hermes kanban dispatch`` process, every worker a
 real ``hermes chat -q`` process spawned by it, talking to the recording fake provider (the only
