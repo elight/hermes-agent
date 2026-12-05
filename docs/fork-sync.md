@@ -58,25 +58,29 @@ run says so and stops:
 event=error reason=fork branch nr-merged-main does not exist; bootstrap it first (docs/fork-sync.md)
 ```
 
-Bootstrap is one PR so the first merge is reviewed like any other:
+What was actually done here, and what it means, is smaller than "merge upstream"
+— the gap was far too large for one merge, so the target branch starts as
+nothing but our own `main`:
 
-```bash
-# from a worktree off the fork's main, never the canonical clone
-git remote add upstream https://github.com/NousResearch/hermes-agent.git
-git fetch upstream main
-git switch -c nr-merged-main --checkout origin/main
-git merge --no-ff --no-edit upstream/main -m "Merge upstream-main into nr-merged-main (bootstrap)"
-# resolve conflicts: NEVER delete one side; record each verdict in docs/fork-patches.md
-python3 scripts/run_tests.sh          # full suite, green
-git push -u origin nr-merged-main     # then open the PR into nr-merged-main
+```
+nr-merged-main   e94a8aaca2   == fork main at bootstrap time; upstream NOT yet merged
+upstream-main    6626c16874   == upstream/main at bootstrap time (mirror, zero commits of ours)
 ```
 
-With a gap of thousands of upstream commits the single bootstrap merge is not
-practical. Land it in steps of a few hundred upstream commits, each step its
-own PR into `nr-merged-main`, each green in CI, by merging successive upstream
-SHAs into a branch off `nr-merged-main`. `plan` tells you the remaining gap
-(`upstream_commits_not_in_target`) and whether the next step is clean
-(`upstream_merges_cleanly`) before you start it.
+Both were created by pushing a SHA, which is a fast-forward branch creation:
+no history was rewritten, no merge was invented, and neither branch claims a
+parentage it does not have. Two consequences, both intended:
+
+- The first `sync-upstream` tick will try to merge the entire upstream delta at
+  once (~4,900 commits when this was written). Do not arm the sync cron before
+  the gap is landed in steps.
+- `merge-main` is already useful today: it keeps `nr-merged-main` containing
+  every commit of `main`, which is the precondition the `hermes update` rule
+  checks. It is idempotent, so it is harmless while the upstream work is still
+  ahead of us.
+
+How to land that gap safely is its own section below ("Landing a big gap in
+human-sized steps").
 
 ## Cron wiring
 
@@ -115,6 +119,140 @@ their own card, and `hermes cron runs <job-id>` shows the exit status.
 
 Prove the wiring with `hermes cron run <job-id>` and read the run output: a
 healthy tick prints one or two `event=` lines and exits 0.
+
+**What is armed today: nothing.** The wrappers resolve
+`${FORKSYNC_REPO:-/home/claude/repos/elight/hermes-agent}` and that checkout sits
+on `main`, which does not contain `scripts/fork_sync_merge.py` until this PR is
+merged. Arming the jobs before the merge is arming them to fail. Order after
+merge, in one sitting:
+
+```bash
+git -C /home/claude/repos/elight/hermes-agent pull --ff-only origin main
+ln -s /home/claude/repos/elight/hermes-agent/deploy/fork-sync/fork_sync_*.sh ~/.hermes/scripts/
+hermes cron run <merge-main job id>     # expect: event=... exit 0
+```
+
+Arm `fork-sync-merge-main` and `fork-sync-check-ci` immediately: both are safe
+against the un-merged gap (see the bootstrap section). Leave
+`fork-sync-sync-upstream` unarmed until the upstream gap has been landed in
+steps, or the first Monday pulls 4,900 commits at once. It will fail safely —
+abort, target untouched, one card — but that failure is avoidable noise.
+
+## Ship order for this change
+
+The CI lane is the part with a sequencing trap: the poller builds a branch's
+head **as that head was when the build started**, so a `nr-merged-main` commit
+made while `nr-merged-suite.yaml` is still not on `main` gets polled, sees only
+`gate.yaml`, and runs the fast lane. Concretely, this happened during development:
+the bootstrap tip `e94a8aaca2` carries `ci/woodpecker/manual/gate`, not the suite.
+Therefore:
+
+1. merge the PR to `main`;
+2. land something on `main` (any merge commit) so `nr-merged-main` advances onto
+   a commit whose tree contains both lane files;
+3. check `gh api repos/elight/hermes-agent/commits/<new-target-tip>/status` and
+   expect the suite context `ci/woodpecker/manual/nr-merged-suite`, not the gate.
+
+Step 3 is the only proof that requirement 4 of the card ("Woodpecker runs the
+full suite on every new `nr-merged-main` commit") is live rather than intended.
+
+## CI: two lanes, one commit each
+
+Woodpecker on llmbox has no webhook (ADR-222) — a poller watches every branch
+head and asks the server to build, so builds arrive as `manual` events. That is
+also why a build means "the branch head when the build started", and why
+`check-ci` reads the verdict back from GitHub's commit-status API rather than
+trusting a timestamp.
+
+| File | Runs on | Label | Content |
+|---|---|---|---|
+| `.woodpecker/gate.yaml` | every branch and PR **except** `nr-merged-main` | `fast` | `scripts/check --base <merge-base>` (~165 s) |
+| `.woodpecker/nr-merged-suite.yaml` | commits on `nr-merged-main` only | `slow` | `scripts/check`, then `scripts/run_tests.sh` — the full suite |
+
+The split is deliberate. The suite is large (~65,000 collected tests across
+~1,500 files) and no wall-clock figure for it is quoted here on purpose: the
+first honest number comes from the first real run of this lane on the `slow`
+agent, and whoever reads that number should write it in this paragraph. Making
+every PR in the fleet queue behind it would train everyone to ignore CI. The
+server runs two labelled agents, `fast` and `slow` (verified through
+`/api/agents`), so the long suite gets its own slot.
+
+The poller publishes the verdict to GitHub as a commit status — measured on
+three recent fork commits, each carrying `ci/woodpecker/manual/gate` with
+`state=success`. That is what makes `check-ci` possible at all.
+
+`nr-merged-main` is *excluded* from the fast lane rather than left to it: on
+that branch the fast lane's diff against `main` is exactly the upstream merge,
+and the suite file runs the same `scripts/check` with the same base as a subset
+of its work. One commit, one verdict.
+
+`check-ci` matches any status context starting `ci/woodpecker/`, so it reports
+the suite lane (`ci/woodpecker/manual/nr-merged-suite`) exactly as it reports
+the gate lane.
+
+## Branch locks: what GitHub actually enforces
+
+Both `upstream-main` and `nr-merged-main` carry a branch-protection rule:
+
+```
+allow_force_pushes = false      allow_deletions = false      enforce_admins = true
+```
+
+`main` deliberately carries no rule: PR merges are the only writer there and the
+merge button has to keep working.
+
+Three things worth recording, because each one cost a probe to learn:
+
+1. **Deletion is enforced through the API too.** `DELETE /git/refs/heads/<b>` on
+   a locked branch returns `422 Cannot delete this branch`. Measured on a
+   throwaway repo carrying the identical rule
+   (`elight/t08d4ac5f-lockprobe`, since deletable).
+2. **Force-push is refused at the git protocol**, which is the only write path
+   the automation uses. That is the layer the mirror law cares about.
+3. **The REST ref endpoint is not covered.** `PATCH /git/refs/heads/<b>` with
+   `{"force": true}` moved a locked branch to an unrelated root commit on the
+   probe repo — it succeeded. GitHub's own rule-set API (which does cover the
+   API path) is not available on this account: `POST /rulesets` on a private
+   repo answers `403 Upgrade to GitHub Pro`, and on this public fork `500` with
+   an empty body. So the honest statement of the lock is: *nothing that pushes
+   over git can rewrite or delete these branches; a caller using the REST ref
+   endpoint can, and no such tool may exist.* If we ever mint a token for a
+   third-party integration on this repo, that hole becomes reachable, and the
+   fix is a plan upgrade, not more config here.
+
+One API shape note, so nobody rediscovers it: on a personal repo the classic
+`PUT /branches/<b>/protection` endpoint rejects `restrictions` in every form
+(`{}` → "`teams`, `users` weren't supplied"; with arrays → "Only organization
+repositories can have users and team restrictions"). The payload that lands is
+the one that sends `"restrictions": null` explicitly.
+
+## Landing a big gap in human-sized steps
+
+`sync-upstream` always applies the *whole* upstream delta. That is right for a
+weekly tick and wrong for the first one: when this program started the fork was
+~4,900 upstream commits behind, and one merge of that size is not reviewable and
+not debuggable when it goes red. The card's rule is a few hundred upstream
+commits per step, each its own PR into `nr-merged-main`, each green in CI.
+
+A step is a plain merge of a chosen upstream commit, not of the mirror tip:
+
+```sh
+STEP=<upstream sha a few hundred commits along>
+$SCRIPT --state-dir "$TMPDIR/fork-sync-step" --dry-run plan | python3 -m json.tool
+git -C ~/.hermes/fork-sync/hermes-agent merge-tree --write-tree --no-messages \
+    refs/remotes/origin/nr-merged-main "$STEP"        # rc 0 => this step is clean
+```
+
+`plan`'s `upstream_merges_cleanly` forecasts against `nr-merged-main`, never
+against `upstream-main`: the mirror is not a merge surface, and forecasting
+against it reports "clean" for a gap that will actually conflict. If the step
+conflicts, shrink it until `merge-tree` is clean, then perform the merge on a
+branch and open a PR. Conflicts get resolved the way `docs/upstream-roll-forward.md`
+requires — never by deleting one side — and the branch is merged by the reviewer.
+
+Note what is *not* automated here on purpose: nothing in the cron set picks the
+step size or performs a partial merge. Choosing where to cut is an engineering
+decision, and the automation must not be trusted to make it.
 
 ## Reading the log
 
