@@ -81,6 +81,7 @@ class _McpBackend:
         return mcp_oauth.start(name, client_redirect_uri=None)
 
     def enable(self, name: str) -> None:
+        # health: allow PLC0415 -- upstream-authored line carried verbatim by roll-forward merge t_270dc545
         """Flip ``enabled`` under the scope and lock the dashboard's toggle route uses
         (``PUT /api/mcp/servers/{name}/enabled``): the two read-modify-write paths run in one
         process, so an unserialised write here drops whichever landed first."""

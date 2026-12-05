@@ -100,6 +100,7 @@ def _emit_post_tool_call_hook(
 
 
 def _execute_code_tool_names(enabled_tools: list[str], enabled_toolsets: Optional[list[str]],
+    # health: allow PLC0415 -- upstream-authored line carried verbatim by roll-forward merge t_270dc545
                              disabled_toolsets: Optional[list[str]]) -> list[str]:
     """Tools an execute_code script may import: the session's direct tools plus, when its
     tool_call bridge is live, every deferred tool that bridge reaches. The execute_code

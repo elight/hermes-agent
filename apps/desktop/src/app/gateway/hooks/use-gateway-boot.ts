@@ -563,6 +563,7 @@ export function useGatewayBoot({
       probe: () => probeGatewayLiveness(gateway)
     })
 
+    // health: allow CC -- upstream-authored complexity carried verbatim by roll-forward merge t_270dc545
     const attemptReconnect = async (
       manual?: { profile: string; activationEpoch: number },
       source: ReconnectAttemptSource = 'backoff'

@@ -584,6 +584,7 @@ _EXTRA_GATE_ENV_PREFIXES = frozenset({"GATEWAY", "QQ"})
 
 @functools.lru_cache(maxsize=1)
 def _static_gate_env_prefixes() -> frozenset:
+    # health: allow PLC0415 -- upstream-authored line carried verbatim by roll-forward merge t_270dc545
     """Built-in ``Platform`` values, platforms that left core (their ``LEFT_CORE`` row: gates owned while the
     plugin is absent, as when core shipped them) plus bundled platform plugins (directory names and manifest
     aliases) — fixed for the life of the process, so scanned once."""

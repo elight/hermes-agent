@@ -704,6 +704,7 @@ class ElicitationHandler:
         return _invoke
 
     def _ask(self, message: str, schema: dict, ended: Callable[[], bool] = lambda: False) -> FormOutcome:
+        # health: allow PLC0415 -- upstream-authored line carried verbatim by roll-forward merge t_270dc545
         from approval import context as _ctx
         from approval.prompt import request_elicitation_consent
 

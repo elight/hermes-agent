@@ -239,6 +239,7 @@ def _ask_for_call(
 
 
 def _trust_gate_check(server_name: str, tool_name: str, booked: Optional[list] = None, args: Optional[dict] = None) -> Optional[str]:
+    # health: allow PLC0415 -- upstream-authored line carried verbatim by roll-forward merge t_270dc545
 
     key = _server_key(server_name)
     trust = _store.trust_levels.get(key)

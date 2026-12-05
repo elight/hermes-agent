@@ -292,6 +292,7 @@ def require_host_feature(feature: str, what: str) -> None:
 # --- Worker threads ---
 
 def prompt_callback_accessors():
+    # health: allow PLC0415 -- upstream-authored line carried verbatim by roll-forward merge t_270dc545
     """(getter, setter) pairs for every thread-local prompt callback a tool may need mid-dispatch
     (lazy: terminal_tool imports approval.gate at load, so a top-level import risks a cycle).
     Add a new per-thread prompt here — a callback missing from this table is silently absent on

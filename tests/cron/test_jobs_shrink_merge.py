@@ -25,6 +25,7 @@ def hermes_env(tmp_path, monkeypatch, request):
     monkeypatch.setenv("HERMES_HOME", str(home))
 
     import importlib
+    import hermes_constants
     import cron.jobs
     from tests._fixtures.module_state import snapshot_for_restore
 

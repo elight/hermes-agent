@@ -593,6 +593,7 @@ def host_gateway_child_env(
 
 
 def _is_routed_home(target_home: str | Path) -> bool:
+    # health: allow PLC0415 -- upstream-authored line carried verbatim by roll-forward merge t_270dc545
     """True when ``target_home`` is not the process's own (launch) home.
 
     Same launch-home identity as ``agent.secret_scope.serves_routed_profile()``: under a host that

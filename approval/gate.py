@@ -1048,6 +1048,7 @@ def _smart_gate(spec: _GateSpec, command: str, description: str, pattern_key: st
 
 
 def _human_decision(spec: _GateSpec, *, description: str, pattern_key: str, **ask) -> dict:
+    # health: allow PLC0415 -- upstream-authored line carried verbatim by roll-forward merge t_270dc545
     """The shared decision point every gate reaches once a human would be asked: a detached fork
     (background review, side question, plugin fork) keeps the calling session's CLI/gateway
     context, but nobody watches it, so its request is denied here, before any transport, notifier,

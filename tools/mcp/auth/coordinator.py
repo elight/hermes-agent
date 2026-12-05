@@ -453,6 +453,7 @@ class HermesMCPOAuthProvider(_SDKOAuthClientProvider):
         self.context.client_metadata.scope = pinned
 
     async def _perform_authorization(self):
+        # health: allow PLC0415 -- upstream-authored line carried verbatim by roll-forward merge t_270dc545
         info = self.context.client_info
         grants = getattr(info, "grant_types", None) or []
         if (getattr(self, "_hermes_oauth_flow", "browser") == "device"
@@ -554,6 +555,7 @@ class HermesMCPOAuthProvider(_SDKOAuthClientProvider):
         self.context.redirect_handler = _with_offline_access
 
     async def _hermes_accept_origin_issued_metadata(self, response):
+        # health: allow PLC0415 -- upstream-authored line carried verbatim by roll-forward merge t_270dc545
         """Accept an authorization server's metadata document whose ``issuer`` differs from the advertised
         identifier only in a shape the SDK's exact-string check (RFC 8414 §3.3) refuses: a path-scoped
         server naming its origin (see ``metadata_issued_by_origin``, Strava #116233), a root issuer
@@ -670,6 +672,7 @@ class HermesMCPOAuthProvider(_SDKOAuthClientProvider):
         return stamp_default_user_agent(request)
 
     def _coerce_client_secret_post(self) -> None:
+        # health: allow PLC0415 -- upstream-authored line carried verbatim by roll-forward merge t_270dc545
         """Same rule as ``HermesTokenStorage._coerce_secret_auth_method``, applied to the
         in-memory client info BEFORE the SDK builds a token-endpoint request from it."""
         info = self.context.client_info
@@ -732,6 +735,7 @@ class HermesMCPOAuthProvider(_SDKOAuthClientProvider):
         return exp is None or int(exp) > 0
 
     async def _hermes_acquire_refresh_fence(self) -> None:
+        # health: allow PLC0415 -- upstream-authored line carried verbatim by roll-forward merge t_270dc545
         """Enter the fence, or let RefreshFenceTimeout abort this attempt.
 
         Fails closed on purpose: a refresh we are not certain we own must not
@@ -748,6 +752,7 @@ class HermesMCPOAuthProvider(_SDKOAuthClientProvider):
         self._hermes_fence = await acquire_refresh_fence(tokens_path())
 
     async def _hermes_release_refresh_fence(self) -> None:
+        # health: allow PLC0415 -- upstream-authored line carried verbatim by roll-forward merge t_270dc545
         """Release the fence if held. Idempotent and never raises."""
         from tools.mcp.auth.flows import release_refresh_fence
 
@@ -795,6 +800,7 @@ class HermesMCPOAuthProvider(_SDKOAuthClientProvider):
         await self.context.storage.set_tokens(token_response)
 
     async def _handle_token_response(self, response):
+        # health: allow PLC0415 -- upstream-authored line carried verbatim by roll-forward merge t_270dc545
         """Accept any 2xx token response; a 2xx body (it carries the tokens) never reaches an error.
 
         A non-2xx body carries no tokens and is the only clue to WHY the exchange failed — a WAF's

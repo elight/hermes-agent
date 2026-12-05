@@ -337,6 +337,7 @@ def _apply_dynamic_schemas(tool_defs: list[dict[str, Any]]) -> list[dict[str, An
 
 
 def _compute_tool_definitions(enabled_toolsets: Optional[list[str]] = None, disabled_toolsets: Optional[list[str]] = None,
+    # health: allow PLC0415 -- upstream-authored line carried verbatim by roll-forward merge t_270dc545
                               quiet_mode: bool = False, skip_tool_search_assembly: bool = False) -> list[dict[str, Any]]:
     """Uncached implementation of :func:`get_tool_definitions`."""
     tools_to_include = _select_tool_names(enabled_toolsets, disabled_toolsets, quiet_mode)

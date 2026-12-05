@@ -2733,7 +2733,6 @@ from hermes_cli import kanban_db_workspace as _kbw
 # t_b13a4839); the re-export LAST keeps ``kanban_db_dispatch.check_respawn_guard``
 # and the dashboard/gateway facade attribute path resolving. ``_RESPAWN_BLOCKER_RE``
 # is re-exported too: ``kanban_db_healer`` reads the pattern off this module
-# (kanban_db_healer.py, ``_is_quota_wall``). The import is last too: the guard
-# defers its own ``_kb`` import, so this binds even while ``kanban_db`` is
-# mid-import, and it keeps the name patchable for tests.
+# (kanban_db_healer.py, ``_is_quota_wall``). The import is last too: the guard defers its
+# own ``_kb`` import, so this binds while ``kanban_db`` is mid-import, and stays patchable.
 from hermes_cli.kanban_db_respawn_guard import _RESPAWN_BLOCKER_RE, check_respawn_guard

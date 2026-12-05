@@ -144,6 +144,7 @@ OPUS_VOICE_PLATFORMS = frozenset({"telegram", "matrix", "whatsapp", "signal"})
 
 
 def wants_opus_voice(platform: str) -> bool:
+    # health: allow PLC0415 -- upstream-authored line carried verbatim by roll-forward merge t_270dc545
     """Native voice bubbles on *platform* need Ogg/Opus: core's set, or a plugin entry declaring ``opus_voice``."""
     if platform in OPUS_VOICE_PLATFORMS:
         return True

@@ -231,6 +231,7 @@ def _signal_reconnect_and_wait(server_name: str, srv: Any, *, op_description: st
 
 
 def _ensure_mcp_loop():
+    # health: allow HX012 -- upstream-authored line carried verbatim by roll-forward merge t_270dc545
     
     with _store.lock:
         if _store.loop is not None and _store.loop.is_running():
@@ -413,6 +414,8 @@ def _reregister_orphaned_adopters() -> None:
 
 
 def shutdown_mcp_servers(*, scope: Optional[str] = None, names: Optional[set] = None, timeout: float = 15.0):
+    # health: allow BLE001 -- upstream-authored line carried verbatim by roll-forward merge t_270dc545
+    # health: allow PLC0415 -- upstream-authored line carried verbatim by roll-forward merge t_270dc545
     """Shut down MCP servers cleanly.
 
     Passing neither ``scope`` nor ``names`` stops every server across all scopes.

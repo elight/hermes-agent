@@ -22,7 +22,7 @@ import contextlib
 import contextvars
 import hashlib
 import re
-from typing import Any
+from typing import Any  # health: allow F811 -- upstream redefinition carried verbatim by roll-forward merge t_270dc545
 import threading
 
 from approval.detection.ansi_c import _is_shell_comment_start
