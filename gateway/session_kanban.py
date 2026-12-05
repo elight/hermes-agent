@@ -293,7 +293,7 @@ def _run_worker_turns(agent, frame, history):
             return agent.run_conversation(frame['text'], conversation_history=history, **worker_display_kwargs(),
                                           **({'task_id': task_id} if task_id else {}),
                                           **({'turn_author': author} if author is not None else {}))
-    from hermes_cli.turn_exit import credential_failure_flags, turn_exit_code
+    from hermes_cli.turn_exit import turn_exit_code, worker_failure_flags
     code, last_output = 1, ''
     try:
         result = _run_task_turns(agent, frame, history, context)
@@ -305,7 +305,7 @@ def _run_worker_turns(agent, frame, history):
             last_output = kb.redact_review_value(str(result.get('final_response') or ''))[-500:]
         return result
     except Exception as exc:
-        code = turn_exit_code(None, kanban_worker=True, **credential_failure_flags(exc))
+        code = turn_exit_code(None, kanban_worker=True, **worker_failure_flags(exc))
         # The diagnosis rides into worker_result even though the run never reached a reply:
         # last_output='' is what made every one of these crashes read as flaky infra.
         last_output = _failure_output(exc)
@@ -320,8 +320,8 @@ def record_start_failure(frame, exc):
     context = json.loads(frame['policy'].get('kanban_json') or 'null')
     if context is None:
         return
-    from hermes_cli.turn_exit import credential_failure_flags, turn_exit_code
-    _record_worker_result(context, turn_exit_code(None, kanban_worker=True, **credential_failure_flags(exc)),
+    from hermes_cli.turn_exit import turn_exit_code, worker_failure_flags
+    _record_worker_result(context, turn_exit_code(None, kanban_worker=True, **worker_failure_flags(exc)),
                           _failure_output(exc))
 
 
