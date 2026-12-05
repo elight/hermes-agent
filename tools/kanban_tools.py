@@ -813,6 +813,24 @@ def _handle_complete(args: dict, **kw) -> str:
                 raise _Reject(
                     f"could not complete {tid}: unsatisfied parent dependencies: "
                     f"{detail}; complete the parents first (done or archived)")
+            mine = _worker_run_id(tid)
+            if task is not None and mine is not None and task.current_run_id != mine:
+                # The caller's run is no longer the card's current run. Quoting
+                # tasks.last_failure_error here re-displayed a PRIOR attempt's
+                # crash receipt (incident t_6a1b47ea): a worker that had already
+                # blocked its own card — or been superseded — chased a death it
+                # had outlived, while the actual refusal was run identity. Name
+                # the card's real state; the receipt stays on the board record
+                # for whoever reads the card.
+                raise _Reject(
+                    f"could not complete {tid}: your run {mine} is not the card's "
+                    f"current run (status={task.status}, "
+                    f"current_run_id={task.current_run_id}). Nothing changed — a "
+                    "card parked by the failure breaker or owned by a successor "
+                    "run needs a human unblock, which re-dispatches a fresh "
+                    "attempt.")
+            # Still run-owned (e.g. PR acceptance refused): the receipt is this
+            # attempt's own, fresh and actionable — quote it.
             _check(False, (task.last_failure_error if task else None) or
                    f"could not complete {tid} (unknown id, stale run, or already terminal)")
         run = kb.latest_run(conn, tid)
@@ -853,6 +871,13 @@ def _handle_block(args: dict, **kw) -> str:
                f"finished or cannot proceed for another reason, call kanban_complete instead — "
                f"the completion judge will evaluate it.")
         ok = kb.block_task(conn, tid, reason=reason, kind=kind, expected_run_id=_worker_run_id(tid))
+        if not ok and task is not None and task.status == "blocked":
+            _check(False,
+                   f"could not block {tid}: it is already blocked "
+                   f"(kind={task.block_kind or 'untyped'}); only the run that "
+                   "produced this card's own block may amend its reason, and "
+                   "never by re-typing it — a breaker park or another "
+                   "worker's block is not yours to correct")
         _check(ok, f"could not block {tid} (unknown id or not in running/ready)")
         landed_kind = kb.get_task(conn, tid).block_kind
         extra: dict = {"block_kind": landed_kind}
