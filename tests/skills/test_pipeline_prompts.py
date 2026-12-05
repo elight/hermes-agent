@@ -48,8 +48,24 @@ PROMPT_FILES = {
     "decider.md": None,
     "deployer.md": None,
 }
+# Product-manager seats (card t_1d138688). They live beside the reviewer seats
+# but are NOT review seats: they never post reviewer-format reports, so they
+# are outside the reviewer-roles.yaml fan-out mapping and carry no
+# ```review-comment examples.
+PM_PROMPT_FILES = {"pm-spec.md": "pm", "pm-check.md": "pm"}
+ALL_PROMPT_FILES = {**PROMPT_FILES, **PM_PROMPT_FILES}
 REVIEWER_FILES = {f: p for f, p in PROMPT_FILES.items() if p}
-READ_ONLY_FILES = [*REVIEWER_FILES, "decider.md"]
+READ_ONLY_FILES = [*REVIEWER_FILES, "decider.md", *sorted(PM_PROMPT_FILES)]
+
+# The PM spec-check verdict line (card t_1d138688). One exact token, one of
+# the five approved levels; Evan-approved definitions are pinned below.
+SPEC_CHECK_LINE_RE = re.compile(
+    r"^spec_check severity=(pass|minor|moderate|major|critical)$", re.MULTILINE
+)
+DEFS_BEGIN = "<!-- APPROVED-SEVERITY-DEFS-BEGIN -->"
+DEFS_END = "<!-- APPROVED-SEVERITY-DEFS-END -->"
+EVAN_WORDS_BEGIN = "<!-- EVAN-VERBATIM-BEGIN -->"
+EVAN_WORDS_END = "<!-- EVAN-VERBATIM-END -->"
 
 # Foreign ladders: the pre-2026-12-05 scale (dead on the wire — the checker
 # rejects these tokens now), plus generic ladders that must never leak into a
@@ -108,12 +124,12 @@ def _review_comment_blocks(text: str) -> list[str]:
     return re.findall(r"^```review-comment\n(.*?)^```", text, re.MULTILINE | re.DOTALL)
 
 
-@pytest.mark.parametrize("name", sorted(PROMPT_FILES))
+@pytest.mark.parametrize("name", sorted(ALL_PROMPT_FILES))
 def test_prompt_file_exists(name: str) -> None:
     assert (PROMPT_DIR / name).is_file(), f"missing prompt file docs/pipeline-prompts/{name}"
 
 
-@pytest.mark.parametrize("name", sorted(PROMPT_FILES))
+@pytest.mark.parametrize("name", sorted(ALL_PROMPT_FILES))
 def test_frontmatter_names_and_versions_the_file(name: str) -> None:
     fm = _frontmatter((PROMPT_DIR / name).read_text(encoding="utf-8"))
     assert fm.get("name") == name.removesuffix(".md")
@@ -138,9 +154,11 @@ def test_yaml_references_every_prompt_file_by_path_and_files_exist() -> None:
         path = ROOT / str(prompt_file)
         assert path.is_file(), f"role {role} references missing prompt file {prompt_file}"
         referenced.add(path.name)
-    # No orphan prompt files either.
+    # No orphan prompt files either. PM seats live in the same directory but
+    # are deliberately NOT reviewer-roles.yaml roles: the review fan-out must
+    # never launch a product-manager seat (t_1d138688).
     on_disk = {p.name for p in PROMPT_DIR.glob("*.md")}
-    assert on_disk == referenced | set(PROMPT_FILES), (
+    assert on_disk == referenced | set(ALL_PROMPT_FILES), (
         "prompt files on disk and referenced by the YAML must match"
     )
 
@@ -168,7 +186,7 @@ def test_prompt_files_carry_no_foreign_severity_ladder() -> None:
     those tokens die at the auditor now, so a prompt that mentions them would
     train reviewers into invalid comments.
     """
-    for name in sorted(PROMPT_FILES):
+    for name in sorted(ALL_PROMPT_FILES):
         text = (PROMPT_DIR / name).read_text(encoding="utf-8")
         hits = sorted({m.group(0).lower() for m in FOREIGN_RE.finditer(text)})
         assert not hits, f"{name} carries foreign severity words: {hits}"
@@ -211,9 +229,9 @@ def test_reviewer_prompt_examples_parse_valid(name: str) -> None:
         )
 
 
-@pytest.mark.parametrize("name", ["decider.md", "deployer.md"])
+@pytest.mark.parametrize("name", ["decider.md", "deployer.md", *sorted(PM_PROMPT_FILES)])
 def test_non_reviewer_prompts_carry_no_reviewer_comment_examples(name: str) -> None:
-    """Decider/deployer do not post reviewer-format comments; no examples."""
+    """Decider/deployer/PM do not post reviewer-format comments; no examples."""
     assert _review_comment_blocks((PROMPT_DIR / name).read_text(encoding="utf-8")) == []
 
 
@@ -225,7 +243,7 @@ def test_read_only_rule_present(name: str) -> None:
     )
 
 
-@pytest.mark.parametrize("name", sorted(PROMPT_FILES))
+@pytest.mark.parametrize("name", sorted(ALL_PROMPT_FILES))
 def test_headless_rule(name: str) -> None:
     text = (PROMPT_DIR / name).read_text(encoding="utf-8")
     assert "headless" in text.lower(), f"{name} must state the seat runs headless"
@@ -233,8 +251,108 @@ def test_headless_rule(name: str) -> None:
         assert banned not in text.lower(), f"{name} tells the reader to {banned!r}"
 
 
-@pytest.mark.parametrize("name", sorted(PROMPT_FILES))
+@pytest.mark.parametrize("name", sorted(ALL_PROMPT_FILES))
 def test_task_id_placeholder(name: str) -> None:
     """Prompts are static text; the launcher composes them with the task id."""
     text = (PROMPT_DIR / name).read_text(encoding="utf-8")
     assert "{task_id}" in text, f"{name} must reference the task via {{task_id}}"
+
+
+# ---------------------------------------------------------------------------
+# Product-manager seats (t_1d138688).
+#
+# The PM writes the product spec (pm-spec.md) and, after ops deploys, checks
+# the shipped product against that spec (pm-check.md). The five severity
+# definitions below were approved verbatim by Evan on 2026-12-04 (card
+# t_1d138688, comment thread). The sha256 pins are the guard: changing the
+# approved words requires Evan's approval again, same discipline as
+# APPROVED_SHA256 in test_reviewer_role_skills.py.
+# ---------------------------------------------------------------------------
+
+
+def _pm_text(name: str) -> str:
+    return (PROMPT_DIR / name).read_text(encoding="utf-8")
+
+
+def _pinned_block(text: str, begin: str, end: str) -> str:
+    m = re.search(rf"{re.escape(begin)}\n(.*?){re.escape(end)}", text, re.DOTALL)
+    assert m, f"pinned block markers {begin!r} ... {end!r} missing"
+    return m.group(1)
+
+
+def test_pm_check_teaches_the_greppable_verdict_line() -> None:
+    """One exact token, five approved levels, and it matches the line regex."""
+    text = _pm_text("pm-check.md")
+    assert "spec_check severity=<pass|minor|moderate|major|critical>" in text, (
+        "the fixed greppable form must appear exactly"
+    )
+    concrete = SPEC_CHECK_LINE_RE.findall(text)
+    assert concrete, "pm-check.md must teach at least one concrete verdict line"
+
+
+def test_pm_check_verdict_line_is_inert_to_the_review_checker() -> None:
+    """A spec-check comment is not reviewer format and cannot be miscounted.
+
+    The auditor counts comments whose FIRST line is a `[profile]` tag. The
+    taught verdict line carries no tag, so check_comment rejects the whole
+    body — proof the two comment kinds never collide on one card.
+    """
+    body = "Spec check for card t_deadbeef\nspec_check severity=minor\n"
+    assert CHECKER.check_comment(body, "pm") == ["E_TAG"]
+
+
+def test_pm_check_severity_routing_is_fixed() -> None:
+    """Routing per severity is Evan's ruling; the prompt must teach all legs."""
+    text = _pm_text("pm-check.md")
+    assert "closes as shipped" in text, "pass must close the card"
+    assert "Never assign work to code-monkey directly" in text, (
+        "minor/moderate route through principal-engineer, never to the coder"
+    )
+    assert "principal-engineer" in text
+    assert "@evan:llmbox.tail291e4.ts.net" in text, (
+        "major/critical page Evan with the bare Matrix mention"
+    )
+    assert "weekly retro" in text, "major/critical failures are logged for the retro"
+    assert "rollback" in text.lower(), "critical calls the rollback at once"
+
+
+def test_pm_spec_quotes_evan_verbatim_and_hands_off_to_the_decider() -> None:
+    text = _pm_text("pm-spec.md")
+    block = _pinned_block(text, EVAN_WORDS_BEGIN, EVAN_WORDS_END)
+    assert "product decision maker" in block
+    assert "feature-based less-technical perspective" in block
+    assert "principal-engineer" in text, "spec hands off to the decider to decompose"
+    assert "Never create build cards yourself" in text
+    assert "observable" in text.lower(), "acceptance criteria must be in product terms"
+
+
+@pytest.mark.parametrize("name", sorted(PM_PROMPT_FILES))
+def test_pm_prompts_carry_the_fallback_two_subagent_rule(name: str) -> None:
+    """On the Flashnext fallback the verdict must come from two children."""
+    assert "two independent subagents" in _pm_text(name), (
+        f"{name} must carry the fallback two-subagent rule"
+    )
+
+
+# Evan-approved words, pinned at authoring time (t_1d138688, 2026-12-05).
+# Any content change to these blocks is a spec change and needs Evan first.
+APPROVED_PM_SHA256 = {
+    # pm-check.md: the five approved severity definitions + tie-breaks.
+    "docs/pipeline-prompts/pm-check.md#severity-defs": "cb5d4bb474423c0c238c890efc1e4fc453deb417ca8dd17d03e5f92a6c36eb9a",
+    # pm-spec.md: Evan's verbatim role words from the card body.
+    "docs/pipeline-prompts/pm-spec.md#evan-words": "bc8bff7afba72d15e79f34985408755e229f1cf64bf8ba30a219a033bddc9f85",
+}
+
+
+def test_approved_pm_blocks_sha256_pinned() -> None:
+    import hashlib
+
+    for key, digest in APPROVED_PM_SHA256.items():
+        fname, block_id = key.split("#")
+        text = _pm_text(fname.removeprefix("docs/pipeline-prompts/"))
+        if block_id == "severity-defs":
+            block = _pinned_block(text, DEFS_BEGIN, DEFS_END)
+        else:
+            block = _pinned_block(text, EVAN_WORDS_BEGIN, EVAN_WORDS_END)
+        actual = hashlib.sha256(block.encode("utf-8")).hexdigest()
+        assert actual == digest, f"{key}: drifted from the Evan-approved words"
