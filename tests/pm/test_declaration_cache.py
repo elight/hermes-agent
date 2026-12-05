@@ -72,17 +72,67 @@ def test_edited_manifest_invalidates_without_a_size_change(tmp_path, monkeypatch
     assert declaration.manifest["name"] == "second"
 
 
-def test_added_file_inside_the_tree_invalidates(tmp_path, monkeypatch):
+def test_unwatched_file_arrival_leaves_the_valid_row_alone(tmp_path, monkeypatch):
+    member = _member(tmp_path, "member", "name: first\n")
+    monkeypatch.setattr(plugin_declarations, "_manifest_cache", {})
+    first = read_python_declaration(member)
+    (member / "requirements.txt").write_text("fixturedep\n", encoding="utf-8")
+
+    # The declaration reads plugin.yaml / plugin.yml / plugin.json / pyproject.toml
+    # and nothing else, so a file outside that set cannot change the answer.
+    # Whole-tree byte accuracy is members_stamp's job, not this cache's.
+    calls = _counting_reads(monkeypatch)
+    second = read_python_declaration(member)
+    assert calls == []
+    assert second == first
+
+
+def test_pyproject_arrival_invalidates(tmp_path, monkeypatch):
     member = _member(tmp_path, "member", "name: first\n")
     monkeypatch.setattr(plugin_declarations, "_manifest_cache", {})
     read_python_declaration(member)
-    (member / "requirements.txt").write_text("fixturedep\n", encoding="utf-8")
+    pyproject = member / "pyproject.toml"
+    pyproject.write_text('[project]\nname = "member"\nversion = "1"\n'
+                         'dependencies = ["fixturedep>=2"]\n[build-system]\nrequires = ["hatchling"]\n',
+                         encoding="utf-8")
+    os.utime(pyproject, ns=(pyproject.stat().st_atime_ns, pyproject.stat().st_mtime_ns + 10**9))
 
-    # The declaration does not open requirements.txt, but its arrival moved the
-    # tree signature, so the cached row must not be trusted.
     calls = _counting_reads(monkeypatch)
-    read_python_declaration(member)
+    declaration = read_python_declaration(member)
     assert calls == [member]
+    assert declaration.requirements == ("fixturedep>=2",)
+    assert declaration.pyproject == pyproject
+
+
+def test_manifest_removal_invalidates(tmp_path, monkeypatch):
+    member = tmp_path / "member"
+    member.mkdir()
+    (member / "plugin.json").write_text(
+        '{"$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",'
+        ' "name": "portable", "version": "1.0.0"}', encoding="utf-8")
+    monkeypatch.setattr(plugin_declarations, "_manifest_cache", {})
+    first = read_python_declaration(member)
+    assert first.manifest.get("name") == "portable"
+    (member / "plugin.json").unlink()
+
+    calls = _counting_reads(monkeypatch)
+    second = read_python_declaration(member)
+    assert calls == [member]
+    assert second.manifest == {}
+
+
+def test_broken_manifest_symlink_invalidates(tmp_path, monkeypatch):
+    member = _member(tmp_path, "member", "name: first\n")
+    monkeypatch.setattr(plugin_declarations, "_manifest_cache", {})
+    read_python_declaration(member)
+    manifest = member / "plugin.yaml"
+    manifest.unlink()
+    manifest.symlink_to(member / "nowhere.yaml")
+
+    calls = _counting_reads(monkeypatch)
+    declaration = read_python_declaration(member)
+    assert calls == [member]
+    assert declaration.manifest == {}
 
 
 def test_caller_mutation_never_reaches_the_next_reader(tmp_path, monkeypatch):

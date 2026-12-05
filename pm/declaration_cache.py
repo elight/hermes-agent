@@ -1,15 +1,24 @@
-"""Cross-process cache for plugin declarations, keyed by tree stat signatures.
+"""Cross-process cache for plugin declarations, keyed by stat signatures.
 
 PM recomputes the venv expected stamp on every currency probe, and every
 managed worker spawn runs that probe in a fresh nested interpreter (measured
 2026-12-05: 11.4 s, dominated by re-reading ~126 plugin declaration trees).
-A declaration is a pure function of the plugin directory's bytes, so it can
-be reused across processes. Entries are validated against a signature built
-from ``lstat`` of the directory tree — the cheapest filesystem observation
-that notices content edits, replacements, additions, removals and symlink
-target changes. The signature deliberately over-watches (it covers files the
-declaration never opens); over-watching costs a re-read, while under-watching
-would serve a stale declaration, which is the only unacceptable direction.
+A declaration is a pure function of a few files' bytes, so it can be reused
+across processes. Entries are validated against the stat identity (dev, ino,
+size, mtime_ns, ctime_ns, plus a broken-symlink marker) of the four paths the
+declaration read observes — ``plugin.yaml``, ``plugin.yml``, ``plugin.json``,
+``pyproject.toml`` — and of the plugin directory itself.
+
+That watch is total, not an over-watch gamble. ``_read_python_declaration``
+opens exactly those paths (the portable branch validates the root
+``plugin.json`` only), so no tree change that could alter a declaration can
+miss its signature; a change to any other file leaves the declaration — and
+a correct cache row for it — untouched. Whole-tree byte accuracy for build
+members lives where it always lived: ``members_stamp`` re-reads every tree
+byte on its own, independent of this cache. And ``_source_identity()``
+namespaces every entry by the reading code's bytes, so if a future edit ever
+makes the declaration read another file, every row here is invalidated before
+it can serve stale.
 
 The cache never invents a declaration: any signature doubt, unreadable tree,
 unserializable value, malformed cache file or failed write falls back to
@@ -25,11 +34,10 @@ from pathlib import Path
 
 CACHE_FILE_NAME = "plugin-declarations.json"
 MEMORY_LIMIT = 4096
-# A member tree bigger than this is not carrying a declaration: it carries
-# runtime state or vendored payloads. Walking such a tree on every launch
-# would cost more than the declaration read it protects (which only ever
-# opens a manifest and a pyproject), so oversized trees are never cached.
-MAX_TREE_ENTRIES = 2048
+# Every path the declaration read observes (see module docstring): the native
+# manifest candidates, the portable manifest, and the pyproject. Presence,
+# content, replacement and symlink breakage all move one of the stat fields.
+DECLARATION_INPUT_NAMES = ("plugin.yaml", "plugin.yml", "plugin.json", "pyproject.toml")
 
 _memory: dict[str, dict] | None = None  # key -> {"sig": str, "json": str}
 _source_stamp: str | None = None
@@ -93,44 +101,42 @@ def _source_identity() -> str:
     return _source_stamp
 
 
+def _entry_facts(digest, label: str, path: Path) -> bool:
+    """Feed *digest* one observed state of *path*: content identity, broken-symlink
+    marker, or absence — mirroring what the declaration read itself sees (it stats
+    through symlinks and treats a missing file as absent). False on a doubt."""
+    try:
+        entry = os.stat(path)
+    except FileNotFoundError:
+        try:
+            link = os.lstat(path)
+        except FileNotFoundError:
+            digest.update(f"{label}\0absent".encode())
+            return True
+        except OSError:
+            return False
+        digest.update(f"{label}\0broken\0{link.st_ino}\0{link.st_size}\0{link.st_mtime_ns}"
+                      f"\0{link.st_ctime_ns}".encode())
+        return True
+    except OSError:
+        return False
+    digest.update(f"{label}\0{entry.st_dev}\0{entry.st_ino}\0{entry.st_size}\0{entry.st_mtime_ns}"
+                  f"\0{entry.st_ctime_ns}".encode())
+    return True
+
+
 def _signature(plugin_dir: Path) -> str | None:
-    """Hash identity + stat fields of every tree entry, or None on any doubt."""
-    import stat as stat_module
-
-    from pm.workspace import _member_ignored
-
+    """Stat identity of every path a declaration is computed from (module
+    docstring), or None on any doubt: no cache row, compute fresh."""
     digest = hashlib.sha256()
     try:
         root = os.stat(plugin_dir)
     except OSError:
-        return None
-    digest.update(f"root\0{root.st_dev}\0{root.st_ino}\0{root.st_size}"
-                  f"\0{root.st_mtime_ns}\0{root.st_ctime_ns}".encode())
-    seen = 0
-    try:
-        for directory, dirnames, filenames in os.walk(plugin_dir, followlinks=False):
-            dirnames[:] = sorted(set(dirnames) - set(_member_ignored(directory, dirnames)))
-            relative = os.path.relpath(directory, plugin_dir)
-            for name in sorted(set(filenames) - set(_member_ignored(directory, filenames))):
-                seen += 1
-                if seen > MAX_TREE_ENTRIES:
-                    return None  # Too big to be a declaration; never cache it.
-                path = os.path.join(directory, name)
-                entry = os.lstat(path)
-                digest.update(f"{relative}\0{name}\0{entry.st_mode}\0{entry.st_size}"
-                              f"\0{entry.st_mtime_ns}\0{entry.st_ctime_ns}".encode())
-                if stat_module.S_ISLNK(entry.st_mode):
-                    try:
-                        target = os.stat(path)
-                    except OSError:
-                        target = None
-                    if target is None:
-                        digest.update(b"\0broken")
-                    else:
-                        digest.update(f"\0{target.st_dev}\0{target.st_ino}\0{target.st_size}"
-                                      f"\0{target.st_mtime_ns}\0{target.st_ctime_ns}".encode())
-    except OSError:
-        return None
+        return None  # missing or unreadable root: the read may still answer; never cache that
+    digest.update(f"root\0{root.st_dev}\0{root.st_ino}".encode())
+    for name in DECLARATION_INPUT_NAMES:
+        if not _entry_facts(digest, name, plugin_dir / name):
+            return None
     return digest.hexdigest()
 
 
@@ -142,7 +148,7 @@ def _load() -> dict:
             document = json.loads(_cache_file().read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return _memory
-        if (isinstance(document, dict) and document.get("version") == 1
+        if (isinstance(document, dict) and document.get("version") == 2
                 and document.get("source") == _source_identity()
                 and isinstance(document.get("entries"), dict)):
             for key, entry in document["entries"].items():
@@ -159,7 +165,7 @@ def _persist() -> None:
         entries = dict(list(entries.items())[-MEMORY_LIMIT:])
         _memory.clear()
         _memory.update(entries)
-    payload = json.dumps({"version": 1, "source": _source_identity(), "entries": entries})
+    payload = json.dumps({"version": 2, "source": _source_identity(), "entries": entries})
     target = _cache_file()
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
