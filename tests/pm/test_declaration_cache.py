@@ -1,0 +1,142 @@
+"""Plugin declarations survive the cross-process cache unchanged (#t_3d536715)."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+from pm import declaration_cache, plugin_declarations
+from pm.plugin_declarations import read_python_declaration
+
+
+@pytest.fixture(autouse=True)
+def isolated_cache(tmp_path, monkeypatch):
+    store = tmp_path / "store"
+    store.mkdir()
+    monkeypatch.setattr(declaration_cache, "_store_root", lambda: store)
+    monkeypatch.setattr(declaration_cache, "_memory", None)
+    yield store
+    monkeypatch.setattr(declaration_cache, "_memory", None)
+    monkeypatch.setattr(plugin_declarations, "_manifest_cache", {})
+
+
+def _member(root: Path, name: str, manifest: str, pyproject: str | None = None) -> Path:
+    member = root / name
+    member.mkdir(parents=True)
+    (member / "plugin.yaml").write_text(manifest, encoding="utf-8")
+    if pyproject is not None:
+        (member / "pyproject.toml").write_text(pyproject, encoding="utf-8")
+    return member
+
+
+def _counting_reads(monkeypatch) -> list:
+    calls = []
+    original = plugin_declarations._read_python_declaration
+
+    def counting(plugin_dir):
+        calls.append(plugin_dir)
+        return original(plugin_dir)
+
+    monkeypatch.setattr(plugin_declarations, "_read_python_declaration", counting)
+    return calls
+
+
+def test_declaration_is_computed_once_then_served_from_cache(tmp_path, monkeypatch):
+    member = _member(tmp_path, "member", "name: first\npip_dependencies: ['fixturedep>=1']\n")
+    monkeypatch.setattr(plugin_declarations, "_manifest_cache", {})
+    calls = _counting_reads(monkeypatch)
+
+    first = read_python_declaration(member)
+    second = read_python_declaration(member)
+
+    assert calls == [member]  # the second read never touched the tree
+    assert second.requirements == first.requirements == ("fixturedep>=1",)
+    assert second.files == first.files == (member / "plugin.yaml",)
+    assert isinstance(second.files[0], Path)
+    assert second.manifest == first.manifest == {"name": "first", "pip_dependencies": ["fixturedep>=1"]}
+
+
+def test_edited_manifest_invalidates_without_a_size_change(tmp_path, monkeypatch):
+    member = _member(tmp_path, "member", "name: first\npip_dependencies: ['fixturedep>=1']\n")
+    monkeypatch.setattr(plugin_declarations, "_manifest_cache", {})
+    read_python_declaration(member)
+    manifest = member / "plugin.yaml"
+    manifest.write_text("name: second\npip_dependencies: ['fixturedep>=2']\n", encoding="utf-8")
+    os.utime(manifest, ns=(manifest.stat().st_atime_ns, manifest.stat().st_mtime_ns + 10**9))
+
+    declaration = read_python_declaration(member)
+
+    assert declaration.requirements == ("fixturedep>=2",)
+    assert declaration.manifest["name"] == "second"
+
+
+def test_added_file_inside_the_tree_invalidates(tmp_path, monkeypatch):
+    member = _member(tmp_path, "member", "name: first\n")
+    monkeypatch.setattr(plugin_declarations, "_manifest_cache", {})
+    read_python_declaration(member)
+    (member / "requirements.txt").write_text("fixturedep\n", encoding="utf-8")
+
+    # The declaration does not open requirements.txt, but its arrival moved the
+    # tree signature, so the cached row must not be trusted.
+    calls = _counting_reads(monkeypatch)
+    read_python_declaration(member)
+    assert calls == [member]
+
+
+def test_caller_mutation_never_reaches_the_next_reader(tmp_path, monkeypatch):
+    member = _member(tmp_path, "member", "name: first\ndepends: [requests]\n")
+    monkeypatch.setattr(plugin_declarations, "_manifest_cache", {})
+    first = read_python_declaration(member)
+    first.manifest["name"] = "mutated"
+
+    second = read_python_declaration(member)
+
+    assert second.manifest["name"] == "first"
+
+
+def test_second_process_loads_from_the_cache_file(tmp_path, monkeypatch):
+    member = _member(tmp_path, "member", "name: first\npip_dependencies: ['fixturedep>=1']\n",
+                     '[project]\nname = "member"\nversion = "1"\nrequires-python = ">=3.11"\n'
+                     'dependencies = ["fixturedep>=1"]\n[tool.uv]\npackage = false\n')
+    monkeypatch.setattr(plugin_declarations, "_manifest_cache", {})
+    first = read_python_declaration(member)
+    assert (tmp_path / "store" / declaration_cache.CACHE_FILE_NAME).is_file()
+
+    # A fresh process: no memory, no manifest cache; only the cache file remains.
+    monkeypatch.setattr(declaration_cache, "_memory", None)
+    monkeypatch.setattr(plugin_declarations, "_manifest_cache", {})
+    calls = _counting_reads(monkeypatch)
+    second = read_python_declaration(member)
+
+    assert calls == []
+    assert second == first
+    assert second.pyproject == first.pyproject == member / "pyproject.toml"
+    # package=false and no build-system: metadata-only member, no packages installed.
+    assert second.pyproject_installs == first.pyproject_installs is False
+
+
+def test_corrupt_cache_file_falls_back_to_computing(tmp_path, monkeypatch):
+    member = _member(tmp_path, "member", "name: first\n")
+    monkeypatch.setattr(plugin_declarations, "_manifest_cache", {})
+    (tmp_path / "store" / declaration_cache.CACHE_FILE_NAME).write_text("{ not json", encoding="utf-8")
+    monkeypatch.setattr(declaration_cache, "_memory", None)
+
+    declaration = read_python_declaration(member)
+
+    assert declaration.manifest == {"name": "first"}
+    document = json.loads((tmp_path / "store" / declaration_cache.CACHE_FILE_NAME).read_text())
+    assert str(member) in document["entries"]
+
+
+def test_pyproject_without_project_table_keeps_legacy_path(tmp_path, monkeypatch):
+    member = _member(tmp_path, "member", "name: tooling\npip_dependencies: ['fixturedep>=1,<2']\n",
+                     '[tool.ruff]\ntarget-version = "py311"\n')
+    monkeypatch.setattr(plugin_declarations, "_manifest_cache", {})
+    first = read_python_declaration(member)
+    assert first.pyproject is None
+    assert first.requirements == ("fixturedep>=1,<2",)
+
+    monkeypatch.setattr(plugin_declarations, "_manifest_cache", {})
+    assert read_python_declaration(member) == first

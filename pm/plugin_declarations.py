@@ -7,6 +7,8 @@ from pathlib import Path
 import re
 import tomllib
 
+from pm import declaration_cache
+
 
 def native_manifest_file(plugin_dir: Path) -> Path | None:
     for path in (plugin_dir / "plugin.yaml", plugin_dir / "plugin.yml"):
@@ -155,7 +157,20 @@ def read_python_declaration(plugin_dir: Path) -> PythonDeclaration:
     suffixes and both dependency aliases have identical semantics. Reading
     never initializes a home, discovers code, or depends on the caller's CLI
     import state.
+
+    Results are cached across processes by the plugin tree's stat signature
+    (see ``pm.declaration_cache``); the read below is what runs on any miss.
     """
+    cached = declaration_cache.get(plugin_dir, PythonDeclaration)
+    if cached is not None:
+        return cached
+    declaration = _read_python_declaration(plugin_dir)
+    declaration_cache.put(plugin_dir, declaration)
+    return declaration
+
+
+def _read_python_declaration(plugin_dir: Path) -> PythonDeclaration:
+    """The uncached declaration read: every filesystem fact below is fresh."""
     native = native_manifest_file(plugin_dir)
     files = [native] if native is not None else []
     manifest = read_native_manifest(native) if native is not None else {}
