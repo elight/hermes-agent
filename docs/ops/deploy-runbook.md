@@ -42,8 +42,16 @@ runbook carries the fleet-specific steps around it.
 
    ```bash
    cd ~/.hermes/hermes-agent   # the live checkout this box runs
-   python -m hermes_cli.deploy_gate --repo <owner>/<repo> --pr <n> --task <card-id>
+   export GH_TOKEN="$(gh auth token)"   # optional for a public repo; avoids the 60-req/h unauthenticated limit
+   .venv/bin/python -m hermes_cli.deploy_gate --repo <owner>/<repo> --pr <n> --task <card-id>
    ```
+
+   Use the checkout's own `.venv/bin/python`: the system `python3` lacks the board-DB
+   dependencies, so the gate exits 3 (cannot-decide) — correct, but useless. The gate
+   ships in this PR; before it lands, run it from the PR's own worktree in the canonical
+   clone (`/home/claude/repos/elight/hermes-agent/.worktrees/<branch>`) with that clone's
+   `.venv/bin/python`. That form was verified live on 2026-12-05 against PR #136,
+   refusing correctly with no verdict on the card.
 
    It checks, against the live board and GitHub: latest reviewer verdict is `go`;
    GitHub's combined status is `success` at the PR's **current** head; the PR body has
