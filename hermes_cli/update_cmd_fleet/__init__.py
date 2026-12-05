@@ -3,6 +3,11 @@
 Split out of ``hermes_cli/update_cmd.py``; every name is re-imported there so
 ``hermes_cli.update_cmd.<name>`` keeps resolving/monkeypatching. Origin helpers are
 imported lazily inside each function (no import cycle; test patches stay effective).
+
+Package layout: ``marker_obsolete`` judges whether the fleet-restart-pending marker still owes
+a restart at all; ``sha_reach`` proves a debt pinned to an abandoned SHA is undischargeable and
+quarantines it to a durable receipt. Both are re-exported here; the flat ``update_cmd_fleet_*``
+sibling modules predate the package and stay independent.
 """
 
 import json
@@ -19,6 +24,7 @@ from pathlib import Path
 from hermes_cli.update_cmd_common import _best_effort
 from hermes_cli.update_host_obligation import PROFILE_MARKER_NAME
 from hermes_cli.update_inventory import _gateway_service_matches_profile
+from hermes_cli.update_cmd_fleet.marker_obsolete import _marker_only_restart_obsolete
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("hermes_cli.update_cmd")
@@ -423,103 +429,6 @@ def _discharge_gatewayless_marker(checkout_sha: str, expected_sha: str) -> bool:
         return False
     _clear_fleet_restart_pending_marker()
     logger.debug("Fleet-restart-pending marker discharged: host runs no gateway at %s", checkout_sha[:10])
-    return True
-
-
-def _marker_only_restart_obsolete() -> bool:
-    """Settle only the inventory stored with this marker's target SHA.
-
-    Historical receipts cannot narrow this obligation. Malformed or unsupported inventories stay
-    fail-closed; empty discovery never proves a stopped gateway recovered. Two shapes record no
-    obligation and settle without one: an explicit empty inventory (a pull that found no gateway,
-    #115311) clears outright, and an inventory-less marker (the pre-inventory writer, or a tail
-    that died before its inventory was recorded, #115638) clears once every live gateway is
-    current on the checkout — there is no recorded owed set, so the fleet running the code on disk
-    is the whole of the evidence the marker's warning can be about, even after HEAD moved past
-    ``expected_sha`` by an out-of-band pull — and so does an inventory-less record armed with no
-    SHA at all (a no-op update whose head capture failed, #125952): with no owed set and no SHA,
-    the checkout is the only code it can be held to. With no live gateway at all, the inventory-less marker
-    asks the host instead (``update_cmd_fleet_gatewayless``): it clears when no profile left a
-    gateway that should be running and every live runtime is supervisor-owned or handed off, so a
-    Desktop-only install stops failing every later update (#118742).
-
-    A serve/dashboard row whose supervisor owns the restart (Desktop backend, systemd/launchd
-    unit, Windows service) is outside the gateway matrix's evidence, not evidence against it —
-    the same boundary ``_receipt_owed_gateways`` draws for receipts (#115090) and the restart
-    phase draws for the Desktop backend (#111494). Counting it made the warning permanently
-    undischargeable on every host that runs a dashboard. A manual-serve row still needs its
-    durable handoff (``defer_manual_serve``), and an unclassified backend stays fail-closed.
-    Discharging here strands nobody: the same row is still accounted at update time by
-    ``update_inventory.report_unaccounted_runtimes``, which prints it and records an owed restart when the restart
-    phase never touched it — this marker only stops re-warning about it on every later startup.
-
-    A row owed by a profile that can never host a gateway again (a delete recorded as a
-    tombstone, or a home hollowed below the identity markers ``-p`` resolves) is voided before
-    the subset gate, with the reason recorded in the file (``_void_expired_owed_rows``): no
-    runtime can ever cover such a row, so keeping it turns the warning into permanent noise
-    indistinguishable from a real restart debt. A merely absent directory and an unreadable
-    probe are not proof, and ``default`` and stopped-unmapped rows never void.
-    """
-    from hermes_cli.update_cmd_fleet_checkout import checkout_contains
-
-    try:
-        fields = _obligation_fields()
-        if fields is None:
-            return False
-        expected_sha = fields.get("expected_sha", "").strip()
-        owed = _marker_owed_gateways(json.loads(fields.get("inventory", "null")))
-    except (OSError, UnicodeError, ValueError):
-        return False
-    if owed is not None and not owed:
-        # A pull that recorded no gateway runtime owes no restart; clearing avoids the
-        # stuck "Fleet restart incomplete" loop on Desktop-hosted (no-service) installs.
-        _clear_fleet_restart_pending_marker()
-        logger.debug("Fleet-restart-pending marker discharged: no gateway obligation recorded")
-        return True
-    if owed is not None and not expected_sha:
-        return False  # an inventoried obligation without its SHA can never be proven
-    checkout_sha = _current_checkout_sha()
-    if owed is not None and checkout_sha != expected_sha and not checkout_contains(expected_sha):
-        return False  # a newer pull moved HEAD; it owns a fresh obligation
-    # HEAD may sit past ``expected_sha`` by a carried local commit (a cherry-picked hotfix) that no
-    # pull made and no fresh obligation covers; the fleet is held to the code it actually runs, which
-    # is what an equality gate on ``expected_sha`` could never discharge (#119367).
-    target_sha = checkout_sha
-    if not target_sha:
-        return False
-    try:
-        from hermes_cli.update_receipt import collect_fleet_versions, row_is_external
-        fleet = collect_fleet_versions()
-    except Exception as exc:
-        logger.debug("Fleet probe failed; keeping fleet-restart-pending marker: %s", exc)
-        return False
-    if not fleet or (not expected_sha and all(row_is_external(row) for row in fleet)):
-        if owed is not None or not expected_sha:
-            # Absence cannot prove recovery of the recorded inventory / unnamed code; a fleet
-            # whose every row serves ANOTHER checkout root is absence too, not evidence.
-            return False
-        return _discharge_gatewayless_marker(checkout_sha, expected_sha)
-    covered = _fleet_covered_gateways(fleet)
-    if covered is None:
-        return False  # unidentified runtime: the matrix cannot vouch for it
-    for row in fleet:
-        if row_is_external(row):
-            continue
-        if row.get("state") != "current" or str(row.get("code_sha")) != target_sha:
-            return False  # stale / down / unknown-identity row still owes the restart
-    owed = _void_expired_owed_rows(owed, json.loads(fields.get("inventory", "null")))
-    if owed is not None and not owed - {_UNMAPPED_GATEWAY} <= covered:
-        return False  # A gateway this marker owns is absent (down) or unidentifiable.
-    if owed and _UNMAPPED_GATEWAY in owed and not (_fleet_covered_gateways(
-            [row for row in fleet if not row_is_external(row)]) or set()) - owed:
-        # An unmapped stopped gateway has no identity to match, so only a local gateway that no
-        # mapped owed one explains can be its successor; another checkout's gateway never is.
-        return False
-    _clear_fleet_restart_pending_marker()
-    logger.debug(
-        "Fleet-restart-pending marker discharged: %d gateway(s) already serve %s",
-        len(fleet), target_sha[:10],
-    )
     return True
 
 
