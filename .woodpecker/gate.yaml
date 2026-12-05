@@ -62,6 +62,20 @@ steps:
       # trap an immediate error instead of a green step followed by a 127.
       - UV_PYTHON_PREFERENCE=only-system uv sync --frozen --group dev --group test
 
+  - name: rollback-plan
+    image: python:3.14-bookworm
+    # Evan's ruling, 2026-12-04 (t_c5701324): every PR carries a ## Rollback plan with
+    # concrete steps, and a cheaper model skips a prompt-only rule about a third of the
+    # time — so the rule is mechanical here. Deliberately NOT in scripts/check: a PR body
+    # does not exist at pre-commit time, so the git hook cannot judge it; only CI can.
+    # The body is read from GitHub's API over https. Public repo: no token needed; if the
+    # shared box IP hits GitHub's 60-requests/hour unauthenticated limit, this step fails
+    # closed and a rerun (or GH_TOKEN in the step's environment) clears it. Stdlib-only
+    # script: it runs on the image's own python, no venv needed. A commit with no open PR
+    # (push to main, branch without a PR) has nothing to gate and passes.
+    commands:
+      - python scripts/check_pr_rollback.py
+
   # Every blocking lint check the repo defines: the static guards, the ratchet,
   # pinned ruff. They all judge a DIFF against a base, and a diff judged against
   # an empty base is nothing judged at all — so the base is computed into a
