@@ -244,6 +244,20 @@ class TestGitHubClient:
         assert len(calls) == 3
         assert len(sleeps) == 2  # backoff between attempts, none before the first
 
+    def test_commit_to_pr_lookup_uses_pulls_endpoint(self):
+        # Pipeline 150 (2026-12-05) proved the endpoint spelling is load-bearing:
+        # /pull-requests answers HTTP 422 and the gate fails closed. Pin the URL
+        # so a regression is caught offline, not in CI.
+        gh, calls, _ = _gh_with([[{"number": 134, "state": "open"}], _pull(BODY_OK)])
+        pulls = gh.open_prs_for_commit(REPO, SHA)
+        assert calls[0][0].full_url.endswith(f"/repos/{REPO}/commits/{SHA}/pulls")
+        assert [p["number"] for p in pulls] == [134]
+
+    def test_commit_to_pr_lookup_rejects_non_list_response(self):
+        gh, _, _ = _gh_with([{"message": "surprise object"}])
+        with pytest.raises(PipelineError, match="expected a list"):
+            gh.open_prs_for_commit(REPO, SHA)
+
     def test_transient_recovers(self):
         gh, calls, sleeps = _gh_with(
             [urllib.error.URLError("blip"), {"state": "success", "statuses": []}],

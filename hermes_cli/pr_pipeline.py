@@ -219,7 +219,15 @@ class GitHub:
         The house gate has no webhook: the llmbox poller triggers builds as ``manual`` events,
         where ``CI_PULL_REQUEST`` is empty — the commit is the only reliable link to the PR.
         """
-        summaries = self._get(f"/repos/{repo}/commits/{sha}/pull-requests")
+        # The endpoint is /pulls, NOT /pull-requests — the wrong spelling answers
+        # HTTP 422 (measured live, pipeline 150, 2026-12-05). The fail-closed path
+        # caught it: FATAL refusal, not a silent pass.
+        summaries = self._get(f"/repos/{repo}/commits/{sha}/pulls")
+        if not isinstance(summaries, list):
+            raise PipelineError(
+                f"unexpected shape from the commit->PR lookup for {sha[:10]}: "
+                f"{type(summaries).__name__}, expected a list"
+            )
         open_numbers = []
         for summary in summaries:
             if summary.get("state") != "open":
