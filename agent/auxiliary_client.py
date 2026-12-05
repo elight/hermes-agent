@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- +25 lines for the hermes-aux lane marker (t_010dc2b8), placed at the request-build seams this file owns; the ratchet's folder-split remedy is a dedicated refactor (the suite monkeypatches this module's namespace wholesale) and is disproportionate for an attribution marker.
 """Shared auxiliary client router for side tasks (compression, search, vision, ...).
 
 Text auto chain: main provider+model → OpenRouter → Nous Portal → custom endpoint →
