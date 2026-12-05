@@ -48,14 +48,17 @@ LAUNCH_LINE_RE = re.compile(
     r"prompt=(?P<prompt>[A-Za-z0-9][A-Za-z0-9._/-]*)@(?P<sha>[0-9a-f]{40})$"
 )
 
+# A hung git must stop the launch (LookupError), not hang the launcher forever.
+GIT_LOG_TIMEOUT_SECONDS = 30
+
 
 def prompt_version_ref(repo_root: str, prompt_relpath: str) -> str:
     """Return the full sha of the commit that last touched *prompt_relpath*.
 
     Raises :class:`LookupError` when the file has no committed history in
     *repo_root* (untracked file, not a git repository, or a path git has never
-    seen). A launcher must treat that as a hard stop: an unlogged prompt
-    version is an unauditable verdict.
+    seen), or when the git query times out. A launcher must treat that as a
+    hard stop: an unlogged prompt version is an unauditable verdict.
     """
     try:
         out = subprocess.run(
@@ -63,8 +66,9 @@ def prompt_version_ref(repo_root: str, prompt_relpath: str) -> str:
             check=True,
             capture_output=True,
             text=True,
+            timeout=GIT_LOG_TIMEOUT_SECONDS,
         ).stdout.strip()
-    except subprocess.CalledProcessError as exc:
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         raise LookupError(
             f"cannot read git history in {repo_root!r} for {prompt_relpath!r}: {exc}"
         ) from exc
