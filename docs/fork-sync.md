@@ -204,21 +204,24 @@ merge button has to keep working.
 Three things worth recording, because each one cost a probe to learn:
 
 1. **Deletion is enforced through the API too.** `DELETE /git/refs/heads/<b>` on
-   a locked branch returns `422 Cannot delete this branch`. Measured on a
-   throwaway repo carrying the identical rule
-   (`elight/t08d4ac5f-lockprobe`, since deletable).
-2. **Force-push is refused at the git protocol**, which is the only write path
-   the automation uses. That is the layer the mirror law cares about.
-3. **The REST ref endpoint is not covered.** `PATCH /git/refs/heads/<b>` with
-   `{"force": true}` moved a locked branch to an unrelated root commit on the
-   probe repo — it succeeded. GitHub's own rule-set API (which does cover the
-   API path) is not available on this account: `POST /rulesets` on a private
-   repo answers `403 Upgrade to GitHub Pro`, and on this public fork `500` with
-   an empty body. So the honest statement of the lock is: *nothing that pushes
-   over git can rewrite or delete these branches; a caller using the REST ref
-   endpoint can, and no such tool may exist.* If we ever mint a token for a
-   third-party integration on this repo, that hole becomes reachable, and the
-   fix is a plan upgrade, not more config here.
+   a locked non-default branch returns `422 Cannot delete this branch`, even for
+   the repo owner. Measured twice on throwaways carrying the identical rule
+   (`elight/t08d4ac5f-lockprobe`, `elight/t08d4ac5f-lockprobe2`, both since deleted).
+2. **A forced update is refused on every route we can reach.** Measured
+   2026-12-05 on `elight/t08d4ac5f-lockprobe2`: a git push of a diverged commit is
+   refused by the transport with `GH006: Protected branch update failed — Cannot
+   force-push to this branch`, and `PATCH /git/refs/heads/<b>` with `{"force":
+   true}` is *also* refused, `422 Cannot force-push to this branch`. An earlier
+   probe had seen the REST route succeed and this doc recorded that hole; GitHub
+   has since enforced the lock on the REST route too, and the re-probe confirms it.
+   The rule-set API remains unavailable here anyway (`POST /rulesets` answers
+   `403` on private repos and `500` on this public fork).
+3. **A normal push still lands with `enforce_admins = true`.** Same probe: the
+   owner pushed an ordinary fast-forward commit to the locked branch with the
+   rule fully on. This is what lets the automation write merge commits to `nmm`
+   under the lock; the lock blocks only forced updates and deletion. If GitHub
+   semantics ever change, `merge-main` will fail loudly (push refused -> exit 12),
+   never silently.
 
 One API shape note, so nobody rediscovers it: on a personal repo the classic
 `PUT /branches/<b>/protection` endpoint rejects `restrictions` in every form
