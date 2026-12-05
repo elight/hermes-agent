@@ -149,7 +149,7 @@ def main(argv: list[str] | None = None, *, gh: Any = None,
     read_comments = comments_fn if comments_fn is not None else _board_comments
     try:
         comments = list(read_comments(args.board, args.task))
-    except Exception as exc:  # board unreadable -> cannot decide, never assume go
+    except Exception as exc:  # health: allow BLE001 -- fail-closed seam: ANY board read failure must land on UNDECIDED (exit 3), never a traceback that an operator might read as "just rerun it"
         print(f"[gate] UNDECIDED: cannot read card {args.task} comments: {exc}")
         return EXIT_UNDECIDED
 
