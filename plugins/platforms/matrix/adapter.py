@@ -56,7 +56,8 @@ from typing import Any, Dict, Optional, Set
 from agent.i18n import t
 from agent.secret_scope import get_secret
 from gateway.platforms._shared import (
-    apply_yaml_bridge as _apply_yaml_bridge, extra_or_secret as _extra_or_secret,
+    apply_yaml_bridge as _apply_yaml_bridge, csv_set as _csv_set,
+    extra_csv_set as _extra_csv_set, extra_or_secret as _extra_or_secret,
     get_scoped_secret as _get_scoped_secret, send_error
 )
 
@@ -89,6 +90,7 @@ from plugins.platforms.matrix.media_download import MatrixMediaTooLarge, downloa
 from plugins.platforms.matrix.adapter_html import _latex_to_tokens, _pre_sanitize_matrix_markdown, _sanitize_matrix_html
 from plugins.platforms.matrix.session_proxy import matrix_redaction_proxy
 from plugins.platforms.matrix.voice_mention import ParkedVoices, VoiceGate, has_voice_marker, is_voice_event
+from plugins.platforms.matrix import echo_guard as _echo_guard
 
 logger = logging.getLogger(__name__)
 
@@ -492,46 +494,9 @@ def _env_number(name: str, default, cast):
         return default
 
 
-def _csv_set(raw: Any) -> set[str]:
-    """Normalize a comma-separated string or list into a set of stripped tokens."""
-    if isinstance(raw, list):
-        return {str(r).strip() for r in raw if str(r).strip()}
-    return {r.strip() for r in str(raw).split(",") if r.strip()}
-
-
 def _thread_root(relates_to: dict) -> Optional[str]:
     """The m.thread root event_id an event belongs to, else None."""
     return relates_to.get("event_id") if relates_to.get("rel_type") == "m.thread" else None
-
-
-def _extra_csv_set(config, key: str, env_name: str) -> set[str]:
-    """Resolve a room/user list: scoped env var → config.extra[key] → empty."""
-    return _csv_set(_extra_or_secret(config.extra, key, env_name, "", blank_is_unset=False))
-
-
-def _requests_room_id_from_state() -> str:
-    """The requests-room contract: ``<hermes home>/state/requests-room.json`` (written by
-    scripts/requests_room_setup.py). Best-effort — a missing or corrupt contract simply means
-    this adapter has no strict room, never a construction failure."""
-    try:
-        raw = (get_hermes_home() / "state" / "requests-room.json").read_text(encoding="utf-8-sig")
-        room = json.loads(raw).get("room_id")
-    except (OSError, ValueError, AttributeError):
-        return ""
-    return room.strip() if isinstance(room, str) else ""
-
-
-def _resolve_requests_authorities(config) -> frozenset[str]:
-    """Authority identities for the requests-room contract. Mirrors the matrix-requests
-    plugin's precedence: ``REQUESTS_EVAN_MXID`` → ``authority_user_id`` in config.extra →
-    ``@evan``-prefixed entries in MATRIX_ALLOWED_USERS → the bare ``@evan`` prefix fallback."""
-    explicit = str(_extra_or_secret(config.extra, "authority_user_id", "REQUESTS_EVAN_MXID", "") or "").strip()
-    if explicit:
-        return frozenset({explicit.lower()})
-    evans = frozenset(
-        u.lower() for u in _extra_csv_set(config, "allowed_users", "MATRIX_ALLOWED_USERS")
-        if u.lower().startswith("@evan"))
-    return evans or frozenset({"@evan"})
 
 
 def _csv_ordered(raw: Any) -> tuple[str, ...]:
@@ -779,8 +744,11 @@ class MatrixAdapter(BasePlatformAdapter):
         # are created, so no seat can re-arm another seat (requests-room Rule 7 wake-loop).
         self._requests_room_id: str = str(
             _extra_or_secret(config.extra, "requests_room_id", "MATRIX_REQUESTS_ROOM_ID", "",
-                             blank_is_unset=False) or "").strip() or _requests_room_id_from_state()
-        self._requests_authority_ids: frozenset[str] = _resolve_requests_authorities(config)
+                             blank_is_unset=False) or "").strip() or _echo_guard.requests_room_id_from_state()
+        self._requests_authority_ids: frozenset[str] = _echo_guard.resolve_requests_authorities(config)
+        # Echo-loop guard roster (t_01ff1d9a): peer agents whose alphanumeric-free 1:1 DM
+        # text is loop residue, not a turn. Empty roster = guard off (opt-in).
+        self._agent_echo_roster: frozenset[str] = _echo_guard.parse_agent_roster(config, self._user_id)
         self._requests_deaf: bool = self._extra_truthy(
             config, "requests_room_deafness", "MATRIX_REQUESTS_ROOM_DEAFNESS", "true")
         self._free_rooms: set[str] = _extra_csv_set(config, "free_response_rooms", "MATRIX_FREE_RESPONSE_ROOMS")
@@ -2208,6 +2176,11 @@ class MatrixAdapter(BasePlatformAdapter):
         relates_to: dict) -> None:
         body = source_content.get("body", "") or ""
         if not body:
+            return
+        # Alphanumeric-free residue from a rostered peer agent in a 1:1 agent DM is
+        # echo-loop fuel (t_01ff1d9a): it dies here, before voice-claim or turn
+        # machinery. Human DMs and any text-bearing message are untouched.
+        if await _echo_guard.maybe_drop_agent_glyph_echo(self, room_id, sender, event_id, body):
             return
         # Dict lookup first: the mention regexes only run when a voice is parked or being gated
         # (both only happen under require_mention).
