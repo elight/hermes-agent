@@ -337,11 +337,22 @@ def read_core_base_closure(
     if cache_key in _CORE_LOCK_CLOSURE_CACHE:
         return _CORE_LOCK_CLOSURE_CACHE[cache_key]
 
+    from pm import declaration_cache
+
+    env_items = sorted(env.items())
+    cached = declaration_cache.get_core_closure(lock_path, env_items, selected)
+    if cached is not declaration_cache.MISS:
+        if len(_CORE_LOCK_CLOSURE_CACHE) >= 32:
+            _CORE_LOCK_CLOSURE_CACHE.clear()
+        _CORE_LOCK_CLOSURE_CACHE[cache_key] = cached
+        return cached
+
     result = _parse_core_base_closure(lock_path, root, env, canonicalize_name, Version, InvalidVersion,
                                       root_extras=selected)
     if len(_CORE_LOCK_CLOSURE_CACHE) >= 32:
         _CORE_LOCK_CLOSURE_CACHE.clear()
     _CORE_LOCK_CLOSURE_CACHE[cache_key] = result
+    declaration_cache.put_core_closure(lock_path, env_items, selected, result)
     return result
 
 

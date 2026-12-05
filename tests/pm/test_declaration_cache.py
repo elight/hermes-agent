@@ -232,3 +232,52 @@ def test_malformed_name_answer_crosses_processes(tmp_path, isolated_cache, monke
     declaration_cache.flush()
     monkeypatch.setattr(declaration_cache, "_memory", None)
     assert declaration_cache.get_manifest_name(member) is None
+
+
+def test_core_closure_round_trips_across_processes(tmp_path, isolated_cache, monkeypatch):
+    """A closure parsed once serves the next process, keyed on lock bytes + env."""
+    from pm.plugin_declarations import CoreBaseClosure
+
+    _names_isolated(monkeypatch)
+    lock = tmp_path / "uv.lock"
+    lock.write_text("# lock bytes\n", encoding="utf-8")
+    env = [("implementation_name", "cpython")]
+    closure = CoreBaseClosure(
+        versions={"rich": frozenset({"13.0"}), "click": frozenset({"8.0"})},
+        extras=frozenset({("hermes-agent", "mcp")}),
+        extra_targets={("hermes-agent", "mcp"): frozenset({"mcp"})},
+    )
+    assert declaration_cache.get_core_closure(lock, env, ()) is declaration_cache.MISS
+    declaration_cache.put_core_closure(lock, env, (), closure)
+    monkeypatch.setattr(declaration_cache, "_memory", None)
+    got = declaration_cache.get_core_closure(lock, env, ())
+    assert isinstance(got, CoreBaseClosure)
+    assert got.versions["rich"] == frozenset({"13.0"})
+    assert ("hermes-agent", "mcp") in got.extra_targets
+
+
+def test_core_closure_rows_follow_the_lock_bytes_env_and_extras(tmp_path, isolated_cache, monkeypatch):
+    """A rewritten lock, a different env or different extras must not hit the row."""
+    from pm.plugin_declarations import CoreBaseClosure
+
+    _names_isolated(monkeypatch)
+    lock = tmp_path / "uv.lock"
+    lock.write_text("# a\n", encoding="utf-8")
+    env = []
+    declaration_cache.put_core_closure(lock, env, (), CoreBaseClosure(versions={}, extras=frozenset()))
+    assert declaration_cache.get_core_closure(lock, env, ("mcp",)) is declaration_cache.MISS
+    assert declaration_cache.get_core_closure(lock, [("os_name", "nt")], ()) is declaration_cache.MISS
+    lock.write_text("# b\n", encoding="utf-8")
+    st = lock.stat()
+    os.utime(lock, ns=(st.st_atime_ns, st.st_mtime_ns + 10**9))
+    assert declaration_cache.get_core_closure(lock, env, ()) is declaration_cache.MISS
+
+
+def test_none_closure_is_a_real_answer(tmp_path, isolated_cache, monkeypatch):
+    """The conservative None (unparseable lock) crosses too, so nobody re-walks it."""
+    _names_isolated(monkeypatch)
+    lock = tmp_path / "uv.lock"
+    lock.write_text("garbage\n", encoding="utf-8")
+    declaration_cache.put_core_closure(lock, [], (), None)
+    monkeypatch.setattr(declaration_cache, "_memory", None)
+    assert declaration_cache.get_core_closure(lock, [], ()) is None

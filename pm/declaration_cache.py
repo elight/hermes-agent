@@ -308,3 +308,84 @@ def flush() -> None:
         _persist()
     else:
         _pending_name_rows = 0
+
+
+_CLOSURE_KEY = "closure\0"
+
+
+def _closure_key(lock_path: Path, mtime_ns: int, size: int, env_items, selected) -> str:
+    digest = hashlib.sha256()
+    digest.update(repr(tuple(env_items)).encode("utf-8"))
+    digest.update(repr(tuple(selected)).encode("utf-8"))
+    return (
+        _CLOSURE_KEY + str(lock_path) + "\0" + str(mtime_ns) + "\0" + str(size)
+        + "\0" + digest.hexdigest()
+    )
+
+
+def _encode_closure(value) -> str | None:
+    """JSON for a CoreBaseClosure (or a None answer), or None if the shape is unknown."""
+    try:
+        if value is None:
+            return json.dumps({"n": True})
+        targets = value.extra_targets
+        return json.dumps({
+            "v": {str(k): sorted(str(x) for x in v) for k, v in value.versions.items()},
+            "x": sorted([str(p), str(x)] for p, x in value.extras),
+            "t": [] if not targets else sorted(
+                [[str(p), str(x)], sorted(str(y) for y in tg)]
+                for (p, x), tg in targets.items()
+            ),
+        })
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+def _decode_closure(blob: str):
+    data = json.loads(blob)
+    if data.get("n"):
+        return None
+    from pm.plugin_declarations import CoreBaseClosure
+
+    return CoreBaseClosure(
+        versions={str(k): frozenset(v) for k, v in data["v"].items()},
+        extras=frozenset((str(p), str(x)) for p, x in data["x"]),
+        extra_targets={
+            (str(p), str(x)): frozenset(tg) for (p, x), tg in data["t"]
+        },
+    )
+
+
+def get_core_closure(lock_path: Path, env_items, selected):
+    """The cached closure for these exact lock bytes + env + extras, or MISS."""
+    try:
+        st = lock_path.stat()
+    except OSError:
+        return MISS
+    memory = _load()
+    if memory is None:
+        return MISS
+    entry = memory.get(_closure_key(lock_path, st.st_mtime_ns, st.st_size, env_items, selected))
+    if entry is None:
+        return MISS
+    try:
+        return _decode_closure(entry["json"])
+    except (TypeError, ValueError, KeyError, AttributeError):
+        return MISS
+
+
+def put_core_closure(lock_path: Path, env_items, selected, value) -> None:
+    """Store the closure (or the None answer). Rare puts: a few combos per probe."""
+    try:
+        st = lock_path.stat()
+    except OSError:
+        return
+    blob = _encode_closure(value)
+    if blob is None:
+        return
+    memory = _load()
+    if memory is None:
+        return
+    memory[_closure_key(lock_path, st.st_mtime_ns, st.st_size, env_items, selected)] = {
+        "sig": "stat", "json": blob}
+    _persist()
