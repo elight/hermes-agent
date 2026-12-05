@@ -140,6 +140,59 @@ exists upstream (`2a2aa9670b`, author date 2026-11-07, merged after base
 `e169b184f8`) implementing the same respawn-guard/blocker-auth feature with a
 different body. That is the single `drop candidate` row.
 
+
+## Catch-up 2026-12-05 (t_270dc545): post-ledger rows, added per the Maintenance rule
+
+Measured on the roll-forward branch `code-monkey/t_270dc545-roll-forward` after
+merging upstream tips `9bb4034647` + `78d8571396` + `0aa55f9bb5` and fork tip
+`cd6d87225c`. The 31 rows above all survived this catch-up (none absorbed
+upstream — `git cherry` re-check at merge time), and every merge reached zero
+git conflicts; 32 files carried semantic resolutions in merge `99f444099b`
+(replay-verified; per-row verdicts are recorded on card `t_270dc545`).
+
+`git rev-list --count --no-merges upstream/main..HEAD` on this branch = **68**:
+31 original rows + 34 rows below + 3 known rowless commits —
+the commit that adds this section (self-reference, same as `1db47eeddc` was for
+the original measurement), and the CI red-probe pair (probe + revert, net-zero
+content; shas and CI evidence in the catch-up PR).
+
+| commit | card | what it changes | proof test | verdict |
+| --- | --- | --- | --- | --- |
+| `54482def4a` | t_bd031f52 (#124) | complete the roster-preview invalidation set | tests/tui_gateway/test_profile_roster_invalidation_wiring.py | ours · catch-up merged clean |
+| `092b8dfaf0` | t_bd031f52 (#124) | move invalidation wiring to one dispatch choke point | tests/tui_gateway/test_profile_roster_invalidation_wiring.py | ours · catch-up merged clean |
+| `6eeda80e38` | t_bd031f52 (#124) | invalidate session previews where this process writes the store | tests/tui_gateway/test_profile_roster_invalidation_wiring.py | ours · catch-up merged clean |
+| `f3e1bb9bd7` | t_787881bd (#118) | fixture card carries the deliverable: none sentinel | tests/cron/test_cron_kanban_env_isolation.py | ours · catch-up merged clean |
+| `6f67824ab0` | t_787881bd (#118) | restore module bindings after importlib.reload pollution | tests/_fixtures/module_state.py (+10) | ours · catch-up merged with semantic fix (99f444099b) |
+| `67fc219f52` | t_787881bd (#118) | scrub MATRIX_HOME_ROOM and the remaining channel-shaped vars | tests/_fixtures/env_filter.py | ours · catch-up merged clean |
+| `feceb02fb2` | t_2c353f83 (#117) | never-started dispatch claims terminalize as missed, not unknown | tests/cron/test_dead_owner_claim_reclaim.py (+2) | ours · catch-up merged with semantic fix (99f444099b) |
+| `240fc27005` | t_4e83d94a (#115) | heal_archived_parent warns once per state; repeats at DEBUG | tests/hermes_cli/test_kanban_healer.py | ours · catch-up merged with semantic fix (99f444099b) |
+| `ddeb16d44b` | t_8f8033d8 (#113) | restore ensure CLI JSON path; pin refusal branch | tests/hermes_cli/test_profiles_root_home_guard.py | ours · catch-up merged clean |
+| `3d3f476531` | t_6b58ad7b (#114) | package split, config-scoped roster TTL, honest staleness record | tests/hermes_cli/test_profiles.py (+2) | ours · catch-up merged clean |
+| `69d4dcd58a` | t_8f8033d8 (#113) | close poisoned-boot mkdir leaks at resolver, boot lock, detached child | tests/hermes_cli/test_profiles_root_home_guard.py | ours · catch-up merged clean |
+| `3ffd4d3e4a` | t_6b58ad7b (#114) | one roster walk per TTL and per-method RPC latency accounting | tests/conftest.py (+8) | ours · catch-up merged clean |
+| `bb5716a636` | t_8f8033d8 (#113) | poisoned boots get one refusal, never create-profile advice | tests/hermes_cli/test_profiles_root_home_guard.py | ours · catch-up merged clean |
+| `6c4e86b62b` | t_8f8033d8 (#113) | refuse any home materialization at the profiles container | tests/hermes_cli/test_profiles_root_home_guard.py | ours · catch-up merged with semantic fix (99f444099b) |
+| `5a8011a27b` | t_25a0538e (#85) | wire reviewer roles — skills, mapping, canonical format, gates | tests/skills/test_reviewer_role_skills.py | ours · catch-up merged clean |
+| `f4aa4ee22b` | t_69607cbc (#101) | attribute_held no longer doubles the board slug | tests/hermes_cli/kanban_db_dispatch/test_suppression.py | ours · catch-up merged clean |
+| `35859f1db1` | t_69607cbc (#101) | repoint hook-site table at the kanban_db_dispatch package | untested | ours · catch-up merged clean |
+| `442e544f01` | t_69607cbc (#101) | kanban_db_dispatch package per review round 1 | tests/hermes_cli/kanban_db_dispatch/test_cap_double_spawn_leak.py (+1) | ours · catch-up merged with semantic fix (99f444099b) |
+| `74240f4ff0` | t_3f79b4b7 (#88) | BOM-tolerant disk parse; split identity fixture past the CC gate | tests/hermes_cli/test_gateway_runtime_service.py | ours · catch-up merged clean |
+| `f88d12865c` | t_704fb54c (#111) | date-close the roll-forward doc's RUNBOOK drift note | untested | ours · catch-up merged clean |
+| `ed0af7cdc4` | t_704fb54c (#111) | repoint deploy-test.sh's CANON_DIR default and the unit Description | untested | ours · catch-up merged clean |
+| `8a8014b444` | t_704fb54c (#111) | point the RUNBOOK at the canonical clone's real path | untested | ours · catch-up merged clean |
+| `c873ee5219` | t_4cfd1800 (#110) | an approval card's receipt is not its delivery — probe once, fall back loudly | tests/gateway/test_matrix_approval_delivery_probe.py | ours · catch-up merged with semantic fix (99f444099b) |
+| `03b6a2ec70` | t_fe07a02e (#109) | quota guards read the diagnostic wrapper, never the worker's quoted tail | tests/hermes_cli/test_kanban_healer.py | ours · catch-up merged with semantic fix (99f444099b) |
+| `21a20eb297` | t_4cfd1800 (#107) | carry the restart-cancelled notice into the 16 shipped locales | untested | ours · catch-up merged clean |
+| `b002e44414` | t_4cfd1800 (#107) | a restart used to forget live gates; now they cancel loudly | tests/gateway/test_approval_restart_orphan.py | ours · catch-up merged clean |
+| `5c73c0d81f` | t_a570069c (#105) | date the closed production drift window; record repointed remotes | untested | ours · catch-up merged clean |
+| `fe1ee60a7c` | t_4cfd1800 (#106) | gate cards open with the human they need; timeouts always leave a trace | tests/gateway/test_approval_attention.py (+1) | ours · catch-up merged with semantic fix (99f444099b) |
+| `7cb091fdb2` | t_a570069c (#105) | the standing upstream roll-forward process, step by step | untested | ours · catch-up merged clean |
+| `1db47eeddc` | t_d284a4e9 (#104) | ledger of the 31 non-merge commits ahead of upstream | untested | ours · catch-up merged clean |
+| `2633652fc9` | t_69607cbc (#101) | name the per-profile cap in stuck-dispatcher warnings; honest cap source; cap-override reporting | tests/hermes_cli/test_kanban_cap_double_spawn_leak.py (+2) | ours · catch-up merged clean |
+| `6b2e59fe66` | t_3f79b4b7 (#88) | corroborate identity refusals against disk; one reload before final | tests/hermes_cli/test_gateway_runtime_service.py | ours · catch-up merged clean |
+| `0e17f8328c` | t_3f79b4b7 (#88) | name the fired identity rule and re-read before refusing | tests/hermes_cli/test_gateway_runtime_service.py | ours · catch-up merged clean |
+| `0826da1d2a` | t_270dc545 (catch-up PR) | Catch-up gate resolution: restore the cron-fixture `import hermes_constants` the first merge dropped (F821), and carry `health: allow` waivers for upstream-authored lines that meet the stricter fork ratchet only after the catch-up import (PLC0415/BLE001/F811/CC), plus an honest provenance FILE_LINES waiver for agent/error_classifier.py (1835→1996 upstream + ~76 fork-carried rows) | tests/cron/test_jobs_shrink_merge.py | ours (catch-up mechanics) · churn 0 |
+
 ## Maintenance rule
 
 Any PR that adds a non-merge commit to `elight/main` that upstream does not
