@@ -480,7 +480,18 @@ def _marker_only_restart_obsolete() -> bool:
         return False  # an inventoried obligation without its SHA can never be proven
     checkout_sha = _current_checkout_sha()
     if owed is not None and checkout_sha != expected_sha and not checkout_contains(expected_sha):
-        return False  # a newer pull moved HEAD; it owns a fresh obligation
+        # A newer pull moved HEAD; it owns a fresh obligation. But when the tree moved off a SHA no
+        # restart can EVER serve again — an abandoned detached checkout, rebased away, gone from git
+        # — the debt is undischargeable and the fail-closed warning fires forever through any number
+        # of healthy restarts. Prove it unreachable (git says not-an-ancestor or the object is gone,
+        # AND no live runtime reports that code) and quarantine the record with a durable receipt.
+        from hermes_cli.update_cmd_fleet_sha_reach import quarantine_if_unreachable
+
+        if quarantine_if_unreachable(expected_sha):
+            _clear_fleet_restart_pending_marker()  # and the legacy per-home breadcrumb
+            logger.debug("Fleet-restart-pending marker quarantined: %s unreachable from HEAD", expected_sha[:10])
+            return True
+        return False  # still dischargeable (or unprovable): a newer pull owns it
     # HEAD may sit past ``expected_sha`` by a carried local commit (a cherry-picked hotfix) that no
     # pull made and no fresh obligation covers; the fleet is held to the code it actually runs, which
     # is what an equality gate on ``expected_sha`` could never discharge (#119367).
