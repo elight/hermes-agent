@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reference checker for the reviewer comment format (spec v1.0).
+"""Reference checker for the reviewer comment format (spec v2.0).
 
 Canonical spec: REVIEWER_COMMENT_FORMAT.md (kanban card t_a15f7e2f; ships as
 docs/reviewer-comment-format.md in elight/hermes-agent). This file implements
@@ -7,6 +7,13 @@ section 1.5 of that spec and nothing else: shape checking of one comment body,
 no repo access, no LLM, no deletions. The review auditor (card t_1f2a243c,
 "Reviewer fan-out and review auditor" -- the plain-Python program that decides
 whether each reviewer report counts) may vendor or import this module.
+
+Spec v2.0 (kanban card t_80a878f7, principal-engineer ruling 2026-12-05)
+renamed the reviewer severity ladder to the shared one-scale words
+(major / moderate / minor / critical; `pass` stays the product manager's
+spec-check word). The shape rules, decision D2, and the error codes are
+unchanged. The old words must-fix / should-fix / nit are dead on the wire:
+the auditor must treat a comment carrying one as E_FINDING and retry.
 
 Usage:
     review_format_check.py --self-test
@@ -25,7 +32,11 @@ import sys
 # (hermes_cli/service_manager.py: _VALID_PROFILE_RE).
 PROFILE = r"[a-z0-9][a-z0-9_-]*"
 PATH = r"[A-Za-z0-9][A-Za-z0-9._/-]*"
-SEVERITIES = ("must-fix", "should-fix", "nit")
+# Spec v2.0 shared ladder (principal-engineer ruling 2026-12-05). `pass` is
+# deliberately absent: it is the product manager's spec-check verdict word,
+# never a reviewer finding word. This tuple is the single source of truth --
+# tests, prompts, and the auditor import it rather than restating the list.
+SEVERITIES = ("major", "moderate", "minor", "critical")
 
 TAG_RE = re.compile(rf"^\[(?P<profile>{PROFILE})\](?: (?P<summary>[^\n]*))?$")
 # Severity is the LAST space-separated token (decision D2); comment prose that
@@ -87,43 +98,50 @@ EXAMPLES: list[tuple[str, str, str, list[str]]] = [
         "v1 principal-engineer",
         "principal-engineer",
         '[principal-engineer] Review of the dispatch retry change, callers-first pass.\n'
-        "FINDING: hermes_cli/kanban_db_dispatch.py#L2147-L2150 _force_load_skill mutates the shared skill registry instead of a per-run copy, so concurrent reviews cross-load skills; violates Single Responsibility — the claim path should ask, not mutate. must-fix\n"
-        "FINDING: hermes_cli/kanban_db_dispatch.py#L2224-L2230 the comment says ready and review loops share one budget but nothing enforces it; extract a named Budget class (Extract Class). should-fix",
+        "FINDING: hermes_cli/kanban_db_dispatch.py#L2147-L2150 _force_load_skill mutates the shared skill registry instead of a per-run copy, so concurrent reviews cross-load skills; violates Single Responsibility — the claim path should ask, not mutate. major\n"
+        "FINDING: hermes_cli/kanban_db_dispatch.py#L2224-L2230 the comment says ready and review loops share one budget but nothing enforces it; extract a named Budget class (Extract Class). moderate",
         [],
     ),
     (
         "v2 architect2",
         "architect2",
         "[architect2]\n"
-        "FINDING: plugins/kanban/service.py#L88-L104 this re-implements per-profile lock files; hermes_cli/update_lock.py#L595-L620 already solves profile-scoped locking and is used by two other callers — adopt that precedent (Don't Repeat Yourself) or justify in a comment. should-fix",
+        "FINDING: plugins/kanban/service.py#L88-L104 this re-implements per-profile lock files; hermes_cli/update_lock.py#L595-L620 already solves profile-scoped locking and is used by two other callers — adopt that precedent (Don't Repeat Yourself) or justify in a comment. moderate",
         [],
     ),
     (
         "v3 correctness",
         "correctness",
         '[correctness] Card: "retry 3 times at 3/9/27s". Code:\n'
-        "FINDING: hermes_cli/review_auditor.py#L140-L152 delay factor is 2 (3s, 6s, 12s), card and spec say factor 3 (3s, 9s, 27s); the retry schedule is wrong for every retry. must-fix",
+        "FINDING: hermes_cli/review_auditor.py#L140-L152 delay factor is 2 (3s, 6s, 12s), card and spec say factor 3 (3s, 9s, 27s); the retry schedule is wrong for every retry. major",
         [],
     ),
     (
         "v4 test",
         "test",
         "[test]\n"
-        "FINDING: tests/test_review_auditor.py#L201-L218 no test feeds an author/tag mismatch comment; E_AUTHOR has zero coverage and would regress silently. should-fix\n"
-        "FINDING: tests/test_review_auditor.py#L220-L235 test_accept_valid passes the same string on pre- and post-change code (body with no findings predates this change), so it cannot fail on broken code — assert against the old parser's failure too. must-fix",
+        "FINDING: tests/test_review_auditor.py#L201-L218 no test feeds an author/tag mismatch comment; E_AUTHOR has zero coverage and would regress silently. moderate\n"
+        "FINDING: tests/test_review_auditor.py#L220-L235 test_accept_valid passes the same string on pre- and post-change code (body with no findings predates this change), so it cannot fail on broken code — assert against the old parser's failure too. major",
         [],
     ),
     ("v5 no-findings", "test", "[test] No findings.", []),
     (
+        "v6 critical (spec v2.0)",
+        "correctness",
+        "[correctness]\n"
+        "FINDING: hermes_cli/kanban_db.py#L88-L95 the migration rewrites the status column in place with no backup and no rollback path; a crash mid-migration loses card state. critical",
+        [],
+    ),
+    (
         "i1 unbracketed tag",
         "correctness",
-        "correctness: found two issues\nFINDING: src/a.py#L1-L2 bad must-fix",
+        "correctness: found two issues\nFINDING: src/a.py#L1-L2 bad major",
         ["E_TAG"],
     ),
     (
         "i2 forged signature",
         "correctness",
-        "[test]\nFINDING: src/a.py#L1-L2 bad must-fix",
+        "[test]\nFINDING: src/a.py#L1-L2 bad major",
         ["E_AUTHOR"],
     ),
     ("i3 bare tag", "test", "[test]", ["E_NO_REPORT"]),
@@ -136,32 +154,44 @@ EXAMPLES: list[tuple[str, str, str, list[str]]] = [
     (
         "i5 no line anchor",
         "test",
-        "[test]\nFINDING: src/a.py bad, see lines 1-2, must-fix",
+        "[test]\nFINDING: src/a.py bad, see lines 1-2, major",
         ["E_FINDING"],
     ),
     (
         "i6 inverted range",
         "test",
-        "[test]\nFINDING: src/a.py#L2-L1 inverted range, nit",
+        "[test]\nFINDING: src/a.py#L2-L1 inverted range, minor",
         ["E_RANGE"],
     ),
     (
         "i7 wrapped finding",
         "test",
-        "[test]\nFINDING: src/a.py#L5-L5 the cache key ignores the profile name\nso two profiles collide should-fix",
+        "[test]\nFINDING: src/a.py#L5-L5 the cache key ignores the profile name\nso two profiles collide moderate",
         ["E_FINDING"],
     ),
     ("i8 chatty no-findings", "test", "[test] LGTM. No findings.", ["E_NO_REPORT"]),
     (
         "i9 uppercase severity",
         "test",
-        "[test]\nFINDING: src/a.py#L1-L2 wrong MUST-FIX",
+        "[test]\nFINDING: src/a.py#L1-L2 wrong MAJOR",
         ["E_FINDING"],
     ),
     (
         "i10 absolute path",
         "test",
-        "[test]\nFINDING: /abs/src/a.py#L1-L2 path from repo root required nit",
+        "[test]\nFINDING: /abs/src/a.py#L1-L2 path from repo root required minor",
+        ["E_FINDING"],
+    ),
+    (
+        "i11 retired ladder word (spec v2.0)",
+        "test",
+        "[test]\nFINDING: src/a.py#L1-L2 still filed with the retired word must-fix",
+        ["E_FINDING"],
+    ),
+    (
+        "i12 pass is not a reviewer word (spec v2.0)",
+        "test",
+        "[test]\nFINDING: src/a.py#L1-L2 nothing is wrong pass",
         ["E_FINDING"],
     ),
 ]

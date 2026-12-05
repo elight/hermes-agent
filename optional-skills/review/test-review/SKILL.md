@@ -47,7 +47,8 @@ they disagree, the spec wins.
   `FINDING: <path-from-repo-root>#L<start>-L<end> <comment> <severity>`
   - Location is a GitHub line range evaluated at the commit under review; a
     single line is `#L42-L42`. Always the full range, always `L` twice.
-  - Severity is the **last** token: `must-fix`, `should-fix`, or `nit`, lowercase.
+  - Severity is the **last** token: `major`, `moderate`, `minor`, or `critical`,
+    lowercase.
     Do not end your comment prose on a severity word.
   - One finding per line; a wrapped finding is invalid and dies.
 - Prose lines without the `FINDING: ` prefix are ignored — never rely on them.
@@ -121,24 +122,24 @@ Per new/changed test:
       code? If it passes there too, it proves nothing: the diff's new behavior
       is a "mutant" of the old code and the suite cannot kill it (mutation
       testing: "The value of a test suite is measured by the percentage of
-      mutants that it kills"). Flag **must-fix**. Where feasible, demonstrate
+      mutants that it kills"). Flag **major**. Where feasible, demonstrate
       it by running the test on the base (Procedure step 4) and say so in the
       finding.
 - [ ] **Pass-both-ways on modified tests.** Assertions removed, expectations
       loosened to mush (`>= 0`, `assert result`, bare `is not None`), or the
       asserted value changed to whatever the new code happens to produce —
-      edits that make a test unable to fail. Flag **must-fix**.
+      edits that make a test unable to fail. Flag **major**.
 - [ ] **Branch criterion on the diff, not line coverage.** "Have both the true
       and false branches been executed?" (Wikipedia, Code coverage). Lines lit
       while a branch sits cold is a finding.
 - [ ] **Real assertion vs. smoke test.** Calling the code and asserting nothing
       but "it didn't crash" only earns credit when crash-freedom is the claim.
 - [ ] **Determinism.** Unpinned clock, real network, thread timing dependence,
-      unseeded randomness — each is should-fix minimum, because these are the
+      unseeded randomness — each is `moderate` minimum, because these are the
       named flakiness mechanisms (Google blog 2016; Parry et al., "A Survey of
       Flaky Tests", ACM TOSEM 2022, DOI 10.1145/3476105).
 - [ ] **Failure message quality.** A vacuous test that fails loudly for the
-      wrong reason will mis-triage the next incident — `nit` unless the
+      wrong reason will mis-triage the next incident — `minor` unless the
       assertion is also weak.
 
 ## Sample findings (verified against the format checker)
@@ -149,9 +150,9 @@ the canonical reference checker (`review_format_check.py --author test
 
 ```
 [test] Test review of the auditor retry change: 7 new tests, 3 findings.
-FINDING: tests/test_review_auditor.py#L88-L95 test_retry_delays_grow asserts delays >= 0, so it passes on both the old constant-3s code and the new 3/9/27s code; a test that passes either way proves nothing — assert the exact sequence (3, 9, 27). must-fix
-FINDING: tests/test_review_auditor.py#L120-L140 no test feeds a wrapped two-line FINDING report (spec section 3 row 7), so E_FINDING regression on wrapped findings would ship untested. should-fix
-FINDING: tests/test_review_auditor.py#L155-L161 test_retry_waits reads the real system clock, so the 27-minute delay assertion flakes under clock skew; inject a fake clock. nit
+FINDING: tests/test_review_auditor.py#L88-L95 test_retry_delays_grow asserts delays >= 0, so it passes on both the old constant-3s code and the new 3/9/27s code; a test that passes either way proves nothing — assert the exact sequence (3, 9, 27). major
+FINDING: tests/test_review_auditor.py#L120-L140 no test feeds a wrapped two-line FINDING report (spec section 3 row 7), so E_FINDING regression on wrapped findings would ship untested. moderate
+FINDING: tests/test_review_auditor.py#L155-L161 test_retry_waits reads the real system clock, so the 27-minute delay assertion flakes under clock skew; inject a fake clock. minor
 ```
 
 The clean-review body is exactly (one line, nothing else):
@@ -162,13 +163,19 @@ The clean-review body is exactly (one line, nothing else):
 
 ## Severity policy for the test lane
 
-- **must-fix** — a demonstrated or highly likely vacuous test (before-change
+- **major** — a demonstrated or highly likely vacuous test (before-change
   failure rule, pass-both-ways) on the change's core behavior; an untested
-  error path on data that will really fail.
-- **should-fix** — untested partition or boundary, cold branch, unpinned
-  clock/network/thread-timing (IO flakiness), missing negative test.
-- **nit** — assertion messaging, test naming/structure, duplication between
+  error path on data that will really fail. Blocks: one `major` forces a Request
+  Changes verdict; it does not page Evan.
+- **moderate** — untested partition or boundary, cold branch, unpinned
+  clock/network/thread-timing (IO flakiness), missing negative test. Does not
+  block by default.
+- **minor** — assertion messaging, test naming/structure, duplication between
   tests. Never blocks.
+- **critical** — the shared definition: the change loses or corrupts data,
+  exposes a secret or private data, or takes a service down. Rare in this lane;
+  when filed, the verdict is Escalate (`kanban_block`), which pages Evan.
+`pass` is the product manager's spec-check word and is never a finding word.
 
 ## Pitfalls
 

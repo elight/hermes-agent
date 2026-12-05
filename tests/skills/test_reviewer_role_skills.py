@@ -92,7 +92,7 @@ def test_body_file_with_bom_validates_like_bomless(tmp_path):
     """
     body = (
         "[test] Review of the retry change.\n"
-        "FINDING: src/a.py#L1-L2 bad anchor, must-fix"
+        "FINDING: src/a.py#L1-L2 bad anchor, major"
     )
     runs = {}
     for label, text in (("bom", "\ufeff" + body), ("plain", body)):
@@ -176,13 +176,18 @@ def test_skill_points_at_canonical_spec(skill: str):
 # checker --body-file read utf-8 -> utf-8-sig (BOM footgun); the three role skills
 # drop related_skills: [requesting-code-review] (auto-fix semantics contradict the
 # read-only reviewer contract; empty list matches the shipped test-review shape).
+# Re-pinned at t_80a878f7 (2026-12-05, principal-engineer ruling under Evan's
+# one-scale ruling): severity ladder renamed to the shared scale — checker
+# SEVERITIES = (major, moderate, minor, critical), spec bumped to v2.0, four role
+# skill bodies re-severitied. Skill-body edits are in scope for the severity words
+# only; nothing else in those bodies changed on this card.
 APPROVED_SHA256 = {
-    "docs/reviewer-comment-format.md": "8dbf346b822c75edabc448db0ea441855d429d08bacb1f7adb0d346e0466cd23",
-    "hermes_cli/review_format_check.py": "ca6fac83759b712a62a24505918a299b751477a2c24f6fcccc356fdba6c49381",
-    "optional-skills/review/architect1-review/SKILL.md": "f9eba00c41a0a7777a7b4e20a555a81a4f5fd204ea27bf4482c1f5e4f8feb8fd",
-    "optional-skills/review/architect2-review/SKILL.md": "8887e810fe5c4107cf4aeb205f0b1d252a14734a3752c095ca443b195de10224",
-    "optional-skills/review/correctness-review/SKILL.md": "4d73d11e8250157aaaa95a3bda1bd9b9fdb7859140b119ccd29af2da28ae973f",
-    "optional-skills/review/test-review/SKILL.md": "e3a420f363305e98b712ef2c1875385fc45d9d04187896551a1275d4ad960408",
+    "docs/reviewer-comment-format.md": "1e8dc77da5f6d4746841db55cfaf21ac1cc7d1f89a4db4d3ad56a437d72c2c74",
+    "hermes_cli/review_format_check.py": "1038bcfecc4458a6898571c593f65a6befab25eeda998ae813c65a33206da88d",
+    "optional-skills/review/architect1-review/SKILL.md": "7442686d15326bebe1b2ebc46eaf7cd23baf37f97a6c2ac099d98e6da6aacaaf",
+    "optional-skills/review/architect2-review/SKILL.md": "5284ca5c041782449ff537968c38f44c8bbf0a5e500d4354e7aa4dedf040cb69",
+    "optional-skills/review/correctness-review/SKILL.md": "d99554dbf2d8f562c8969d1b337de5be98ab59ffef03368a4a875578017854a9",
+    "optional-skills/review/test-review/SKILL.md": "dbe5ca1586415e0cc0b58b49d27daf365ea473f2b17b5b2e33e1dd43338272e3",
 }
 
 
@@ -220,9 +225,11 @@ def mapping() -> dict:
 
 
 def test_mapping_roles_and_profiles(mapping: dict):
-    assert mapping["version"] == 1
+    assert mapping["version"] == 2
     roles = mapping["roles"]
-    assert set(roles) == {"architect1", "architect2", "correctness", "test"}
+    assert set(roles) == {
+        "architect1", "architect2", "correctness", "test", "decider", "deployer",
+    }
     # Acceptance: Architect 1 stays principal-engineer; Architect 2 is its own profile.
     assert roles["architect1"]["profile"] == "principal-engineer"
     assert roles["architect2"]["profile"] == "architect2"
@@ -231,15 +238,22 @@ def test_mapping_roles_and_profiles(mapping: dict):
 
 
 def test_mapping_skills_resolve_and_prompts_sign(mapping: dict):
+    """Prompt TEXT moved to files at schema v2 (card t_80a878f7); the pinning the old
+    inline prompts did is now asserted against the referenced prompt files."""
     profile_to_skill = {tag: skill for skill, tag in ROLE_SKILLS.items()}
-    for role, row in mapping["roles"].items():
+    for role, tag in (("architect1", "principal-engineer"), ("architect2", "architect2"),
+                      ("correctness", "correctness"), ("test", "test")):
+        row = mapping["roles"][role]
+        assert row["profile"] == tag
         expected = profile_to_skill[row["profile"]]
         assert row["skills"] == [expected], f"{role}: skills row must name {expected}"
         for skill in row["skills"]:
             assert (REVIEW_SKILLS / skill / "SKILL.md").is_file(), f"{role}: skill {skill} not shipped"
-        prompt = row["prompt"].strip()
-        assert f"[{row['profile']}]" in prompt, f"{role}: prompt must pin the signed tag"
+        prompt = (ROOT / row["prompt_file"]).read_text(encoding="utf-8")
+        assert f"[{row['profile']}]" in prompt, f"{role}: prompt file must pin the signed tag"
         assert "shared format" in prompt and "reviewer-comment-format.md" in prompt
-    assert "strategy a" in mapping["roles"]["architect1"]["prompt"].lower()
-    assert "strategy b" in mapping["roles"]["architect2"]["prompt"].lower()
-    assert mapping["roles"]["architect1"]["prompt"] != mapping["roles"]["architect2"]["prompt"]
+    assert "strategy a" in (ROOT / mapping["roles"]["architect1"]["prompt_file"]).read_text(
+        encoding="utf-8").lower()
+    assert "strategy b" in (ROOT / mapping["roles"]["architect2"]["prompt_file"]).read_text(
+        encoding="utf-8").lower()
+    assert mapping["roles"]["architect1"]["prompt_file"] != mapping["roles"]["architect2"]["prompt_file"]
