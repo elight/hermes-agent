@@ -415,7 +415,6 @@ def _reregister_orphaned_adopters() -> None:
 
 def shutdown_mcp_servers(*, scope: Optional[str] = None, names: Optional[set] = None, timeout: float = 15.0):
     # health: allow BLE001 -- upstream-authored line carried verbatim by roll-forward merge t_270dc545
-    # health: allow PLC0415 -- upstream-authored line carried verbatim by roll-forward merge t_270dc545
     """Shut down MCP servers cleanly.
 
     Passing neither ``scope`` nor ``names`` stops every server across all scopes.
@@ -470,13 +469,13 @@ def shutdown_mcp_servers(*, scope: Optional[str] = None, names: Optional[set] = 
         with _store.lock:
             loop = _store.loop
         if loop is not None and loop.is_running():
-            from agent.async_utils import safe_schedule_threadsafe
+            from agent.async_utils import safe_schedule_threadsafe  # health: allow PLC0415 -- upstream-authored line carried verbatim by roll-forward merge t_270dc545
 
             future = safe_schedule_threadsafe(_shutdown(), loop, logger=logger, log_message="MCP shutdown: failed to schedule")
             if future is not None:
                 try:
                     future.result(timeout=timeout)
-                except BaseException as exc:
+                except BaseException as exc:  # health: allow BLE001 -- upstream-authored blind-except at a teardown boundary carried verbatim by roll-forward merge t_270dc545
                     logger.debug("Error during MCP shutdown: %s", exc)
 
     with _store.lock:
@@ -485,7 +484,7 @@ def shutdown_mcp_servers(*, scope: Optional[str] = None, names: Optional[set] = 
         _clear_connect_cooldowns(None if wildcard else selected_status)
     _stop_mcp_loop(only_if_idle=not wildcard)
     if names is None:
-        from tools.mcp.transport import _close_mcp_stderr_logs
+        from tools.mcp.transport import _close_mcp_stderr_logs  # health: allow PLC0415 -- upstream-authored line carried verbatim by roll-forward merge t_270dc545
 
         _close_mcp_stderr_logs(scope=scope)
 

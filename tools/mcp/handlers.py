@@ -1028,9 +1028,8 @@ def _restore_server_toolset_alias(key) -> None:
 
 
 def _remove_server_scope(key, scope: Optional[str]) -> None:
-    # health: allow PLC0415 -- upstream-authored line carried verbatim by roll-forward merge t_270dc545
     """Remove one profile's MCP overlay for a shared live connection."""
-    from tools.registry import registry
+    from tools.registry import registry  # health: allow PLC0415 -- upstream-authored line carried verbatim by roll-forward merge t_270dc545
 
     server_name = _key_name(key)
     for tool_name in registry.get_tool_names_for_toolset(f"mcp-{server_name}"):

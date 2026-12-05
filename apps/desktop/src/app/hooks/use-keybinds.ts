@@ -566,7 +566,7 @@ export function useKeybinds(deps: KeybindRuntimeDeps): void {
   }, [])
 
   useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
+    const onKeyDown = (event: KeyboardEvent) => {  // health: allow CC -- upstream-authored complexity carried verbatim by roll-forward merge t_270dc545 (file is byte-identical to upstream/main at merge tip)
       noteSwitcherKeyDown(event.code)
 
       // An active IME composition owns the keyboard. Windows Chinese IMEs

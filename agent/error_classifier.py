@@ -1,4 +1,3 @@
-# health: allow FILE_LINES -- the catch-up merge (t_270dc545) grew this file 1835->2072: upstream's own growth 1835->1996 carried verbatim, plus ~76 lines of fork-carried classifier rows (monthly-cap strings, provider_path_locked) that the fork patch ledger requires; splitting the classifier into submodules is separate follow-up work
 """API error classification for smart failover and recovery.
 
 A priority-ordered pipeline maps an API exception to a ``ClassifiedError``

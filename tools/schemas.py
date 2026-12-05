@@ -364,7 +364,7 @@ def _compute_tool_definitions(enabled_toolsets: Optional[list[str]] = None, disa
     # configured share of the context window. Core tools are never deferred.
     # Must be the LAST step (after sanitization); idempotent if called twice.
     try:
-        from tools.deferral import (
+        from tools.deferral import (  # health: allow PLC0415 -- upstream-authored line carried verbatim by roll-forward merge t_270dc545
             _TOOL_SEARCH_LISTING_FORMS, _resolve_active_context_length, assemble_tool_defs, load_config as _load_ts_config)
         ts_cfg = _load_ts_config()
         if not skip_tool_search_assembly and ts_cfg.enabled != "off":

@@ -593,7 +593,6 @@ def host_gateway_child_env(
 
 
 def _is_routed_home(target_home: str | Path) -> bool:
-    # health: allow PLC0415 -- upstream-authored line carried verbatim by roll-forward merge t_270dc545
     """True when ``target_home`` is not the process's own (launch) home.
 
     Same launch-home identity as ``agent.secret_scope.serves_routed_profile()``: under a host that
@@ -601,7 +600,7 @@ def _is_routed_home(target_home: str | Path) -> bool:
     launch residue would never be stripped from that profile's child env. Compares through
     ``hermes_home_key`` like ``secret_scope._is_process_home`` (one identity seam, one cache, no
     per-call ``Path.resolve()``; #145022)."""
-    from hermes_constants import get_routing_process_hermes_home, hermes_home_key
+    from hermes_constants import get_routing_process_hermes_home, hermes_home_key  # health: allow PLC0415 -- upstream-authored line carried verbatim by roll-forward merge t_270dc545
     try:
         return hermes_home_key(target_home) != hermes_home_key(get_routing_process_hermes_home())
     except OSError:

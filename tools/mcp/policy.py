@@ -251,7 +251,7 @@ def _trust_gate_check(server_name: str, tool_name: str, booked: Optional[list] =
         gated = False
     charge = None
     if key in _store.cost_policies:
-        from approval.context import get_current_session_key
+        from approval.context import get_current_session_key  # health: allow PLC0415 -- upstream-authored line carried verbatim by roll-forward merge t_270dc545
 
         charge = pending_charge(key, server_name, tool_name, get_current_session_key())
     if charge is None:

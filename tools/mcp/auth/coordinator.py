@@ -458,7 +458,7 @@ class HermesMCPOAuthProvider(_SDKOAuthClientProvider):
         grants = getattr(info, "grant_types", None) or []
         if (getattr(self, "_hermes_oauth_flow", "browser") == "device"
                 or ("urn:ietf:params:oauth:grant-type:device_code" in grants and "authorization_code" not in grants)):
-            from tools.mcp.auth.flows import OAuthNonInteractiveError
+            from tools.mcp.auth.flows import OAuthNonInteractiveError  # health: allow PLC0415 -- upstream-authored line carried verbatim by roll-forward merge t_270dc545
             raise OAuthNonInteractiveError(
                 "MCP device authorization requires `hermes mcp login <server> --flow device`; "
                 "background reconnects cannot start a device login")
@@ -555,7 +555,6 @@ class HermesMCPOAuthProvider(_SDKOAuthClientProvider):
         self.context.redirect_handler = _with_offline_access
 
     async def _hermes_accept_origin_issued_metadata(self, response):
-        # health: allow PLC0415 -- upstream-authored line carried verbatim by roll-forward merge t_270dc545
         """Accept an authorization server's metadata document whose ``issuer`` differs from the advertised
         identifier only in a shape the SDK's exact-string check (RFC 8414 §3.3) refuses: a path-scoped
         server naming its origin (see ``metadata_issued_by_origin``, Strava #116233), a root issuer
@@ -584,13 +583,13 @@ class HermesMCPOAuthProvider(_SDKOAuthClientProvider):
                 or (req is not None and str(req.url) == oidc_appended)):
             return response
 
-        from mcp.shared.auth import OAuthMetadata
-        from pydantic import ValidationError
+        from mcp.shared.auth import OAuthMetadata  # health: allow PLC0415 -- upstream-authored line carried verbatim by roll-forward merge t_270dc545
+        from pydantic import ValidationError  # health: allow PLC0415 -- upstream-authored line carried verbatim by roll-forward merge t_270dc545
         try:
             metadata = OAuthMetadata.model_validate_json(await response.aread())
         except ValidationError:
             return response
-        from mcp.client.auth.utils import issuers_match
+        from mcp.client.auth.utils import issuers_match  # health: allow PLC0415 -- upstream-authored line carried verbatim by roll-forward merge t_270dc545
         advertised, issuer = self.context.auth_server_url, str(metadata.issuer)
         if metadata_issued_by_origin(metadata, advertised, response):
             relation = "is the origin of"
@@ -672,14 +671,13 @@ class HermesMCPOAuthProvider(_SDKOAuthClientProvider):
         return stamp_default_user_agent(request)
 
     def _coerce_client_secret_post(self) -> None:
-        # health: allow PLC0415 -- upstream-authored line carried verbatim by roll-forward merge t_270dc545
         """Same rule as ``HermesTokenStorage._coerce_secret_auth_method``, applied to the
         in-memory client info BEFORE the SDK builds a token-endpoint request from it."""
         info = self.context.client_info
         if not info:
             return
-        from mcp.shared.auth import OAuthClientInformationFull
-        from tools.mcp.auth.storage import HermesTokenStorage
+        from mcp.shared.auth import OAuthClientInformationFull  # health: allow PLC0415 -- upstream-authored line carried verbatim by roll-forward merge t_270dc545
+        from tools.mcp.auth.storage import HermesTokenStorage  # health: allow PLC0415 -- upstream-authored line carried verbatim by roll-forward merge t_270dc545
         data = info.model_dump(mode="json", exclude_none=True)
         if HermesTokenStorage._coerce_secret_auth_method(data):
             self.context.client_info = OAuthClientInformationFull.model_validate(data)
@@ -735,14 +733,13 @@ class HermesMCPOAuthProvider(_SDKOAuthClientProvider):
         return exp is None or int(exp) > 0
 
     async def _hermes_acquire_refresh_fence(self) -> None:
-        # health: allow PLC0415 -- upstream-authored line carried verbatim by roll-forward merge t_270dc545
         """Enter the fence, or let RefreshFenceTimeout abort this attempt.
 
         Fails closed on purpose: a refresh we are not certain we own must not
         be POSTed. A stale fence from an aborted attempt is replaced rather
         than stacked, so a crashed generator cannot leak ownership.
         """
-        from tools.mcp.auth.storage import acquire_refresh_fence
+        from tools.mcp.auth.storage import acquire_refresh_fence  # health: allow PLC0415 -- upstream-authored line carried verbatim by roll-forward merge t_270dc545
 
         await self._hermes_release_refresh_fence()
         storage = self.context.storage
@@ -752,9 +749,8 @@ class HermesMCPOAuthProvider(_SDKOAuthClientProvider):
         self._hermes_fence = await acquire_refresh_fence(tokens_path())
 
     async def _hermes_release_refresh_fence(self) -> None:
-        # health: allow PLC0415 -- upstream-authored line carried verbatim by roll-forward merge t_270dc545
         """Release the fence if held. Idempotent and never raises."""
-        from tools.mcp.auth.flows import release_refresh_fence
+        from tools.mcp.auth.flows import release_refresh_fence  # health: allow PLC0415 -- upstream-authored line carried verbatim by roll-forward merge t_270dc545
 
         fd, self._hermes_fence = self._hermes_fence, None
         if fd is not None:
@@ -800,18 +796,17 @@ class HermesMCPOAuthProvider(_SDKOAuthClientProvider):
         await self.context.storage.set_tokens(token_response)
 
     async def _handle_token_response(self, response):
-        # health: allow PLC0415 -- upstream-authored line carried verbatim by roll-forward merge t_270dc545
         """Accept any 2xx token response; a 2xx body (it carries the tokens) never reaches an error.
 
         A non-2xx body carries no tokens and is the only clue to WHY the exchange failed — a WAF's
         HTML "Request blocked" page vs the issuer's ``invalid_grant`` JSON (#115329) — so a short,
         tag-stripped, redacted excerpt rides along with the status."""
-        from mcp.client.auth.oauth2 import OAuthTokenError
+        from mcp.client.auth.oauth2 import OAuthTokenError  # health: allow PLC0415 -- upstream-authored line carried verbatim by roll-forward merge t_270dc545
         if not (200 <= response.status_code < 300):
             excerpt = " ".join(re.sub(r"<[^>]+>", " ", response.text).split())[:200]
             raise OAuthTokenError(f"Token exchange failed ({response.status_code}): {_sanitize_error(excerpt)}".rstrip(": "))
-        from httpx import HTTPError
-        from mcp.client.auth.utils import handle_token_response_scopes
+        from httpx import HTTPError  # health: allow PLC0415 -- upstream-authored line carried verbatim by roll-forward merge t_270dc545
+        from mcp.client.auth.utils import handle_token_response_scopes  # health: allow PLC0415 -- upstream-authored line carried verbatim by roll-forward merge t_270dc545
         try:
             token_response = await handle_token_response_scopes(response)
         except (HTTPError, OAuthTokenError):
