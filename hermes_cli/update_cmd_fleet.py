@@ -329,6 +329,82 @@ def _marker_owed_gateways(inventory: object) -> set[tuple[str, str]] | None:
     return owed
 
 
+def _record_expired_owed_rows(entries: list[dict]) -> bool:
+    """Persist voided owed rows into the record's ``expired_runtimes``; False when nothing wrote.
+
+    One read-judge-write under the record mutex (the primitives ``update_host_obligation``
+    publishes for exactly this), refusing when the record vanished, stopped parsing, or no
+    longer carries the rows — a concurrent update re-armed or discharged while we probed. A
+    refused amend leaves every row owed: a void without a durable reason would hide debt the
+    next read could not explain.
+    """
+    from hermes_cli.update_host_obligation import (
+        _owed_path, _read_record, _record_mutex, _write_record)
+
+    names = {entry.get("profile") for entry in entries}
+    path = _owed_path()
+    try:
+        with _record_mutex(path):
+            record = _read_record(path)
+            if record is None:
+                raise FileNotFoundError(path)  # discharged, corrupt, or rewritten while probing
+            inventory = record.get("inventory")
+            if not isinstance(inventory, dict) or not isinstance(inventory.get("runtimes"), list):
+                raise ValueError("obligation inventory changed shape under the expiry rule")
+            keep = [
+                runtime for runtime in inventory["runtimes"]
+                if not (isinstance(runtime, dict) and runtime.get("kind") == "gateway"
+                        and not runtime.get("stopped_unmapped")
+                        and runtime.get("profile") in names)
+            ]
+            if len(keep) == len(inventory["runtimes"]):
+                raise ValueError("voided rows are no longer in the obligation inventory")
+            expired = record.get("expired_runtimes")
+            record["expired_runtimes"] = (
+                list(expired) if isinstance(expired, list) else []) + entries
+            inventory["runtimes"] = keep
+            _write_record(path, record)
+    except Exception as exc:
+        logger.debug("Fleet-restart obligation: owed-row expiry amend refused: %s", exc)
+        return False
+    return True
+
+
+def _void_expired_owed_rows(owed: set[tuple[str, str]] | None,
+                            inventory: object) -> set[tuple[str, str]] | None:
+    """Drop owed rows whose profile can never host a gateway again; record why (t_de6b1691).
+
+    The fail-closed owed set ("absence cannot prove recovery") is right about a gateway that is
+    merely down and wrong about a profile that is gone: no runtime can ever cover a row whose
+    profile directory is deleted, tombstoned, or hollowed below the identity markers ``-p``
+    needs, so the row would warn on every later CLI invocation forever. Only PROVEN
+    unrunnability voids (``update_cmd_fleet_owed_expiry``); an unreadable probe keeps the row,
+    and ``default`` and stopped-unmapped rows never void. Voided rows leave the inventory and
+    are re-listed under ``expired_runtimes`` with their reason, so the FILE explains the
+    shrinkage, and a record still owing live rows keeps warning about exactly those.
+    """
+    if owed is None:
+        return owed
+    from hermes_cli.update_cmd_fleet_owed_expiry import voided_owed_rows
+
+    try:
+        voided = voided_owed_rows(inventory)
+    except Exception as exc:  # the probe layer must never break a warning read
+        logger.debug("Owed-restart expiry probe failed; every row stays owed: %s", exc)
+        return owed
+    if not voided:
+        return owed
+    entries = [{**row, "reason": reason, "expired_at": _time.time()} for row, reason in voided]
+    if not _record_expired_owed_rows(entries):
+        return owed
+    logger.info(
+        "Fleet-restart obligation: voided %d owed gateway row(s) whose profile can no longer "
+        "run a gateway: %s",
+        len(entries), "; ".join(f"{e.get('profile') or '?'} — {e['reason']}" for e in entries),
+    )
+    return owed - {("gateway", row.get("profile")) for row, _ in voided}
+
+
 def _discharge_gatewayless_marker(checkout_sha: str, expected_sha: str) -> bool:
     """Settle an inventory-less marker on a host with no live gateway (#118742).
 
@@ -376,6 +452,13 @@ def _marker_only_restart_obsolete() -> bool:
     Discharging here strands nobody: the same row is still accounted at update time by
     ``update_inventory.report_unaccounted_runtimes``, which prints it and records an owed restart when the restart
     phase never touched it — this marker only stops re-warning about it on every later startup.
+
+    A row owed by a profile that can never host a gateway again (a delete recorded as a
+    tombstone, or a home hollowed below the identity markers ``-p`` resolves) is voided before
+    the subset gate, with the reason recorded in the file (``_void_expired_owed_rows``): no
+    runtime can ever cover such a row, so keeping it turns the warning into permanent noise
+    indistinguishable from a real restart debt. A merely absent directory and an unreadable
+    probe are not proof, and ``default`` and stopped-unmapped rows never void.
     """
     from hermes_cli.update_cmd_fleet_checkout import checkout_contains
 
@@ -424,6 +507,7 @@ def _marker_only_restart_obsolete() -> bool:
             continue
         if row.get("state") != "current" or str(row.get("code_sha")) != target_sha:
             return False  # stale / down / unknown-identity row still owes the restart
+    owed = _void_expired_owed_rows(owed, json.loads(fields.get("inventory", "null")))
     if owed is not None and not owed - {_UNMAPPED_GATEWAY} <= covered:
         return False  # A gateway this marker owns is absent (down) or unidentifiable.
     if owed and _UNMAPPED_GATEWAY in owed and not (_fleet_covered_gateways(
