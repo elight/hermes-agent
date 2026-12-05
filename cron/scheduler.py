@@ -3111,6 +3111,28 @@ class _RunDelivery:
     side_effect_ownership_lost: bool = False
 
 
+def _maybe_note_lost_edition(deliver_content: str, job: dict, *, success: bool) -> str:
+    """Append the explicit lost-edition line to a DELIVERED unreachable-model failure that has
+    no automatic recovery anywhere near — kanban t_e58dfda0. Not added when a re-run is pending
+    (suppressed upstream), when the run reached the model (never flagged), or when the job's own
+    cadence re-fires within the ladder's own horizon (fast interval jobs self-heal; their
+    interim notice already says when the next run is)."""
+    if success or not job.get("_model_unreachable"):
+        return deliver_content
+    from cron.unreachable_retry import RETRY_DELAYS_SECONDS, will_retry
+    if will_retry(job):
+        return deliver_content
+    from cron.jobs import _parse_aware, compute_next_run
+    from hermes_time import now as _hermes_now
+
+    natural_next = _parse_aware(compute_next_run(
+        job.get("schedule") or {}, _hermes_now().isoformat(), timezone=job.get("timezone")))
+    if natural_next is None or (natural_next - _hermes_now()).total_seconds() <= max(RETRY_DELAYS_SECONDS):
+        return deliver_content  # self-heals soon enough, or state=error with its own copy
+    from cron.scheduler_failure_copy import unreachable_exhausted_notice
+    return deliver_content + unreachable_exhausted_notice(str(job.get("id") or "?"))
+
+
 def _save_compose_deliver(
     d: _RunDelivery, fence: _FireOwnership, final_response: str, output: str, *,
     adapters, loop, verbose: bool, execution_token,
@@ -3154,6 +3176,9 @@ def _save_compose_deliver(
             d.should_deliver = False
             logger.info(
                 "Job '%s': suppressing failure notice — automatic re-run pending", job["id"])
+    if d.should_deliver and not d.success:
+        # Nothing automatic is coming for this occurrence: name the loss (t_e58dfda0).
+        deliver_content = _maybe_note_lost_edition(deliver_content, job, success=d.success)
     # Not a substring check: bare "SILENT"/"NO_REPLY" or a report quoting "[SILENT]" must
     # not be swallowed; bracketed-prefix / trailing-line tolerance is kept.
     if d.should_deliver and d.success and _is_cron_silence_response(deliver_content):
