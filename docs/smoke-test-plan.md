@@ -129,7 +129,7 @@ message app. That's expected.
 6. Close the card, then Archive it.
 
 **What should appear**
-- The board loads with its columns (Triage, Todo, Ready, Running, Blocked,
+- The board loads with its columns (Triage, Todo, Ready, In Progress, Blocked,
   Review, Done) and no load error.
 - The new card shows up in Triage straight away, marked unassigned.
 - The card detail shows the title, status, your comment, and an event list.
