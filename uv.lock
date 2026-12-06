@@ -2377,8 +2377,10 @@ dev = [
     { name = "ty" },
 ]
 test = [
+    { name = "aiohttp" },
     { name = "anthropic" },
     { name = "distlib", marker = "sys_platform == 'win32'" },
+    { name = "python-telegram-bot", extra = ["webhooks"] },
 ]
 
 [package.metadata]
@@ -2561,8 +2563,10 @@ dev = [
     { name = "ty", specifier = "==0.0.89" },
 ]
 test = [
+    { name = "aiohttp", specifier = "==3.14.5" },
     { name = "anthropic", specifier = "==0.125.0" },
     { name = "distlib", marker = "sys_platform == 'win32'", specifier = "==0.4.4" },
+    { name = "python-telegram-bot", extras = ["webhooks"], specifier = "==22.8" },
 ]
 
 [[package]]
