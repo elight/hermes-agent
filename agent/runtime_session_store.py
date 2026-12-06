@@ -17,6 +17,9 @@ import queue
 import sys
 import threading
 from hermes_dir_acl import make_user_dir
+# The owner-wire-loss marker (t_fce58510). Leaf module: imports nothing, so the worker CLI, the
+# worker entrypoint and the exit-code computation can share one exception identity cheaply.
+from hermes_cli.owner_wire_loss import OwnerWireLoss
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +48,20 @@ def apply_row_annotations(messages, annotations):
 
 class WorkerPersistenceError(RuntimeError):
     pass
+
+
+# The owner-wire-loss taxonomy (t_fce58510): the worker's honest answer to "why did I die?" when
+# the answer is "my owner stopped being reachable". Identity, not prose — see hermes_cli.owner_wire_loss
+# for why the family strings are worthless as evidence (t_de9e74d4 round 2: they sit in the worker's
+# own output, where any card bug can put them). Each class keeps the base its existing handlers
+# already catch, so widening the taxonomy cannot let one of these escape an
+# ``except WorkerPersistenceError`` / ``except TimeoutError`` written for it.
+class OwnerReceiptTimeout(OwnerWireLoss, TimeoutError):
+    """The owner stopped answering the bounded receipt wait in ``_OwnerLink.receive``."""
+
+
+class OwnerUnavailable(OwnerWireLoss, WorkerPersistenceError):
+    """No owner to talk to and none draining: this worker has nowhere to hand its result."""
 
 
 def _caller_summary(limit=8):
@@ -109,7 +126,7 @@ class _OwnerLink:
         try:
             reply = self.replies.get(timeout=timeout)
         except queue.Empty:
-            raise TimeoutError('worker_receipt_timeout') from None
+            raise OwnerReceiptTimeout('worker_receipt_timeout') from None
         if isinstance(reply, BaseException):
             raise reply
         return reply
@@ -144,7 +161,9 @@ class WorkerRPC:
         if discovery.state == 'ready' and discovery.endpoint is not None:
             self.endpoint = discovery.endpoint
         elif discovery.state != 'draining' or self.endpoint is None:
-            raise WorkerPersistenceError('owner_unavailable')
+            # Nothing to hand the result to and no draining owner that could still take it: this
+            # death is the host's, so it carries the marker the dispatcher forgives it for.
+            raise OwnerUnavailable('owner_unavailable')
         from hermes_cli.gateway_runtime import control_home_for
         endpoint = self.endpoint
         descriptor = query_identify(control_home_for(self.home, endpoint), timeout=5)

@@ -3,7 +3,7 @@
 # soak-probe.sh — the daily PASS/FAIL for the hermes-test soak slot.
 #
 # Companion of deploy-test.sh (same deploy/ dir; cron runs the self-installed
-# copy in ~/.hermes/tools/test-deploy/, refreshed on every deploy). Prints
+# copy in ~/.hermes/bin/, refreshed on every deploy). Prints
 # exactly ONE line:
 #
 #   soak: idle                       no SOAK.json — nothing pinned, exit 0

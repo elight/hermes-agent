@@ -65,7 +65,7 @@ class TestContractResolution:
     def test_no_contract_means_legacy(self, tmp_path, monkeypatch):
         monkeypatch.delenv("MATRIX_REQUESTS_ROOM_ID", raising=False)
         monkeypatch.delenv("REQUESTS_EVAN_MXID", raising=False)
-        monkeypatch.setattr("plugins.platforms.matrix.adapter.get_hermes_home", lambda: tmp_path)
+        monkeypatch.setattr("plugins.platforms.matrix.echo_guard.get_hermes_home", lambda: tmp_path)
         adapter = _make_ctx_adapter()
         assert adapter._requests_room_id == ""
         assert adapter._requests_deaf is True  # armed, but dormant without a room
@@ -76,7 +76,7 @@ class TestContractResolution:
         state.mkdir()
         (state / "requests-room.json").write_text(
             json.dumps({"room_id": "!from-state:example.org"}), encoding="utf-8")
-        monkeypatch.setattr("plugins.platforms.matrix.adapter.get_hermes_home", lambda: tmp_path)
+        monkeypatch.setattr("plugins.platforms.matrix.echo_guard.get_hermes_home", lambda: tmp_path)
         adapter = _make_ctx_adapter(requests_room_id="!explicit:example.org")
         assert adapter._requests_room_id == "!explicit:example.org"
 
@@ -86,13 +86,13 @@ class TestContractResolution:
         state.mkdir()
         (state / "requests-room.json").write_text(
             json.dumps({"room_id": REQ_ROOM, "authority": AUTHORITY}), encoding="utf-8")
-        monkeypatch.setattr("plugins.platforms.matrix.adapter.get_hermes_home", lambda: tmp_path)
+        monkeypatch.setattr("plugins.platforms.matrix.echo_guard.get_hermes_home", lambda: tmp_path)
         adapter = _make_ctx_adapter()
         assert adapter._requests_room_id == REQ_ROOM
 
     def test_env_room_override(self, tmp_path, monkeypatch):
         monkeypatch.setenv("MATRIX_REQUESTS_ROOM_ID", "!envroom:example.org")
-        monkeypatch.setattr("plugins.platforms.matrix.adapter.get_hermes_home", lambda: tmp_path)
+        monkeypatch.setattr("plugins.platforms.matrix.echo_guard.get_hermes_home", lambda: tmp_path)
         adapter = _make_ctx_adapter()
         assert adapter._requests_room_id == "!envroom:example.org"
 
@@ -122,7 +122,7 @@ class TestStrictHearing:
     async def test_agent_mention_in_known_thread_dropped(self, tmp_path, monkeypatch):
         """The wake-loop hole: an agent @mentions us inside a thread we touched. Deaf."""
         monkeypatch.delenv("MATRIX_REQUESTS_ROOM_ID", raising=False)
-        monkeypatch.setattr("plugins.platforms.matrix.adapter.get_hermes_home", lambda: tmp_path)
+        monkeypatch.setattr("plugins.platforms.matrix.echo_guard.get_hermes_home", lambda: tmp_path)
         adapter = _make_ctx_adapter(requests_room_id=REQ_ROOM, thread_require_mention=True)
         _mark_thread(adapter, "$root")
         content = _text("hey @bot look at this", mentions_self=True)
@@ -131,14 +131,14 @@ class TestStrictHearing:
     @pytest.mark.asyncio
     async def test_agent_plain_message_dropped(self, tmp_path, monkeypatch):
         monkeypatch.delenv("MATRIX_REQUESTS_ROOM_ID", raising=False)
-        monkeypatch.setattr("plugins.platforms.matrix.adapter.get_hermes_home", lambda: tmp_path)
+        monkeypatch.setattr("plugins.platforms.matrix.echo_guard.get_hermes_home", lambda: tmp_path)
         adapter = _make_ctx_adapter(requests_room_id=REQ_ROOM)
         assert await _ctx(adapter, REQ_ROOM, AGENT, "chatter", _text("chatter"), {}) is None
 
     @pytest.mark.asyncio
     async def test_drop_logs_with_reason(self, tmp_path, monkeypatch, caplog):
         monkeypatch.delenv("MATRIX_REQUESTS_ROOM_ID", raising=False)
-        monkeypatch.setattr("plugins.platforms.matrix.adapter.get_hermes_home", lambda: tmp_path)
+        monkeypatch.setattr("plugins.platforms.matrix.echo_guard.get_hermes_home", lambda: tmp_path)
         adapter = _make_ctx_adapter(requests_room_id=REQ_ROOM)
         content = _text("ping @bot", mentions_self=True)
         with caplog.at_level("INFO"):
@@ -148,7 +148,7 @@ class TestStrictHearing:
     @pytest.mark.asyncio
     async def test_authority_in_participated_thread_heard_without_mention(self, tmp_path, monkeypatch):
         monkeypatch.delenv("MATRIX_REQUESTS_ROOM_ID", raising=False)
-        monkeypatch.setattr("plugins.platforms.matrix.adapter.get_hermes_home", lambda: tmp_path)
+        monkeypatch.setattr("plugins.platforms.matrix.echo_guard.get_hermes_home", lambda: tmp_path)
         adapter = _make_ctx_adapter(requests_room_id=REQ_ROOM, allowed_users=AUTHORITY)
         _mark_thread(adapter, "$root")
         content = _text("approve")
@@ -159,7 +159,7 @@ class TestStrictHearing:
     @pytest.mark.asyncio
     async def test_authority_root_mention_heard(self, tmp_path, monkeypatch):
         monkeypatch.delenv("MATRIX_REQUESTS_ROOM_ID", raising=False)
-        monkeypatch.setattr("plugins.platforms.matrix.adapter.get_hermes_home", lambda: tmp_path)
+        monkeypatch.setattr("plugins.platforms.matrix.echo_guard.get_hermes_home", lambda: tmp_path)
         adapter = _make_ctx_adapter(requests_room_id=REQ_ROOM, allowed_users=AUTHORITY)
         content = _text("@bot stand down", mentions_self=True)
         result = await _ctx(adapter, REQ_ROOM, AUTHORITY, content["body"], content, {})
@@ -169,7 +169,7 @@ class TestStrictHearing:
     async def test_authority_plain_root_noise_dropped(self, tmp_path, monkeypatch):
         """H3: unmentioned authority chatter must not create a turn (kills [SILENT] waste)."""
         monkeypatch.delenv("MATRIX_REQUESTS_ROOM_ID", raising=False)
-        monkeypatch.setattr("plugins.platforms.matrix.adapter.get_hermes_home", lambda: tmp_path)
+        monkeypatch.setattr("plugins.platforms.matrix.echo_guard.get_hermes_home", lambda: tmp_path)
         adapter = _make_ctx_adapter(requests_room_id=REQ_ROOM, allowed_users=AUTHORITY)
         assert await _ctx(adapter, REQ_ROOM, AUTHORITY, "hmm", _text("hmm"), {}) is None
 
@@ -177,7 +177,7 @@ class TestStrictHearing:
     async def test_authority_in_foreign_thread_dropped(self, tmp_path, monkeypatch):
         """A thread this adapter never touched is not ours to hear, even for the authority."""
         monkeypatch.delenv("MATRIX_REQUESTS_ROOM_ID", raising=False)
-        monkeypatch.setattr("plugins.platforms.matrix.adapter.get_hermes_home", lambda: tmp_path)
+        monkeypatch.setattr("plugins.platforms.matrix.echo_guard.get_hermes_home", lambda: tmp_path)
         adapter = _make_ctx_adapter(requests_room_id=REQ_ROOM, allowed_users=AUTHORITY)
         content = _text("approve")
         assert await _ctx(adapter, REQ_ROOM, AUTHORITY, "approve", content, _thread_relates("$other")) is None
@@ -185,7 +185,7 @@ class TestStrictHearing:
     @pytest.mark.asyncio
     async def test_free_room_flag_does_not_pierce_deafness(self, tmp_path, monkeypatch):
         monkeypatch.delenv("MATRIX_REQUESTS_ROOM_ID", raising=False)
-        monkeypatch.setattr("plugins.platforms.matrix.adapter.get_hermes_home", lambda: tmp_path)
+        monkeypatch.setattr("plugins.platforms.matrix.echo_guard.get_hermes_home", lambda: tmp_path)
         adapter = _make_ctx_adapter(requests_room_id=REQ_ROOM, free_response_rooms=REQ_ROOM)
         content = _text("echo @bot", mentions_self=True)
         assert await _ctx(adapter, REQ_ROOM, AGENT, content["body"], content, {}) is None
@@ -197,7 +197,7 @@ class TestBlastRadius:
         """Same event in a non-requests room behaves exactly as before: agent mention in a
         known bot thread is heard (thread_require_mention satisfied)."""
         monkeypatch.delenv("MATRIX_REQUESTS_ROOM_ID", raising=False)
-        monkeypatch.setattr("plugins.platforms.matrix.adapter.get_hermes_home", lambda: tmp_path)
+        monkeypatch.setattr("plugins.platforms.matrix.echo_guard.get_hermes_home", lambda: tmp_path)
         adapter = _make_ctx_adapter(requests_room_id=REQ_ROOM, thread_require_mention=True)
         _mark_thread(adapter, "$root")
         content = _text("hey @bot", mentions_self=True)
@@ -207,7 +207,7 @@ class TestBlastRadius:
     @pytest.mark.asyncio
     async def test_deafness_can_be_switched_off(self, tmp_path, monkeypatch):
         monkeypatch.delenv("MATRIX_REQUESTS_ROOM_ID", raising=False)
-        monkeypatch.setattr("plugins.platforms.matrix.adapter.get_hermes_home", lambda: tmp_path)
+        monkeypatch.setattr("plugins.platforms.matrix.echo_guard.get_hermes_home", lambda: tmp_path)
         adapter = _make_ctx_adapter(
             requests_room_id=REQ_ROOM, requests_room_deafness=False, thread_require_mention=True)
         _mark_thread(adapter, "$root")
@@ -217,7 +217,7 @@ class TestBlastRadius:
 
     def test_voice_never_parks_in_requests_room(self, tmp_path, monkeypatch):
         monkeypatch.delenv("MATRIX_REQUESTS_ROOM_ID", raising=False)
-        monkeypatch.setattr("plugins.platforms.matrix.adapter.get_hermes_home", lambda: tmp_path)
+        monkeypatch.setattr("plugins.platforms.matrix.echo_guard.get_hermes_home", lambda: tmp_path)
         adapter = _make_ctx_adapter(requests_room_id=REQ_ROOM)
         voice = {"msgtype": "m.audio", "org.matrix.msc3245.voice": {}}
         assert adapter._voice_may_park(REQ_ROOM, "", voice, {}, False) is False

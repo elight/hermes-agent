@@ -533,6 +533,25 @@ def hello():
     return {'pid': me.pid, 'birth': worker_birth(me), 'ancestors': [p.pid for p in me.parents()[:3]]}
 
 
+def death_frame(exc: BaseException) -> tuple:
+    """``(frame reason, exit code)`` for a worker dying in ``main`` — the only place a worker can
+    name its own cause of death, and the only thing the dispatcher trusts.
+
+    Every other worker death books as a card failure, and it should: the crash text is this
+    process's own output, so a buggy card can print anything there. t_de9e74d4 round 2 measured
+    exactly that — the generic ``managed_worker_failed`` reason appeared on 29 host faults AND 5
+    ordinary card bugs among 43 deaths, so no wording can tell them apart. What CAN is the
+    exception's identity at the moment of death: the owner-wire sites raise the sealed
+    ``OwnerWireLoss`` marker, and a worker that cannot reach its owner genuinely does not know
+    whether the card was finished. So that one death gets its own closed-set reason and exit 79,
+    which the dispatcher books as infrastructure. Anything else keeps today's reason and exit 1."""
+    from hermes_cli.owner_wire_loss import OWNER_WIRE_LOSS_REASON, is_owner_wire_loss
+    from hermes_cli.worker_exit_codes import KANBAN_OWNER_WIRE_LOSS_EXIT_CODE
+    if is_owner_wire_loss(exc):
+        return (OWNER_WIRE_LOSS_REASON, KANBAN_OWNER_WIRE_LOSS_EXIT_CODE)
+    return ('managed_worker_failed', 1)
+
+
 def main():
     channel = WorkerChannel(os.fdopen(os.dup(sys.stdout.fileno()), 'wb', buffering=0))  # windows-footgun: ok — binary frames
     os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
@@ -546,11 +565,12 @@ def main():
         channel.send('hello', **hello())
         frame = validate_bootstrap(read_frame(sys.stdin.buffer))
         execute(frame, channel)
-    except Exception:
+    except Exception as exc:
         # Runtime exceptions can contain credentials; the owner gets no raw traceback.
         logger.exception('managed worker failed')
-        channel.send('error', reason='managed_worker_failed')
-        return 1
+        reason, code = death_frame(exc)
+        channel.send('error', reason=reason)
+        return code
     finally:
         channel.stream.close()
     return 0
