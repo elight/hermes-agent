@@ -33,7 +33,7 @@ def _cli(root, env, *argv, timeout=120):
                           capture_output=True, text=True, timeout=timeout, check=False)
 
 
-def test_stop_and_start_a_served_profile_leave_marker_and_state_consistent(mux):
+def test_stop_and_start_a_served_profile_leave_marker_and_state_consistent(mux):  # health: allow F811 -- pytest injects the imported mux fixture by parameter name
     root, env = mux['root'], mux['env']
     proc, _desc = start_daemon(mux)
     try:
