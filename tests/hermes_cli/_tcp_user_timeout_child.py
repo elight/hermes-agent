@@ -45,6 +45,7 @@ def mark(msg: str) -> None:
 
 async def scenario() -> int:
     results: dict = {}
+    headers_sent = asyncio.Event()
 
     from hermes_cli.web_server_lifecycle import build_listener_server
 
@@ -54,7 +55,12 @@ async def scenario() -> int:
         await send({"type": "http.response.start", "status": 200,
                     "headers": [(b"content-type", b"application/octet-stream")]})
         mark("app: headers sent")
-        while not transports:
+        headers_sent.set()
+        # Bounded poll (30 s cap): the handler must not proceed to send until the
+        # transport is captured; a range-bound poll loop is the sanctioned shape.
+        for _ in range(3000):
+            if transports:
+                break
             await asyncio.sleep(0.01)
         sock = transports[0].get_extra_info("socket")
         # Python 3.14 hands out asyncio.trsock.TransportSocket here, which deliberately hides
@@ -109,9 +115,10 @@ async def scenario() -> int:
     mark(f"listener up opt={results['listener_opt_ms']}ms armed={results['armed_ms']}")
     client = socket.create_connection(("127.0.0.1", listener.getsockname()[1]), timeout=10)
     client.sendall(b"GET /stream HTTP/1.1\r\nHost: localhost\r\n\r\n")
-    # Yield once so uvicorn accepts, the handler starts, and bytes flow (ACKs still going).
-    await asyncio.sleep(0.3)
-    mark(f"after 0.3s yield; transports={len(transports)}")
+    # Wait on the handler actually having started to send (event, not clock): the
+    # leg must be live and streaming before we induce kernel-side silence.
+    await asyncio.wait_for(headers_sent.wait(), 10)
+    mark(f"headers seen; transports={len(transports)}")
     client.settimeout(10)
     received = 0
     try:
