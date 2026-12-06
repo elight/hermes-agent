@@ -1821,6 +1821,13 @@ def _cmd_update_impl(args, gateway_mode: bool):
     from hermes_cli.update_stage import publish_stage
     publish_stage("Downloading updates")  # a failed backup never stops the update
 
+    # Fork-first (t_ee3785a1): the live checkout must always end on our fork's main, so
+    # merge upstream into the fork, push, and retarget this checkout's origin HERE —
+    # before the fleet is paused or the tree moves. Refusals (dirty tree, merge conflict,
+    # no network, push rejected) stop the update now with production untouched.
+    from hermes_cli.update_fork_first import fork_first_preflight
+    fork_first_preflight(args, gateway_mode=gateway_mode)
+
     _windows_gateway_resume = _pause_gateways_for_update(opts)
     if _windows_gateway_resume:
         import atexit as _atexit
