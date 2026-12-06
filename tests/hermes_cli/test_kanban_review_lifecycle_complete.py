@@ -52,6 +52,7 @@ def _claimed_review(
         assignee="builder",
         max_runtime_seconds=max_runtime_seconds,
     )
+    kb.add_comment(conn, task_id, "fixture", "deliverable: none")
     implementation = kb.claim_task(conn, task_id, claimer="builder:test")
     assert implementation is not None
     assert kb.request_review(
@@ -72,6 +73,7 @@ def _claimed_review(
 
 def test_same_card_review_supports_changes_and_approval_without_block_loop(conn):
     task_id = kb.create_task(conn, title="Implement guarded export", assignee="builder")
+    kb.add_comment(conn, task_id, "fixture", "deliverable: none")
     implementation = kb.claim_task(conn, task_id, claimer="builder:1")
     assert implementation is not None
 
@@ -97,7 +99,7 @@ def test_same_card_review_supports_changes_and_approval_without_block_loop(conn)
     assert requested.payload["summary"] == "Implementation and focused tests are ready."
     implementation_run = _run(kb.list_runs(conn, task_id), "review_requested")
     assert implementation_run.summary == "Implementation and focused tests are ready."
-    assert implementation_run.metadata == {"commit": "abc123"}
+    assert implementation_run.metadata == {"commit": "abc123", "deliverables_warning": "no manifest"}
 
     review = kb.claim_review_task(conn, task_id, claimer="reviewer:1")
     assert review is not None
@@ -207,12 +209,14 @@ def test_rereview_requires_explicit_reviewer_when_provenance_is_invalid(
 
 def test_review_changes_reapply_parent_gate(conn):
     parent_id = kb.create_task(conn, title="Upstream prerequisite", assignee="planner")
+    kb.add_comment(conn, parent_id, "fixture", "deliverable: none")
     task_id = kb.create_task(
         conn,
         title="Dependent implementation",
         assignee="builder",
         parents=[parent_id],
     )
+    kb.add_comment(conn, task_id, "fixture", "deliverable: none")
 
     # Move the task through review while its parent is temporarily terminal,
     # then make the parent non-terminal again before changes are requested.
@@ -244,6 +248,7 @@ def test_review_changes_reapply_parent_gate(conn):
 
 def test_parent_reopen_blocks_request_review_until_parent_is_done(conn) -> None:
     parent_id = kb.create_task(conn, title="Parent", assignee="planner")
+    kb.add_comment(conn, parent_id, "fixture", "deliverable: none")
     assert kb.complete_task(conn, parent_id, result="done")
     task_id = kb.create_task(
         conn,
@@ -251,6 +256,7 @@ def test_parent_reopen_blocks_request_review_until_parent_is_done(conn) -> None:
         assignee="builder",
         parents=[parent_id],
     )
+    kb.add_comment(conn, task_id, "fixture", "deliverable: none")
     implementation = kb.claim_task(conn, task_id)
     assert implementation is not None
     with kb.write_txn(conn):
@@ -279,6 +285,7 @@ def test_request_changes_fails_closed_on_malformed_review_provenance(
     bad_payload: str,
 ):
     task_id = kb.create_task(conn, title="Malformed handoff", assignee="builder")
+    kb.add_comment(conn, task_id, "fixture", "deliverable: none")
     implementation = kb.claim_task(conn, task_id, claimer="builder:1")
     assert implementation is not None
     assert kb.request_review(
@@ -399,6 +406,7 @@ def test_dispatcher_sweeps_survive_iso_text_timestamps(conn, monkeypatch) -> Non
 
     def running(title, *, start, heartbeat=None):
         task_id = kb.create_task(conn, title=title, assignee="builder", max_runtime_seconds=60)
+        kb.add_comment(conn, task_id, "fixture", "deliverable: none")
         claimed = kb.claim_task(conn, task_id)  # host-local claim lock: the sweeps' scope
         assert claimed is not None
         kbd._set_worker_pid(conn, task_id, 98765)
@@ -430,6 +438,7 @@ def test_respawn_guards_compare_mixed_int_and_iso_times_by_value(conn) -> None:
 
     def card(title):
         task_id = kb.create_task(conn, title=title, assignee="dev")
+        kb.add_comment(conn, task_id, "fixture", "deliverable: none")
         conn.execute("DELETE FROM task_events WHERE task_id = ?", (task_id,))
         return task_id
 
@@ -502,6 +511,7 @@ def test_review_escalation_unblocks_back_to_review(conn) -> None:
 
 def test_review_dependency_wait_reenters_review_after_parent_finishes(conn) -> None:
     parent_id = kb.create_task(conn, title="Parent", assignee="planner")
+    kb.add_comment(conn, parent_id, "fixture", "deliverable: none")
     assert kb.complete_task(conn, parent_id, result="done")
     task_id = kb.create_task(
         conn,
@@ -509,6 +519,7 @@ def test_review_dependency_wait_reenters_review_after_parent_finishes(conn) -> N
         assignee="builder",
         parents=[parent_id],
     )
+    kb.add_comment(conn, task_id, "fixture", "deliverable: none")
     implementation = kb.claim_task(conn, task_id)
     assert implementation is not None
     assert kb.request_review(
@@ -583,6 +594,7 @@ def test_crashed_and_timed_out_review_runs_retry_in_review_phase(
 
 def test_goal_run_status_is_bound_to_original_run(conn) -> None:
     task_id = kb.create_task(conn, title="Goal handoff race", assignee="builder")
+    kb.add_comment(conn, task_id, "fixture", "deliverable: none")
     implementation = kb.claim_task(conn, task_id)
     assert implementation is not None
     assert kb.request_review(
@@ -626,6 +638,7 @@ def test_goal_run_status_is_bound_to_original_run(conn) -> None:
 
 def test_parked_review_approval_without_evidence_still_creates_audit_run(conn) -> None:
     task_id = kb.create_task(conn, title="Manual approval", assignee="reviewer")
+    kb.add_comment(conn, task_id, "fixture", "deliverable: none")
     assert kb.request_review(conn, task_id, summary="implementation handoff")
     assert kb.complete_task(conn, task_id)
     completed_event = _event(kb.list_events(conn, task_id), "completed")
@@ -648,12 +661,14 @@ def test_legacy_review_child_deadlock_is_reported_immediately(conn):
         title="Implement export",
         assignee="builder",
     )
+    kb.add_comment(conn, implementation_id, "fixture", "deliverable: none")
     reviewer_id = kb.create_task(
         conn,
         title="Review export",
         assignee="reviewer",
         parents=[implementation_id],
     )
+    kb.add_comment(conn, reviewer_id, "fixture", "deliverable: none")
     implementation = kb.claim_task(conn, implementation_id, claimer="builder:1")
     assert implementation is not None
     assert kb.block_task(
@@ -696,12 +711,14 @@ def test_hard_block_with_waiting_child_is_not_mislabeled_as_review_deadlock(conn
     implementation_id = kb.create_task(
         conn, title="Implement export", assignee="builder"
     )
+    kb.add_comment(conn, implementation_id, "fixture", "deliverable: none")
     child_id = kb.create_task(
         conn,
         title="Publish export",
         assignee="release",
         parents=[implementation_id],
     )
+    kb.add_comment(conn, child_id, "fixture", "deliverable: none")
     implementation = kb.claim_task(conn, implementation_id, claimer="builder:1")
     assert implementation is not None
     assert kb.block_task(
@@ -738,6 +755,7 @@ def test_review_transitions_preserve_consecutive_failures(conn) -> None:
     failure_limit=2 breaker. Only complete_task's success path resets it.
     """
     task_id = kb.create_task(conn, title="flaky feature", assignee="builder")
+    kb.add_comment(conn, task_id, "fixture", "deliverable: none")
     with kb.write_txn(conn):
         conn.execute(
             "UPDATE tasks SET consecutive_failures = 1 WHERE id = ?",
@@ -784,6 +802,7 @@ def test_review_transitions_preserve_consecutive_failures(conn) -> None:
 
     # Sanity: complete_task's success path still clears the counter.
     ok_id = kb.create_task(conn, title="healthy", assignee="builder")
+    kb.add_comment(conn, ok_id, "fixture", "deliverable: none")
     with kb.write_txn(conn):
         conn.execute(
             "UPDATE tasks SET consecutive_failures = 1 WHERE id = ?",

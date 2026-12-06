@@ -401,6 +401,7 @@ def test_terminal_provider_exit_blocks_after_one_attempt_in_either_lane(kanban_h
         tid = kb.create_task(conn, title="terminal", assignee="a", max_retries=5)
         claimed = kb.claim_task(conn, tid, claimer=f"{host}:w0")
         if lane == "review":
+            kb.add_comment(conn, tid, "worker", "deliverable: none")  # crash-lane fixture ships nothing
             assert kb.request_review(conn, tid, summary="done", reviewer="r",
                                      expected_run_id=claimed.current_run_id)
             assert kb.claim_review_task(conn, tid, claimer=f"{host}:r0") is not None
@@ -426,8 +427,6 @@ def test_terminal_provider_exit_blocks_after_one_attempt_in_either_lane(kanban_h
         # until an operator fixes the provider and unblocks it.
         kb.recompute_ready(conn)
         assert kb.get_task(conn, tid).status == "blocked"
-
-
 
 
 def test_respawn_guard_defers_rate_limited_within_cooldown(
@@ -909,8 +908,6 @@ def test_request_review_rollback_discards_staged_copies(kanban_home):
 # ---------------------------------------------------------------------------
 
 
-
-
 def test_dir_child_completion_unblocks_deferred_scratch_parent(kanban_home, tmp_path):
     """A non-scratch ('dir') child completing must still sweep its scratch parent.
 
@@ -931,17 +928,17 @@ def test_dir_child_completion_unblocks_deferred_scratch_parent(kanban_home, tmp_
         parent_ws = kbw.resolve_workspace(p_task)
         kbw.set_workspace_path(conn, parent, parent_ws)
 
+        kb.add_comment(conn, parent, "worker", "deliverable: none")  # teardown regression fixture ships nothing
         kb.complete_task(conn, parent, result="handoff")
         assert parent_ws.exists(), "deferred while dir child active"
 
+        kb.add_comment(conn, child, "worker", "deliverable: none")
         kb.complete_task(conn, child, result="built")
 
     assert not parent_ws.exists(), (
         "A 'dir' child completing must trigger the parent scratch sweep"
     )
     assert child_dir.exists(), "Non-scratch 'dir' child workspace is never deleted"
-
-
 
 
 def test_is_managed_scratch_path_rejects_kanban_metadata_subtrees(kanban_home):
@@ -1005,6 +1002,7 @@ def test_symlinked_workspaces_root_does_not_widen_scratch_cleanup(kanban_home, t
         # Legacy explicit-path scratch task pointing straight at user data.
         t = kb.create_task(conn, title="scratch")
         kbw.set_workspace_path(conn, t, victim)
+        kb.add_comment(conn, t, "worker", "deliverable: none")  # symlink guard fixture ships nothing
         assert kb.complete_task(conn, t, result="done")
     assert (victim / "keep.txt").is_file()
 
@@ -1107,16 +1105,18 @@ class TestSharedBoardPaths:
         assert task.title == "cross-profile"
 
 
-
-
     def test_dispatcher_spawn_injects_kanban_paths_without_stale_session(
-        self, tmp_path, monkeypatch
+        self, tmp_path, monkeypatch, dispatch_baseline_env
     ):
         # The dispatcher must pin board paths while stripping any unrelated
         # HERMES_SESSION_* identity inherited from the long-lived gateway.
         # The one exception is HERMES_SESSION_SOURCE, which the dispatcher
         # re-sets to its own `kanban` tag AFTER the strip — a value it owns,
         # never one inherited from whatever the gateway last routed.
+        # dispatch_baseline_env scrubs the worker-shell leaks: INVOCATION_ID
+        # sends _default_spawn down the managed-systemd scope branch (the
+        # red this test showed from a worker shell), and HERMES_KANBAN_*
+        # board pins must not quietly decide which DB this test pins.
         default_home = tmp_path / ".hermes"
         default_home.mkdir()
         self._set_home(monkeypatch, tmp_path, default_home)
@@ -1397,6 +1397,7 @@ def test_link_tasks_no_dependency_wait_when_parent_done(kanban_home):
     """A done parent demotes nothing and reports no gate."""
     with kbc.connect() as conn:
         parent = kb.create_task(conn, title="done parent")
+        kb.add_comment(conn, parent, "worker", "deliverable: none")  # link-gate fixture ships nothing
         kb.complete_task(conn, parent, result="done")
         child = kb.create_task(conn, title="follower")
 
@@ -1453,6 +1454,7 @@ def test_unlink_tasks_triggers_recompute_ready(kanban_home):
     with kbc.connect() as conn:
         # A is done.
         a = kb.create_task(conn, title="parent-done")
+        kb.add_comment(conn, a, "worker", "deliverable: none")  # unlink regression fixture ships nothing
         kb.complete_task(conn, a, result="done")
 
         # C is running (not done) — blocks child B.
@@ -1618,7 +1620,9 @@ def test_resolve_hermes_argv_module_actually_runs():
     )
 
 
-def test_default_spawn_pins_repo_root_on_module_worker_pythonpath(tmp_path, monkeypatch):
+def test_default_spawn_pins_repo_root_on_module_worker_pythonpath(
+    tmp_path, monkeypatch, dispatch_baseline_env
+):
     """The dispatcher's worker must carry the import context of the install that spawned it.
 
     The worker is always ``sys.executable -m hermes_cli.kanban_worker_client`` (it only submits
@@ -1627,7 +1631,8 @@ def test_default_spawn_pins_repo_root_on_module_worker_pythonpath(tmp_path, monk
     #122487, #122500). The spawned env must put the running install's root first on
     PYTHONPATH. Main's carve-out for a resolved ``hermes`` shim path does not apply here: the
     worker never runs the resolved CLI argv, so a ``$HERMES_BIN``/PATH shim can neither replace
-    the module child nor drop the pin.
+    the module child nor drop the pin. dispatch_baseline_env strips an ambient PYTHONPATH so
+    the observed value is only what the dispatcher itself pinned.
     """
     import os
     import sys
@@ -1635,14 +1640,18 @@ def test_default_spawn_pins_repo_root_on_module_worker_pythonpath(tmp_path, monk
 
     from hermes_cli import kanban_db_dispatch as kbd
 
-    root = str(Path(kbd.__file__).resolve().parents[1])
+    # The repo root is the folder CONTAINING the hermes_cli package; the
+    # dispatcher module lives one level deeper now that kanban_db_dispatch
+    # is a folder package, so anchoring on kbd.__file__ points at hermes_cli.
+    pkg_file = sys.modules["hermes_cli"].__file__
+    assert pkg_file is not None  # a real file package, not a namespace shim
+    root = str(Path(pkg_file).resolve().parents[1])
+    # Premise the worker depends on: the pinned root resolves the module child.
+    assert (Path(root) / "hermes_cli" / "kanban_worker_client.py").is_file()
     home = tmp_path / ".hermes"
     home.mkdir()
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setenv("HERMES_HOME", str(home))
-    monkeypatch.delenv("HERMES_KANBAN_HOME", raising=False)
-    monkeypatch.delenv("PYTHONPATH", raising=False)
-    monkeypatch.delenv("HERMES_BIN", raising=False)
 
     captured = {}
 
@@ -1681,18 +1690,6 @@ def test_default_spawn_pins_repo_root_on_module_worker_pythonpath(tmp_path, monk
 # After the fix, ``_safe_int`` returns ``None`` on bad input and ``task_age``
 # degrades gracefully (per-field ``None`` rather than a hard crash).
 # ---------------------------------------------------------------------------
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 # ---------------------------------------------------------------------------

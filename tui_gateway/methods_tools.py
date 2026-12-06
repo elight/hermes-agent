@@ -284,9 +284,18 @@ _rpc("process.list", 5010, live_session=True)(
     lambda rid, params, session: _ok(rid, {"processes": _session_processes(session)}))
 
 
-@_rpc("process.kill", live_session=True, fail_code=5010)
-def _(rid, params: dict, session) -> dict:
-    """Kill ONE background process, scoped to the caller's session (unlike process.stop's kill_all)."""
+@_rpc("process.kill", fail_code=5010)
+def _(rid, params: dict) -> dict:
+    """Kill ONE background process, scoped to the caller's session (unlike process.stop's kill_all).
+
+    Resolves with ``_sess_building``, not ``_sess``: the body reads only
+    ``session_key`` and the process-global registry, and background processes
+    outlive the agent that started them — a kill must land while the agent is
+    (re-)building. Waiting here would stall the socket's serial lane behind a
+    cold build (the approval-RPC reconnect loop class, t_37db4569)."""
+    session, err = _sess_building(params, rid)
+    if err:
+        return err
     proc_id = str(params.get("process_id") or "")
     if not proc_id:
         return _err(rid, 4012, "process_id required")
@@ -481,6 +490,8 @@ def _dispatch_quick(rid, params, session, name, arg):
     if qc is None:
         return None
     if qc.get("type") == "exec":
+        if refused := _tools_mod("hermes_cli.profiles_run_elsewhere").run_elsewhere_refusal():
+            return _err(rid, 4018, refused)  # the backend a plugin runs elsewhere starts this profile's commands
         # Sanitized env: the TUI server process holds every API key in os.environ.
         env = _tools_mod("tools.environments.local").build_subprocess_env()
         r = subprocess.run(qc.get("command", ""), shell=True, env=env, **_capture_run_kwargs(30))

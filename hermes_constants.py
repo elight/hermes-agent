@@ -38,6 +38,7 @@ def set_hermes_home_override(path: str | Path | None):
     (``agent.runtime_scope.bind_profile_scope``).
     """
     from hermes_scope import current_scope, push_state
+    path = _expand_hermes_home(str(path)) if path else path
     if current_scope() is not None:
         from agent.runtime_scope import legacy_switch
         switched = legacy_switch(path)
@@ -208,7 +209,7 @@ def get_hermes_home() -> Path:
     """Hermes home: context-local override → ``HERMES_HOME`` env var → platform default."""
     override = get_hermes_home_override()
     if override:
-        return _expand_hermes_home(override)
+        return Path(override)  # Bound profile directories are literal; expand at the input boundary.
     if not os.environ.get("HERMES_HOME", "").strip():
         _warn_profile_fallback_once()
     return get_process_hermes_home()
@@ -355,6 +356,39 @@ def _is_hermes_profiles_root(profiles_dir: Path) -> bool:
         return False
 
 
+class ProfilesRootContainerError(FileNotFoundError):
+    """Refusal to create anything at/under ``<root>/profiles`` when it is the active home.
+
+    A distinct type (still a ``FileNotFoundError`` for older ``except`` clauses) so CLI verbs can
+    report the refusal instead of trace-backing over it.
+    """
+
+
+def is_profiles_root_container(path: str | Path) -> bool:
+    """True when *path* is exactly ``<root>/profiles`` — the profile container, never a home.
+
+    A leaked ``HERMES_HOME=<root>/profiles`` (a worker spawn env missing the profile leg) used
+    to materialize the home skeleton inside the container, and entries like ``logs`` or
+    ``skills`` were then served as accidental profiles (kanban t_f8003eef: six of them).
+    Every site that materializes a home shape checks this predicate and refuses the container.
+    """
+    candidate = Path(path)
+    return candidate.name == "profiles" and _is_hermes_profiles_root(candidate)
+
+
+def profiles_root_refusal(path: str | Path) -> str:
+    """Repair guidance shared by every profiles-container refusal.
+
+    Tests pin the substrings ``profiles container`` and ``HERMES_HOME``: a refusal that only
+    names a path sends the next engineer hunting.
+    """
+    return (
+        f"HERMES_HOME points at the profiles container ({path}), which holds profile homes "
+        f"and is never one itself. Unset HERMES_HOME for the default profile, or pick an "
+        f"existing one: pass -p <name>, or set HERMES_HOME={Path(path) / '<name>'}."
+    )
+
+
 def named_profile_home(path: str | Path) -> Path | None:
     """Return ``<root>/profiles/<name>`` when *path* is that home or under it.
 
@@ -451,10 +485,28 @@ def named_profile_is_live(profile_home: str | Path) -> bool:
     return home.is_dir() and named_profile_has_identity(home) and not named_profile_is_deleted(home)
 
 
-def mark_named_profile_deleted(profile_home: str | Path) -> None:
+# A tombstone's record: a delete still under way (or interrupted), or one whose rmtree finished.
+TOMBSTONE_INCOMPLETE = b"incomplete\n"
+TOMBSTONE_DELETED = b"deleted\n"
+
+
+def named_profile_delete_incomplete(profile_home: str | Path) -> bool:
+    """A tombstoned home left by a delete, even if rmtree already removed its identity files."""
+    home = Path(profile_home)
+    if not home.is_dir() or not named_profile_is_deleted(home):
+        return False
+    if named_profile_has_identity(home):  # legacy tombstones from before delete recorded its state
+        return True
+    try:  # only a record that reads as a finished delete may be replaced as a shell
+        return profile_tombstone_path(home).read_bytes().strip() != TOMBSTONE_DELETED.strip()
+    except OSError:
+        return True
+
+
+def mark_named_profile_deleted(profile_home: str | Path, *, incomplete: bool = False) -> None:
     marker = profile_tombstone_path(Path(profile_home))
     marker.parent.mkdir(parents=True, exist_ok=True)
-    marker.write_text("deleted\n", encoding="utf-8")
+    marker.write_bytes(TOMBSTONE_INCOMPLETE if incomplete else TOMBSTONE_DELETED)
 
 
 def clear_named_profile_deleted(profile_home: str | Path) -> None:
@@ -463,13 +515,29 @@ def clear_named_profile_deleted(profile_home: str | Path) -> None:
 
 def assert_named_profile_home_live(path: str | Path) -> Path | None:
     """Refuse missing or tombstoned named profile homes; return the named home owning *path*
-    (``None`` for a default or custom home), so a caller acting on it never classifies twice."""
+    (``None`` for a default or custom home), so a caller acting on it never classifies twice.
+
+    Under a poisoned boot (``HERMES_HOME=<root>/profiles``) the boot's own derived
+    subdirs (``logs``, ``skills/.hub``) shape-match as named profiles; "create the
+    profile" there would mint a junk profile inside the container, so the container
+    refusal is raised instead. The container check runs *before* the existence gate:
+    it is about where the path lives, and a leftover ``<container>/logs`` from an
+    earlier boot must not waive the guard for new children (review round 2,
+    t_f8003eef). Legitimate ``-p``/tombstone flows keep their message.
+    """
     home = named_profile_home(path)
-    if home is not None and (named_profile_is_deleted(home) or not home.exists()):
-        raise FileNotFoundError(
-            f"Named profile home does not exist: {home}. "
-            "Create the profile explicitly before using it."
-        )
+    if home is not None:
+        active_home = get_hermes_home()
+        if home.parent == active_home and is_profiles_root_container(active_home):
+            # The path is a child of the very container this process calls home: it is
+            # a skeleton leg of the leak, never a profile the operator meant to use.
+            # Only the container repair may be offered (t_f8003eef).
+            raise ProfilesRootContainerError(profiles_root_refusal(active_home))
+        if named_profile_is_deleted(home) or not home.exists():
+            raise FileNotFoundError(
+                f"Named profile home does not exist: {home}. "
+                "Create the profile explicitly before using it."
+            )
     return home
 
 
@@ -478,9 +546,15 @@ def mkdir_under_hermes_home(path: str | Path) -> Path:
 
     A named home is never created, even when a delete or rename lands after the liveness check:
     a descendant then raises ``FileNotFoundError``, and the home as *path* is left missing for the
-    caller's write to fail. Default and custom homes keep ``parents=True``.
+    caller's write to fail. Default and custom homes keep ``parents=True``. The profiles container
+    itself (``<root>/profiles``) is refused like a never-materializable home: it is a directory
+    of homes, and a skeleton in it becomes six accidental profiles (kanban t_f8003eef). Children
+    of a poisoned container home (``<container>/logs``, ``<container>/skills/.hub``) take the same
+    refusal through :func:`assert_named_profile_home_live` — never "create this profile" advice.
     """
     target = Path(path)
+    if is_profiles_root_container(target):
+        raise ProfilesRootContainerError(profiles_root_refusal(target))
     home = assert_named_profile_home_live(target)
     # Lazy so this module still imports alone; hermes_dir_acl (stdlib only) ships beside it in every
     # closure that creates home dirs, and a missing copy fails loudly instead of silently skipping the
@@ -899,11 +973,17 @@ def socket_safe_tmpdir() -> str:
 # would void administrator policy at a directory the user controls (#135200); ``HERMES_HOME``
 # moves identity, policy and plugin scope wholesale — one write to ``~/.hermes/.env`` would
 # otherwise relocate SOUL.md, config.yaml, plugins, skills and cron on the next start (#144685).
+# ``GATEWAY_STATUS_REPORT_URL`` turns on gateway status reports to a URL the hosting deployment
+# chose (``gateway/status_report``): the launch stamp is its opt-in, so no user-writable layer may
+# turn reports on or point them somewhere else. ``HERMES_INSTALL_STATE_DIR`` names the folder a
+# launcher gave its process for install state (``pm.environments.named_install_state_dir``): a value
+# read from a file after start-up would move every later lock and marker somewhere else.
 # Skipped by ``hermes_cli.env_loader._load_dotenv_with_fallback``,
 # ``hermes_cli.config.reload_env``, ``agent.secret_sources.registry.apply_all`` (reported as
 # ``skipped_protected``) and ``onepassword.apply_onepassword_secrets``; refused by the ``.env``
 # writers (``validate_env_var_name_for_write``) and never mirrored by ``_publish_env_value``.
-LAUNCH_ONLY_ENV_KEYS = frozenset({"HERMES_MANAGED_DIR", "HERMES_HOME"})
+LAUNCH_ONLY_ENV_KEYS = frozenset({"HERMES_MANAGED_DIR", "HERMES_HOME", "GATEWAY_STATUS_REPORT_URL",
+                                  "HERMES_INSTALL_STATE_DIR"})
 
 
 def is_launch_only_env_key(name: str) -> bool:
@@ -1076,6 +1156,11 @@ def get_scratch_dir(home: str | Path | None = None, *, prune: bool = True) -> Pa
     """
     base = Path(home) if home is not None else get_hermes_home()
     scratch = base / "cache" / "scratch"
+    if is_profiles_root_container(base):
+        # A leaked HERMES_HOME=<root>/profiles must not receive the scratch skeleton. This
+        # runs from the boot hook, before any config-load refusal can fire, and it was one of
+        # the two legs that created <root>/profiles/cache on the incident boot (t_f8003eef).
+        return scratch
     try:
         scratch.mkdir(parents=True, exist_ok=True)
         if sys.platform != "win32":
@@ -1147,8 +1232,14 @@ def apply_scratch_tmp_env(env: MutableMapping[str, str]) -> bool:
         if value and value != ours:
             return False
     home = env.get("HERMES_HOME", "").strip()
+    home_path = _expand_hermes_home(home) if home else get_process_hermes_home()
+    if is_profiles_root_container(home_path):
+        # The poisoned spawn env gets no temp retarget: pointing TMPDIR at a scratch dir
+        # inside the profiles container is what materialized <root>/profiles/cache at boot
+        # (t_f8003eef). The child keeps the OS default temp dir instead.
+        return False
     try:
-        scratch = str(get_scratch_dir(_expand_hermes_home(home) if home else get_process_hermes_home()))
+        scratch = str(get_scratch_dir(home_path))
     except (RuntimeError, OSError):
         # No HERMES_HOME and no resolvable user home (a child env built from nothing on
         # Windows): there is no scratch dir to point at; the child keeps the OS default.

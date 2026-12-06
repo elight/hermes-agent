@@ -29,7 +29,7 @@ import pytest
 
 
 @pytest.fixture
-def hermes_env(tmp_path, monkeypatch, cron_owner):
+def hermes_env(tmp_path, monkeypatch, cron_owner, request):
     """Isolate HERMES_HOME for each test so jobs/scripts/snapshots don't leak."""
     home = tmp_path / ".hermes"
     home.mkdir()
@@ -41,12 +41,20 @@ def hermes_env(tmp_path, monkeypatch, cron_owner):
     # Reload modules that cache get_hermes_home() at import time.
     import importlib
     import hermes_constants
-    importlib.reload(hermes_constants)
     import cron.jobs
-    importlib.reload(cron.jobs)
     import cron.monitor
-    importlib.reload(cron.monitor)
     import cron.scheduler
+    from tests._fixtures.module_state import snapshot_for_restore
+
+    # Undo the reload on teardown (including the restart-simulation reloads
+    # inside test bodies) so later tests keep their import-time module
+    # identities (see tests/_fixtures/module_state).
+    request.addfinalizer(
+        snapshot_for_restore(hermes_constants, cron.jobs, cron.monitor, cron.scheduler)
+    )
+    importlib.reload(hermes_constants)
+    importlib.reload(cron.jobs)
+    importlib.reload(cron.monitor)
     importlib.reload(cron.scheduler)
 
     return home
