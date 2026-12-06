@@ -70,12 +70,18 @@ def origin_repo(tmp_path: Path) -> Path:
 
 def _complete_workspace_task(conn, workspace: Path, kind: str = "scratch") -> str:
     tid = kb.create_task(
-        conn, title="workspace audit", assignee="worker",
-        workspace_kind=kind, workspace_path=str(workspace),
+        conn,
+        title="workspace audit",
+        assignee="worker",
+        workspace_kind=kind,
+        workspace_path=str(workspace),
     )
     with kb.write_txn(conn):
         conn.execute("UPDATE tasks SET status='ready' WHERE id=?", (tid,))
     assert kb.claim_task(conn, tid, claimer="worker") is not None
+    # Deliverable floor (merged to main after this branch was cut): a bare
+    # summary no longer completes; fixtures opt out with the sentinel line.
+    kb.add_comment(conn, tid, "fixture", "deliverable: none")
     assert kb.complete_task(conn, tid, summary="done")
     return tid
 
@@ -122,10 +128,14 @@ def test_nested_deep_clone_beyond_depth_two_is_ignored(
     with kbc.connect_closing() as conn:
         tid = _complete_workspace_task(conn, ws)
         assert _clone_events(conn, tid) == []
-        assert conn.execute(
-            "SELECT 1 FROM task_comments WHERE task_id = ? "
-            "AND body LIKE '%workspace_full_clone%'", (tid,)
-        ).fetchone() is None
+        assert (
+            conn.execute(
+                "SELECT 1 FROM task_comments WHERE task_id = ? "
+                "AND body LIKE '%workspace_full_clone%'",
+                (tid,),
+            ).fetchone()
+            is None
+        )
 
 
 def test_dir_workspace_on_a_git_repo_is_never_scanned(
@@ -142,10 +152,14 @@ def test_dir_workspace_on_a_git_repo_is_never_scanned(
     with kbc.connect_closing() as conn:
         tid = _complete_workspace_task(conn, repo, kind="dir")
         assert _clone_events(conn, tid) == []
-        assert conn.execute(
-            "SELECT 1 FROM task_comments WHERE task_id = ? "
-            "AND body LIKE '%workspace_full_clone%'", (tid,)
-        ).fetchone() is None
+        assert (
+            conn.execute(
+                "SELECT 1 FROM task_comments WHERE task_id = ? "
+                "AND body LIKE '%workspace_full_clone%'",
+                (tid,),
+            ).fetchone()
+            is None
+        )
 
 
 def test_size_measurement_cut_off_reports_null(
@@ -169,8 +183,10 @@ def test_size_measurement_cut_off_reports_null(
         comments = conn.execute(
             "SELECT body FROM task_comments WHERE task_id = ?", (tid,)
         ).fetchall()
-        assert any("workspace_full_clone" in c["body"] and str(clone) in c["body"]
-                   for c in comments)
+        assert any(
+            "workspace_full_clone" in c["body"] and str(clone) in c["body"]
+            for c in comments
+        )
 
 
 def test_linked_worktree_pointer_is_not_a_clone(
