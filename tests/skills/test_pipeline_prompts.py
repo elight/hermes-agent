@@ -1,7 +1,8 @@
-"""Gates for the fixed, git-managed pipeline prompts (kanban card t_80a878f7).
+"""Gates for the fixed, git-managed pipeline prompts (kanban cards t_80a878f7,
+t_c8119c41).
 
 One file per pipeline step under ``docs/pipeline-prompts/``. These gates are
-the card's done-when checks:
+the cards' done-when checks:
 
 1. Every step in ``docs/reviewer-roles.yaml`` points at a prompt file BY PATH
    (``prompt_file``), and a referenced file that does not exist fails here.
@@ -13,17 +14,21 @@ the card's done-when checks:
 4. Reviewer prompts teach exactly the shared ladder that
    ``hermes_cli/review_format_check.py`` enforces — ``SEVERITIES`` imported
    from the checker, never a second list here — and no prompt carries a word
-   from a foreign severity ladder (the pre-2026-12-05 ladder included).
+   from any other severity ladder (Evan ruling, rework card t_c8119c41: the
+   reviewer side says ``must-fix`` / ``should-fix`` / ``nit``, period).
 5. Hard rules every prompt carries: reviewers and the decider are read-only;
    no seat runs interactively, so no prompt may tell its reader to ask a human.
 6. Every example comment inside a reviewer prompt parses VALID under the
    canonical checker (the same bar the role skills hold themselves to).
 
-Ruling provenance: Evan's one-scale ruling (2026-12-05) plus principal-engineer
-ruling on card t_80a878f7 (2026-12-05): one vocabulary
-``pass``/``minor``/``moderate``/``major``/``critical``; reviewers emit the last
-four; the verdict, not the finding word, is the blocking bit; ``pass`` stays
-the product manager's word.
+Ruling provenance: the reviewer-side ladder is must-fix / should-fix / nit
+(shared format spec v1.0, checker since PR #85). The one-scale rename to
+``minor``/``moderate``/``major``/``critical`` shipped on t_80a878f7 and was
+REVERTED by rework card t_c8119c41 (Evan): the shared scale belongs to the
+product manager's spec check only; the PM's blocking verdict word is never a
+reviewer finding word. Foreign severity words live only in the fixtures that
+prove rejection (the checker's invalid examples and the tables in
+``tests/skills/test_reviewer_role_skills.py``).
 """
 
 from __future__ import annotations
@@ -44,26 +49,31 @@ PROMPT_FILES = {
     "reviewer-architect-a.md": "principal-engineer",
     "reviewer-architect-b.md": "architect2",
     "reviewer-correctness.md": "correctness",
-    "reviewer-test.md": "test",
+    "reviewer-test.md": "test-viewer",
     "decider.md": None,
     "deployer.md": None,
 }
 REVIEWER_FILES = {f: p for f, p in PROMPT_FILES.items() if p}
 READ_ONLY_FILES = [*REVIEWER_FILES, "decider.md"]
 
-# Foreign ladders: the pre-2026-12-05 scale (dead on the wire — the checker
-# rejects these tokens now), plus generic ladders that must never leak into a
-# fixed prompt. Matched word-boundary, case-insensitive.
+# Foreign ladders: the words killed by the t_c8119c41 revert (the short-lived
+# shared scale), the pre-#85 words kept dead on purpose, and generic ladders
+# that must never leak into a fixed prompt. Matched word-boundary,
+# case-insensitive. The reviewer's own words (must-fix/should-fix/nit) are
+# deliberately absent; the product manager's reserved word `pass` is guarded
+# separately by test_reserved_pass_note_present.
 FOREIGN_WORDS = [
-    r"must-fix",
-    r"should-fix",
-    r"nits?",
+    r"critical",
+    r"important",
+    r"minor",
+    r"moderate",
+    r"major",
     r"blockers?",
     r"sev-?[12](?![0-9])",
     r"(?<![a-z0-9])p[012](?![0-9])",
-    r"high priority",
-    r"medium priority",
-    r"low priority",
+    r"high",
+    r"medium",
+    r"low",
 ]
 FOREIGN_RE = re.compile(
     "|".join(rf"(?:\b{w}\b)" for w in FOREIGN_WORDS), re.IGNORECASE
@@ -162,11 +172,13 @@ def test_no_prompt_text_inline_in_yaml() -> None:
 
 
 def test_prompt_files_carry_no_foreign_severity_ladder() -> None:
-    """One scale (Evan, 2026-12-05): foreign severity words never appear.
+    """Reviewer side has ONE ladder (spec v1.0); every other word is foreign.
 
-    This includes the pre-2026-12-05 ladder (must-fix / should-fix / nit):
-    those tokens die at the auditor now, so a prompt that mentions them would
-    train reviewers into invalid comments.
+    This includes the shared-scale words the t_80a878f7 rename briefly made
+    live (critical / major / moderate / minor): the auditor rejects those
+    tokens, so a prompt teaching them would train reviewers into invalid
+    comments. Foreign words may live only in fixtures that prove rejection —
+    never in a prompt.
     """
     for name in sorted(PROMPT_FILES):
         text = (PROMPT_DIR / name).read_text(encoding="utf-8")
@@ -182,11 +194,13 @@ def test_reviewer_prompts_teach_exactly_the_checkers_ladder() -> None:
     checker rejects a `pass` token. The prose guard is
     ``test_reserved_pass_note_present``.
     """
-    assert CHECKER.SEVERITIES == ("major", "moderate", "minor", "critical")
+    assert CHECKER.SEVERITIES == ("must-fix", "should-fix", "nit")
     for name in sorted(REVIEWER_FILES):
         text = (PROMPT_DIR / name).read_text(encoding="utf-8")
         for sev in CHECKER.SEVERITIES:
-            assert re.search(rf"\b{sev}\b", text), f"{name} never defines severity {sev}"
+            assert re.search(rf"\b{re.escape(sev)}\b", text), (
+                f"{name} never defines severity {sev}"
+            )
 
 
 def test_reserved_pass_note_present() -> None:

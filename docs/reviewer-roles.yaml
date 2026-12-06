@@ -10,9 +10,9 @@
 #   - no `prompt:` key may appear anywhere in this file; prompts live in files;
 #   - every `prompt_file` path must exist and carry frontmatter `name`/`version`;
 #   - decider and deployer rows carry profile + prompt_file only (no role skill);
-#   - comment severity ladder: must-fix / should-fix / nit (spec v1.0). `critical`
-#     is the product manager's spec-check blocking verdict word, never a reviewer
-#     finding word (Evan ruling, re-confirmed on t_c8119c41).
+#   - comment severity ladder: must-fix / should-fix / nit (spec v1.0). The
+#     product manager's spec-check blocking verdict lives on the PM's own scale and
+#     is never a reviewer finding word (Evan ruling, re-confirmed on t_c8119c41).
 #
 # Prompt wording mirrors the prompt-map table inside the architect skills
 # (t_6f772896 artifacts). Profile names besides `principal-engineer` are the
