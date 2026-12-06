@@ -247,7 +247,10 @@ class _KanbanDispatcher:
 
         Control-plane lanes (e.g. ``orion-cc``) are pulled by terminals via
         ``claim_task`` and never spawnable — a queue full of those is
-        "correctly idle", not "stuck". The review column is probed only when
+        "correctly idle", not "stuck". A queue waiting only on PARKED assignees
+        is correctly idle too: their cards wait for an operator to serve the
+        profile again, and spawning them would only burn workers (t_ebf377a1).
+        The review column is probed only when
         review dispatch is on (same gate as the dispatcher): a task waiting
         for a human reviewer is idle, not stuck.
         """

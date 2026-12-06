@@ -91,9 +91,10 @@ def describe_suppression(results: Iterable) -> str:
     ids: dict[str, list[str]] = {}
     guard_boards: set[str] = set()
     pressure: Optional[str] = None
-    capped = nonspawnable = 0
+    capped = nonspawnable = parked = 0
     capped_by: dict[str, int] = {}
     capped_boards: set[str] = set()
+    parked_by: set[str] = set()
     cap_overrides: set[tuple[str, Optional[int], int]] = set()
     for res in results:
         if res is None:
@@ -116,6 +117,9 @@ def describe_suppression(results: Iterable) -> str:
             if getattr(res, "board", None):
                 capped_boards.add(res.board)
         nonspawnable += len(res.skipped_nonspawnable or [])
+        for _tid, who in getattr(res, "skipped_parked", None) or []:
+            parked += 1
+            parked_by.add(str(who))
         for assignee, configured, effective in getattr(res, "cap_overrides", None) or []:
             cap_overrides.add((assignee, configured, effective))
     parts = [f"{k}={v}" + (f"[{','.join(ids[k])}]" if k in ids else "") for k, v in sorted(counts.items())]
@@ -132,6 +136,12 @@ def describe_suppression(results: Iterable) -> str:
         parts.append(f"per_profile_capped={capped} ({named}{where})")
     if nonspawnable:
         parts.append(f"nonspawnable={nonspawnable}")
+    if parked:
+        # Parked profiles are deliberately unserved until an operator runs
+        # `hermes -p <profile> gateway start`; their cards wait with no worker
+        # spawned and no failure counted (t_ebf377a1).
+        named = ", ".join(sorted(parked_by)[:3])
+        parts.append(f"parked={parked} ({named}; stopped profile — serve or reassign)")
     if cap_overrides:
         # ``configured`` None = home config set no cap at all ("unset").
         ov = ", ".join(

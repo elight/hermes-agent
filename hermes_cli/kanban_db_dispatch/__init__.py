@@ -129,6 +129,15 @@ class DispatchResult:
     Code terminal like ``orion-cc``), not a Hermes profile. Expected steady-state
     on multi-lane setups, NOT operator-actionable; tracked apart so health
     telemetry can tell "stuck" from "correctly idle"."""
+    skipped_parked: list[tuple[str, str]] = field(default_factory=list)
+    """``(task_id, assignee)`` deferred because the assignee's profile is PARKED
+    (``gateway.parked`` marker — its gateway was stopped deliberately). Spawning
+    anyway burned the worker's full owner-attach deadline and crashed, and the
+    dispatcher booked each death as a card failure toward ``gave_up`` (t_ebf377a1:
+    235 dead runs). Like a nonspawnable lane this is "correctly idle" — the card
+    spawns the moment an operator runs ``hermes -p <assignee> gateway start`` —
+    but unlike a lane it is an operator-restorable state, so it gets its own
+    bucket and a per-card ``skipped_parked`` event naming the profile."""
     skipped_per_profile_capped: list[tuple[str, str, int]] = field(default_factory=list)
     """``(task_id, assignee, current_running_count)`` deferred because the
     assignee is at ``kanban.max_in_progress_per_profile``. Picked up on a later
@@ -1552,6 +1561,47 @@ def _profile_exists_fn() -> Optional[Callable[[str], bool]]:
     return _gated
 
 
+# Park-marker stats are cached briefly: the tick fans one check per ready row of
+# the same assignee, and the marker only ever changes when an operator stops or
+# starts a gateway. The TTL bounds the window after unpark before the first
+# spawn, and a stat every 2 s per profile is free. Keyed by the marker PATH, not
+# the bare name: a name resolving under a different root must never inherit a
+# stale verdict.
+_PARKED_CHECK_TTL_SECONDS = 2.0
+_parked_check_cache: dict[str, tuple[float, bool]] = {}
+
+
+def _assignee_is_parked(name: str) -> bool:
+    """True when the assignee's profile home carries the ``gateway.parked`` marker
+    written by ``hermes -p X gateway stop`` — a deliberate, persistent intent that
+    nothing serves the profile until an explicit start unparks it. Spawning a worker
+    for it can only burn the owner-attach deadline and die (t_ebf377a1).
+
+    ``default`` is never treated as parked, matching ``profiles_to_serve``: parking
+    the default profile is a host-gateway stop, never a marker, and a stale root
+    marker must not starve every ``default`` card on every board. Unimportable
+    profiles fail open — the same posture as :func:`_profile_exists_fn`, whose
+    nonspawnable bucket still catches a genuinely missing profile.
+    """
+    key = (name or "").strip()
+    if not key:
+        return False
+    try:
+        from hermes_cli.profiles import get_profile_dir, normalize_profile_name, parked_marker_path
+        if normalize_profile_name(key) == "default":
+            return False
+        marker = str(parked_marker_path(get_profile_dir(key)))
+    except Exception:
+        return False
+    now = time.monotonic()
+    hit = _parked_check_cache.get(marker)
+    if hit is not None and now - hit[0] < _PARKED_CHECK_TTL_SECONDS:
+        return hit[1]
+    parked = os.path.lexists(marker)
+    _parked_check_cache[marker] = (now, parked)
+    return parked
+
+
 def _dispatch_profile_allowlist(normalize_profile_name) -> Optional[frozenset]:
     """Per-home claim allowlist ``kanban.dispatch_profiles`` (#110995).
 
@@ -1632,7 +1682,8 @@ def _has_spawnable(conn: sqlite3.Connection, status: str) -> bool:
     if profile_exists is None:
         # Can't introspect — assume spawnable, preserve legacy behavior.
         return True
-    return any(profile_exists(row["assignee"]) for row in rows)
+    return any(not _assignee_is_parked(row["assignee"]) and profile_exists(row["assignee"])
+               for row in rows)
 
 
 def has_spawnable_ready(conn: sqlite3.Connection) -> bool:
@@ -1902,6 +1953,23 @@ def _dispatch_lane_task(
     skip is recorded on ``result``.
     """
     task_id = row["id"]
+    # A parked profile has no serving gateway and none will start until an operator
+    # unparks it: claiming here spawns a worker that waits out its entire owner-attach
+    # deadline (300 s measured), dies, and has the death booked as a card failure —
+    # an infinite retry loop toward ``gave_up`` (t_ebf377a1). Checked BEFORE the
+    # nonspawnable gate because "parked" names the real state of a profile that does
+    # exist; suppress with a named per-card event, once per condition change.
+    if _assignee_is_parked(assignee):
+        result.skipped_parked.append((task_id, assignee))
+        if not dry_run:
+            with _kb.write_txn(conn):
+                last = conn.execute(
+                    "SELECT kind, payload FROM task_events WHERE task_id = ? "
+                    "ORDER BY created_at DESC, id DESC LIMIT 1", (task_id,)).fetchone()
+                if (last is None or last["kind"] != "skipped_parked"
+                        or last["payload"] != _kb._json_or_null({"assignee": assignee})):
+                    _kb._append_event(conn, task_id, "skipped_parked", {"assignee": assignee})
+        return False
     # Non-profile assignees (control-plane lanes that pull via ``claim_task``)
     # would fail ``hermes -p <assignee>`` at startup and loop ready→crash→ready
     # forever. Bucketed apart from skipped_unassigned: the operator cannot fix
@@ -2128,6 +2196,8 @@ def _any_spawnable_review(
     for row in review_rows:
         assignee = row["assignee"]
         if not assignee:
+            continue
+        if _assignee_is_parked(assignee):
             continue
         if profile_exists is not None and not profile_exists(assignee):
             continue
