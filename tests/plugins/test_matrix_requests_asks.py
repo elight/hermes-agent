@@ -73,8 +73,61 @@ def fake(monkeypatch, tmp_path):
     return f
 
 
-def _post(question="which DB?", kind="clarify", **kw):
+def _post(question=None, kind="clarify", **kw):
+    if question is None:
+        question = GOOD_Q
     return json.loads(asks.tool_requests_post(kind, question, **kw))
+
+
+# Anatomy-conformant ask: what/why/cost present, zero lint violations.
+GOOD_Q = """Which store for the reranker tenant table?
+
+What: reuse catsdb or stand up postgres 17 for the reranker tenant table.
+Why: the builder blocks on the target and cannot ship the schema step without it.
+Cost: nothing else waits; one builder hour lost per day of delay.
+"""
+
+
+def test_post_refuses_format_failing_body(fake):
+    """Evan's 2026-12-06 ruling: the format is a gate. A body that fails the
+    validator is refused BEFORE the Matrix PUT; violations echo for resubmit."""
+    out = _post(question="which DB?")
+    assert not out["ok"]
+    assert "format" in out["error"]
+    assert out["violations"] and any("'What:'" in v for v in out["violations"])
+    assert fake.sent == [] and fake.reactions == []  # nothing touched the room
+    entry = registry.get(out["request_id"])
+    assert entry is not None
+    assert entry["state"] == "expired"
+    assert entry["verdict"]["kind"] == "format-rejected"
+
+
+def test_post_refusal_is_visible_to_list_and_drain(fake, monkeypatch):
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    out = _post(question="which DB?")
+    # Expired entries do not haunt requests_list.
+    listing = json.loads(asks.tool_requests_list())
+    assert out["request_id"] not in [r["request_id"] for r in listing["requests"]]
+
+
+def test_await_on_rejected_entry_returns_violations_immediately(fake):
+    out = _post(question="which DB?")
+    res = json.loads(asks.tool_requests_await(out["request_id"], timeout=5))
+    assert not res["ok"] and "format gate" in res["error"]
+    assert res["violations"] and any("'What:'" in v for v in res["violations"])
+
+
+def test_post_passes_warnings_through_without_blocking(fake, monkeypatch):
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    out = _post(question=GOOD_Q + "\nThe migration landscape is shifting.\n", card_id="")
+    assert out["ok"] and len(fake.sent) == 1
+    assert any("landscape" in w for w in out["warnings"])
+    assert any("card id" in w for w in out["warnings"])
+
+
+def test_post_clean_body_reports_no_warnings(fake):
+    out = _post(card_id="t_c0ffee")
+    assert out["ok"] and out["warnings"] == []
 
 
 def test_post_validates_kind_and_question():
@@ -89,7 +142,7 @@ def test_post_creates_root_with_mention_and_question_mark(fake):
     root = fake.sent[0]
     assert root["mentions"] == [AUTH, "@peer:test"]
     assert not root["thread_root"]
-    assert "which DB?" in root["body"] and "t_card" in root["body"]
+    assert "reranker tenant table" in root["body"] and "t_card" in root["body"]
     assert fake.reactions[0]["key"] == "❓"
     entry = registry.get(out["request_id"])
     assert entry["state"] == "open"

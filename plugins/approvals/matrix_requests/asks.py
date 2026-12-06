@@ -18,8 +18,9 @@ import json
 import logging
 import os
 import time
+import uuid
 
-from . import registry, transport, verdicts
+from . import format_gate, registry, transport, verdicts
 from .matrix_http import MatrixError
 
 logger = logging.getLogger("matrix_requests.asks")
@@ -39,17 +40,19 @@ def _context() -> tuple:
 
 def _thread_root_body(request_id: str, kind: str, question: str, card_id: str,
                       profile: str, authority: str) -> str:
+    """Compose the request root. The wrapper itself must survive the format
+    gate (it is part of the body that gets validated): mention first on line
+    1, no em/en dashes, no emoji, no bolded header bullets."""
     label = {"card_decision": "card decision", "clarify": "clarification"}[kind]
+    card = f", card {card_id}" if card_id else ""
     return "\n".join([
-        f"REQUEST `{request_id}` — {label}",
-        f"profile: {profile}" + (f"  card: {card_id}" if card_id else ""),
-        authority,
+        f"{authority} {label} request from {profile} (request `{request_id}`{card})",
         "",
         question.strip(),
         "",
-        "Reply in this thread. The ❓ comes off only when the requesting agent "
-        "judges the answer sufficient (explicit approve/deny words help it "
-        "decide; a counter-question keeps the request open).",
+        "Reply in this thread. The requesting agent closes the request when it",
+        "judges the answer sufficient; approve or deny words help it decide, and",
+        "a counter-question keeps the request open.",
     ])[:6000]
 
 
@@ -64,10 +67,34 @@ def tool_requests_post(kind: str = "", question: str = "", card_id: str = "",
     card_id = (card_id or os.environ.get("HERMES_KANBAN_TASK", "")).strip()
     ttl = float(cfg.get("ask_ttl_seconds") or 604800)
 
-    entry = registry.create(kind=kind, question=question.strip()[:2000],
+    # Pre-generate the id: the body quotes it, and the gate validates the body
+    # before any registry entry or Matrix PUT exists.
+    request_id = "req-" + uuid.uuid4().hex[:10]
+    body = _thread_root_body(request_id, kind, question, card_id, profile, authority)
+    fails, warns = format_gate.validate(body)
+    if fails:
+        # Evan's ruling of 2026-12-06: the anatomy is a gate. Refuse BEFORE the
+        # PUT; echo the violations so the caller fixes and resubmits. Recorded
+        # born-expired (evidence, never live, never drains a command).
+        registry.create(request_id=request_id, kind=kind,
+                        question=question.strip()[:2000], owner_profile=profile,
+                        card_id=card_id, room_id=room,
+                        extra={"state": "expired", "expires_at": _now(),
+                               "delivery": "not_sent",
+                               "verdict": {"kind": "format-rejected",
+                                           "summary": f"{len(fails)} format violations",
+                                           "source": "format-gate",
+                                           "decided_at": _now()},
+                               "violations": fails})
+        return json.dumps({"ok": False, "request_id": request_id,
+                           "error": "format check failed: body refused before send "
+                                    "(requests-room anatomy + mechanical humanizer rules)",
+                           "violations": fails})
+
+    entry = registry.create(request_id=request_id, kind=kind,
+                            question=question.strip()[:2000],
                             owner_profile=profile, card_id=card_id,
                             room_id=room, expires_at=_now() + ttl)
-    body = _thread_root_body(entry["request_id"], kind, question, card_id, profile, authority)
     mentions = [authority] + [m for m in (mention_user_ids or []) if m and m != authority]
     try:
         root = client.send_text(room, body, mentions=mentions)
@@ -87,7 +114,7 @@ def tool_requests_post(kind: str = "", question: str = "", card_id: str = "",
                             lambda e: e.update(root_event_id=root, reaction_event_id=reaction)) \
         or entry
     return json.dumps({"ok": True, "request_id": entry["request_id"],
-                       "root_event_id": root, "room_id": room})
+                       "root_event_id": root, "room_id": room, "warnings": warns})
 
 
 def _collect_replies(client, entry: dict) -> list[dict]:
@@ -158,6 +185,14 @@ def tool_requests_await(request_id: str = "", timeout: int = int(_DEFAULT_AWAIT_
         return json.dumps({"ok": False, "error":
                            "approval requests are delivered to the blocked gate by the "
                            "transport, not by this tool; await your own ask only"})
+    if entry.get("state") == "expired" \
+            and (entry.get("verdict") or {}).get("kind") == "format-rejected":
+        # Refused at send time: never in the room, so waiting is always wrong.
+        return json.dumps({"ok": False,
+                           "error": "request was refused at send time: the body failed "
+                                    "the format gate and never reached the room; fix the "
+                                    "violations and post a new request",
+                           "violations": entry.get("violations", [])})
     try:
         client = transport.build_client()
     except (MatrixError, transport.TransportConfigError) as exc:

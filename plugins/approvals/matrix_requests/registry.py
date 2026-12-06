@@ -109,10 +109,14 @@ def create(*, kind: str, question: str, owner_profile: str,
            card_id: str = "", pattern_keys: list[str] | None = None,
            approval_command: str = "", prompt_request_id: str = "",
            room_id: str = "", expires_at: float | None = None,
-           extra: dict | None = None) -> dict:
+           extra: dict | None = None, request_id: str = "") -> dict:
+    """Insert one entry. ``request_id`` may be pre-generated when a caller
+    must reference the id in content it validates BEFORE the entry exists
+    (the requests_post format gate composes the body first, then records the
+    verdict); omit it for the usual random id."""
     entry = {
         "schema_version": SCHEMA_VERSION,
-        "request_id": "req-" + uuid.uuid4().hex[:10],
+        "request_id": request_id or ("req-" + uuid.uuid4().hex[:10]),
         "kind": kind,
         "state": "open",
         "question": question,

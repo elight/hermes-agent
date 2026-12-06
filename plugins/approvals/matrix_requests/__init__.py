@@ -38,15 +38,23 @@ _TOOLS = (
     ("requests_post",
      "Post a request to the REQUESTS Matrix room (thread root + explicit "
      "m.mentions for the authority + ❓ reaction). kind is 'clarify' or "
-     "'card_decision' — approval-gate prompts are bridged automatically by "
-     "the matrix-requests transport, never posted manually. Returns "
+     "'card_decision'. Approval-gate prompts are bridged automatically by "
+     "the matrix-requests transport, never posted manually. The body is "
+     "checked server-side against the requests-room format (What:/Why:/Cost: "
+     "lines, line-1 mention, mechanical humanizer rules): a failing body is "
+     "REFUSED before send and 'violations' lists every problem for fix and "
+     "resubmit; a passing body sends and 'warnings' carries advice. Returns "
      "request_id and root_event_id.",
      {
          "type": "object",
          "properties": {
              "kind": {"type": "string", "enum": ["clarify", "card_decision"]},
              "question": {"type": "string",
-                          "description": "The ask, one or two sentences, self-contained."},
+                          "description": "The ask in requests-room anatomy: "
+                                         "line-start 'What:', 'Why:' and "
+                                         "'Cost:' lines, self-contained. "
+                                         "Bodies missing the anatomy are "
+                                         "refused before send."},
              "card_id": {"type": "string", "description": "Kanban card id, if this is about one."},
              "mention_user_ids": {"type": "array", "items": {"type": "string"},
                                   "description": "Extra full Matrix user ids to @-mention."},

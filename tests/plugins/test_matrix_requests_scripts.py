@@ -25,6 +25,24 @@ def _load(name, rel):
 
 scan_mod = _load("requests_orphan_scan", "scripts/requests_orphan_scan.py")
 setup_mod = _load("requests_room_setup", "scripts/requests_room_setup.py")
+drift_mod = _load("requests_gate_drift", "scripts/requests_gate_drift.py")
+
+
+def test_gate_drift_script_verdicts(tmp_path, monkeypatch):
+    """Cron-facing drift audit: fixture twin aligned / mutated / absent."""
+    fixture = drift_mod.FIXTURE
+    assert fixture.is_file(), "pinned validator fixture missing"
+    twin = tmp_path / "validate_request.py"
+    twin.write_bytes(fixture.read_bytes())
+    monkeypatch.setenv("REQUESTS_VALIDATOR_SCRIPT", str(twin))
+    code, msg = drift_mod.check()
+    assert code == 0 and "ALIGNED" in msg
+    twin.write_bytes(fixture.read_bytes() + b"\n# reconciler changed me\n")
+    code, msg = drift_mod.check()
+    assert code == 2 and "DRIFT" in msg
+    monkeypatch.setenv("REQUESTS_VALIDATOR_SCRIPT", str(tmp_path / "absent.py"))
+    code, msg = drift_mod.check()
+    assert code == 0 and "NOTE" in msg
 
 
 class FakeMatrix:
