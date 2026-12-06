@@ -8,8 +8,10 @@ description: >
   verdict on that thread, flips ❓->👍/👎, and returns a correlated decision to
   the host; timeout, redaction, scope validation and persistence stay
   host-owned and fail-closed. Card-decision and clarification asks ride the
-  requests_post/await/resolve tools, judged by the originating agent. Cron
-  orphan scan flags abandoned requests; it never judges. Select via
+  requests_post/await/resolve tools, judged by the originating agent.
+  requests_post enforces the requests-room format gate at send time (vendored
+  validate_request.py logic: refusals echo the violation list, passes carry
+  warnings). Cron orphan scan flags abandoned requests; it never judges. Select via
   security.approval.transport: matrix-requests; enable via plugins.enabled.
 provides_tools:
   - requests_post
