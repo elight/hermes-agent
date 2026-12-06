@@ -271,6 +271,10 @@ sys.exit(0)
     proc = rig.run("merge-main")
     assert proc.returncode == 12, proc.stdout
     assert "push_rejected_remote_moved" in proc.stdout
+    cards = rig.cards(proc)
+    assert len(cards) == 1, "a stopped push is a break a human must see"
+    assert cards[0]["key"] == f"fork-sync:main->nmm:{base}"
+    assert base[:10] in cards[0]["title"], "every card title names the failing SHA"
     rival = rig.remote_sha("nmm")
     assert rival and rival != base          # the rival landed...
     # ...and the automation neither overwrote it nor merged into it:
@@ -336,6 +340,9 @@ def test_check_ci_failure_cards_once_with_sha_key(tmp_path):
     assert len(cards) == 1
     assert cards[0]["key"] == f"fork-sync:ci-fail:{target}"
     assert "ci/woodpecker/manual/gate" in cards[0]["body"]
+    # Card contract (t_8945b06e): body names the main and upstream SHAs involved.
+    assert rig.remote_sha("main") in cards[0]["body"]
+    assert rig.remote_sha("upstream-main") in cards[0]["body"]
 
 
 def test_check_ci_green_is_quiet_ok(tmp_path):
@@ -410,3 +417,147 @@ def test_plan_reports_gap_and_conflict_forecast(tmp_path):
     assert plan["upstream_merges_cleanly"] is False
     assert plan["main_in_target"] is False
     assert plan["upstream_commits_not_in_target"] >= 1
+
+
+# --- deploy-failure reporting (card t_8945b06e) -------------------------------
+#
+# The staging deploy automation (card t_0f3cf12f) reports its own failures
+# through this script so every merge/CI/deploy break reaches the board with
+# one shape: title names track + kind + SHA, body carries the evidence, and
+# the idempotency key fork-sync:deploy-fail:<track>:<sha> makes one break
+# one card. The key includes the track on purpose: the same SHA failing on
+# staging-main and staging-nmm is two different breaks.
+
+
+def test_report_deploy_fail_cards_once_with_track_stage_and_sha(tmp_path):
+    rig = build_rig(tmp_path)
+    target = rig.remote_sha("nmm")
+    detail = tmp_path / "deploy.log"
+    detail.write_text("ssh staging-nmm: connection refused\n", encoding="utf-8")
+
+    proc = rig.run("report-deploy-fail", "--track", "nmm", "--sha", target,
+                   "--stage", "ssh-deploy", "--detail-file", str(detail),
+                   "--ci-link", "http://llmbox:8100/api/repos/x/builds/9")
+    assert proc.returncode == 0, proc.stdout
+    cards = rig.cards(proc)
+    assert len(cards) == 1
+    card = cards[0]
+    assert card["key"] == f"fork-sync:deploy-fail:nmm:{target}"
+    assert card["title"] == f"Deploy failure [nmm]: ssh-deploy at {target[:10]}"
+    assert "ssh staging-nmm: connection refused" in card["body"]
+    assert "http://llmbox:8100" in card["body"]
+    # Card contract: body names the main and upstream SHAs involved.
+    assert rig.remote_sha("main") in card["body"]
+    assert rig.remote_sha("upstream-main") in card["body"]
+
+
+def test_report_deploy_fail_reuses_one_idempotency_key(tmp_path):
+    rig = build_rig(tmp_path)
+    target = rig.remote_sha("nmm")
+    args = ("report-deploy-fail", "--track", "nmm", "--sha", target,
+            "--stage", "smoke-deploy")
+    first = rig.cards(rig.run(*args))[0]["key"]
+    second = rig.cards(rig.run(*args))[0]["key"]
+    assert first == second == f"fork-sync:deploy-fail:nmm:{target}"
+
+
+def test_report_deploy_fail_tracks_are_main_and_nmm_only(tmp_path):
+    rig = build_rig(tmp_path)
+    proc = rig.run("report-deploy-fail", "--track", "staging-nmm",
+                   "--sha", "0" * 40, "--stage", "x")
+    assert proc.returncode == 2, "hotfix/* deploys report under track main"
+
+
+def test_report_deploy_fail_does_not_wait_for_the_merge_lock(tmp_path):
+    # A notification must never queue behind a running merge: merge commands
+    # hold fork-sync.lock, report-deploy-fail must run past it.
+    rig = build_rig(tmp_path)
+    assert rig.run("merge-main").returncode == 0
+    holder = subprocess.Popen(
+        ["python3", "-c",
+         "import fcntl,sys,time\n"
+         "h=open(sys.argv[1],'w'); fcntl.flock(h, fcntl.LOCK_EX)\n"
+         "print('locked', flush=True); time.sleep(30)",
+         str(rig.state.parent / "fork-sync.lock")],
+        stdout=subprocess.PIPE, text=True)
+    try:
+        assert holder.stdout.readline().strip() == "locked"
+        proc = rig.run("report-deploy-fail", "--track", "main",
+                       "--sha", rig.remote_sha("main"), "--stage", "provision")
+        assert proc.returncode == 0, proc.stdout
+        assert len(rig.cards(proc)) == 1
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+def _load_script_module():
+    spec = importlib.util.spec_from_file_location("fork_sync_merge", SCRIPT)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    # @dataclass resolves __qualname__ through sys.modules on 3.14 — an
+    # unregistered module explodes at exec_module.
+    sys.modules["fork_sync_merge"] = module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        del sys.modules["fork_sync_merge"]
+    return module
+
+
+def test_card_cli_failure_is_reported_as_failure(tmp_path, monkeypatch, capsys):
+    # The opener books a receipt: if the CLI refused the card, the log must
+    # say card_cli_failed and the caller must be able to see it failed.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "hermes").write_text("#!/bin/sh\necho 'board exploded' >&2\nexit 1\n",
+                                    encoding="utf-8")
+    (bin_dir / "hermes").chmod(0o755)
+    module = _load_script_module()
+    monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
+    monkeypatch.delenv("FORKSYNC_CARD_MODE", raising=False)
+
+    ok = module.file_card("ci-fail", "abc123def4", "title", "body")
+
+    out = capsys.readouterr().out
+    assert ok is False
+    assert "card_cli_failed" in out
+    assert "card_filed" not in out, "never book a receipt the CLI did not give"
+
+
+def test_card_cli_success_books_the_task_id(tmp_path, monkeypatch, capsys):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "hermes").write_text('#!/bin/sh\n'
+                                    'printf \'{"id": "t_fake01"}\\n\'\n',
+                                    encoding="utf-8")
+    (bin_dir / "hermes").chmod(0o755)
+    module = _load_script_module()
+    monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
+    monkeypatch.delenv("FORKSYNC_CARD_MODE", raising=False)
+
+    ok = module.file_card("deploy-fail:nmm", "abc123def4", "title", "body")
+
+    out = capsys.readouterr().out
+    assert ok is True
+    assert "task=t_fake01" in out, "the log line names the card the kernel holds"
+
+
+def test_card_board_env_override_for_test_boards(tmp_path, monkeypatch):
+    # Live proofs run the same CLI path against a scratch board; production
+    # leaves the env unset and lands on hermes-agent.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log = tmp_path / "hermes-args.txt"
+    (bin_dir / "hermes").write_text(f"#!/bin/sh\nprintf '%s\\n' \"$@\" >> {log}\n",
+                                    encoding="utf-8")
+    (bin_dir / "hermes").chmod(0o755)
+    module = _load_script_module()
+    monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
+    monkeypatch.delenv("FORKSYNC_CARD_MODE", raising=False)
+    monkeypatch.setenv("FORKSYNC_KANBAN_BOARD", "proof-board")
+
+    module.file_card("ci-fail", "abc123def4", "title", "body")
+
+    args = log.read_text(encoding="utf-8").splitlines()
+    assert args[:3] == ["kanban", "--board", "proof-board"]

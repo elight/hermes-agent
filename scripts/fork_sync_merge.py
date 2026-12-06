@@ -16,8 +16,16 @@ Commands (one cron job each; both are safe to run at any time, repeatedly):
     sync-upstream   fast-forward the upstream-main mirror from NousResearch main,
                     then merge it into nmm, pushing each leg.
     check-ci        if the gate on nmm's tip has failed, file a card.
+    report-deploy-fail
+                    the staging deploy automation's opener: one card per
+                    (track, SHA) deploy failure. Reports past the merge lock.
     plan            read-only JSON: the current gap and whether merging
                     upstream main into fork main would conflict.
+
+Smoke-test failures are NOT this script's lane: they arrive through the
+Direwolf poller on production (card t_abdcc422), titled
+``Smoke failure [track]: <test> at <sha>``. This script covers merge
+conflicts, Woodpecker failures on nmm, and staging deploy failures.
 
 Non-negotiable rules encoded here:
 
@@ -91,6 +99,13 @@ class Config:
     source_branch: str = MAIN_BRANCH
     mirror_branch: str = MIRROR_BRANCH
     target_branch: str = TARGET_BRANCH
+    deploy_track: str = "main"
+    deploy_branch: str = ""
+    deploy_sha: str = ""
+    deploy_stage: str = "deploy"
+    deploy_detail: str = ""
+    deploy_detail_file: str = ""
+    ci_link: str = ""
 
 
 class GitError(RuntimeError):
@@ -224,32 +239,55 @@ def push_ref(git: Git, from_sha: str, branch: str, cfg: Config,
     return True
 
 
-def file_card(kind: str, sha: str, title: str, body: str) -> None:
-    """One card per (kind, sha). The kanban idempotency key is the dedup."""
+def file_card(kind: str, sha: str, title: str, body: str) -> bool:
+    """One card per (kind, sha). The kanban idempotency key is the dedup.
+
+    Returns True only when the kernel accepted the request (a dedup hit is
+    an acceptance: the card for that break is already open). A CLI that
+    exits non-zero is booked as ``card_cli_failed`` — never as filed —
+    so "one break, one card" stays provable from the log alone.
+
+    ``FORKSYNC_KANBAN_BOARD`` overrides the board for live proofs on a
+    scratch board; production leaves it unset.
+    """
     key = f"fork-sync:{kind}:{sha}"
     mode = os.environ.get("FORKSYNC_CARD_MODE", "cli")
     if mode == "print":
         print(json.dumps({"card": True, "kind": kind, "key": key,
                           "title": title, "body": body}))
-        return
+        return True
     hermes = shutil.which("hermes")
     if hermes is None:
         log("card_cli_missing", kind=kind, key=key)
-        return
+        return False
+    board = os.environ.get("FORKSYNC_KANBAN_BOARD", KANBAN_BOARD)
     with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False,
                                      encoding="utf-8") as handle:
         handle.write(body)
         body_file = handle.name
     try:
-        subprocess.run(
-            [hermes, "kanban", "--board", KANBAN_BOARD, "create", title,
+        proc = subprocess.run(
+            [hermes, "kanban", "--board", board, "create", title,
              "--body-file", body_file, "--assignee", KANBAN_ASSIGNEE,
-             "--priority", "100", "--idempotency-key", key],
+             "--priority", "100", "--idempotency-key", key, "--json"],
             capture_output=True, text=True, timeout=CARD_TIMEOUT_S, check=False,
         )
+    except subprocess.TimeoutExpired:
+        log("card_cli_failed", kind=kind, key=key, detail="timeout")
+        return False
     finally:
         os.unlink(body_file)
-    log("card_filed", kind=kind, key=key)
+    if proc.returncode != 0:
+        log("card_cli_failed", kind=kind, key=key, rc=proc.returncode,
+            detail=(proc.stderr or proc.stdout).strip()[:200])
+        return False
+    task = "?"
+    try:
+        task = str(json.loads(proc.stdout).get("id", "?"))
+    except (json.JSONDecodeError, AttributeError):
+        pass
+    log("card_filed", kind=kind, key=key, task=task)
+    return True
 
 
 def conflict_body(source: str, source_sha: str, target: str, target_sha: str,
@@ -319,7 +357,8 @@ def merge_branch(git: Git, cfg: Config, source: str, source_sha: str, kind: str)
         git.run("reset", "--hard", tip_ref, check=False)
         file_card(
             kind, target_sha,
-            f"fork-sync: {kind} stopped — the target moved while we were merging",
+            f"fork-sync: {kind} stopped at {target_sha[:10]} — the target moved "
+            f"while we were merging",
             f"We merged `{source}` into `{target}` at `{target_sha[:10]}`, then found the "
             f"remote tip had moved. The push was leased to `{target_sha[:10]}` and the "
             f"server refused it, so nothing was written. Re-run the command once the "
@@ -406,10 +445,85 @@ def cmd_check_ci(git: Git, cfg: Config) -> Exit:
         f"Failing contexts: {', '.join(str(row.get('context')) for row in failing)}\n"
         f"CI links: {links}\n\n"
         f"main SHA: {fetch_fork_ref(git, cfg.source_branch)}\n"
+        f"{cfg.mirror_branch} SHA: {_tip_or_unknown(git, cfg.mirror_branch)}\n"
         f"{cfg.target_branch} SHA: {target_sha}\n",
     )
     log("ci_failed", target=target_sha[:10], contexts=len(failing))
     return Exit.CI_FAILED
+
+
+def _tip_or_unknown(git: Git | None, branch: str) -> str:
+    """Best-effort fork tip for a card body. A card that exists with one
+    unknown SHA beats no card: reporting never dies on a repo read."""
+    if git is None:
+        return "unknown (clone unavailable)"
+    try:
+        sha = fetch_fork_ref(git, branch)
+    except (GitError, subprocess.SubprocessError):
+        return "unknown (fork unreachable)"
+    return sha or "missing (branch does not exist)"
+
+
+DETAIL_TAIL_CHARS = 4000
+
+
+def read_detail(cfg: Config) -> str:
+    """The failure evidence: --detail text or the tail of --detail-file."""
+    if cfg.deploy_detail_file:
+        try:
+            raw = Path(cfg.deploy_detail_file).read_text(
+                encoding="utf-8-sig", errors="replace")
+        except OSError as err:
+            raw = f"(detail file unreadable: {err})"
+    else:
+        raw = cfg.deploy_detail
+    if not raw:
+        return "(no detail supplied)"
+    if len(raw) > DETAIL_TAIL_CHARS:
+        return "… (tail of log) …\n" + raw[-DETAIL_TAIL_CHARS:]
+    return raw
+
+
+def deploy_body(track: str, branch: str, sha: str, stage: str, detail: str,
+                ci_link: str, main_sha: str, mirror_sha: str) -> str:
+    return (
+        f"Staging deploy failed on track `{track}` (branch `{branch}`) at stage "
+        f"`{stage}`.\n\n"
+        f"Deployed SHA: {sha}\n"
+        f"CI link: {ci_link or 'none'}\n"
+        f"main SHA: {main_sha}\n"
+        f"upstream-main SHA: {mirror_sha}\n\n"
+        f"Failure detail:\n{detail}\n\n"
+        f"One card per (track, SHA). Find the root cause in the detail, fix the "
+        f"deploy script or the code, redeploy to prove it green, and close this "
+        f"card with the fix PR."
+    )
+
+
+def cmd_report_deploy_fail(git: Git | None, cfg: Config) -> Exit:
+    """The staging deploy automation's opener (card t_8945b06e).
+
+    One card per (track, SHA). Hotfix branches report under track ``main``
+    (staging-main runs them). The card is the deliverable: it files even
+    when the private clone is broken, and it never queues behind the
+    merge lock (see main())."""
+    if not cfg.deploy_sha:
+        log("usage_error", reason="report-deploy-fail needs --sha")
+        return Exit.USAGE
+    filed = file_card(
+        f"deploy-fail:{cfg.deploy_track}", cfg.deploy_sha,
+        f"Deploy failure [{cfg.deploy_track}]: {cfg.deploy_stage} "
+        f"at {cfg.deploy_sha[:10]}",
+        deploy_body(cfg.deploy_track, cfg.deploy_branch or cfg.deploy_track,
+                    cfg.deploy_sha, cfg.deploy_stage, read_detail(cfg),
+                    cfg.ci_link, _tip_or_unknown(git, cfg.source_branch),
+                    _tip_or_unknown(git, cfg.mirror_branch)),
+    )
+    if not filed:
+        return Exit.ERROR
+    log("deploy_failure_reported", track=cfg.deploy_track,
+        sha=cfg.deploy_sha[:10], stage=cfg.deploy_stage)
+    return Exit.OK
 
 
 def cmd_plan(git: Git, cfg: Config) -> Exit:
@@ -493,7 +607,23 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--source-branch", default=MAIN_BRANCH)
     parser.add_argument("--mirror-branch", default=MIRROR_BRANCH)
     parser.add_argument("--target-branch", default=TARGET_BRANCH)
-    parser.add_argument("command", choices=("merge-main", "sync-upstream", "check-ci", "plan"))
+    parser.add_argument("--track", choices=("main", "nmm"), default="main",
+                        help="report-deploy-fail: staging track (hotfix/* is track main)")
+    parser.add_argument("--sha", default="",
+                        help="report-deploy-fail: the SHA that was being deployed")
+    parser.add_argument("--branch", default="",
+                        help="report-deploy-fail: branch deployed (hotfix/... on track main)")
+    parser.add_argument("--stage", default="deploy",
+                        help="report-deploy-fail: deploy stage that died")
+    parser.add_argument("--detail", default="",
+                        help="report-deploy-fail: failure evidence, inline")
+    parser.add_argument("--detail-file", default="",
+                        help="report-deploy-fail: deploy log to attach (tail kept)")
+    parser.add_argument("--ci-link", default="",
+                        help="report-deploy-fail: CI/build URL for the attempt")
+    parser.add_argument("command", choices=("merge-main", "sync-upstream",
+                                            "check-ci", "report-deploy-fail",
+                                            "plan"))
     return parser
 
 
@@ -507,14 +637,33 @@ def main(argv: list[str] | None = None) -> int:
         source_branch=args.source_branch,
         mirror_branch=args.mirror_branch,
         target_branch=args.target_branch,
+        deploy_track=args.track,
+        deploy_branch=args.branch,
+        deploy_sha=args.sha,
+        deploy_stage=args.stage,
+        deploy_detail=args.detail,
+        deploy_detail_file=args.detail_file,
+        ci_link=args.ci_link,
     )
-    lock = acquire_lock(cfg.state_dir)
+    report = args.command == "report-deploy-fail"
+    # The merge lock serialises merges and pushes. A failure notification
+    # must never queue behind a running merge: if merges are wedged the
+    # cards are how we find out.
+    lock = None if report else acquire_lock(cfg.state_dir)
     try:
-        git = ensure_clone(cfg)
+        git: Git | None
+        try:
+            git = ensure_clone(cfg)
+        except GitError as err:
+            if not report:
+                raise
+            log("clone_unavailable", reason=str(err)[:200])
+            git = None
         dispatch = {
             "merge-main": cmd_merge_main,
             "sync-upstream": cmd_sync_upstream,
             "check-ci": cmd_check_ci,
+            "report-deploy-fail": cmd_report_deploy_fail,
             "plan": cmd_plan,
         }
         return int(dispatch[args.command](git, cfg))
@@ -522,7 +671,8 @@ def main(argv: list[str] | None = None) -> int:
         log("error", reason=str(err)[:400])
         return int(Exit.ERROR)
     finally:
-        lock.close()
+        if lock is not None:
+            lock.close()
 
 
 if __name__ == "__main__":
