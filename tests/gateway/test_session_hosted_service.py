@@ -3,6 +3,64 @@ from types import SimpleNamespace
 
 import pytest
 
+
+class _ScopeEntered(Exception):
+    """Raised from a stand-in owner_scope whose __enter__ fired."""
+
+
+class _RecordingScope:
+    def __init__(self, log):
+        self._log = log
+
+    def __enter__(self):
+        self._log.append('entered')
+        raise _ScopeEntered
+
+    def __exit__(self, *exc):
+        return False
+
+
+def _prepared_authority():
+    service = SimpleNamespace(_transport_installed=True)
+    return SimpleNamespace(hosted_room_service=service)
+
+
+@pytest.mark.asyncio
+async def test_prepared_authority_skips_owner_scope_reentry(tmp_path, monkeypatch):
+    """The 1 s watcher tick must not rebuild the profile/terminal scope for an authority whose
+    hosted service is already prepared (measured: 54.6% of MainThread samples, t_3d306600)."""
+    import gateway.session_hosted_service as hs
+    entered = []
+    monkeypatch.setattr(hs, 'owner_scope', lambda authority: _RecordingScope(entered))
+    await hs._ensure_hosted_service(SimpleNamespace(), _prepared_authority())
+    assert entered == []
+
+
+@pytest.mark.asyncio
+async def test_unprepared_authority_still_enters_owner_scope(tmp_path, monkeypatch):
+    """The fast path may only skip fully prepared services: creation/transport install keeps
+    running inside the authority's scope as before."""
+    import gateway.session_hosted_service as hs
+    entered = []
+    monkeypatch.setattr(hs, 'owner_scope', lambda authority: _RecordingScope(entered))
+    authority = SimpleNamespace(hosted_room_service=None)
+    with pytest.raises(_ScopeEntered):
+        await hs._ensure_hosted_service(SimpleNamespace(), authority)
+    assert entered == ['entered']
+
+
+@pytest.mark.asyncio
+async def test_prepared_but_uninstalled_service_reenters_scope(tmp_path, monkeypatch):
+    """A service built but whose transport install was interrupted is not 'prepared':
+    the scope must be re-entered so the install retry runs."""
+    import gateway.session_hosted_service as hs
+    entered = []
+    monkeypatch.setattr(hs, 'owner_scope', lambda authority: _RecordingScope(entered))
+    authority = SimpleNamespace(hosted_room_service=SimpleNamespace(_transport_installed=False))
+    with pytest.raises(_ScopeEntered):
+        await hs._ensure_hosted_service(SimpleNamespace(), authority)
+    assert entered == ['entered']
+
 from persistence.core.errors import AuthorityRefusal
 from persistence.gateway.hosted_rooms import HostedOwnerClaim, HostedTaskIdentity
 from persistence_assembly import open_persistence, profile_scope
