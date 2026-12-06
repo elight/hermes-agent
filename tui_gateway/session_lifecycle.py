@@ -9,6 +9,8 @@ import logging
 
 import contextlib
 
+from agent import loop_stall  # referenced through server's globals once bind_module rebinds _reap
+
 from .method_ctx import bind_module
 
 
@@ -1065,7 +1067,22 @@ def _schedule_ws_orphan_reap(
                 current.pop("_client_gone_interrupt_polls", None)
                 _pending_ws_reaps.pop(sid, None)
                 return
-            if _session_has_active_delegations(sid, current) or (
+            if current.get("source") == "kanban" and current.get("running"):
+                # A Kanban-bound session belongs to its card's claim, not to this ws link: whatever
+                # client dropped, the claim (dispatcher timeouts, healer) is the attempt's authority.
+                # Client-flap semantics interrupted a dozen live card attempts mid-turn when a loop
+                # stall dropped their sockets at once (t_a2028186); never interrupt or reap a running
+                # attempt for absence — it ends by settling, or the dispatcher reclaims it. The
+                # reaper still finalizes the row if it stays orphaned after that.
+                logger.debug("client_gone sid=%s action=defer (kanban-owned running attempt)", sid)
+                reschedule_delay = _WS_ORPHAN_REAP_GRACE_S
+            elif loop_stall.in_post_stall_window():
+                # The loop stalled recently (observed at the ws write deadline): sockets died of the
+                # storm, not of the user leaving, and every staleness clock froze with the loop.
+                # A decision taken during recovery kills healthy work — re-arm for the remainder of
+                # the window and judge on recovered state instead (t_a2028186).
+                reschedule_delay = max(0.25, loop_stall.post_stall_grace_s() - loop_stall.seconds_since_stall())
+            elif _session_has_active_delegations(sid, current) or (
                     not current.get("running")
                     and not current.get("_client_gone_interrupt_requested")
                     and (_session_owns_live_wakeup_schedule(current)
