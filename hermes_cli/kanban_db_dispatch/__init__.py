@@ -44,6 +44,16 @@ from hermes_cli.kanban_db_dispatch.suppression import (
     format_suppression_block,
     record_cap_override,
 )
+# Facade surface (t_ebf377a1): the spawn-gate topic module — the per-row predicates that
+# decide whether this dispatcher may start a worker for an assignee (exists/allowlisted,
+# and parked). Safe at import time — spawn_gate.py imports no hermes_cli state at module
+# level (no cycle).
+from hermes_cli.kanban_db_dispatch.spawn_gate import (
+    _assignee_is_parked,
+    _dispatch_profile_allowlist,
+    _profile_exists_fn,
+    _record_parked_skip,
+)
 # Facade surface (t_fce58510): the worker-exit-evidence topic module — how a dead worker's exit
 # code is learned (the reaped wait status, the authority's recorded result, or the trailer the
 # worker wrote to its own log) and what each code means. Its surface is re-exported here because
@@ -1533,124 +1543,6 @@ def _clear_failure_counter(conn: sqlite3.Connection, task_id: str) -> None:
         )
 
 
-def _profile_exists_fn() -> Optional[Callable[[str], bool]]:
-    """``profile_exists_here``; ``None`` when unimportable and no allowlist is set (callers then trust the assignee).
-
-    With ``kanban.dispatch_profiles`` set (#110995) the predicate also requires the
-    assignee to be listed, fail-closed: a ``default`` card is only claimable by homes that
-    opted in, and a set allowlist whose gate cannot be built claims nothing (#147531)."""
-    try:
-        from hermes_cli.profiles import normalize_profile_name
-        from hermes_cli.profiles_run_elsewhere import profile_exists_here as profile_exists
-    except Exception:
-        if _dispatch_profile_allowlist(str) is None:
-            return None
-        _kb._log.warning("kanban: hermes_cli.profiles unimportable — claiming no cards", exc_info=True)
-        return lambda _name: False
-    allowlist = _dispatch_profile_allowlist(normalize_profile_name)
-    if allowlist is None:
-        return profile_exists
-
-    def _gated(name: str) -> bool:
-        try:
-            canon = normalize_profile_name(name)
-        except ValueError:
-            return False
-        return canon in allowlist and bool(profile_exists(name))
-
-    return _gated
-
-
-# Park-marker stats are cached briefly: the tick fans one check per ready row of
-# the same assignee, and the marker only ever changes when an operator stops or
-# starts a gateway. The TTL bounds the window after unpark before the first
-# spawn, and a stat every 2 s per profile is free. Keyed by the marker PATH, not
-# the bare name: a name resolving under a different root must never inherit a
-# stale verdict.
-_PARKED_CHECK_TTL_SECONDS = 2.0
-_parked_check_cache: dict[str, tuple[float, bool]] = {}
-
-
-def _assignee_is_parked(name: str) -> bool:
-    """True when the assignee's profile home carries the ``gateway.parked`` marker
-    written by ``hermes -p X gateway stop`` — a deliberate, persistent intent that
-    nothing serves the profile until an explicit start unparks it. Spawning a worker
-    for it can only burn the owner-attach deadline and die (t_ebf377a1).
-
-    ``default`` is never treated as parked, matching ``profiles_to_serve``: parking
-    the default profile is a host-gateway stop, never a marker, and a stale root
-    marker must not starve every ``default`` card on every board. Unimportable
-    profiles fail open — the same posture as :func:`_profile_exists_fn`, whose
-    nonspawnable bucket still catches a genuinely missing profile.
-    """
-    key = (name or "").strip()
-    if not key:
-        return False
-    try:
-        from hermes_cli.profiles import get_profile_dir, normalize_profile_name, parked_marker_path
-        if normalize_profile_name(key) == "default":
-            return False
-        marker = str(parked_marker_path(get_profile_dir(key)))
-    except Exception:
-        return False
-    now = time.monotonic()
-    hit = _parked_check_cache.get(marker)
-    if hit is not None and now - hit[0] < _PARKED_CHECK_TTL_SECONDS:
-        return hit[1]
-    parked = os.path.lexists(marker)
-    _parked_check_cache[marker] = (now, parked)
-    return parked
-
-
-def _dispatch_profile_allowlist(normalize_profile_name) -> Optional[frozenset]:
-    """Per-home claim allowlist ``kanban.dispatch_profiles`` (#110995).
-
-    On a shared board (one ``kanban.db`` mounted across several Hermes homes),
-    every home's ``profile_exists`` returns True for ``default`` — the root
-    profile every home has — so a card assigned to ``default`` is claimable by
-    every home's dispatcher. A home opts out of foreign claims by declaring
-    which assignees it may claim::
-
-        kanban:
-          dispatch_profiles: ["sage", "researcher"]   # or "sage,researcher"
-
-    Returns ``None`` only when the key is absent from the user config (upstream
-    behavior: any existing profile is claimable). A present value is fail-closed:
-    an empty list, ``null`` or a bare ``dispatch_profiles:`` claims nothing, and
-    so does a non-mapping ``kanban`` section (a bare ``kanban:`` is absent) or an
-    unreadable config (#113620, #147532) — the user layer is read without the
-    ``DEFAULT_CONFIG`` merge, whose ``None`` placeholder fakes the key's presence.
-    """
-    try:
-        from hermes_cli.config_effective import load_user_config_effective
-        kanban = (load_user_config_effective(fail_closed=True) or {}).get("kanban")
-        if kanban is not None and not isinstance(kanban, Mapping):
-            raise TypeError(f"the `kanban` section is {type(kanban).__name__}, not a mapping")
-    except Exception as exc:
-        _kb._log.warning(
-            "kanban: kanban.dispatch_profiles cannot be resolved (%s: %s) — this home claims no cards",
-            type(exc).__name__, exc,
-        )
-        return frozenset()
-    if "dispatch_profiles" not in (kanban or {}):
-        return None
-    raw = kanban["dispatch_profiles"]
-    if raw is None or (isinstance(raw, str) and not raw.strip()):
-        _kb._log.warning(
-            "kanban: kanban.dispatch_profiles is present but empty — this home "
-            "claims no cards; omit the key to allow any existing profile"
-        )
-        return frozenset()
-    names = [str(n) for n in raw] if isinstance(raw, (list, tuple)) else str(raw).split(",")
-    allowed = set()
-    for n in names:
-        try:
-            allowed.add(normalize_profile_name(n))
-        except ValueError:
-            continue
-    return frozenset(allowed)
-
-
 def dispatch_profile_allowlist_summary() -> str:
     """What this home may claim, for ``hermes kanban diagnostics`` (#113620): ``any``
     (key absent; also when profiles cannot import, as the gate then stays open too),
@@ -1954,21 +1846,11 @@ def _dispatch_lane_task(
     """
     task_id = row["id"]
     # A parked profile has no serving gateway and none will start until an operator
-    # unparks it: claiming here spawns a worker that waits out its entire owner-attach
-    # deadline (300 s measured), dies, and has the death booked as a card failure —
-    # an infinite retry loop toward ``gave_up`` (t_ebf377a1). Checked BEFORE the
-    # nonspawnable gate because "parked" names the real state of a profile that does
-    # exist; suppress with a named per-card event, once per condition change.
-    if _assignee_is_parked(assignee):
-        result.skipped_parked.append((task_id, assignee))
-        if not dry_run:
-            with _kb.write_txn(conn):
-                last = conn.execute(
-                    "SELECT kind, payload FROM task_events WHERE task_id = ? "
-                    "ORDER BY created_at DESC, id DESC LIMIT 1", (task_id,)).fetchone()
-                if (last is None or last["kind"] != "skipped_parked"
-                        or last["payload"] != _kb._json_or_null({"assignee": assignee})):
-                    _kb._append_event(conn, task_id, "skipped_parked", {"assignee": assignee})
+    # unparks it: spawning here burns the worker's owner-attach deadline and books
+    # the death as a card failure — an infinite retry loop (t_ebf377a1). Checked
+    # BEFORE the nonspawnable gate: "parked" names the real state of a profile that
+    # does exist. The helper records the bucket + per-card event (see spawn_gate).
+    if _record_parked_skip(result, conn, task_id, assignee, dry_run):
         return False
     # Non-profile assignees (control-plane lanes that pull via ``claim_task``)
     # would fail ``hermes -p <assignee>`` at startup and loop ready→crash→ready

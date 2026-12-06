@@ -248,7 +248,7 @@ def _home_is_parked(path: Path) -> bool:
         if os.path.normcase(str(home)) == os.path.normcase(str(root)):
             return False
         return profile_is_parked(home)
-    except Exception:
+    except Exception:  # health: allow BLE001 -- deliberate fail-open boundary (see docstring)
         return False
 
 

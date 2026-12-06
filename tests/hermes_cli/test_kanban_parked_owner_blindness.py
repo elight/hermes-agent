@@ -18,6 +18,7 @@ from pathlib import Path
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
+from hermes_cli.kanban_db_dispatch import spawn_gate
 
 
 def _isolated_home(tmp_path, monkeypatch):
@@ -151,7 +152,7 @@ def test_parked_card_spawns_after_unpark(tmp_path, monkeypatch):
     ``hermes -p X gateway start`` does) makes the very next tick spawn again."""
     home = _isolated_home(tmp_path, monkeypatch)
     ph = _parked_profile(home, "sleepy")
-    monkeypatch.setattr(kbd, "_PARKED_CHECK_TTL_SECONDS", 0.0)
+    monkeypatch.setattr(spawn_gate, "_PARKED_CHECK_TTL_SECONDS", 0.0)
     from hermes_cli import profiles
     monkeypatch.setattr(profiles, "profile_exists", lambda name: True)
     with kbc.connect() as conn:
@@ -188,5 +189,5 @@ def test_parked_queue_is_correctly_idle_not_stuck(tmp_path, monkeypatch):
         kb.create_task(conn, title="demo", assignee="sleepy")
         assert kbd.has_spawnable_ready(conn) is False
         (ph / "gateway.parked").unlink()
-        kbd._parked_check_cache.clear()
+        spawn_gate._parked_check_cache.clear()
         assert kbd.has_spawnable_ready(conn) is True
