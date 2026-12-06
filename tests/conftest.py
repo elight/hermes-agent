@@ -1760,6 +1760,39 @@ def _forbid_real_hermes_home_io(monkeypatch, request):
     HomeIOGuard(lambda: _REAL_HERMES_ROOT_CANDIDATES, lambda: _REAL_INSTALLED_GUI_APPS).install(monkeypatch)
 
 
+# tools.skills_hub resolves its hub paths (HERMES_HOME, SKILLS_DIR, HUB_DIR,
+# LOCK_FILE, QUARANTINE_DIR, AUDIT_LOG, TAPS_FILE, INDEX_CACHE_DIR) live via
+# PEP 562 module __getattr__, and its resolvers deliberately treat a real
+# module attribute as a test injection. monkeypatch.setattr / patch.object
+# cannot undo that: hasattr() sees the dynamic value, and their teardown
+# writes it back as a REAL module attribute, shadowing __getattr__ forever
+# after. One test then pins the whole pytest process to its own tmp_path —
+# tests/tools/test_pr_6656_regressions.py did exactly that and leaked its
+# lock file into every later skill-install test (t_9ce6f00d). Restore the
+# fresh-import invariant after each test: none of these names live in the
+# module __dict__.
+_HUB_DYNAMIC_PATH_NAMES = (
+    "HERMES_HOME",
+    "SKILLS_DIR",
+    "HUB_DIR",
+    "LOCK_FILE",
+    "QUARANTINE_DIR",
+    "AUDIT_LOG",
+    "TAPS_FILE",
+    "INDEX_CACHE_DIR",
+)
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_protocol(item, nextitem):
+    result = yield
+    hub = sys.modules.get("tools.skills_hub")
+    if hub is not None:
+        for _name in _HUB_DYNAMIC_PATH_NAMES:
+            hub.__dict__.pop(_name, None)
+    return result
+
+
 @pytest.fixture
 def real_bash() -> str:
     """A bash that runs shell scripts: on the Windows runners PATH resolves ``bash`` to
