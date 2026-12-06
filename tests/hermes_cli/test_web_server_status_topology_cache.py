@@ -210,7 +210,9 @@ def test_stale_refresh_is_single_flight(monkeypatch):
         ]
         assert all(r == {"n": 1} for r in results)
         assert refresh_started.wait(2.0)
-        time.sleep(0.1)  # let would-be duplicate refreshers reach the flight gate
+        # No settling sleep: the flight lock is acquired synchronously by the stale poll that
+        # spawns, so while the first refresher holds it (blocked in refresh_release) no second
+        # thread can exist, and refresh_started proves the one background call already counted.
         # calls: 1 cold collect + 1 background refresh. Duplicates would push this past 2.
         assert len(calls) == 2
     finally:

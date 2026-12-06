@@ -279,6 +279,7 @@ def _topology_stale_value(fn: Any) -> Optional[dict[str, Any]]:
 
 def _topology_schedule_background_refresh(fn: Any) -> None:
     """Start at most one refresh at a time; pollers keep serving the stale value meanwhile."""
+    from agent.memory_provider import spawn_context_thread  # lazy: keep the dashboard module import-light
     if not _TOPOLOGY_REFRESH_FLIGHT.acquire(blocking=False):
         return
 
@@ -287,16 +288,16 @@ def _topology_schedule_background_refresh(fn: Any) -> None:
             data = fn()
             with _TOPOLOGY_CACHE_LOCK:
                 _TOPOLOGY_CACHE.update(data=data, fn=fn, ts=time.monotonic())
-        except Exception:
+        except Exception:  # health: allow BLE001 -- daemon-thread boundary: log the traceback; letting it raise would strand the flight slot holder with no joiner
             _log.exception("background profile-gateway topology refresh failed")
         finally:
             _TOPOLOGY_REFRESH_FLIGHT.release()
 
     try:
-        thread = threading.Thread(target=_refresh, daemon=True, name="hermes-topology-refresh")
+        thread = spawn_context_thread(_refresh, name="hermes-topology-refresh")
         _TOPOLOGY_CACHE["refresher"] = thread  # tests join the in-flight refresh at teardown
         thread.start()
-    except Exception:  # thread-spawn budget exhausted: the flight slot must not strand
+    except Exception:  # health: allow BLE001 -- thread-spawn budget exhausted is the whole catch: release the flight slot and log (t_bfb4e0b8 poll path must never raise at the caller)
         _TOPOLOGY_REFRESH_FLIGHT.release()
         _log.exception("could not spawn background topology refresh")
 
