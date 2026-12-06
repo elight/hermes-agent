@@ -468,6 +468,24 @@ def _reset_profile_list_cache():
 
 
 @pytest.fixture(autouse=True)
+def _skill_sig_cache_neutralized(monkeypatch):
+    """Zero the skills-signature recompute floor for every test (t_4cab1969).
+
+    The cache is process-wide: tests pin immediate visibility of on-disk skill writes (the CFG-8
+    freshness contract), so the floor must not serve a stale signature across a test boundary —
+    the kill switch makes every probe a fresh walk, the pre-cache behaviour. Cache tests set the
+    knob explicitly. Entries drop around each test so trees cannot leak between boundaries."""
+    monkeypatch.setenv("HERMES_SKILLS_SIG_MIN_RECOMPUTE_SECONDS", "0")
+    if (mod := sys.modules.get("agent.skill_commands")) is not None:
+        mod.invalidate_skill_sig_cache()
+        mod._sig_last_pass_cost = 0.0
+    yield
+    if (mod := sys.modules.get("agent.skill_commands")) is not None:
+        mod.invalidate_skill_sig_cache()
+        mod._sig_last_pass_cost = 0.0
+
+
+@pytest.fixture(autouse=True)
 def _neutralize_kanban_memory_guard(request, monkeypatch):
     """Pin the kanban dispatcher's memory guard to "no data" for every test.
 
