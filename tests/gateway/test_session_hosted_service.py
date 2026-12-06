@@ -10,6 +10,89 @@ from tests.fixtures.storage_holder import raw_holder
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 
+def _counting_owner_scope(svc, entries, monkeypatch):
+    """Wrap the module's ``owner_scope`` so each entry into a profile runtime scope is recorded."""
+    real_owner_scope = svc.owner_scope
+
+    def counting(authority, **kwargs):
+        entries.append(authority)
+        return real_owner_scope(authority, **kwargs)
+
+    monkeypatch.setattr(svc, 'owner_scope', counting)
+
+
+@pytest.mark.asyncio
+async def test_prepared_service_tick_skips_owner_scope_rebuild(tmp_path, monkeypatch):
+    """The 1 Hz watcher keeps the loop idle (t_ed941d90): a tick where the service exists and its
+    transport is installed has no file reads left to do, so it must enter no profile runtime scope.
+    Entering the scope is what measured at ~50 ms/authority/tick on the loop: ``.env`` cold-parse,
+    terminal-policy realpath walks and per-profile marker reads (``_profile_runtime_scope``)."""
+    from gateway import session_hosted_service as svc
+    entries = []
+    _counting_owner_scope(svc, entries, monkeypatch)
+    runner = SimpleNamespace(config=SimpleNamespace(multiplex_profiles=True))
+    service = SimpleNamespace(_transport_installed=True)
+    authority = SimpleNamespace(runner=runner, profile_id=str(tmp_path), hosted_room_service=service)
+    for _ in range(3):
+        await svc._ensure_hosted_service(runner, authority)
+    assert entries == []
+    assert authority.hosted_room_service is service
+
+
+@pytest.mark.asyncio
+async def test_unprepared_tick_enters_scope_once_and_installs_transport(tmp_path, monkeypatch):
+    """Fast path is scoped to prepared services only: the tick that still needs transport
+    preparation enters the owner scope exactly once, installs with the runner's server and the
+    service's attest, and the next tick goes silent."""
+    from gateway import session_hosted_service as svc
+    installed = []
+    monkeypatch.setattr('gateway.session_hosted_transport.install_hosted_transport',
+                        lambda server, authority, loop, attest=None: installed.append((server, authority, attest)))
+    entries = []
+    _counting_owner_scope(svc, entries, monkeypatch)
+    server = object()
+    runner = SimpleNamespace(config=SimpleNamespace(multiplex_profiles=True), session_control_server=server)
+    service = SimpleNamespace(_transport_installed=False, attest='attest')
+    authority = SimpleNamespace(runner=runner, profile_id=str(tmp_path), hosted_room_service=service)
+    await svc._ensure_hosted_service(runner, authority)
+    assert entries == [authority]
+    assert installed == [(server, authority, 'attest')]
+    assert service._transport_installed is True
+    await svc._ensure_hosted_service(runner, authority)
+    assert entries == [authority]  # prepared now: no rebind, no reinstall
+
+
+@pytest.mark.asyncio
+async def test_service_construction_tick_enters_scope_once(tmp_path, monkeypatch):
+    """Construction is prepared state too, prepared once: the service=None tick builds under the
+    owner scope (the store import and service construction read the owner profile's files), and
+    the following ticks enter no scope."""
+    from gateway import hosted_rooms_gateway_import
+    from gateway import session_hosted_service as svc
+    constructed, standalone = [], []
+    monkeypatch.setattr(hosted_rooms_gateway_import, 'import_standalone_rooms',
+                        lambda location, runtime_epoch=None: standalone.append((location, runtime_epoch)))
+
+    class FakeService:
+        _transport_installed = True
+
+        def __init__(self, authority, loop):
+            constructed.append((authority, loop))
+
+    monkeypatch.setattr(svc, 'CanonicalHostedRoomService', FakeService)
+    entries = []
+    _counting_owner_scope(svc, entries, monkeypatch)
+    runner = SimpleNamespace(config=SimpleNamespace(multiplex_profiles=True))
+    authority = SimpleNamespace(runner=runner, profile_id=str(tmp_path), epoch=7,
+                                persistence=storage_handle(tmp_path), hosted_room_service=None)
+    await svc._ensure_hosted_service(runner, authority)
+    assert entries == [authority] and constructed == [(authority, asyncio.get_running_loop())]
+    assert len(standalone) == 1 and standalone[0][1] == 7
+    assert isinstance(authority.hosted_room_service, FakeService)
+    await svc._ensure_hosted_service(runner, authority)
+    assert entries == [authority] and len(constructed) == 1
+
+
 @pytest.mark.asyncio
 async def test_room_owner_survives_service_restart_and_foreign_actor_cannot_claim(tmp_path, monkeypatch):
     from gateway.session_hosted_service import CanonicalHostedRoomService
