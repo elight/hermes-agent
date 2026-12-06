@@ -208,7 +208,7 @@ def _drain_background_delegations(budget):
     not amputate a near-done one mid-write. Best-effort and read-only; on timeout the caller's hard-exit
     guarantee still fires (those get recovered next boot as outcome unknown). Returns units still in flight."""
     try:
-        from tools.async_delegation import active_count
+        from agent.subagents.background import active_count
     except Exception:  # health: allow BLE001 -- best-effort on the owner-death exit path
         return 0
     deadline = time.monotonic() + budget
@@ -363,8 +363,8 @@ def discover_profile_mcp(policy):
     """The owner's MCP registry never crosses into this fresh interpreter; connect the profile's
     configured servers here, filtered to the frozen toolset selection, before tool discovery snapshots
     agent.tools. Safe mode keeps its deliberate no-MCP policy (discover_mcp_tools returns [])."""
-    from tools.mcp_oauth import suppress_interactive_oauth
-    from tools.mcp_tool_discovery import discover_mcp_tools
+    from tools.mcp.oauth import suppress_interactive_oauth
+    from tools.mcp.discovery import discover_mcp_tools
     with suppress_interactive_oauth():
         discover_mcp_tools(allowed_mcp_names=list(policy.toolsets))
 
@@ -420,7 +420,7 @@ def execute(frame, channel):
     # worker (F24); process_manage in this turn must be able to poll and kill them. The
     # import and checkpoint recovery are deferred to the tool's first use (t_3d306600:
     # ~0.89 s off the pre-ready path; most workers never call process_manage) — the
-    # one-shot gate is in tools.process_registry._handle_process. Adoption semantics do
+    # one-shot gate is in tools.process_manage_tool._handle_process registration. Adoption semantics do
     # not depend on boot-time recovery here: a worker process never takes jobs into the
     # owner-death kill path (ProcessOwnershipMixin._owns_job excludes workers outright).
     # Store construction binds the delegation ledger before tool discovery.

@@ -4,7 +4,14 @@ One row per non-merge commit in `upstream/main..origin/main`. The roll-forward
 process (`docs/upstream-roll-forward.md`) walks this list group by group and
 records a merge verdict per row against it.
 
+Since 2026-12-05 the upstream delta is landed by a staged train (card
+`t_ab25e0fd`): ~300 upstream commits per PR, merged into `origin/nmm`, never
+the whole delta at once. Per-step merge verdicts are summarized in
+"Step-train merge verdicts" at the bottom of this file.
+
 ## Measurement basis
+
+### Row-set basis (the 31 rows below)
 
 | fact | value |
 | --- | --- |
@@ -14,6 +21,25 @@ records a merge verdict per row against it.
 | merge base | `e169b184f8` (2026-11-28) |
 | non-merge commits ahead | **31** (`git rev-list --count --no-merges upstream/main..origin/main`) |
 | total commits ahead incl. merges | 41 |
+
+Known drift (measured 2026-12-06): `origin/nmm` carries 112 non-merge commits
+(184 incl. merges) that `origin/upstream-main` does not — the 31 rows cover
+fork work only up to PR #102. The maintenance rule owed a row per later PR;
+the merge-day regeneration at the end of the step train is the tripwire that
+reconciles it. Do not read "31" as the live fork delta.
+
+### Step-train basis (where the train lands: nmm)
+
+The train's upstream side is the mirror branch `origin/upstream-main`
+(pure fast-forward of NousResearch main), not `upstream/main`.
+
+| fact | value (measured 2026-12-06) |
+| --- | --- |
+| fork landing tip | `origin/nmm` = `58954a7201` |
+| upstream mirror tip | `origin/upstream-main` = `081854ff2b` |
+| merge base | `bcda26ea60` (= step-1 cut, 2026-11-25) |
+| gap `nmm..upstream-main` | 4666 |
+| step 1 landed | 298 upstream commits via PR #141, merge `262b9f48fb` |
 
 Remote names: the canonical clone (`/home/claude/repos/elight/hermes-agent`)
 uses `origin` = `elight/hermes-agent` (fork), `upstream` =
@@ -145,3 +171,19 @@ different body. That is the single `drop candidate` row.
 Any PR that adds a non-merge commit to `elight/main` that upstream does not
 carry must add a row here in the same PR (or the roll-forward will find a row
 count mismatch, which is its tripwire).
+
+## Step-train merge verdicts (staged upstream landing, card t_ab25e0fd)
+
+Evan's rule (2026-12-05): land upstream in ~300-commit steps, one PR each into
+`nmm`, each green in the Woodpecker gate at the exact head before merge; never
+merge the whole delta; never resolve a conflict by deleting one side
+(`docs/upstream-roll-forward.md` law — every side's INTENT must survive; a
+deleted body must be a verified-absorbed duplicate). Full resolution verdicts
+live in each step's merge-commit message; this ledger keeps the summary row.
+These rows are NOT part of the 31-row fork-commit set above and do not count
+toward the row-count tripwire.
+
+| step | cut (upstream) | PR | merge on nmm | conflicted files | verdict summary |
+| --- | --- | --- | --- | --- | --- |
+| 1 | `bcda26ea60` (2026-11-25) | #141 | `262b9f48fb` | `hermes_cli/kanban_db/__init__.py` | Fork facade kept. Fork `_project_from_source_task` body dropped only after verifying absorption by upstream's superset `kanban_db_project_link.project_from_source_task` (zero call sites left). Upstream's inline `_normalize_task_skills` dropped as verbatim twin of fork's `task_skills.py` extraction (facade re-export kept; inline copy would shadow it). Dropped upstream `get_toolset_names` import had 0 refs in the merged file (self-imported at `task_skills.py:12`). |
+| 2 | `c9e055019a` (2026-11-05 author; topologically after step 1's cut) | #167 | pending (branch head at this row's commit) | `tools/process_registry.py`, `tools/skills_hub.py` | `process_registry`: upstream moved the `process_manage` tool verbatim to `tools/process_manage_tool.py`; took theirs, fork-only `wrap_first_use` handler wrap (t_3d306600) ported to the new registration seam. Fork first-use test green 5/5 AFTER its import was ported (`_handle_process` now imported from `tools.process_manage_tool`; assertions unchanged — the test is edited by this PR, not untouched). `skills_hub`: union — kept fork `mkdir_under_hermes_home` import+6 uses (anti-poison-mkdir), took upstream's canonical `utils.url_safety` path (`tools/url_safety.py` is upstream's generated shim forwarding there). 4 payload-brought PLC0415 ratchet findings got sanctioned `# health: allow` exceptions instead of hoisting upstream imports. Manual-resolution census vs the automerge replay (exactly 9 files; every other payload file byte-identical to automerge): `tools/process_registry.py` (upstream blob taken; the sole fork hunk ported out), `tools/process_manage_tool.py` (wrap ported into upstream's new file), `tools/skills_hub.py` (import union), `tools/approval.py` + `tools/environments/local.py` + `tools/tts_tool.py` (allow-tags; upstream three-way elsewhere), `tools/environments/local_env_policy.py` (one inline PLC0415 tag), `agent/managed_worker.py` (one comment line moved to the moved seam), `tests/tools/test_process_recovery_first_use.py` (import split for the seam). |
