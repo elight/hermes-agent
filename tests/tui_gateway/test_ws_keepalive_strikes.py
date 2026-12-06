@@ -9,10 +9,11 @@ ACKing; a waking client pongs within milliseconds), so
 pongs before the transport's own failure path — and only when that whole budget still fits
 under the ~100 s proxy idle cap the non-loopback bind sits behind.
 
-Every scenario is driven through real uvicorn + real ``handle_ws`` (same fixture shape as
-``test_ws_close_initiated.py``; that file owns what the kill REPORTS — 1005, no close frame —
-this file owns WHEN it fires). ``tests/tui_gateway/test_ws_close_initiated.py`` runs against
-plain ``ws="auto"`` and stays the single-strike upstream baseline.
+Every scenario is driven through real uvicorn + real ``handle_ws``. This file owns WHEN the
+kill fires. What a kill REPORTS (1005, no close frame) belongs to C1's close-attribution
+telemetry, which ``main`` does not carry yet: timing here is therefore measured on the WIRE
+(``died_at``), not from ``ws closed life_s= initiated=`` log fields (t_99625c01 slice-1
+base-adaptation; the report-fingerprint assertions return with the C1 slice).
 """
 
 import base64
@@ -82,8 +83,8 @@ def served_gateway(ws: "type | str" = "auto", ping=(PING_INTERVAL_S, PING_TIMEOU
     thread.start()
     try:
         wait_until(lambda: uvicorn_server.started, what="uvicorn to serve the gateway route", timeout=15)
-        # Warm it: the first connection of a fresh process pays boot costs that inflate life_s
-        # and skew cadence (measured on the Step-1 harness: 2.4 s vs a warm 2.0 s at 1/1).
+        # Warm it: the first connection of a fresh process pays boot costs that inflate early
+        # teardown timings and skew cadence (measured on the Step-1 harness: 2.4 s vs 2.0 at 1/1).
         warm = _upgraded_raw_socket(sock.getsockname()[1])
         warm.close()
         wait_until(lambda: len(handler.lines) >= 1, what="the warm connection's teardown", timeout=10)
@@ -196,12 +197,6 @@ class _AnswersFirstThenMisses(_ScriptedWsClient):
         return ping_index < 1
 
 
-def _field(line, name):
-    token = [part for part in line.split() if part.startswith(f"{name}=")]
-    assert len(token) == 1, f"{name} missing from: {line}"
-    return token[0][len(name) + 1:]
-
-
 def _budget(strikes: int) -> float:
     return PING_INTERVAL_S + strikes * PING_TIMEOUT_S
 
@@ -229,43 +224,41 @@ def test_one_missed_pong_is_not_evidence_the_client_is_gone():
 
 def test_two_consecutive_misses_kill_at_interval_plus_two_timeouts():
     """A client that answers nothing dies — the policy delays the verdict, never waives it —
-    at ``interval + 2*timeout`` (the default 20/20 cadence's 60 s), and still reports exactly
-    the C1 fingerprint (1005, ``initiated=peer_or_keepalive``)."""
+    at ``interval + 2*timeout`` (the default 20/20 cadence's 60 s).
+
+    Wire-timed (see the module docstring for the base-adaptation): a keepalive kill sends no
+    Close frame, so the peer reads EOF; ``died_at`` is the same interval the C1 ``life_s``
+    field will report once that telemetry is on main."""
     protocol = strike_keepalive_protocol((PING_INTERVAL_S, PING_TIMEOUT_S))
     with served_gateway(ws=protocol) as (_uvicorn, port, lines):
         started = time.monotonic()
         client = _NeverAnswers(_upgraded_raw_socket(port))
         try:
-            line = wait_until(lambda: lines[0] if lines else None,
-                              what="the second strike's teardown line", timeout=_budget(2) + 3.0)
-            assert line
-            life = float(_field(line, "life_s"))
-            assert life >= _budget(2) - 0.15, (
-                f"killed at {life:.2f}s, before the two-strike budget — a single miss was treated as evidence")
-            assert life <= _budget(2) + 1.5, f"kept a fully dead peer for {life:.2f}s"
-            assert _field(line, "initiated") == "peer_or_keepalive", line
-            assert "code=1005" in line, line  # C1's fingerprint: the strike policy must not change the REPORT
-            assert client.died_at is None or client.died_at >= _budget(2) - 0.15
+            client.pump(until=client.t0 + _budget(2) + 2.5)
+            assert client.died_at is not None, "a fully dead peer was never killed"
+            assert client.died_at >= _budget(2) - 0.15, (
+                f"killed at {client.died_at:.2f}s, before the two-strike budget — "
+                "a single miss was treated as evidence")
+            assert client.died_at <= _budget(2) + 1.5, f"kept a fully dead peer for {client.died_at:.2f}s"
+            wait_until(lambda: bool(lines), what="the served gateway's teardown line", timeout=3.0)
         finally:
             client.sock.close()
-        assert time.monotonic() - started < _budget(2) + 3.0
+        assert time.monotonic() - started < _budget(2) + 4.0
 
 
 def test_a_miss_reset_by_a_pong_does_not_count_toward_the_second_strike():
     """pong(reset) → miss → miss kills at the SECOND miss's deadline, not at the third cycle's —
-    the counter is consecutive, and a mid-life pong buys a full fresh budget, not extra grace."""
+    the counter is consecutive, and a mid-life pong buys a full fresh budget, not extra grace.
+
+    Wire-timed like the test above (base-adaptation, see module docstring)."""
     protocol = strike_keepalive_protocol((PING_INTERVAL_S, PING_TIMEOUT_S))
-    with served_gateway(ws=protocol) as (_uvicorn, port, lines):
+    with served_gateway(ws=protocol) as (_uvicorn, port, _lines):
         client = _AnswersFirstThenMisses(_upgraded_raw_socket(port))
         try:
-            line = wait_until(lambda: lines[0] if lines else None,
-                              what="the post-reset second consecutive miss's teardown",
-                              timeout=_budget(3) + 3.0)  # pong@cycle1 then two misses = 3 cycles of deadline
-            assert line
-            life = float(_field(line, "life_s"))
-            assert "code=1005" in line and _field(line, "initiated") == "peer_or_keepalive", line
-            assert _budget(2) - 0.15 <= life <= _budget(3) + 1.5, (
-                f"kill at {life:.2f}s sits outside the consecutive-strike arithmetic")
+            client.pump(until=client.t0 + _budget(3) + 2.5)  # pong@cycle1 then two misses = 3 cycles
+            assert client.died_at is not None, "two consecutive misses never reached a verdict"
+            assert _budget(2) - 0.15 <= client.died_at <= _budget(3) + 1.5, (
+                f"kill at {client.died_at:.2f}s sits outside the consecutive-strike arithmetic")
         finally:
             client.sock.close()
 
