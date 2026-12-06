@@ -113,7 +113,6 @@ def test_saved_claim_lookup_and_policy_build_run_off_the_owner_loop(tmp_path, mo
 
     def get_session(sid):
         on_main.append(threading.current_thread() is main)
-        return None
 
     authority = SimpleNamespace(profile_id=str(tmp_path), submit=submit,
                                 persistence=SimpleNamespace(scope=profile_scope(home=tmp_path),
