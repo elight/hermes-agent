@@ -16,6 +16,23 @@ class ProcessCheckpointMixin:
     # satisfy it, workers that deferred the boot import satisfy it at first tool use.
     _recover_ran = False
 
+    # A worker imports this module only when the tool is first dispatched, so the registered
+    # handler wraps itself: arriving at process_manage IS that admission's first use (t_3d306600,
+    # ~0.89 s of import + checkpoint read kept off the pre-ready path). Gateways already ran
+    # recover_from_checkpoint at startup, so the one-shot makes this a no-op there; non-worker
+    # processes never recover from tool use (the import-fence contract).
+    def wrap_first_use(self, handler):
+        import functools
+
+        @functools.wraps(handler)
+        def first_use(args, **kw):
+            from agent.runtime_session_store import is_worker_process
+            if is_worker_process():
+                self.ensure_recovered()
+            return handler(args, **kw)
+
+        return first_use
+
     def ensure_recovered(self) -> None:
         """Recovery for a process that deferred it at boot (managed workers, t_3d306600):
         adopt the previous admission's jobs now — this call is that admission's first use."""
