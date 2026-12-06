@@ -241,6 +241,12 @@ def test_owner_fault_incident_is_assigned_to_ops(conn, healer_home, caplog) -> N
     assert row["assignee"] == "ops"          # never the parked profile
     assert row["created_by"] == heal.HEALER_AUTHOR
     assert "ops" in row["body"]
+    # The opening pass recorded the proven cause: auto-release reads this
+    # verdict, not the fingerprint text (the evidence is gone by design
+    # when release fires, so it must be persisted while still provable).
+    grp = conn.execute("SELECT owner_cause FROM healer_groups"
+                       " WHERE problem_task_id = ?", (problem,)).fetchone()
+    assert grp["owner_cause"] == "parked"
     # members paused into the group without any ladder burn
     for tid in ids:
         st = conn.execute("SELECT phase FROM healer_task_state WHERE task_id = ?",
@@ -260,6 +266,62 @@ def test_plain_incident_keeps_the_old_unassigned_behaviour(conn, healer_home) ->
         "SELECT assignee FROM tasks WHERE id = ?",
         (res.groups_opened[0]["problem_task_id"],)).fetchone()
     assert problem["assignee"] is None
+
+
+def test_quoted_family_phrase_never_brands_or_releases_the_incident(
+        conn, healer_home) -> None:
+    """The misquote guard (t_69607cbc doctrine at GROUP level): a crash
+    cluster whose shared error QUOTES the owner-silence sentence — no
+    parked marker, no pause claim — must open an ordinary incident, not an
+    ops-routed owner-fault one, and must NEVER auto-close. Text alone
+    neither routes nor releases; only the opening pass's evidence-gated
+    verdict does."""
+    ids = [new_task(conn, title=f"quote victim {i}") for i in range(3)]
+    quote = ("pid 7 exited with code 1 Worker's last output: 'earlier log "
+             "line said: Kanban owner refused: Kanban owner silent for 300s: "
+             "Gateway starting: deadline ... then disk filled'")
+    for tid in ids:
+        crash_park(conn, tid, quote)
+    t0 = time.time()
+    res = heal.heal_board(conn, board=_BOARD, now=t0, config=cfg())
+    assert len(res.groups_opened) == 1
+    problem = res.groups_opened[0]["problem_task_id"]
+    row = conn.execute("SELECT assignee FROM tasks WHERE id = ?",
+                       (problem,)).fetchone()
+    assert row["assignee"] is None           # ordinary incident, not ops
+    grp = conn.execute("SELECT owner_cause FROM healer_groups"
+                       " WHERE problem_task_id = ?", (problem,)).fetchone()
+    assert grp["owner_cause"] == "none"      # explicit negative verdict
+    # Nothing is parked and a full recovery window passes — the incident
+    # STILL holds for a human: 'none' is not an auto-release candidate.
+    res = heal.heal_board(conn, board=_BOARD,
+                          now=t0 + cfg().owner_recovery_window_seconds + 1,
+                          config=cfg())
+    assert [g for g in res.groups_released
+            if g["problem_task_id"] == problem] == []
+    row = kb.get_task(conn, problem)
+    assert row is not None and row.status != "done"
+
+
+def test_open_incident_from_before_the_column_still_self_releases(
+        conn, healer_home, caplog) -> None:
+    """Deploy-transition pin: open fleet incidents were minted before
+    owner_cause existed, so the repair leaves them NULL and the member
+    stamp must still vouch for the cause — otherwise the very incident
+    this feature ships for would wait on a human forever."""
+    _ids, res = _open_fault_group(conn, healer_home)
+    problem = res.groups_opened[0]["problem_task_id"]
+    conn.execute("UPDATE healer_groups SET owner_cause = NULL"
+                 " WHERE problem_task_id = ?", (problem,))
+    conn.commit()
+    (healer_home / "profiles" / "code-monkey" / "gateway.parked").unlink()
+    t0 = time.time()
+    caplog.clear()
+    res = heal.heal_board(conn, board=_BOARD,
+                          now=t0 + cfg().owner_recovery_window_seconds + 1,
+                          config=cfg())
+    assert [g for g in res.groups_released if g["problem_task_id"] == problem]
+    assert any("heal_release" in l and "cause=parked" in l for l in lines(caplog))
 
 
 # ---------------------------------------------------------------------------

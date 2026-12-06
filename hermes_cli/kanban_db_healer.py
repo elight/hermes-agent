@@ -245,13 +245,20 @@ _HEALER_SCHEMA = (
     -- problem card that pauses its members. released_at NULL means open:
     -- members join the incident instead of climbing the per-card ladder.
     -- members is the JSON roster (every member id, blast radius included).
+    -- owner_cause records what the OPENING pass could PROVE (t_6e91f690):
+    -- a cause name means an evidence-gated owner fault (the incident routes
+    -- to ops and may auto-release); 'none' means the opening pass verified
+    -- this is NOT an owner fault, so auto-release must never touch it;
+    -- NULL only ever sits on rows written before the column existed, which
+    -- keep the legacy fingerprint-text fallback.
     CREATE TABLE IF NOT EXISTS healer_groups (
         fingerprint     TEXT PRIMARY KEY,
         board           TEXT,
         problem_task_id TEXT NOT NULL,
         opened_at       REAL NOT NULL,
         released_at     REAL,
-        members         TEXT NOT NULL
+        members         TEXT NOT NULL,
+        owner_cause     TEXT
     )""",
 )
 
@@ -285,6 +292,13 @@ def _repair_legacy_state_table_locked(conn: sqlite3.Connection) -> None:
     if cols and "last_event_id" not in cols:
         conn.execute("ALTER TABLE healer_task_state"
                      " ADD COLUMN last_event_id INTEGER")
+    # Same guarded upgrade for the owner-fault column (t_6e91f690): existing
+    # fleet boards carry open incident rows the opening pass never labelled;
+    # those get NULL and keep the legacy text-fallback semantics.
+    gcols = {r[1] for r in conn.execute(
+        "PRAGMA table_info(healer_groups)")}
+    if gcols and "owner_cause" not in gcols:
+        conn.execute("ALTER TABLE healer_groups ADD COLUMN owner_cause TEXT")
 
 
 def _repair_legacy_state_table(conn: sqlite3.Connection) -> None:
@@ -1076,6 +1090,11 @@ def _classify_and_open_groups(
         if fp and group not in ("quota", "budget"):
             cluster.setdefault(fp, []).append({
                 "task_id": tid, "title": task.get("title") or tid,
+                # The classifier's verdict for THIS card this pass — the
+                # incident-label gate below reads it so an incident is only
+                # branded an owner fault when at least one member carries
+                # the live-evidence verdict, not merely the phrase.
+                "group": group,
                 # owner_fault members are crash-eligible: the shared group
                 # (and its auto-release) owns them, so the per-card hold
                 # must not strand them outside the release roster.
@@ -1145,9 +1164,21 @@ def _classify_and_open_groups(
             if row is not None and row["last_failure_error"]:
                 sample = row["last_failure_error"]
                 break
+        # Incident-label gate (t_6e91f690, t_69607cbc doctrine): a
+        # fingerprint that merely QUOTES the family phrase (dead workers
+        # quoting another card's death) must not brand a crash cluster as
+        # an owner fault. Only a member the classifier itself held as
+        # owner_fault this pass — phrase + LIVE evidence — names the
+        # cause. Text alone never routes, and text alone never makes an
+        # incident auto-releasable: the stored verdict is what the
+        # auto-release pass reads, because by release time the evidence
+        # is gone by definition and cannot be re-proven.
+        fault = None
+        for m in members:
+            if m["group"] == "owner_fault":
+                fault = _ofault.owner_fault_cause(m["error_text"])
+                break
         if not dry_run:
-            fault = (_ofault.owner_fault_cause(sample)
-                     or _ofault.owner_fault_cause(fp))
             problem_id = _open_problem_card(
                 conn, board=board, fingerprint=fp, members=members,
                 sample_error=sample, opened_at=now, threshold=cfg.shared_failure_threshold,
@@ -1155,12 +1186,17 @@ def _classify_and_open_groups(
             )
             conn.execute(
                 "INSERT INTO healer_groups (fingerprint, board, problem_task_id,"
-                " opened_at, members) VALUES (?,?,?,?,?)"
+                " opened_at, members, owner_cause) VALUES (?,?,?,?,?,?)"
                 " ON CONFLICT(fingerprint) DO UPDATE SET board=excluded.board,"
                 " problem_task_id=excluded.problem_task_id, opened_at=excluded.opened_at,"
-                " members=excluded.members, released_at=NULL",
+                " members=excluded.members, owner_cause=excluded.owner_cause,"
+                " released_at=NULL",
                 (fp, board, problem_id, now,
-                 json.dumps([m["task_id"] for m in members])),
+                 json.dumps([m["task_id"] for m in members]),
+                 # 'none' is an explicit VERDICT, not an absence: it tells
+                 # the auto-release pass "checked, not an owner fault".
+                 # NULL is reserved for rows predating the column.
+                 fault if fault is not None else "none"),
             )
         else:
             problem_id = None
@@ -1626,29 +1662,39 @@ def _auto_release_owner_faults(
     ~03:08Z and the paused members sat blocked for hours because only a
     human completing the incident card could free them.
 
-    Conditions, all required, in the cheap order: the group's fingerprint
-    (or a member stamp) belongs to the owner-fault family; the incident
-    card is not owned by a live responder (only ready/blocked are
-    auto-completable — a claimed card is someone's work in progress); NO
-    member profile is parked and NO fleet pause is live; and no member run
-    inside ``owner_recovery_window_seconds`` re-fired the family. The
-    window is why release is never the same tick as the last death: the
-    parks that OPENED the incident are themselves recurrence evidence.
+    Conditions, all required, in the cheap order: the OPENING pass proved
+    an owner-fault cause from live evidence and stored it in
+    ``owner_cause`` (a stored ``'none'`` means "checked, not an owner
+    fault" — quoting prose in the fingerprint never makes an incident
+    auto-releasable; NULL predates the column and keeps the legacy
+    member-stamp fallback); the incident card is not owned by a live
+    responder (only ready/blocked are auto-completable — a claimed card is
+    someone's work in progress); NO member profile is parked and NO fleet
+    pause is live; and no member run inside
+    ``owner_recovery_window_seconds`` re-fired the family. The window is
+    why release is never the same tick as the last death: the parks that
+    OPENED the incident are themselves recurrence evidence.
     """
     for grp in _read_optional(
         conn, "SELECT * FROM healer_groups WHERE released_at IS NULL"
     ):
         grp = dict(grp)
         member_ids = json.loads(grp["members"] or "[]")
-        cause = _ofault.owner_fault_cause(grp["fingerprint"] or "")
+        stored = grp.get("owner_cause")
+        if stored == "none":
+            # Opening-pass verdict: this cluster carries the family phrase
+            # only as quoted prose. Auto-release must never close it —
+            # the wrong-cause release this file refuses everywhere.
+            continue
+        cause = stored
         if cause is None:
-            # Legacy deploy-transition rows carry the frozen first-80
-            # fingerprint, which can truncate BEFORE the family phrase. A
-            # member stamp may still name the family — but only a stamp
-            # that BELONGS to this group (fingerprints to its key under
-            # either era) may vouch for the cause. A drifted member
-            # quoting owner-silence prose in an unrelated cluster must not
-            # convert that cluster into an auto-release candidate
+            # Legacy deploy-transition rows were opened before the column
+            # existed, so no opening verdict was recorded. A member stamp
+            # may still name the family — but only a stamp that BELONGS to
+            # this group (fingerprints to its key under either era) may
+            # vouch for the cause. A drifted member quoting owner-silence
+            # prose in an unrelated cluster must not convert that cluster
+            # into an auto-release candidate
             # (test_group_member_fingerprint_drift_stays_paused doctrine:
             # wrong-cause releases are worse than no release).
             for mid in member_ids:
