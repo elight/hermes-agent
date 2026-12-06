@@ -19,6 +19,23 @@ def _accepts_keyword(callable_obj: Any, name: str) -> bool:
     )
 
 
+def _accepts_positional(callable_obj: Any) -> bool:
+    """Return whether a callable takes one positional argument.
+
+    Un-introspectable callables accept it: that is the legacy ABI this shim predates,
+    and a shim that guesses wrong here silently drops a user's Stop."""
+    try:
+        parameters = inspect.signature(callable_obj).parameters.values()
+    except (TypeError, ValueError):
+        return True
+    return any(
+        p.kind in (inspect.Parameter.VAR_POSITIONAL,
+                   inspect.Parameter.POSITIONAL_ONLY,
+                   inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        for p in parameters
+    )
+
+
 def request_hard_interrupt(
     agent: Any,
     message: str | None = None,
@@ -29,9 +46,11 @@ def request_hard_interrupt(
 
     New agents expose ``hard_interrupt(message=None)``; third-party agents and old test
     doubles may only expose ``interrupt(message=None)`` and must not receive keyword
-    arguments they do not know. ``tool_reason`` is a trusted, fixed category that may be
-    exposed in model-visible tool cancellation output, forwarded only when the callable
-    explicitly supports it. Returns ``False`` only when neither callable is available.
+    arguments they do not know. A control handle may expose a zero-argument
+    ``interrupt()`` (a ``ManagedWorker``): the stop arrives, the message does not.
+    ``tool_reason`` is a trusted, fixed category that may be exposed in model-visible tool
+    cancellation output, forwarded only when the callable explicitly supports it. Returns
+    ``False`` only when neither callable is available.
     """
     # Static lookup first: a dynamic ``__getattr__`` proxy (unspecced MagicMock, RPC
     # facade) must not be treated as genuinely implementing the new ABI.
@@ -50,6 +69,12 @@ def request_hard_interrupt(
         kwargs["tool_reason"] = tool_reason
     if message is None:
         interrupt(**kwargs)
-    else:
+    elif _accepts_positional(interrupt):
         interrupt(message, **kwargs)
+    elif _accepts_keyword(interrupt, "message"):
+        interrupt(message=message, **kwargs)
+    else:
+        # A handle whose interrupt() is a zero-argument stop (a managed worker's control
+        # pipe): the message is display metadata; the stop itself arrives without it.
+        interrupt(**kwargs)
     return True
