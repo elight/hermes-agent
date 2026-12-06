@@ -4,6 +4,11 @@ that pays it back: first call in a worker process recovers once; gateways alread
 satisfied the one-shot at startup, and non-worker processes never recover from tool
 use (that is the import-fence contract: only a runtime owner restores durable state).
 """
+import json
+import subprocess
+import sys
+import time
+
 import pytest
 
 from tools.registry import registry
@@ -62,3 +67,31 @@ def test_startup_recovery_satisfies_the_one_shot(worker_registry):
     assert calls == [1]
     _registered_call({"action": "list"})  # must not double-recover
     assert calls == [1]
+
+
+@pytest.mark.platforms("linux", "macos")
+def test_worker_checkpoint_write_adopts_live_no_log_entries_before_merging(tmp_path, monkeypatch):
+    """A worker's first background registration must not delete a foreign live no-log
+    entry (the gateway's own job) from processes.json: the read-merge-write keeps only
+    handoffs with adoptable logs, so recovery has to precede the write (review round 1,
+    finding 2 — on main the worker adopted at boot before any write)."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    from tools import process_registry as pr
+    checkpoint = tmp_path / "processes.json"
+    monkeypatch.setattr(pr, "_checkpoint_path", lambda: checkpoint)
+    gateway_proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"], stdin=subprocess.DEVNULL)
+    try:
+        entry = {"session_id": "proc_gateway", "command": "gateway-job",
+                 "pid": gateway_proc.pid, "pid_scope": "host",
+                 "host_start_time": pr.ProcessRegistry._safe_host_start_time(gateway_proc.pid),
+                 "started_at": time.time()}  # no output_log: gateway jobs are not logged
+        checkpoint.write_text(json.dumps([entry]))
+        monkeypatch.setattr("agent.runtime_session_store._worker_process", True)
+        worker = pr.ProcessRegistry()  # its table knows only its own (yet) spawn
+        worker._write_checkpoint()  # the first background registration write
+        ids = {e["session_id"] for e in json.loads(checkpoint.read_text())}
+        assert "proc_gateway" in ids, ids
+    finally:
+        gateway_proc.kill()
+        gateway_proc.wait(timeout=10)

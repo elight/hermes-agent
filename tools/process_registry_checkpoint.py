@@ -35,7 +35,10 @@ class ProcessCheckpointMixin:
 
     def ensure_recovered(self) -> None:
         """Recovery for a process that deferred it at boot (managed workers, t_3d306600):
-        adopt the previous admission's jobs now — this call is that admission's first use."""
+        adopt the previous admission's jobs now — this call is that admission's first use.
+        The check-then-act below is deliberately unguarded: worker tool dispatch and
+        checkpoint writes are serial, and a double recovery is harmless anyway because
+        recover_from_checkpoint dedupes every entry against _running under the lock."""
         if not self._recover_ran:
             self.recover_from_checkpoint()
 
@@ -55,6 +58,13 @@ class ProcessCheckpointMixin:
         if hosted_scope() is not None:
             return
         from agent.runtime_session_store import is_worker_process
+        # A registration write must never precede adoption (t_3d306600, review round 1): the
+        # merge below keeps only foreign handoffs with adoptable logs, so a foreign live
+        # no-log entry (a gateway job) survives only if this worker already adopted it.
+        # One-shot; re-entry from recover_from_checkpoint's own write is fenced by the
+        # flag it sets first.
+        if is_worker_process():
+            self.ensure_recovered()
         # Every interpreter on the home writes this file; ``hermes update --force`` sweeps only what
         # the gateway it killed owns (update_cmd_force_stop): a managed worker's jobs are its owner's.
         owner_pid = os.getppid() if is_worker_process() else os.getpid()  # windows-footgun: ok — getppid exists on Windows
