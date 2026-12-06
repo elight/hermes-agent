@@ -1002,6 +1002,13 @@ DEFAULT_CONFIG = {
         # Grace (seconds) before a WS-orphaned gateway session is interrupted/reaped after its
         # client disconnects. 0 = park forever. Env: HERMES_TUI_WS_ORPHAN_REAP_GRACE_S.
         "ws_orphan_reap_grace_s": 20.0,
+        # Server-side dead-peer backstop: close a WS leg that has received NOTHING for this long after
+        # the client proved it sends ``gateway.ping`` keepalives (~15s cadence from apps/shared). TCP/
+        # protocol keepalives cannot see through an overlay (Tailscale's local daemon answers them), so
+        # without this a vanished peer leaves a half-open leg forever: no EOF, no disconnect teardown,
+        # no session/poller reaping. Non-pinging clients are never closed by this. 0 disables.
+        # Env: HERMES_TUI_WS_PING_IDLE_S.
+        "ws_ping_idle_s": 120.0,
         # A detached RUNNING turn is only interrupted once its activity clock (API waits, stream
         # tokens, tool heartbeats) has been idle this many seconds; an active turn runs to
         # completion. Default = agent.turn_liveness.timeout_s. 0 = interrupt at grace.
