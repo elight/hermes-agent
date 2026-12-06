@@ -230,8 +230,46 @@ def _private_lock(lock: Path) -> None:
         _private_node(lock, kind="file")
 
 
-def missing_owner_state(home: Path) -> Literal["starting", "absent", "inaccessible"]:
-    """A reservation before PID/control publication already excludes a new owner."""
+def _home_is_parked(path: Path) -> bool:
+    """True when *path* carries a ``gateway.parked`` marker — the persistent intent
+    (written by ``hermes -p X gateway stop``) that no gateway serves the home until an
+    explicit start unparks it. The default root's marker is IGNORED, matching
+    ``profiles_to_serve``: a named profile parked at the root only stops serving that
+    profile, and parking "default" is a host-gateway stop, never a marker — a stale root
+    marker must not fast-fail every client of the host. An unimportable profiles module
+    returns False, the same fail-open posture as the dispatch spawn gate.
+    """
+    try:
+        from hermes_constants import get_default_hermes_root
+        from hermes_cli.profiles import profile_is_parked
+
+        home = Path(path).expanduser().resolve(strict=False)
+        root = Path(get_default_hermes_root()).resolve(strict=False)
+        if os.path.normcase(str(home)) == os.path.normcase(str(root)):
+            return False
+        return profile_is_parked(home)
+    except Exception:  # health: allow BLE001 -- deliberate fail-open boundary (see docstring)
+        return False
+
+
+def missing_owner_state(home: Path) -> Literal["parked", "starting", "absent", "inaccessible"]:
+    """Classify a missing control socket from its home: ``parked`` when the home carries
+    the deliberate ``gateway.parked`` marker (a terminal verdict — nobody serves a parked
+    home, so no client should launch one or wait out an attach deadline for one),
+    ``starting`` while an owner holds its lock (a reservation before PID/control
+    publication already excludes a new owner), ``absent`` when no owner can be
+    identified. The park intent outranks the lock because a stop may leave its lock
+    record behind: a dead gateway's stale record must not read as "starting" for a
+    profile nobody means to serve (t_ebf377a1: 235 workers burned the full owner-attach
+    deadline on exactly that). A lock that cannot be probed raises to the caller's
+    ``inaccessible`` path rather than silently launching a rival gateway onto it.
+
+    ``home`` may be a profile home (whose ``gateway.lock`` names its owner) or a
+    gateway-state root directory (the ``home`` of a ``gateway_state.json`` record);
+    the same ``gateway.lock`` sits beside those root state files.
+    """
+    if _home_is_parked(home):
+        return "parked"
     from gateway.status import _is_gateway_runtime_lock_active_strict
     lock = home / "gateway.lock"
     try:

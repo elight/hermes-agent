@@ -305,9 +305,19 @@ def _refused(home: Path, *, windows: bool = _NATIVE_WINDOWS) -> GatewayDiscovery
 def _missing_owner_verdict(home: Path) -> GatewayDiscovery:
     """Discovery's verdict when no control socket answers for *home*: its lock state, plus the
     repair for a lock another user left behind. The control socket's ``resolve-profile`` verb
-    answers an unserved secondary with this same verdict."""
+    answers an unserved secondary with this same verdict. A ``parked`` home gets the same
+    terminal ``profile_parked`` verdict the live multiplexer publishes for a parked
+    secondary — file-based park (``gateway stop`` touching the marker) must fail clients
+    fast exactly like socket-published park does, not leave them waiting out an attach
+    deadline nobody intends to serve (t_ebf377a1)."""
     from hermes_cli.gateway_runtime_discovery import missing_owner_state
     state = missing_owner_state(home)
+    if state == "parked":
+        name = Path(home).name
+        return GatewayDiscovery(
+            "inaccessible", reason_code="profile_parked",
+            detail=f"profile '{name}' is parked (gateway.parked marker; the gateway was "
+                   f"stopped deliberately): serve it again with `hermes -p {name} gateway start`")
     if state == "inaccessible" and os.name != "nt":
         from gateway.runtime_ownership import unreadable_lock_recovery
         if detail := unreadable_lock_recovery(home / "gateway.lock"):
