@@ -196,12 +196,36 @@ def test_prompt_files_carry_no_foreign_severity_ladder() -> None:
     live (critical / major / moderate / minor): the auditor rejects those
     tokens, so a prompt teaching them would train reviewers into invalid
     comments. Foreign words may live only in fixtures that prove rejection —
-    never in a prompt.
+    never in a reviewer prompt.
+
+    Scope is the reviewer side (``PROMPT_FILES``), not the PM seats: the
+    t_c8119c41 revert that produced this ban list rules that the shared
+    scale "belongs to the product manager's spec check only" (provenance
+    docstring above). pm-check.md therefore CARRIES those five words as
+    Evan's approved spec-check levels (t_1d138688), pinned by sha256 below;
+    scanning PM files with this ban list would reject the approved text.
+    The mirror gate ``test_pm_prompts_carry_no_reviewer_finding_words``
+    keeps the separation closed in the other direction.
     """
-    for name in sorted(ALL_PROMPT_FILES):
+    for name in sorted(PROMPT_FILES):
         text = (PROMPT_DIR / name).read_text(encoding="utf-8")
         hits = sorted({m.group(0).lower() for m in FOREIGN_RE.finditer(text)})
         assert not hits, f"{name} carries foreign severity words: {hits}"
+
+
+def test_pm_prompts_carry_no_reviewer_finding_words() -> None:
+    """The two scales never mix: reviewer finding words stay out of PM seats.
+
+    Evan ruling (2026-12-04/06, cards t_1d138688 / t_c8119c41): the PM's
+    spec-check levels and the reviewer's finding ladder are separate scales.
+    A PM seat that taught reviewer vocabulary would train the PM to post
+    findings the decider routes, which is the decider's job alone.
+    """
+    reviewer_words = re.compile(r"\b(?:must-fix|should-fix|nits?)\b", re.IGNORECASE)
+    for name in sorted(PM_PROMPT_FILES):
+        text = (PROMPT_DIR / name).read_text(encoding="utf-8")
+        hits = sorted({m.group(0).lower() for m in reviewer_words.finditer(text)})
+        assert not hits, f"{name} carries reviewer finding words: {hits}"
 
 
 def test_reviewer_prompts_teach_exactly_the_checkers_ladder() -> None:

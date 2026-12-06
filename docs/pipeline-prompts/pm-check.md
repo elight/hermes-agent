@@ -43,6 +43,11 @@ The fixed greppable form is `spec_check severity=<pass|minor|moderate|major|crit
 Keep that line byte-exact; every flag goes on its own extra line, e.g. the tie-break
 below flags a wrong spec as `spec_check spec_wrong=yes`.
 
+These levels belong to the PM spec check only. The review seats use their own
+finding scale, fixed by `docs/reviewer-comment-format.md` and the shared checker;
+a spec-check level is never a reviewer finding word, and a reviewer finding word
+never appears on this line (Evan ruling, rework card t_c8119c41).
+
 ## Severity definitions (approved by Evan, 2026-12-04 — verbatim)
 
 Changing these words requires Evan's approval again.
