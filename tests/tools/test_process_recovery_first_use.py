@@ -12,7 +12,8 @@ import time
 import pytest
 
 from tools.registry import registry
-from tools.process_registry import _handle_process, process_registry
+from tools.process_registry import process_registry
+from tools.process_manage_tool import _handle_process
 
 
 def _registered_call(args):
