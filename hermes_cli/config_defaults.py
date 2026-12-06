@@ -999,6 +999,12 @@ DEFAULT_CONFIG = {
         # protocol ping so an event-loop stall never kills a healthy local connection.
         "ws_ping_interval": 20.0,
         "ws_ping_timeout": 20.0,
+        # Kernel TCP_USER_TIMEOUT (seconds) armed on every accepted dashboard/gateway socket: a leg
+        # whose sent data stays unacknowledged this long is aborted by the kernel itself, so a peer
+        # that vanishes mid-transfer (sleeping laptop dark wake, dropped tailnet peer) can no longer
+        # pin a half-open leg — and its resumed session's poller thread — for minutes. 0 disables.
+        # Linux only (TCP_USER_TIMEOUT); other platforms ignore the key. Docs: user-guide/configuration.
+        "tcp_user_timeout_s": 45.0,
         # Grace (seconds) before a WS-orphaned gateway session is interrupted/reaped after its
         # client disconnects. 0 = park forever. Env: HERMES_TUI_WS_ORPHAN_REAP_GRACE_S.
         "ws_orphan_reap_grace_s": 20.0,

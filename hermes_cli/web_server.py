@@ -1108,7 +1108,14 @@ def _build_uvicorn_server(host: str, port: int, *, ssh_isolated: bool = False):
         # leaves room for lifespan shutdown + cron_stop before the kill.
         timeout_graceful_shutdown=3,
     )
-    return config, uvicorn.Server(config)
+    server = uvicorn.Server(config)
+    # Kernel half-open reaper (dashboard.tcp_user_timeout_s): a peer that vanishes mid-transfer had
+    # its leg held ESTABLISHED for minutes, retransmitting to nobody (t_c026612c). Linux-only, no-op
+    # when 0; see hermes_cli/tcp_user_timeout.py.
+    from hermes_cli.tcp_user_timeout import install as _install_tcp_user_timeout
+
+    _install_tcp_user_timeout(config, server, _dash_cfg)
+    return config, server
 
 
 def _best_effort(what: str, fn) -> None:
