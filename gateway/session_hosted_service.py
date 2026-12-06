@@ -310,6 +310,15 @@ async def ensure_hosted_service(runner):
 
 
 async def _ensure_hosted_service(runner, authority):
+    # Prepared state is durable on the authority: the scope only gates the two one-time branches
+    # below (construction reads the owner profile's store; install reads its transport policy). The
+    # 1 Hz watcher called this under ``owner_scope`` every tick, and rebuilding that scope — cold
+    # ``.env`` parse, terminal-policy realpath walks, marker reads — cost ~50 ms per served profile
+    # per second ON THE LOOP: the dominant idle cost of a multiplexed gateway (t_ed941d90, measured
+    # by py-spy). Once prepared, a tick is two getattrs and must touch no file.
+    service = getattr(authority, 'hosted_room_service', None)
+    if service is not None and getattr(service, '_transport_installed', False):
+        return
     with owner_scope(authority):
         service = getattr(authority, 'hosted_room_service', None)
         if service is None:
