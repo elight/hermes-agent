@@ -106,9 +106,26 @@ _EXEC_LAUNCHER = re.compile(
 _EXEC_BASE64 = re.compile(r"import base64; exec\(base64\.b64decode\(\W*(?P<b64>[A-Za-z0-9+/=]+)")
 
 
+_BOOTSTRAP_OPENINGS = (
+    # The literal openings of every row in _BOOTSTRAPS. Each row is anchored (fullmatch), so a
+    # source that starts with none of these is not a Hermes bootstrap and no regex can match it.
+    # This test is the cheap rejection for the bulk of ``-c`` processes -- the detached gateway
+    # restart watcher, venv probes, pip one-liners -- whose multi-KB sources otherwise paid the
+    # full seven-pattern pass per token span, per poll (t_bfb4e0b8: 9.4 s self-time per 60 s
+    # window on hermes-serve, starving the event loop). KEEP IN SYNC with the row literals above.
+    "import os, sys, runpy;",
+    "import sys, runpy;",
+    "import os, re, sys",
+    "import os, site, sys;",
+    "import base64;",
+)
+
+
 def _bootstrap_entry(source: str, argv: list[str]) -> list[str] | None:
     """``[-m, <module>, *argv]`` (or ``[<path>, *argv]``) the inline *source* runs in-process, else None."""
     source = source.strip()
+    if not source.startswith(_BOOTSTRAP_OPENINGS):
+        return None
     kind, match = next(((k, m) for k, p in _BOOTSTRAPS if (m := p.fullmatch(source))), (None, None))
     if match is None:
         return None

@@ -18,6 +18,7 @@ import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone, UTC
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Iterable, NamedTuple, Optional
 from hermes_dir_acl import make_user_dir
@@ -538,12 +539,19 @@ def _read_process_cmdline(pid: int) -> Optional[str]:
     return None
 
 
-def _gateway_command_subcommand(command: str | None) -> str | None:
+@lru_cache(maxsize=512)
+def _gateway_command_subcommand(command: Optional[str]) -> Optional[str]:
     """Hermes gateway lifecycle subcommand from a command line, or None. No loose substring matches
     (``"gateway" in cmdline`` also matched ``gateway status`` / ``python -m tui_gateway``): needs a
     Hermes entrypoint plus the ``gateway`` subcommand, or a gateway-dedicated entrypoint. Tokenizes
     quote-aware (Windows paths with spaces); ``--profile``/``-p`` selectors are stripped anywhere in
-    argv since ``_apply_profile_override`` removes them before argparse."""
+    argv since ``_apply_profile_override`` removes them before argparse.
+
+    Cached per distinct command line: every /proc record in every liveness walk re-ran this on
+    repeat polls, and a store-launcher bootstrap line pays inline-bootstrap re-resolution per
+    token span (t_bfb4e0b8). Pure over its argument, so the command line is the whole key;
+    callers pass case-preserved argv, and the cache key must stay the raw string (this function
+    lowercases internally where needed)."""
     if not command:
         return None
     try:
@@ -667,9 +675,12 @@ def _profile_name_for_home(profile_home: Path) -> Optional[str]:
     return profile_home.name if profile_home.parent.name == "profiles" else None
 
 
+@lru_cache(maxsize=512)
 def profile_flag_value(command: str) -> Optional[str]:
     """Lowercased ``-p``/``--profile`` argument of a case-preserved command line (a bootstrap's interpreter
-    ``-P`` is no ``-p``, #127865), or None. Token equality: ``-p ops`` must not claim ``-p ops-2``."""
+    ``-P`` is no ``-p``, #127865), or None. Token equality: ``-p ops`` must not claim ``-p ops-2``.
+    Cached per distinct command line for the same reason as ``_gateway_command_subcommand``;
+    the key is the raw case-preserved string because this function lowercases internally."""
     tokens = [t.lower() for t in inline_bootstrap_argv(command.split()) or command.split()]
     for i, tok in enumerate(tokens):
         if tok.startswith("--profile="):
