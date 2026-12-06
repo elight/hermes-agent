@@ -12,6 +12,16 @@ logger = logging.getLogger("tools.process_registry")
 
 
 class ProcessCheckpointMixin:
+    # One-shot recovery receipt: set at the top of recover_from_checkpoint; startup callers
+    # satisfy it, workers that deferred the boot import satisfy it at first tool use.
+    _recover_ran = False
+
+    def ensure_recovered(self) -> None:
+        """Recovery for a process that deferred it at boot (managed workers, t_3d306600):
+        adopt the previous admission's jobs now — this call is that admission's first use."""
+        if not self._recover_ran:
+            self.recover_from_checkpoint()
+
     def _detached_host_fate(self, pid: Optional[int], expected_start: Optional[int]) -> str:
         """Subclass supplies the live PID decision. See ProcessRegistry."""
         raise NotImplementedError
@@ -91,6 +101,7 @@ class ProcessCheckpointMixin:
         )
         from tools.process_registry_output_log import adoptable_log
 
+        self._recover_ran = True  # satisfies ensure_recovered() for this process
         # This host adopts what a crashed predecessor left running, so the jobs it starts must
         # survive its own crash for the next one: they stay out of the owner-death supervisor.
         self._jobs_outlive_host = True

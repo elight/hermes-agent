@@ -2679,6 +2679,13 @@ _SESSION_ACTIONS = {
 
 
 def _handle_process(args, **kw):
+    from agent.runtime_session_store import is_worker_process
+    if is_worker_process():
+        # Managed workers defer this module's import and checkpoint recovery off the
+        # pre-ready boot path (t_3d306600): arriving here IS the first use that makes
+        # jobs adopted from the previous admission pollable. One-shot; gateways already
+        # recovered at startup, and non-worker processes keep their no-recovery semantics.
+        process_registry.ensure_recovered()
     action = args.get("action", "")
     # Coerce to string — some models send session_id as an integer
     session_id = str(args.get("session_id", "")) if args.get("session_id") is not None else ""
