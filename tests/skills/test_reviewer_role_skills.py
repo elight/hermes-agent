@@ -31,7 +31,10 @@ REVIEW_SKILLS = ROOT / "optional-skills" / "review"
 CHECKER = ROOT / "hermes_cli" / "review_format_check.py"
 MAPPING = ROOT / "docs" / "reviewer-roles.yaml"
 
-# skill directory -> the profile tag that skill signs reports with.
+# skill directory -> tag present INSIDE the shipped skill body. The architect
+# bodies still carry the pre-rename tags (pinned approved bytes); the seat
+# profiles moved to architect-a / architect-b on card t_dd916d85 and a retag
+# follow-up must re-pin these bodies. Seat truth: test_reviewer_seat_tags.py.
 ROLE_SKILLS = {
     "architect1-review": "principal-engineer",
     "architect2-review": "architect2",
@@ -240,9 +243,10 @@ def test_mapping_roles_and_profiles(mapping: dict):
     assert set(roles) == {
         "architect1", "architect2", "correctness", "test", "decider", "deployer",
     }
-    # Acceptance: Architect 1 stays principal-engineer; Architect 2 is its own profile.
-    assert roles["architect1"]["profile"] == "principal-engineer"
-    assert roles["architect2"]["profile"] == "architect2"
+    # Acceptance (re-ruled; card t_dd916d85): both architect seats route to
+    # their own live profiles; principal-engineer only holds the decider seat.
+    assert roles["architect1"]["profile"] == "architect-a"
+    assert roles["architect2"]["profile"] == "architect-b"
     assert roles["correctness"]["profile"] == "correctness"
     # Evan's ruling 2026-12-04: `test` is a reserved profile name; the Test
     # seat's profile is `test-viewer` (role key stays `test`).
@@ -251,18 +255,21 @@ def test_mapping_roles_and_profiles(mapping: dict):
 
 def test_mapping_skills_resolve_and_prompts_sign(mapping: dict):
     """Prompt TEXT moved to files at schema v2 (card t_80a878f7); the pinning the
-    old inline prompts did is now asserted against the referenced prompt files."""
-    profile_to_skill = {tag: skill for skill, tag in ROLE_SKILLS.items()}
-    for role, tag in (("architect1", "principal-engineer"), ("architect2", "architect2"),
-                      ("correctness", "correctness"), ("test", "test-viewer")):
+    old inline prompts did is now asserted against the referenced prompt files.
+    Seat profiles follow the live names (Evan ruling 2026-12-04, card t_dd916d85);
+    role skills keep their shipped directory names."""
+    for role, profile, skill in (
+        ("architect1", "architect-a", "architect1-review"),
+        ("architect2", "architect-b", "architect2-review"),
+        ("correctness", "correctness", "correctness-review"),
+        ("test", "test-viewer", "test-review"),
+    ):
         row = mapping["roles"][role]
-        assert row["profile"] == tag
-        expected = profile_to_skill[row["profile"]]
-        assert row["skills"] == [expected], f"{role}: skills row must name {expected}"
-        for skill in row["skills"]:
-            assert (REVIEW_SKILLS / skill / "SKILL.md").is_file(), f"{role}: skill {skill} not shipped"
+        assert row["profile"] == profile
+        assert row["skills"] == [skill], f"{role}: skills row must name {skill}"
+        assert all((REVIEW_SKILLS / s / "SKILL.md").is_file() for s in row["skills"])
         prompt = (ROOT / row["prompt_file"]).read_text(encoding="utf-8")
-        assert f"[{row['profile']}]" in prompt, f"{role}: prompt file must pin the signed tag"
+        assert f"[{profile}]" in prompt, f"{role}: prompt file must pin the signed tag"
         assert "shared format" in prompt and "reviewer-comment-format.md" in prompt
     assert "strategy a" in (ROOT / mapping["roles"]["architect1"]["prompt_file"]).read_text(
         encoding="utf-8").lower()
