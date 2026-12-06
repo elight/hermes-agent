@@ -44,6 +44,16 @@ from hermes_cli.kanban_db_dispatch.suppression import (
     format_suppression_block,
     record_cap_override,
 )
+# Facade surface (t_7dcb7881): the spawnability topic module — can this assignee host
+# an owner here (profile existence, per-home allowlist, parked profiles)?
+# _profile_exists_fn/_dispatch_profile_allowlist stay re-exported here: external plugin
+# import targets pin them by name (rows in scripts/ci/catalog_core_imports).
+from hermes_cli.kanban_db_dispatch.spawnability import (
+    _dispatch_profile_allowlist,
+    _profile_exists_fn,
+    defer_parked_assignee,
+    parked_assignee_profile,
+)
 # Facade surface (t_fce58510): the worker-exit-evidence topic module — how a dead worker's exit
 # code is learned (the reaped wait status, the authority's recorded result, or the trailer the
 # worker wrote to its own log) and what each code means. Its surface is re-exported here because
@@ -133,6 +143,13 @@ class DispatchResult:
     """``(task_id, assignee, current_running_count)`` deferred because the
     assignee is at ``kanban.max_in_progress_per_profile``. Picked up on a later
     tick; separate bucket so dashboards show "profile busy" vs "stuck"."""
+    skipped_parked_profile: list[tuple[str, str]] = field(default_factory=list)
+    """``(task_id, profile_name)`` deferred because the assignee's profile is
+    parked (``gateway.parked``): the host multiplexer does not serve it, so no
+    owner gateway can admit a worker and any spawn is doomed at admission
+    (2026-12-05 incident: board-wide spawned=N crashed=N churn). NOT a failure —
+    the card stays ``ready`` with its retry budget intact and spawns on the
+    first tick after ``hermes -p <profile> gateway start``."""
     board: Optional[str] = None
     """Board slug this tick dispatched. The gateway's stuck-warning counter is
     host-wide (``bad_ticks`` resets on ANY board's spawn, ``ready_nonempty()``
@@ -1524,83 +1541,6 @@ def _clear_failure_counter(conn: sqlite3.Connection, task_id: str) -> None:
         )
 
 
-def _profile_exists_fn() -> Optional[Callable[[str], bool]]:
-    """``profile_exists_here``; ``None`` when unimportable and no allowlist is set (callers then trust the assignee).
-
-    With ``kanban.dispatch_profiles`` set (#110995) the predicate also requires the
-    assignee to be listed, fail-closed: a ``default`` card is only claimable by homes that
-    opted in, and a set allowlist whose gate cannot be built claims nothing (#147531)."""
-    try:
-        from hermes_cli.profiles import normalize_profile_name
-        from hermes_cli.profiles_run_elsewhere import profile_exists_here as profile_exists
-    except Exception:
-        if _dispatch_profile_allowlist(str) is None:
-            return None
-        _kb._log.warning("kanban: hermes_cli.profiles unimportable — claiming no cards", exc_info=True)
-        return lambda _name: False
-    allowlist = _dispatch_profile_allowlist(normalize_profile_name)
-    if allowlist is None:
-        return profile_exists
-
-    def _gated(name: str) -> bool:
-        try:
-            canon = normalize_profile_name(name)
-        except ValueError:
-            return False
-        return canon in allowlist and bool(profile_exists(name))
-
-    return _gated
-
-
-def _dispatch_profile_allowlist(normalize_profile_name) -> Optional[frozenset]:
-    """Per-home claim allowlist ``kanban.dispatch_profiles`` (#110995).
-
-    On a shared board (one ``kanban.db`` mounted across several Hermes homes),
-    every home's ``profile_exists`` returns True for ``default`` — the root
-    profile every home has — so a card assigned to ``default`` is claimable by
-    every home's dispatcher. A home opts out of foreign claims by declaring
-    which assignees it may claim::
-
-        kanban:
-          dispatch_profiles: ["sage", "researcher"]   # or "sage,researcher"
-
-    Returns ``None`` only when the key is absent from the user config (upstream
-    behavior: any existing profile is claimable). A present value is fail-closed:
-    an empty list, ``null`` or a bare ``dispatch_profiles:`` claims nothing, and
-    so does a non-mapping ``kanban`` section (a bare ``kanban:`` is absent) or an
-    unreadable config (#113620, #147532) — the user layer is read without the
-    ``DEFAULT_CONFIG`` merge, whose ``None`` placeholder fakes the key's presence.
-    """
-    try:
-        from hermes_cli.config_effective import load_user_config_effective
-        kanban = (load_user_config_effective(fail_closed=True) or {}).get("kanban")
-        if kanban is not None and not isinstance(kanban, Mapping):
-            raise TypeError(f"the `kanban` section is {type(kanban).__name__}, not a mapping")
-    except Exception as exc:
-        _kb._log.warning(
-            "kanban: kanban.dispatch_profiles cannot be resolved (%s: %s) — this home claims no cards",
-            type(exc).__name__, exc,
-        )
-        return frozenset()
-    if "dispatch_profiles" not in (kanban or {}):
-        return None
-    raw = kanban["dispatch_profiles"]
-    if raw is None or (isinstance(raw, str) and not raw.strip()):
-        _kb._log.warning(
-            "kanban: kanban.dispatch_profiles is present but empty — this home "
-            "claims no cards; omit the key to allow any existing profile"
-        )
-        return frozenset()
-    names = [str(n) for n in raw] if isinstance(raw, (list, tuple)) else str(raw).split(",")
-    allowed = set()
-    for n in names:
-        try:
-            allowed.add(normalize_profile_name(n))
-        except ValueError:
-            continue
-    return frozenset(allowed)
-
-
 def dispatch_profile_allowlist_summary() -> str:
     """What this home may claim, for ``hermes kanban diagnostics`` (#113620): ``any``
     (key absent; also when profiles cannot import, as the gate then stays open too),
@@ -1632,7 +1572,10 @@ def _has_spawnable(conn: sqlite3.Connection, status: str) -> bool:
     if profile_exists is None:
         # Can't introspect — assume spawnable, preserve legacy behavior.
         return True
-    return any(profile_exists(row["assignee"]) for row in rows)
+    # Parked profiles are correctly-idle too: work queued behind a park must
+    # not keep the gateway wake-up loop hot or read as "stuck".
+    return any(profile_exists(row["assignee"]) and parked_assignee_profile(row["assignee"]) is None
+               for row in rows)
 
 
 def has_spawnable_ready(conn: sqlite3.Connection) -> bool:
@@ -1922,6 +1865,14 @@ def _dispatch_lane_task(
                 if (last is None or last["kind"] != "skipped_nonspawnable"
                         or last["payload"] != _kb._json_or_null({"assignee": assignee})):
                     _kb._append_event(conn, task_id, "skipped_nonspawnable", {"assignee": assignee})
+        return False
+    # Parked assignee profile (gateway.parked): claiming now only produces a
+    # doomed worker that dies ~300s later at admission and burns the crash
+    # budget (2026-12-05 incident). Defer for free — the row stays ``ready``, no
+    # failure is recorded, and the first tick after the profile is served again
+    # spawns it (see spawnability.defer_parked_assignee).
+    if defer_parked_assignee(conn, task_id, assignee,
+                             result.skipped_parked_profile, dry_run=dry_run):
         return False
     # Per-profile cap: one profile's local model / API quota / browser pool
     # must not be overwhelmed by a fan-out even with global headroom.
