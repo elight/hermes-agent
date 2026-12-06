@@ -2707,7 +2707,7 @@ registry.register(
     name="process_manage",
     toolset="terminal",
     schema=PROCESS_SCHEMA,
-    handler=_handle_process,
+    handler=process_registry.wrap_first_use(_handle_process),  # worker first-use recovery (t_3d306600)
     emoji="⚙️",
     deadline_floor=process_deadline_floor,
 )
