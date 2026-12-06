@@ -32,8 +32,8 @@ you.
 1. **The spec.** Requirements are numbered `R-<n>:` in a `## Requirements`
    section.
 2. **The PM's test plan.** Items are numbered `TP-<n> (covers R-<m>): ...` in a
-   `## Test plan` section. The repo's spec/plan checker enforces that grammar;
-   run it on the plan before writing tests.
+   `## Test plan` section. The fork keeps a checker for that grammar
+   (`scripts/check_spec_test_plan.py`); run it on the plan when it exists.
 3. **The staging URL** of the running app, and the test credentials from the
    test profile's env file (never pasted into a card, chat, or commit).
 
@@ -131,19 +131,22 @@ describing what got built, which is circular.
 - Tests live in the suite of the project under test: for `elight/hermes-agent`
   that is `tests/smoke/` in that repo; other apps keep a per-project suite repo.
   One suite per app, versioned with the app.
-- Each app's staging URL is fixed by the program (for `elight/hermes-agent`:
-  the staging slots at 192.168.1.65 — `main` at `/`, `nmm` at `/staging-nmm/`).
-  The suite runs against it; the merge tooling (`hermes update`, merging `nmm`
-  into `main`) reads the latest recorded run for that track.
-- Every run uploads results to Direwolf, the smoke-results app, keyed by
-  project/track/SHA, with one event-log line per test
-  (`test <case-id> tp=TP-<n> result=green|red|amber evidence=<run-relative path>`),
-  a screenshot for every red, and the commit SHA. A run with no upload does not
-  count and does not unblock anything.
+- Each app's staging slots are fixed by the program. For `elight/hermes-agent`
+  there are two dedicated VMs, fully separate from production: `staging-main`
+  runs `main` and `hotfix/*`, `staging-nmm` runs `nmm`. A green run on one
+  track never counts for the other. The merge tooling (`hermes update`,
+  merging `nmm` into `main`) merges only when the suite passed on that exact
+  commit SHA.
+- Every run reports to Direwolf, the smoke-results app, keyed by project,
+  track, and SHA: per-test results, one ordered event log per test, a
+  screenshot for every failure, and the Playwright report. A run that has not
+  landed in Direwolf as a complete run folder does not count and does not
+  unblock anything.
 - The suite never dispatches, writes cards, or comments. It reports; people and
   the merge rules read the report.
-- The suite runner needs no model to run (a fake/stub model endpoint stands in;
-  model-backed cases run only on the `nmm` track). The suite's own README is
+- The suite runner needs no model: the app under test points at a fake model
+  endpoint returning scripted replies, and real-model judgement stays the PM's
+  hand-test. The suite's own README is
   authoritative on flags, ports, and result-file paths — this skill teaches how
   to write a test, the suite defines how a run is recorded.
 
@@ -165,4 +168,4 @@ describing what got built, which is circular.
 - [ ] Every `TP-<n>` covered; docstrings name their items; coverage lint runs in CI.
 - [ ] No model call inside the runner.
 - [ ] Unfindable elements produce `feature defect: ...` report lines, not new selectors.
-- [ ] Results upload to Direwolf with event log, screenshots on red, SHA recorded.
+- [ ] Results reported to Direwolf: event log per test, screenshot on failure, SHA recorded.
