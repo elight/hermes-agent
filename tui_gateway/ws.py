@@ -117,6 +117,18 @@ _WS_PROFILE_START_WAIT_S = 20.0
 # ``clarify.lock``) settles in memory and never queues: the serial lane may be running the very handler
 # that waits for it (a plugin slash command's ``ctx.ask_choice`` under ``slash.exec``).
 _WS_ANSWER_METHODS = frozenset({"clarify.lock"})
+# Server-side dead-peer detection for a leg TCP keepalive cannot prove dead. SO_KEEPALIVE (see
+# _disable_nagle) only proves the KERNEL leg: over an overlay (Tailscale) the socket terminates at the
+# local daemon, probes keep succeeding after the far app is gone, ``receive_text`` never sees EOF, and
+# the disconnect teardown (detach, orphan reap, poller stop) never runs — one leaked session +
+# notification poller per reconnect (2026-12-06 flap incident: ~17 zombie legs from ONE desktop).
+# Desktop/dashboard clients keep pinging every 15s (apps/shared ``json-rpc-channel``) on a healthy leg,
+# so a transport that has proven it pings (``ping_seen``) and then receives NOTHING for this long is a
+# zombie: close it and let the existing teardown/orphan-reap/reattach machinery run. Clients that never
+# ping are never closed by this (pre-fix behaviour preserved). ``dashboard.ws_ping_idle_s``; 0 disables.
+_WS_PING_IDLE_S = server._ws_orphan_setting("HERMES_TUI_WS_PING_IDLE_S", "ws_ping_idle_s", 120.0)
+# Watchdog wake cadence; worst-case detection is _WS_PING_IDLE_S + this.
+_WS_PING_IDLE_CHECK_S = 5.0
 
 
 def _answers_open_request(req: Any) -> bool:
@@ -153,6 +165,11 @@ class WSTransport:
         #: and for the ``user_id`` the agent is built with (``server._session_auth_user_id``).
         self.auth_identity = auth_identity
         self.desktop_local = False
+        #: Heartbeat-idle watchdog (``_heartbeat_idle_watchdog``): instant of the last inbound frame on
+        #: this leg, and whether a ``gateway.ping`` ever arrived. Only a proven-pinging client can be
+        #: closed for silence; a healthy one refreshes ``last_inbound`` every ~15s.
+        self.last_inbound = time.monotonic()
+        self.ping_seen = False
         #: The client label this peer announced (``client.capabilities`` ``client``, unknown kind removed);
         #: None until it does. Self-declared, attribution only.
         self.client_identity: dict | None = None
@@ -173,6 +190,12 @@ class WSTransport:
         # One socket close per transport: the send-deadline path and abort() both reach for a 1011,
         # and under load both fire — latched on the loop thread so the peer gets a single close frame.
         self._close_scheduled = False
+
+    def note_inbound(self, *, ping: bool = False) -> None:
+        """Stamp the read lane's receive: any inbound frame proves the far app is alive and sending."""
+        self.last_inbound = time.monotonic()
+        if ping:
+            self.ping_seen = True
 
     def _on_loop(self) -> bool:
         try:
@@ -381,6 +404,28 @@ def _disable_nagle(ws: Any) -> None:
         _log.debug("ws TCP_NODELAY skip: %s", exc)
 
 
+async def _heartbeat_idle_watchdog(transport: WSTransport) -> None:
+    """Close a proven-pinging transport whose inbound traffic died (see ``_WS_PING_IDLE_S``).
+
+    A healthy pinging client refreshes ``last_inbound`` every ~15s; a zombie leg (overlay-net half-open,
+    peer process gone) never sends again. Non-ping clients are never reaped here. If the loop itself
+    stalled past the deadline, a healthy client has already hit its own 45s silence deadline and
+    reconnected, so closing the stale leg is still the right move (resume re-binds + cancels the orphan
+    reap under the existing grace machinery)."""
+    while not transport._closed:
+        await asyncio.sleep(_WS_PING_IDLE_CHECK_S)
+        if transport._closed or not transport.ping_seen:
+            continue
+        silent_s = time.monotonic() - transport.last_inbound
+        if silent_s >= _WS_PING_IDLE_S:
+            _log.warning("ws heartbeat idle peer=%s silent=%.0fs idle_s=%.0fs — closing leg",
+                         transport._peer, silent_s, _WS_PING_IDLE_S)
+            # 1011 as with a uvicorn protocol-ping keepalive timeout; the reason lands in the log
+            # (_close_socket passes only the code on the wire, as everywhere in this module).
+            await transport._close_socket(1011, "heartbeat idle")
+            return
+
+
 def _authority_connection(ws: Any, transport: WSTransport, auth_identity: dict | None, operator: bool):
     """The session-authority connection for this socket (route scope, else app state), or None
     when this backend has no authority and requests go to the legacy ``server.dispatch``."""
@@ -460,6 +505,7 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
 
     pending: asyncio.Queue = asyncio.Queue(maxsize=_WS_DISPATCH_QUEUE_MAX)
     dispatcher: asyncio.Task | None = None
+    ping_watchdog: asyncio.Task | None = None
     concurrent_reads: set[asyncio.Task] = set()
     started_reads: set[asyncio.Task] = set()
     concurrent_read_slots = asyncio.Semaphore(_WS_CONCURRENT_READ_LIMIT)
@@ -688,10 +734,13 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
             return
 
         dispatcher = asyncio.create_task(_dispatch_loop())
+        if _WS_PING_IDLE_S > 0:
+            ping_watchdog = asyncio.create_task(_heartbeat_idle_watchdog(transport))
         while True:
             try:
                 raw = await _unless_dispatch_failed(ws.receive_text())
                 _note_dashboard_client_activity()
+                transport.note_inbound()
             except _SendFailed:
                 raise
             except _WebSocketDisconnect as exc:
@@ -714,6 +763,7 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
                              "ws parse-error reply send failed peer=%s", peer)
                 continue
             if isinstance(req, dict) and req.get("method") == "gateway.ping":
+                transport.note_inbound(ping=True)  # arms the heartbeat-idle watchdog for this leg
                 req_id = req.get("id")
                 await _reply({"jsonrpc": "2.0", "result": {"ok": True}, "id": req_id}, "send_failed_after_heartbeat",
                              "ws heartbeat reply send failed peer=%s id=%s", peer, req_id)
@@ -723,6 +773,8 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
         pass
     finally:
         _client_left()
+        if ping_watchdog is not None:
+            ping_watchdog.cancel()
         if dispatcher is not None:
             # Finish the in-flight handler and the frames read before the disconnect (as the serial read loop
             # did) before the teardown below parks this transport's sessions. A cancelled connection (server
