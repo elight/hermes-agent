@@ -484,6 +484,47 @@ def test_broken_probe_never_kills_the_pass(watcher_home, monkeypatch):
     assert ("sessions.changed", {}) in events
 
 
+def test_skills_changed_waits_for_the_sig_floor_then_fires(watcher_home, monkeypatch):
+    """t_4cab1969: the watcher's skills probe is a bounded-staleness cache. An external install is
+    not broadcast before the declared staleness bound, and is broadcast on the first pass after it
+    expires. The watcher's own 2s poll is tightened here so the masking is attributable to the
+    signature floor, not to the poll interval; the zero-floor conftest default pins immediate
+    pickup for every other test. The floor is a monotonic real-time quantity (the watcher's fake
+    `now` is not the cache clock), so expiry is observed by polling broadcasts until the event
+    arrives — the condition, not the clock."""
+    from tests.waiting import wait_until
+
+    home, events = watcher_home
+    import agent.skill_commands as sc
+    import tools.skills_tool as st
+    skills = home / "skills"
+    skills.mkdir()
+    monkeypatch.setattr(st, "SKILLS_DIR", skills)
+    monkeypatch.setenv("HERMES_SKILLS_SIG_MIN_RECOMPUTE_SECONDS", "1.0")
+    from tui_gateway import change_watcher as cw
+    _entry = cw._CHANGE_WATCHES["skills.changed"]  # (interval, sig_fn, payload_fn[, diff_fn])
+    monkeypatch.setitem(cw._CHANGE_WATCHES, "skills.changed", (0.05, _entry[1], _entry[2]))
+    sc.invalidate_skill_sig_cache()
+
+    server._broadcast_watched_changes(now=0.0)  # seeds the baseline
+    skill = skills / "late-skill"
+    skill.mkdir()
+    (skill / "SKILL.md").write_text("---\nname: late-skill\ndescription: d\n---\nbody\n")
+    server._broadcast_watched_changes(now=1.0)
+    assert not [e for e in events if e[0] == "skills.changed"]  # inside the floor: masked
+
+    fake_now = {"t": 2.0}
+
+    def fired():
+        # Each poll advances the watcher's poll-gate clock and re-signs; the broadcast lands on
+        # the first pass whose signature probe runs past the floor expiry.
+        fake_now["t"] += 1.0
+        server._broadcast_watched_changes(now=fake_now["t"])
+        return ("skills.changed", {}) in events
+
+    wait_until(fired, timeout=15.0, what="skills.changed broadcast after the sig floor expired")
+
+
 def test_skill_installed_from_another_terminal_broadcasts_skills_changed(watcher_home, monkeypatch):
     """CFG-8: the gateway notices a new skill dir and tells attached clients to refetch
     ``commands.catalog``; clients never rescan disk themselves."""
