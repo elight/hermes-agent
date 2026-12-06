@@ -185,6 +185,12 @@ def test_skill_points_at_canonical_spec(skill: str):
 # section 3 rows retagged, checker EXAMPLES verbatim pairs mirrored, and
 # correctness-review's two lane references renamed. No grammar, method, or role-key
 # changes.
+# Re-worked at t_c8119c41 (2026-12-06, reverting the t_80a878f7 rename): the
+# reviewer-side ladder stays must-fix / should-fix / nit (spec v1.0). These six
+# files are byte-identical with main again — pins unchanged. Prompt TEXT moved to
+# git-managed files under docs/pipeline-prompts/ (schema v2, no inline prompts in
+# docs/reviewer-roles.yaml); the prompts are gated by tests/skills/
+# test_pipeline_prompts.py, not by these pins.
 APPROVED_SHA256 = {
     "docs/reviewer-comment-format.md": "7a1108671271943a10a4698d62eca353dbc4c488e4994d3d28d00bc1e3a9198e",
     "hermes_cli/review_format_check.py": "dcbdb6b33e90a7a270da030a5dbd25d43e3d67c745944d34a6084e0910dfeedd",
@@ -229,9 +235,11 @@ def mapping() -> dict:
 
 
 def test_mapping_roles_and_profiles(mapping: dict):
-    assert mapping["version"] == 1
+    assert mapping["version"] == 2
     roles = mapping["roles"]
-    assert set(roles) == {"architect1", "architect2", "correctness", "test"}
+    assert set(roles) == {
+        "architect1", "architect2", "correctness", "test", "decider", "deployer",
+    }
     # Acceptance: Architect 1 stays principal-engineer; Architect 2 is its own profile.
     assert roles["architect1"]["profile"] == "principal-engineer"
     assert roles["architect2"]["profile"] == "architect2"
@@ -242,15 +250,22 @@ def test_mapping_roles_and_profiles(mapping: dict):
 
 
 def test_mapping_skills_resolve_and_prompts_sign(mapping: dict):
+    """Prompt TEXT moved to files at schema v2 (card t_80a878f7); the pinning the
+    old inline prompts did is now asserted against the referenced prompt files."""
     profile_to_skill = {tag: skill for skill, tag in ROLE_SKILLS.items()}
-    for role, row in mapping["roles"].items():
+    for role, tag in (("architect1", "principal-engineer"), ("architect2", "architect2"),
+                      ("correctness", "correctness"), ("test", "test-viewer")):
+        row = mapping["roles"][role]
+        assert row["profile"] == tag
         expected = profile_to_skill[row["profile"]]
         assert row["skills"] == [expected], f"{role}: skills row must name {expected}"
         for skill in row["skills"]:
             assert (REVIEW_SKILLS / skill / "SKILL.md").is_file(), f"{role}: skill {skill} not shipped"
-        prompt = row["prompt"].strip()
-        assert f"[{row['profile']}]" in prompt, f"{role}: prompt must pin the signed tag"
+        prompt = (ROOT / row["prompt_file"]).read_text(encoding="utf-8")
+        assert f"[{row['profile']}]" in prompt, f"{role}: prompt file must pin the signed tag"
         assert "shared format" in prompt and "reviewer-comment-format.md" in prompt
-    assert "strategy a" in mapping["roles"]["architect1"]["prompt"].lower()
-    assert "strategy b" in mapping["roles"]["architect2"]["prompt"].lower()
-    assert mapping["roles"]["architect1"]["prompt"] != mapping["roles"]["architect2"]["prompt"]
+    assert "strategy a" in (ROOT / mapping["roles"]["architect1"]["prompt_file"]).read_text(
+        encoding="utf-8").lower()
+    assert "strategy b" in (ROOT / mapping["roles"]["architect2"]["prompt_file"]).read_text(
+        encoding="utf-8").lower()
+    assert mapping["roles"]["architect1"]["prompt_file"] != mapping["roles"]["architect2"]["prompt_file"]
