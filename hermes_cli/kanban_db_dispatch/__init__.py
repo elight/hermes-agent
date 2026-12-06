@@ -133,6 +133,13 @@ class DispatchResult:
     """``(task_id, assignee, current_running_count)`` deferred because the
     assignee is at ``kanban.max_in_progress_per_profile``. Picked up on a later
     tick; separate bucket so dashboards show "profile busy" vs "stuck"."""
+    skipped_parked_profile: list[tuple[str, str]] = field(default_factory=list)
+    """``(task_id, profile_name)`` deferred because the assignee's profile is
+    parked (``gateway.parked``): the host multiplexer does not serve it, so no
+    owner gateway can admit a worker and any spawn is doomed at admission
+    (2026-12-05 incident: board-wide spawned=N crashed=N churn). NOT a failure —
+    the card stays ``ready`` with its retry budget intact and spawns on the
+    first tick after ``hermes -p <profile> gateway start``."""
     board: Optional[str] = None
     """Board slug this tick dispatched. The gateway's stuck-warning counter is
     host-wide (``bad_ticks`` resets on ANY board's spawn, ``ready_nonempty()``
@@ -1552,6 +1559,57 @@ def _profile_exists_fn() -> Optional[Callable[[str], bool]]:
     return _gated
 
 
+def _parked_assignee_profile(assignee) -> Optional[str]:
+    """Canonical profile name when the assignee's profile is parked, else ``None``.
+
+    The ``gateway.parked`` marker (written by ``hermes -p X gateway stop``) removes
+    the profile from ``profiles_to_serve``, so the host multiplexer never serves an
+    owner for it and every spawned worker dies ~300s later at admission
+    ("Kanban owner silent for ...s: Gateway starting: deadline"), burning the card's
+    crash retry budget tick after tick (live incident 2026-12-05: board-wide
+    ``spawned=N crashed=N`` churn on the parked ``code-monkey`` profile). Checking
+    the marker pre-spawn defers the doomed work for free.
+
+    Fail-open (``None``) when the profiles module cannot be imported or the name is
+    invalid — same posture as the non-spawnable gate, which trusts the assignee when
+    it cannot introspect. Never gates the default home: ``profiles_to_serve``
+    deliberately ignores a marker there (stop the host gateway instead), and a
+    running dispatcher is itself proof the default owner is up — gating on it would
+    deadlock the board on a stale marker.
+    """
+    try:
+        from hermes_cli.profiles import (get_profile_dir, normalize_profile_name,
+                                         profile_is_parked)
+        canon = normalize_profile_name(str(assignee))
+        home = get_profile_dir(canon)
+        if home == get_profile_dir("default"):
+            return None
+        return canon if profile_is_parked(home) else None
+    except Exception:
+        return None
+
+
+PARKED_PROFILE_DEFERRAL = (
+    "assignee profile '{profile}' is parked (gateway.parked): the host does not "
+    "serve an owner for it, so any worker spawn dies at admission. Unpark with: "
+    "hermes -p {profile} gateway start"
+)
+
+
+def _parked_assignee_profile_gate_write(conn, task_id: str, canon: str) -> None:
+    """One-shot ``skipped_parked_profile`` event (t_14777936 discipline: the
+    deferral repeats every tick, the event must not — a repeat only when the
+    latest event is not an identical parked row)."""
+    payload = {"assignee": canon, "reason": PARKED_PROFILE_DEFERRAL.format(profile=canon)}
+    with _kb.write_txn(conn):
+        last = conn.execute(
+            "SELECT kind, payload FROM task_events WHERE task_id = ? "
+            "ORDER BY created_at DESC, id DESC LIMIT 1", (task_id,)).fetchone()
+        if (last is None or last["kind"] != "skipped_parked_profile"
+                or last["payload"] != _kb._json_or_null(payload)):
+            _kb._append_event(conn, task_id, "skipped_parked_profile", payload)
+
+
 def _dispatch_profile_allowlist(normalize_profile_name) -> Optional[frozenset]:
     """Per-home claim allowlist ``kanban.dispatch_profiles`` (#110995).
 
@@ -1632,7 +1690,11 @@ def _has_spawnable(conn: sqlite3.Connection, status: str) -> bool:
     if profile_exists is None:
         # Can't introspect — assume spawnable, preserve legacy behavior.
         return True
-    return any(profile_exists(row["assignee"]) for row in rows)
+    # Parked profiles are correctly-idle too: work queued behind a park must
+    # not keep the gateway wake-up loop hot or read as "stuck" (the parked
+    # profile is the named cause, on the card and in the dispatch summary).
+    return any(profile_exists(row["assignee"]) and _parked_assignee_profile(row["assignee"]) is None
+               for row in rows)
 
 
 def has_spawnable_ready(conn: sqlite3.Connection) -> bool:
@@ -1922,6 +1984,18 @@ def _dispatch_lane_task(
                 if (last is None or last["kind"] != "skipped_nonspawnable"
                         or last["payload"] != _kb._json_or_null({"assignee": assignee})):
                     _kb._append_event(conn, task_id, "skipped_nonspawnable", {"assignee": assignee})
+        return False
+    # Parked assignee profile (gateway.parked): the host never serves an owner
+    # for it, so claiming and spawning now only produces a doomed worker that
+    # dies ~300s later at admission and burns the crash budget (2026-12-05
+    # incident). Defer for free: the row stays ``ready``, no failure is
+    # recorded, and the first tick after ``hermes -p <profile> gateway start``
+    # spawns it — no manual rescue.
+    parked_profile = _parked_assignee_profile(assignee)
+    if parked_profile is not None:
+        result.skipped_parked_profile.append((task_id, parked_profile))
+        if not dry_run:
+            _parked_assignee_profile_gate_write(conn, task_id, parked_profile)
         return False
     # Per-profile cap: one profile's local model / API quota / browser pool
     # must not be overwhelmed by a fan-out even with global headroom.

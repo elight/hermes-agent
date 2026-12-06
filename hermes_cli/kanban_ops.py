@@ -101,6 +101,9 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             ],
             "skipped_unassigned": res.skipped_unassigned,
             "skipped_nonspawnable": res.skipped_nonspawnable,
+            "skipped_parked_profile": [
+                {"task_id": tid, "profile": who} for (tid, who) in res.skipped_parked_profile
+            ],
             "skipped_per_profile_capped": [
                 {"task_id": tid, "assignee": who, "current": current}
                 for (tid, who, current) in res.skipped_per_profile_capped
@@ -155,6 +158,11 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         print(
             f"Skipped (non-spawnable assignee — terminal lane, OK): "
             f"{', '.join(res.skipped_nonspawnable)}"
+        )
+    for tid, who in res.skipped_parked_profile:
+        print(
+            f"Deferred (assignee profile '{who}' is parked — no owner gateway; "
+            f"unpark: hermes -p {who} gateway start): {tid}"
         )
     for tid, reason in res.respawn_guarded:
         print(f"Guarded ({reason}): {tid}")
