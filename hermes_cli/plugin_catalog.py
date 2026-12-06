@@ -17,6 +17,7 @@ cached copy regardless of age, then falls back to the in-tree copy when no valid
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import logging
 import re
@@ -608,15 +609,24 @@ def entries_from_live_payload(data: Any) -> Optional[list[PluginCatalogEntry]]:
 
 
 def live_cache_signature() -> Optional[str]:
-    """Fast freshness + file-stat signature of ``cache/plugin-catalog.json`` when present and within TTL."""
+    """Fast freshness + content signature of ``cache/plugin-catalog.json`` when present and within TTL.
+
+    A content hash, not an mtime: a catalog refresh rewrites the payload verbatim (``generated_at`` is
+    the docs build time, not the fetch time) and profile syncing rewrites the file too, so an mtime
+    signature churns on every such rewrite. The default-plugin settled fast path pins this signature;
+    a churning signature put that fast path permanently out of reach and every start paid the full
+    catalog re-parse instead (t_fa5d1f82: ~6.4 s on the live box). One read+hash of the ~6 MB cache
+    (~30 ms) is the cheaper way to learn the content did not change.
+    """
     cache = _live_cache_path()
     try:
         st = cache.stat()
+        if time.time() - st.st_mtime >= LIVE_CATALOG_TTL_SECONDS:
+            return None
+        digest = hashlib.sha256(cache.read_bytes()).hexdigest()
     except OSError:
         return None
-    if time.time() - st.st_mtime >= LIVE_CATALOG_TTL_SECONDS:
-        return None
-    return f"{st.st_mtime_ns}:{st.st_size}"
+    return f"sha256:{digest}:{st.st_size}"
 
 
 def load_catalog_cached() -> Optional[list[PluginCatalogEntry]]:
