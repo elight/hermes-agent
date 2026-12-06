@@ -299,6 +299,53 @@ def test_mirror_non_fast_forward_refuses_and_cards(tmp_path):
     assert cards[0]["key"] == f"fork-sync:mirror-not-ff:{rig.up1_sha}"
 
 
+def test_mirror_push_refused_stops_before_merging_upstream(tmp_path):
+    """A refused mirror FF must not be booked as a fast-forward.
+
+    The mirror leg of sync-upstream used to discard push_ref's return: the
+    fork could refuse the push, the log would still say
+    ``mirror_fast_forwarded``, and the tick would go on to merge the same
+    upstream SHA into the target — leaving nmm one upstream ahead of its own
+    mirror pointer, against the law that nmm is main + upstream-main (both
+    fork branches must agree on where upstream is). A refused mirror push
+    now stops the tick with a card, and both branches stay where they were.
+    """
+    rig = build_rig(tmp_path)
+    assert rig.run("sync-upstream").returncode == 0  # fixture: state clone exists
+    _git(rig.seed, "checkout", "--quiet", "-B", "up2", rig.up1_sha)
+    up2 = _commit(rig.seed, "up2.txt", "more upstream\n", "upstream 2")
+    _git(rig.seed, "push", "--quiet", str(rig.upstream), "refs/heads/up2:refs/heads/main")
+    nmm_before = rig.remote_sha("nmm")
+
+    # Read-only mirror: a pre-push hook on the automation's own clone
+    # refuses every push that lands on refs/heads/upstream-main.
+    hook = rig.state / ".git" / "hooks" / "pre-push"
+    hook.parent.mkdir(parents=True, exist_ok=True)
+    hook.write_text("#!/bin/sh\n"
+                    'while read -r _ref _oid remote_ref _roid; do\n'
+                    '  [ "$remote_ref" = "refs/heads/upstream-main" ] && '
+                    '{ echo "mirror is read-only" >&2; exit 1; }\n'
+                    "done\n"
+                    "exit 0\n", encoding="utf-8")
+    hook.chmod(0o755)
+
+    proc = rig.run("sync-upstream")
+
+    assert proc.returncode == 12, proc.stdout
+    assert "event=push_rejected branch=upstream-main" in proc.stdout
+    assert "mirror_push_refused_stop" in proc.stdout
+    assert "mirror_fast_forwarded" not in proc.stdout, \
+        "never book a push the server refused"
+    assert "merged kind=upstream-main->nmm" not in proc.stdout, \
+        "upstream must not enter nmm through a mirror that never moved"
+    cards = rig.cards(proc)
+    assert len(cards) == 1
+    assert cards[0]["kind"] == "mirror-push"
+    assert cards[0]["key"] == f"fork-sync:mirror-push:{up2}"
+    assert rig.remote_sha("upstream-main") == rig.up1_sha  # mirror untouched
+    assert rig.remote_sha("nmm") == nmm_before  # nmm did not absorb upstream
+
+
 def test_sync_upstream_creates_mirror_then_fast_forwards(tmp_path):
     rig = build_rig(tmp_path)
     # Advance upstream by one more commit and drop the fork mirror entirely.
@@ -355,6 +402,23 @@ def test_check_ci_green_is_quiet_ok(tmp_path):
     assert rig.cards(proc) == []
 
 
+def test_check_ci_error_state_cards_like_failure(tmp_path):
+    # GitHub books a job that never ran (infra killed it, timed out, bad
+    # pipeline config) as state "error", not "failure". The gate did not
+    # pass either way — a checker that cards only "failure" stays silent
+    # exactly when the CI plumbing itself broke.
+    rig = build_rig(tmp_path)
+    rig.run("merge-main")
+    target = rig.remote_sha("nmm")
+    _fake_gh(rig, "error")
+
+    proc = rig.run("check-ci")
+    assert proc.returncode == 13, proc.stdout
+    cards = rig.cards(proc)
+    assert len(cards) == 1
+    assert cards[0]["key"] == f"fork-sync:ci-fail:{target}"
+
+
 # --- card CLI contract -----------------------------------------------------------
 
 
@@ -403,6 +467,63 @@ def test_state_clone_with_foreign_origin_is_refused(tmp_path):
     )
     assert proc.returncode == 20
     assert "refuse to merge into the wrong repo" in proc.stdout
+
+
+def test_crashed_merge_is_recovered_at_the_next_tick(tmp_path):
+    """A merge killed mid-run must not wedge the automation forever.
+
+    The crash is reproduced exactly: the clone holds an open conflicted
+    merge (what a kill between `git merge` and its commit leaves behind).
+    Before recovery, the next tick died at `checkout -B` ("you need to
+    resolve your current index first") and every later run exited 20 until
+    a human reset by hand. Now the run start heals the clone, and the tick
+    goes on to report the real conflict honestly.
+    """
+    rig = build_rig(tmp_path)
+    assert rig.run("sync-upstream").returncode == 0
+    rig.advance_upstream("UPSTREAM rewrote shared\n", path="shared.txt")
+    assert rig.run("sync-upstream").returncode == 0
+    main_sha = rig.advance_main("OURS rewrote shared\n", path="shared.txt")
+    nmm_before = rig.remote_sha("nmm")
+
+    # The crash residue, built by hand inside the automation's own clone.
+    _git(rig.state, "fetch", "--quiet", "origin",
+         "+refs/heads/main:refs/remotes/origin/main",
+         "+refs/heads/nmm:refs/remotes/origin/nmm")
+    _git(rig.state, "checkout", "--quiet", "-B", "nmm", "refs/remotes/origin/nmm")
+    crash = subprocess.run(
+        ["git", "-C", str(rig.state), "merge", "--no-ff", "--no-edit",
+         "-m", "merge killed mid-run", main_sha],
+        capture_output=True, text=True, timeout=120, check=False)
+    assert crash.returncode != 0, "fixture: main must conflict with nmm on shared.txt"
+    assert (rig.state / ".git" / "MERGE_HEAD").exists()
+
+    proc = rig.run("merge-main")
+
+    assert proc.returncode == 10, f"expect honest conflict (10), not a wedged 20:\n{proc.stdout}"
+    assert "state_clone_recovered" in proc.stdout
+    assert "mid_merge=True" in proc.stdout
+    assert not (rig.state / ".git" / "MERGE_HEAD").exists()
+    assert rig.remote_sha("nmm") == nmm_before
+    cards = rig.cards(proc)
+    assert len(cards) == 1 and cards[0]["kind"] == "main->nmm"
+
+
+def test_dirty_clone_with_foreign_identity_is_never_reset(tmp_path):
+    # The recovery wipe is gated on our own identity: a checkout that does
+    # not carry 'ForkSync automation' may be somebody's work in progress,
+    # and the automation refuses it instead of reaching for reset --hard.
+    rig = build_rig(tmp_path)
+    assert rig.run("merge-main").returncode == 0
+    _git(rig.state, "config", "user.name", "Someone Else")
+    (rig.state / "new.txt").write_text("someone's unsaved work\n", encoding="utf-8")
+
+    proc = rig.run("merge-main")
+
+    assert proc.returncode == 20, proc.stdout
+    assert "does not carry" in proc.stdout
+    assert "state_clone_recovered" not in proc.stdout
+    assert (rig.state / "new.txt").read_text(encoding="utf-8") == "someone's unsaved work\n"
 
 
 def test_plan_reports_gap_and_conflict_forecast(tmp_path):
@@ -486,6 +607,63 @@ def test_report_deploy_fail_does_not_wait_for_the_merge_lock(tmp_path):
                        "--sha", rig.remote_sha("main"), "--stage", "provision")
         assert proc.returncode == 0, proc.stdout
         assert len(rig.cards(proc)) == 1
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+def test_lock_held_tick_logs_its_skip(tmp_path):
+    # A skipped tick must show up in the log. A silently wedged lock holder
+    # is otherwise indistinguishable from a cron that never fired — the
+    # exit was always 0; it just never said anything.
+    rig = build_rig(tmp_path)
+    assert rig.run("merge-main").returncode == 0
+    holder = subprocess.Popen(
+        ["python3", "-c",
+         "import fcntl,sys,time\n"
+         "h=open(sys.argv[1],'w'); fcntl.flock(h, fcntl.LOCK_EX)\n"
+         "print('locked', flush=True); time.sleep(30)",
+         str(rig.state.parent / "fork-sync.lock")],
+        stdout=subprocess.PIPE, text=True)
+    try:
+        assert holder.stdout.readline().strip() == "locked"
+        proc = rig.run("merge-main")
+        assert proc.returncode == 0, proc.stdout
+        assert "lock_held_skip" in proc.stdout
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+def test_deploy_report_never_aborts_a_live_merge(tmp_path):
+    # report-deploy-fail deliberately runs past the lock. If it finds the
+    # clone mid-merge it must leave it alone: the merge lock tells us a
+    # holder is running, and its open merge is live work, not crash residue.
+    rig = build_rig(tmp_path)
+    assert rig.run("merge-main").returncode == 0
+    rig.advance_main("late deploy notes\n", path="notes.txt")
+    _git(rig.state, "fetch", "--quiet", "origin", "+refs/heads/main:refs/remotes/origin/main")
+    live = subprocess.run(
+        ["git", "-C", str(rig.state), "merge", "--no-ff", "--no-commit",
+         "refs/remotes/origin/main"],
+        capture_output=True, text=True, timeout=120, check=False)
+    assert live.returncode == 0, live.stderr
+    assert (rig.state / ".git" / "MERGE_HEAD").exists(), "fixture: open merge stands in for a live tick"
+    holder = subprocess.Popen(
+        ["python3", "-c",
+         "import fcntl,sys,time\n"
+         "h=open(sys.argv[1],'w'); fcntl.flock(h, fcntl.LOCK_EX)\n"
+         "print('locked', flush=True); time.sleep(30)",
+         str(rig.state.parent / "fork-sync.lock")],
+        stdout=subprocess.PIPE, text=True)
+    try:
+        assert holder.stdout.readline().strip() == "locked"
+        target = rig.remote_sha("nmm")
+        proc = rig.run("report-deploy-fail", "--track", "nmm", "--sha", target,
+                       "--detail", "smoke failed while a merge was live")
+        assert proc.returncode == 0, proc.stdout
+        assert "state_clone_recovered" not in proc.stdout
+        assert (rig.state / ".git" / "MERGE_HEAD").exists()
     finally:
         holder.kill()
         holder.wait()
