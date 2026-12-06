@@ -1328,7 +1328,8 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
                     )
         if suspended:
             with suppress(Exception):
-                self.session_store._save()
+                # Off-the-lock shape (t_7c5ed02d): snapshot under ``_lock``, write after release.
+                self.session_store._save_entries()
         # Clear the file — counters start fresh after suspension
         with suppress(Exception):
             path.unlink(missing_ok=True)

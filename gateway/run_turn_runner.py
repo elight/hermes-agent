@@ -1306,7 +1306,9 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                     )
                 else:
                     entry.session_id = agent_session_id
-                    runner.session_store._save()
+                    # Snapshot-under-lock + persist-off-lock (t_7c5ed02d); the old ``_save()``
+                    # here took the routing lock across the full-index write from a worker.
+                    runner.session_store._save_entries()
                     runner.session_store._record_gateway_session_peer(agent_session_id, ctx.session_key, ctx.source)
                     persisted = True
             # Only after this run published its split — a stale /stop→/new predecessor must not
