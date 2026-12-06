@@ -1,9 +1,10 @@
-"""Low-disk prompt for ``sessions.auto_prune`` (off by default).
+"""Low-disk prompt for ``sessions.auto_prune`` (on by default).
 
-Auto-prune deletes history, so it is opt-in. Users who never decided still need to hear about it
-when the disk holding ``state.db`` runs low: every surface asks once the disk is low, and the
-question stops forever as soon as ``sessions.auto_prune`` is written to the user's config.yaml
-(either answer). "Later" snoozes for :data:`SNOOZE_SECONDS`.
+Auto-prune is ON by default now, so a missing key is not an open question. The prompt survives for
+one case: the user explicitly wrote ``auto_prune: false`` and the disk holding ``state.db`` runs
+low. ``undecided`` is what that gate is now called. "Later" snoozes for :data:`SNOOZE_SECONDS`; an
+explicitly-off install hears about it at most once a week, because deleting history is still its
+decision to make.
 
 The hot-path check is two syscalls (``os.stat`` + ``shutil.disk_usage``, microseconds), so it can
 run at every session start. Only when it fires does :func:`advise` open the database read-only to
@@ -113,18 +114,18 @@ def _effective_sessions(home: Optional[Path]) -> Optional[dict]:
 def _retention_days(sessions: dict) -> int:
     """Same coercion maintenance applies (``int(...)``); an unusable value reads as the default."""
     try:
-        days = int(sessions.get("retention_days", 90))
+        days = int(sessions.get("retention_days", 30))
     except (TypeError, ValueError):
-        return 90
-    return days if days >= 0 else 90
+        return 30
+    return days if days >= 0 else 30
 
 
 def undecided(home: Optional[Path] = None) -> bool:
-    """True while neither the user's config nor an administrator's managed layer sets
-    ``sessions.auto_prune``. A managed value is already decided: asking would promise a choice the
-    user cannot make."""
+    """True when the config explicitly sets ``sessions.auto_prune: false`` — the only install left
+    to advise. A missing key is already ON (the default); a managed True is decided and winnable
+    by nothing, and a managed False is the same refusal case."""
     sessions = _effective_sessions(home)
-    return sessions is not None and "auto_prune" not in sessions
+    return sessions is not None and sessions.get("auto_prune") is False
 
 
 def _snooze_path(home: Optional[Path]) -> Path:
@@ -287,8 +288,8 @@ def advice_lines(advice: Advice, *, command_prefix: str = "/") -> list[str]:
         lines.append("Deleted history frees space inside state.db; to give it back to the disk, run "
                      "`hermes sessions optimize` with other Hermes windows closed.")
     p = command_prefix
-    lines.append(f"{p}autoprune on to enable, {p}autoprune off to keep everything (never asked again), "
-                 f"{p}autoprune later to be reminded in a week.")
+    lines.append(f"{p}autoprune on to enable, {p}autoprune off to keep everything (we ask again if "
+                 f"the disk stays low), {p}autoprune later to be reminded in a week.")
     return lines
 
 
@@ -326,7 +327,8 @@ def managed() -> bool:
 
 
 def decide(enable: bool, home: Optional[Path] = None) -> bool:
-    """Persist the user's answer as an explicit ``sessions.auto_prune``; ends the prompt for good.
+    """Persist the user's answer as an explicit ``sessions.auto_prune``. "on" ends the prompt for
+    good; "off" keeps the low-disk ask alive (snoozed) because the default is now on.
     False when the save failed or did not take effect (an administrator-managed value wins)."""
     import hermes_yaml as yaml
     from hermes_cli.config_backend import ConfigWriteError, write_config_key
@@ -340,10 +342,14 @@ def decide(enable: bool, home: Optional[Path] = None) -> bool:
     except (OSError, ValueError, yaml.YAMLError, ConfigWriteError) as exc:
         logger.warning("Could not save sessions.auto_prune: %s", exc)
         return False
-    try:
-        _snooze_path(home).unlink(missing_ok=True)
-    except OSError:
-        pass
+    if enable:
+        try:
+            _snooze_path(home).unlink(missing_ok=True)
+        except OSError:
+            pass
+    else:
+        # Explicit off with the default now on: the low-disk ask stays alive but waits a week.
+        snooze(home)
     return bool((_effective_sessions(home) or {}).get("auto_prune")) == bool(enable)
 
 
@@ -355,14 +361,15 @@ def run_command(args: str, home: Optional[Path] = None) -> str:
     messaging surfaces."""
     arg = (args or "").strip().lower()
     sessions = _effective_sessions(home) or {}
-    state = "on" if sessions.get("auto_prune") else "off"
+    state = "on" if sessions.get("auto_prune", True) else "off"
     if arg in {"on", "off", "enable", "disable", "yes", "no", "later", "snooze"} and managed():
         return f"Auto-prune is {state}, set by your administrator; it cannot be changed here."
     if arg in {"on", "enable", "yes"}:
         return ("Auto-prune is on: ended sessions inactive past retention_days are deleted once a day."
                 if decide(True, home) else _SAVE_FAILED)
     if arg in {"off", "disable", "no"}:
-        return ("Auto-prune is off and you will not be asked again. `hermes sessions prune` still works any time."
+        return ("Auto-prune is off; `hermes sessions prune` still works any time. With the disk low "
+                "you will be asked about it about once a week (`/autoprune later` also silences it)."
                 if decide(False, home) else _SAVE_FAILED)
     if arg in {"later", "snooze"}:
         snooze(home)
@@ -393,7 +400,7 @@ def offer_interactive(*, cprint, ask=input) -> Optional[bool]:
     for line in advice_lines(advice)[1:-1]:
         cprint(f"  {line}")
     try:
-        answer = ask("  Enable auto-prune? [y = enable / n = never prune, don't ask again / Enter = remind me later]: ")
+        answer = ask("  Enable auto-prune? [y = enable / n = keep everything, ask when disk is low / Enter = remind me later]: ")
     except (KeyboardInterrupt, EOFError):
         print()
         return None
@@ -404,7 +411,7 @@ def offer_interactive(*, cprint, ask=input) -> Optional[bool]:
             cprint(f"  {_SAVE_FAILED}")
             return None
         cprint("  ✓ sessions.auto_prune: true" if enable else
-               "  ✓ sessions.auto_prune: false. You won't be asked again.")
+               "  ✓ sessions.auto_prune: false. We will ask again if the disk stays low.")
         return enable
     snooze()
     cprint("  Later. /autoprune on|off decides it any time.")

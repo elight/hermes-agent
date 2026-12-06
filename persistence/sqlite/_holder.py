@@ -59,7 +59,7 @@ from persistence.sqlite._state.dbfile import (
 from persistence.sqlite._state.repair import _claim_repair_attempt, preflight_db_writability, repair_state_db_schema
 from persistence.conversation.messages import ReadCheck
 from persistence.core.errors import CompressionInProgress, DeclarativeDrift
-from sqlite_support import _on_disk_journal_mode, apply_database_pragmas, apply_wal_with_fallback
+from sqlite_support import _on_disk_journal_mode, apply_auto_vacuum_pragma, apply_database_pragmas, apply_wal_with_fallback
 from storage_errors import is_malformed_db_error, is_sqlite_lock_error
 from storage_user_copy import set_last_init_error
 
@@ -530,6 +530,12 @@ class StoreHolder:
         )
         try:
             conn.row_factory = sqlite3.Row
+            # auto_vacuum BEFORE the WAL pragma, deliberately: PRAGMA journal_mode writes the file header,
+            # and SQLite applies the auto-vacuum setting only at that first header write — after it the
+            # PRAGMA is a no-op on a fresh file (measured: WAL-then-AV births mode 0). Carries the
+            # database.auto_vacuum setting (default INCREMENTAL) so new stores can be reclaimed ONLINE;
+            # on an existing mode-0 file it is a documented no-op until a full VACUUM converts it.
+            apply_auto_vacuum_pragma(conn, db_label="state.db")
             mode = apply_wal_with_fallback(conn, db_label="state.db")
             # "wal" is also the *assumed* mode when the on-disk probe was blocked by a concurrent opener
             # (#86515): the lock-free mode=ro read pool needs a confirmed WAL header, so confirm it here.

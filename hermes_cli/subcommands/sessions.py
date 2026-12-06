@@ -54,6 +54,18 @@ def _add_browse(sessions_subparsers) -> None:
     _flag(browse, "--all", help=_ALL_HELP)
 
 
+def _add_sessions_delete_parser(sessions_subparsers) -> None:
+    """``sessions delete``: one session id, or a --from-file batch removed in ONE transaction."""
+    sessions_delete = sessions_subparsers.add_parser("delete",
+        help="Delete a specific session, or a --from-file batch in one transaction")
+    sessions_delete.add_argument("session_id", nargs="?", help="Session ID to delete")
+    sessions_delete.add_argument("--from-file", metavar="PATH",
+        help="Bulk: delete every session id listed in PATH (one per line, '-' = stdin; blank and "
+             "'#' lines ignored) in ONE transaction with lease guards. Ghost/prefix ids are "
+             "resolved; unresolved ids are reported, never guessed")
+    add_yes_flag(sessions_delete, "Skip confirmation")
+
+
 def build_sessions_parser(subparsers, *, cmd_sessions: Callable) -> None:
     """Attach the ``sessions`` subcommand to ``subparsers``."""
     sessions_parser = subparsers.add_parser(
@@ -143,9 +155,7 @@ def build_sessions_parser(subparsers, *, cmd_sessions: Callable) -> None:
         help="md/qmd only: after verified single-session export, delete that session (needs --yes)")
     _flag(sessions_export, "--force", help="md/qmd only: overwrite an existing export file")
 
-    sessions_delete = sessions_subparsers.add_parser("delete", help="Delete a specific session")
-    sessions_delete.add_argument("session_id", help="Session ID to delete")
-    add_yes_flag(sessions_delete, "Skip confirmation")
+    _add_sessions_delete_parser(sessions_subparsers)
 
     sessions_prune = sessions_subparsers.add_parser(
         "prune", help="Delete old sessions (filterable by time window, source, title, ...)")
