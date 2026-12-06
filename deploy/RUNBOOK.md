@@ -19,7 +19,7 @@ document stays on test-env mechanics; it does not duplicate that process.
 | Listener | `127.0.0.1:10119` — loopback only |
 | Front door | `https://llmbox.tail291e4.ts.net:10119` (llmbox `tailscale serve` → ssh tunnel → this VM's loopback) |
 | Profile | `hermes-test` (`~/.hermes/profiles/hermes-test/`: `config.yaml` + `.env`) |
-| Deploy script | `deploy/deploy-test.sh` (in the checkout; self-heals a copy to `~/.hermes/tools/test-deploy/deploy-test.sh`) |
+| Deploy script | `deploy/deploy-test.sh` (in the checkout; self-heals a copy to `~/.hermes/bin/deploy-test.sh`) |
 | Soak probe | `deploy/soak-probe.sh` (self-heals a copy next to the deploy script; cron runs that copy) |
 | Soak pin | `SOAK.json` + `SOAK.log` at the test-checkout root (untracked; written by the deploy, read by the probe) |
 | QA machine | `deploy/qa_gateway.py` (in the checkout) |
@@ -54,7 +54,7 @@ Before this tooling lands on `main`, bootstrap from the self-healed copy (it
 survives the reset because it is untracked):
 
 ```bash
-/home/claude/.hermes/tools/test-deploy/deploy-test.sh BRANCH=some/branch
+/home/claude/.hermes/bin/deploy-test.sh BRANCH=some/branch
 ```
 
 What it does, every run:
@@ -150,7 +150,7 @@ production. The mechanics:
 - **Schedule.** hermes cron job `hermes-test-soak-probe` on the
   **principal-engineer** profile, daily ~06:00 `America/New_York`, `--no-agent`
   (the script IS the job — zero LLM cost), `--deliver local`. It runs the
-  self-installed copy at `~/.hermes/tools/test-deploy/soak-probe.sh`, which
+  self-installed copy at `~/.hermes/bin/soak-probe.sh`, which
   every deploy refreshes. 3 consecutive PASS days pin the release candidate;
   the verdict itself is a human/principal call reading `SOAK.log`, not a
   property of this file.
@@ -249,19 +249,21 @@ under `/api/` redirects to the login without a session cookie.
   (measured 2026-12-03 ~23:05 UTC).** The canonical clone lives at
   `/home/claude/repos/elight/hermes-agent`; the pre-move path
   `/home/claude/work/hermes-agent` no longer exists, and every copy of it in
-  `deploy/` was corrected 2026-12-03 (card t_704fb54c). Two live conditions
-  from that period, both observable on the slot right now: the test checkout's
-  HEAD sits on an orphaned branch `ship3-main` that has **no commits**, so
-  `git -C /home/claude/work/hermes-agent-test rev-parse HEAD` echoes the
-  literal string `HEAD` instead of a sha and the probe's head check fails as
-  `head=HEAD != pinned …` (see `SOAK.log`, 2026-12-03T11:00:52Z); and
-  `~/.hermes/tools/test-deploy/` was swept, so the self-healed script copies
-  (and with them the cron probe's target) are missing. The current SHA of the
-  test env is therefore read from `SOAK.json` (the `commit` field) or the
-  `deploy-test: deployed sha:` line a deploy prints — never from
-  `rev-parse HEAD` while the branch is orphaned. One `deploy-test.sh` run
-  clears both conditions: it detaches HEAD at the deployed ref and re-installs
-  the tools copies. Nobody has deployed since the drift began.
+  `deploy/` was corrected 2026-12-03 (card t_704fb54c). Two hazards from that
+  period, both since closed (kept here as history): the test checkout's HEAD
+  sat on an orphaned branch `ship3-main` that has **no commits**, so
+  `git -C /home/claude/work/hermes-agent-test rev-parse HEAD` echoed the
+  literal string `HEAD` instead of a sha and the probe's head check failed as
+  `head=HEAD != pinned …` (see `SOAK.log`, 2026-12-03T11:00:52Z) — cleared by
+  a later `deploy-test.sh` run, which detaches HEAD at the deployed ref; and
+  `~/.hermes/tools/test-deploy/` was swept — `hermes pm gc` rmtree's every dir
+  under the pm store that `facts.json` does not record, and these untracked
+  copies never are (cards t_b0414488, t_e921904e). The resident script copies
+  therefore live flat in `~/.hermes/bin/`, which is not a pm store root: gc
+  can never touch them again. The current SHA of the test env is still read
+  from `SOAK.json` (the `commit` field) or the `deploy-test: deployed sha:`
+  line a deploy prints — never from `rev-parse HEAD` while a branch is
+  orphaned.
 
 ## Recovery
 
