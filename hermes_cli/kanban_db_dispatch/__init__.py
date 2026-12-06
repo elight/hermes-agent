@@ -8,7 +8,9 @@ Folder layout: ``suppression.py`` builds the why-nothing-spawned explanation
 of the stuck-dispatcher warning (``describe_suppression``, per-board cap-held
 attribution, the cap-source honesty summary) and records in-tick cap
 overrides; its surface is re-exported here because callers (the gateway
-watchers, the CLI) use this module's names.
+watchers, the CLI) use this module's names. ``worker_exit_evidence.py`` (t_fce58510) holds the
+closed exit-code table and the log-trailer reader, so the exit vocabulary a dead worker died with
+lives in one place instead of growing this file;
 """
 
 from __future__ import annotations
@@ -41,6 +43,17 @@ from hermes_cli.kanban_db_dispatch.suppression import (
     dispatch_cap_summary,
     format_suppression_block,
     record_cap_override,
+)
+# Facade surface (t_fce58510): the worker-exit-evidence topic module — how a dead worker's exit
+# code is learned (the reaped wait status, the authority's recorded result, or the trailer the
+# worker wrote to its own log) and what each code means. Its surface is re-exported here because
+# the classifier below reads these names and the tests patch them on this module. Safe at import
+# time — worker_exit_evidence.py imports no dispatcher state (no cycle).
+from hermes_cli.kanban_db_dispatch import worker_exit_evidence
+from hermes_cli.kanban_db_dispatch.worker_exit_evidence import (
+    _DeadWorker,
+    _exit_code_kind,
+    _worker_log_exit_code,
 )
 from hermes_cli.kanban_review_staleness import warn_stale_reviews
 # Crash-text grammar lives in its own module (t_d63d98a8; FILE_LINES: dispatch may only shrink).
@@ -222,36 +235,7 @@ def _classify_worker_exit(pid: int) -> tuple[str, Optional[int]]:
     return ("unknown", None)
 
 
-def _exit_code_kind(code: int) -> tuple[str, int]:
-    """``(kind, code)`` for a worker's exit code, however it was observed."""
-    if code == 0:
-        return ("clean_exit", 0)
-    if code == _kb.KANBAN_RATE_LIMIT_EXIT_CODE:
-        return ("rate_limited", code)
-    if code == _kb.KANBAN_TERMINAL_PROVIDER_EXIT_CODE:
-        return ("terminal_provider", code)
-    return ("nonzero_exit", code)
-
-
-_EXIT_TRAILER_RE = re.compile(
-    r"^" + re.escape(KANBAN_WORKER_EXIT_TRAILER) + r"(\d+)\s*$", re.MULTILINE,
-)
-
-
-def _worker_log_exit_code(task_id: str, board: Optional[str] = None) -> Optional[int]:
-    """Exit code from the trailer the worker CLI wrote to its own log; None when absent.
-
-    The durable twin of ``_recent_worker_exits``: written by the worker itself
-    (``hermes_cli.quiet_single_query.exit_single_query``), so it is there whether
-    or not the process running this sweep ever reaped the worker. Last trailer
-    wins — the log is append-mode across re-runs.
-    """
-    try:
-        raw = _kb.read_worker_log(task_id, tail_bytes=4000, board=board)
-    except Exception:
-        return None
-    matches = _EXIT_TRAILER_RE.findall(raw or "")
-    return int(matches[-1]) if matches else None
+_EXIT_TRAILER_RE = worker_exit_evidence._EXIT_TRAILER_RE  # log-chrome stripper below uses it
 
 
 def reap_worker_zombies() -> list[int]:
@@ -1008,28 +992,6 @@ def _worker_final_output(task_id: str, board: Optional[str] = None) -> str:
     return " ".join(lines)[-400:]
 
 
-@dataclass
-class _DeadWorker:
-    """How ``detect_crashed_workers`` should book one dead worker."""
-
-    kind: str
-    code: Optional[int]
-    error_text: str
-    event_kind: str
-    event_payload: dict
-    protocol_violation: bool = False
-    rate_limited: bool = False
-    terminal_provider: bool = False
-    """``KANBAN_TERMINAL_PROVIDER_EXIT_CODE``: the provider rejected the worker's
-    credential/model — trips the breaker on this first occurrence."""
-
-    @property
-    def run_outcome(self) -> str:
-        # A rate-limited requeue is recorded as ``rate_limited`` so board history
-        # doesn't show a phantom crash for a quota wall.
-        return "rate_limited" if self.rate_limited else "crashed"
-
-
 def _classify_dead_worker(
     pid: int, claimer: Optional[str], exit_code=None, *, task_id: Optional[str] = None,
     board: Optional[str] = None,
@@ -1073,6 +1035,22 @@ def _classify_dead_worker_exit(
         logged = _worker_log_exit_code(task_id, board=board)
         if logged is not None:
             kind, code = _exit_code_kind(logged)
+    if kind == "owner_wire_loss":
+        # The worker lost its only route to the owner that holds this attempt's result, so the
+        # outcome is genuinely unknown and the card never had a chance to be wrong. Booked like the
+        # quota wall (requeue, no failure charged, breaker never consulted) but it stays a
+        # ``crashed`` run because the worker did die — that asymmetry is exactly the gap the respawn
+        # guard had (t_fce58510 review round 1), and it is fixed in check_respawn_guard.
+        return _DeadWorker(
+            kind, code,
+            f"pid {pid} lost the wire to its owner (exit {code}): the owner holds this attempt's "
+            "result and can no longer report it, so the outcome is unknown and the card was not at "
+            "fault. Requeued without counting a failure.",
+            "crashed",
+            {"pid": pid, "claimer": claimer, "exit_kind": kind, "exit_code": code,
+             "infrastructure": True},
+            infrastructure=True,
+        )
     if kind == "clean_exit":
         # rc=0 while still ``running``: usually the work succeeded and only the
         # paperwork was skipped; the corrective sentence reaches the retry
@@ -1224,6 +1202,13 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
     auto_blocked: list[str] = []
     fp_counts: dict[str, int] = {}
     for _, _, _, dead in crash_details:
+        if dead.infrastructure:
+            # A host fault is not this card's error pattern. Counting it would hand the systemic
+            # rule one free sample per card on a stalled host: one stall then pushes a genuinely
+            # buggy card over the "N cards, same error" threshold and parks it for a human who has
+            # nothing to fix (t_de9e74d4: the Dec-4 wave froze three cards this way while two
+            # survived on an accident of error text).
+            continue
         fp = _error_fingerprint(dead.error_text)
         fp_counts[fp] = fp_counts.get(fp, 0) + 1
     for tid, pid, claimer, dead in crash_details:
@@ -1271,6 +1256,19 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
                 release_claim=False,
                 end_run=False,
                 event_payload_extra={"pid": pid, "claimer": claimer, "terminal_provider": True},
+            )
+        elif dead.infrastructure:
+            # Already excluded from the systemic census above, so ``is_systemic`` is False here by
+            # construction. ``infrastructure=True`` is what keeps ``consecutive_failures`` and the
+            # breaker untouched; the run still reads ``crashed`` and the note is stamped on the card
+            # so the board shows a visible uncounted failure rather than a silent retry.
+            tripped = _record_task_failure(
+                conn, tid,
+                error=error_text,
+                outcome="crashed",
+                infrastructure=True,
+                release_claim=False,
+                end_run=False,
             )
         else:
             is_systemic = fp_counts.get(_error_fingerprint(error_text), 0) >= 3

@@ -42,7 +42,7 @@ What the review fan-out (wiring card t_25a0538e) sends, and what triggers what:
 | Architecture review of card `<id>` (implementation pass) | `principal-engineer` | This skill in full, **Starting strategy A** (callers-upward). Reports sign `[principal-engineer]`. |
 | The same architecture-review prompt | `architect2` | This skill in full, **Starting strategy B** (precedent-first). Reports sign `[architect2]`. |
 | Correctness-review prompt | `correctness` | NOT this skill — the `correctness-review` skill answers it. Never answer it under an architect tag. |
-| Test-review prompt | `test` | NOT this skill — the `test-review` skill answers it. Never answer it under an architect tag. |
+| Test-review prompt | `test-viewer` | NOT this skill — the `test-review` skill answers it. Never answer it under an architect tag. |
 
 Profile names other than `principal-engineer` are tentative (per card t_a15f7e2f): if a profile
 is renamed, only the tag and the routing row change — never the method in this file. Both
@@ -85,22 +85,22 @@ is one complete, valid comment body for this profile; each was machine-proved wi
 
 ```review-comment
 [principal-engineer] Review of the gateway retry change, callers-upward pass.
-FINDING: gateway/run.py#L120-L134 Breaks the Single Responsibility Principle (SRP): retry policy and transport handling sit in one function; extract a Strategy moderate
+FINDING: gateway/run.py#L120-L134 Breaks the Single Responsibility Principle (SRP): retry policy and transport handling sit in one function; extract a Strategy should-fix
 ```
 
 ```review-comment
 [principal-engineer]
-FINDING: hermes_cli/service_manager.py#L120-L141 restart() now returns None on the systemd path while every other backend returns a handle that callers chain on; a caller substituting this backend crashes at distance, breaks the Liskov Substitution Principle (LSP). major
+FINDING: hermes_cli/service_manager.py#L120-L141 restart() now returns None on the systemd path while every other backend returns a handle that callers chain on; a caller substituting this backend crashes at distance, breaks the Liskov Substitution Principle (LSP). must-fix
 ```
 
 ```review-comment
 [principal-engineer]
-FINDING: hermes_cli/review_auditor.py#L88-L104 every new reviewer role adds another elif to classify_role(), so extending it requires editing this file; register roles as a Strategy instead (Open/Closed Principle, change-cost principle). moderate
+FINDING: hermes_cli/review_auditor.py#L88-L104 every new reviewer role adds another elif to classify_role(), so extending it requires editing this file; register roles as a Strategy instead (Open/Closed Principle, change-cost principle). should-fix
 ```
 
 ```review-comment
 [principal-engineer]
-FINDING: tools/skill_manager_tool.py#L60-L74 callers import the module's private index-path constant directly, so the on-disk layout leaks across the module boundary and the next storage change touches every caller (information hiding, Parnas 1971); route access through the module's public path function. moderate
+FINDING: tools/skill_manager_tool.py#L60-L74 callers import the module's private index-path constant directly, so the on-disk layout leaks across the module boundary and the next storage change touches every caller (information hiding, Parnas 1971); route access through the module's public path function. should-fix
 ```
 
 ```review-comment
@@ -158,17 +158,10 @@ Each step ends with a checkable completion criterion.
 - Cite only the catalogs below; anything on the Quarantine list is never citable. A principle
   or pattern you "know" but cannot find in the verified catalog is out of lane: leave it out.
 - Severity is never felt and never re-mapped here. It is the shared spec §1.5 (pointer
-  section below), verbatim: `minor` — "a detail is off (naming, wording, a default, a
-  missing convenience)", does not block; `moderate` — "one requirement partly met, or it
-  works but is clearly worse than asked, and a workaround exists", does not block by
-  default; `major` — "a core requirement of the card is not met: wrong behavior, breaks
-  what worked, no reasonable workaround", blocks (one `major` forces a Request Changes
-  verdict; it does not page Evan); `critical` — "loses or corrupts data, exposes a secret
-  or private data, or takes a service down", blocks and is the one reviewer word whose
-  verdict is Escalate (`kanban_block`, which pages Evan). `pass` is the product manager's
-  spec-check word and is never a finding word. Blocking belongs to the verdict, never to
-  the finding line. Any sentence that seems to map severity otherwise is void; re-read
-  the spec.
+  section below), verbatim: `must-fix` — "breaks the card's requirement, correctness,
+  security, or data", blocks approval; `should-fix` — "real defect, ship is survivable";
+  `nit` — "style or preference", never blocks. Any sentence that seems to map severity
+  otherwise is void; re-read the spec.
 
 ## Architecture principle catalog
 
@@ -200,9 +193,8 @@ Operational tests are one-line checks a reviewer can run with `read_file`/`searc
    finding only where the repo actually keeps that tier.
 7. **Health-improving-change standard** (Google eng-practices reviewer guidance).
    Operational test: after this change, is the code healthier or less healthy — safer to
-   release, easier to modify, closer to the repo's consistent style? Approve, with `minor`
-   findings at most, if healthier; file findings if less healthy without compensating
-   trade-off.
+   release, easier to modify, closer to the repo's consistent style? Approve-and-nit if
+   healthier; file findings if less healthy without compensating trade-off.
 
 ## Design pattern catalog
 
@@ -329,9 +321,9 @@ read, at the reviewed commit.
 - **Quarantined citations.** The quarantine list exists because those names look
   respectable. Never reintroduce one.
 - **Style-guide overreach.** PEP 8 opens with "A foolish consistency is the hobgoblin of
-  little minds." Style findings are "style or preference" — `minor` per spec §1.5, never
-  blocking; a guide's MUST wording does not upgrade severity, only §1.5's `major` and
-  `critical` definitions do.
+  little minds." Style findings are "style or preference" — `nit` per spec §1.5, never
+  blocking; a guide's MUST wording does not upgrade severity, only §1.5's must-fix clause
+  does.
 - **Chatty clean review.** `[principal-engineer] Looks solid. No findings.` is INVALID —
   the exact sentence alone, or the auditor retries you as if you crashed.
 - **Stale spec.** Grammar details in this file are a convenience copy; on any disagreement

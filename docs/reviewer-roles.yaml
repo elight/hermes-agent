@@ -6,12 +6,13 @@
 # `review_launch ... prompt=<file>@<git sha>` so every verdict traces to the exact
 # prompt revision that produced it (seam: hermes_cli/review_launch_log.py).
 #
-# Schema v2 rules (Evan one-scale ruling + principal-engineer ruling on t_80a878f7,
-# both 2026-12-05):
+# Schema v2 rules (card t_80a878f7; vocabulary re-set by rework card t_c8119c41):
 #   - no `prompt:` key may appear anywhere in this file; prompts live in files;
 #   - every `prompt_file` path must exist and carry frontmatter `name`/`version`;
 #   - decider and deployer rows carry profile + prompt_file only (no role skill);
-#   - comment severity ladder: major / moderate / minor / critical (spec v2.0).
+#   - comment severity ladder: must-fix / should-fix / nit (spec v1.0). The
+#     product manager's spec-check blocking verdict lives on the PM's own scale and
+#     is never a reviewer finding word (Evan ruling, re-confirmed on t_c8119c41).
 #
 # Prompt wording mirrors the prompt-map table inside the architect skills
 # (t_6f772896 artifacts). Profile names besides `principal-engineer` are the
@@ -21,7 +22,7 @@
 # Deployment: the live copy of this table goes under `kanban.reviewer_roles` in
 # config.yaml. The review fan-out / auditor (card t_1f2a243c) consumes and may
 # extend the schema; production config edits are the principal engineer's action.
-# Comment grammar: docs/reviewer-comment-format.md (spec v2.0); machine proof:
+# Comment grammar: docs/reviewer-comment-format.md (spec v1.0); machine proof:
 # hermes_cli/review_format_check.py. A review comment that is missing or fails the
 # checker counts as a dead review and is retried (auditor owns the retry knob).
 version: 2
@@ -39,7 +40,10 @@ roles:
     skills: [correctness-review]
     prompt_file: docs/pipeline-prompts/reviewer-correctness.md
   test:
-    profile: test
+    # Evan's ruling 2026-12-04: `test` is a reserved Hermes profile name
+    # (hermes_cli/profiles.py), so the seat profile is `test-viewer`; the
+    # signed tag follows the profile name.
+    profile: test-viewer
     skills: [test-review]
     prompt_file: docs/pipeline-prompts/reviewer-test.md
   decider:

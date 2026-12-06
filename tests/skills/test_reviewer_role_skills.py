@@ -36,7 +36,7 @@ ROLE_SKILLS = {
     "architect1-review": "principal-engineer",
     "architect2-review": "architect2",
     "correctness-review": "correctness",
-    "test-review": "test",
+    "test-review": "test-viewer",
 }
 
 STRATEGY_MARKER = "### Strategy"
@@ -92,7 +92,7 @@ def test_body_file_with_bom_validates_like_bomless(tmp_path):
     """
     body = (
         "[test] Review of the retry change.\n"
-        "FINDING: src/a.py#L1-L2 bad anchor, major"
+        "FINDING: src/a.py#L1-L2 bad anchor, must-fix"
     )
     runs = {}
     for label, text in (("bom", "\ufeff" + body), ("plain", body)):
@@ -176,18 +176,28 @@ def test_skill_points_at_canonical_spec(skill: str):
 # checker --body-file read utf-8 -> utf-8-sig (BOM footgun); the three role skills
 # drop related_skills: [requesting-code-review] (auto-fix semantics contradict the
 # read-only reviewer contract; empty list matches the shipped test-review shape).
-# Re-pinned at t_80a878f7 (2026-12-05, principal-engineer ruling under Evan's
-# one-scale ruling): severity ladder renamed to the shared scale — checker
-# SEVERITIES = (major, moderate, minor, critical), spec bumped to v2.0, four role
-# skill bodies re-severitied. Skill-body edits are in scope for the severity words
-# only; nothing else in those bodies changed on this card.
+# Re-pinned at t_b1bf1bd3 (Evan's ruling 2026-12-04): the Test seat's profile is
+# renamed test -> test-viewer (`test` is a reserved profile name in
+# hermes_cli/profiles.py); re-tag follows profile (skill tags, architect routing
+# rows, spec seat table). Method and grammar unchanged.
+# Re-pinned again at t_b1bf1bd3 review round 2 (principal-engineer, 2026-12-04):
+# completes the same rename where it was missed — spec sections 2.4/2.5 examples and
+# section 3 rows retagged, checker EXAMPLES verbatim pairs mirrored, and
+# correctness-review's two lane references renamed. No grammar, method, or role-key
+# changes.
+# Re-worked at t_c8119c41 (2026-12-06, reverting the t_80a878f7 rename): the
+# reviewer-side ladder stays must-fix / should-fix / nit (spec v1.0). These six
+# files are byte-identical with main again — pins unchanged. Prompt TEXT moved to
+# git-managed files under docs/pipeline-prompts/ (schema v2, no inline prompts in
+# docs/reviewer-roles.yaml); the prompts are gated by tests/skills/
+# test_pipeline_prompts.py, not by these pins.
 APPROVED_SHA256 = {
-    "docs/reviewer-comment-format.md": "1e8dc77da5f6d4746841db55cfaf21ac1cc7d1f89a4db4d3ad56a437d72c2c74",
-    "hermes_cli/review_format_check.py": "1038bcfecc4458a6898571c593f65a6befab25eeda998ae813c65a33206da88d",
-    "optional-skills/review/architect1-review/SKILL.md": "7442686d15326bebe1b2ebc46eaf7cd23baf37f97a6c2ac099d98e6da6aacaaf",
-    "optional-skills/review/architect2-review/SKILL.md": "5284ca5c041782449ff537968c38f44c8bbf0a5e500d4354e7aa4dedf040cb69",
-    "optional-skills/review/correctness-review/SKILL.md": "d99554dbf2d8f562c8969d1b337de5be98ab59ffef03368a4a875578017854a9",
-    "optional-skills/review/test-review/SKILL.md": "dbe5ca1586415e0cc0b58b49d27daf365ea473f2b17b5b2e33e1dd43338272e3",
+    "docs/reviewer-comment-format.md": "7a1108671271943a10a4698d62eca353dbc4c488e4994d3d28d00bc1e3a9198e",
+    "hermes_cli/review_format_check.py": "dcbdb6b33e90a7a270da030a5dbd25d43e3d67c745944d34a6084e0910dfeedd",
+    "optional-skills/review/architect1-review/SKILL.md": "0f2b956045450a2e611a195eed2ee7f27527621280ecba7d5689c508f46d6eab",
+    "optional-skills/review/architect2-review/SKILL.md": "f5ce1ab56c8996d4ac012253808bef875699d1b9886524ef20224fd472279bf7",
+    "optional-skills/review/correctness-review/SKILL.md": "bbb1e6445263c90fa5448ea606bbae49d5e3a6c50e635044dfa8ddd4edfc932e",
+    "optional-skills/review/test-review/SKILL.md": "2deecc8e8e7312d9beb0c6f58d668e1562e5250b78ad731c430a92c6e57342ac",
 }
 
 
@@ -234,15 +244,17 @@ def test_mapping_roles_and_profiles(mapping: dict):
     assert roles["architect1"]["profile"] == "principal-engineer"
     assert roles["architect2"]["profile"] == "architect2"
     assert roles["correctness"]["profile"] == "correctness"
-    assert roles["test"]["profile"] == "test"
+    # Evan's ruling 2026-12-04: `test` is a reserved profile name; the Test
+    # seat's profile is `test-viewer` (role key stays `test`).
+    assert roles["test"]["profile"] == "test-viewer"
 
 
 def test_mapping_skills_resolve_and_prompts_sign(mapping: dict):
-    """Prompt TEXT moved to files at schema v2 (card t_80a878f7); the pinning the old
-    inline prompts did is now asserted against the referenced prompt files."""
+    """Prompt TEXT moved to files at schema v2 (card t_80a878f7); the pinning the
+    old inline prompts did is now asserted against the referenced prompt files."""
     profile_to_skill = {tag: skill for skill, tag in ROLE_SKILLS.items()}
     for role, tag in (("architect1", "principal-engineer"), ("architect2", "architect2"),
-                      ("correctness", "correctness"), ("test", "test")):
+                      ("correctness", "correctness"), ("test", "test-viewer")):
         row = mapping["roles"][role]
         assert row["profile"] == tag
         expected = profile_to_skill[row["profile"]]

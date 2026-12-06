@@ -1,18 +1,9 @@
-# Reviewer Comment Format — canonical spec v2.0
+# Reviewer Comment Format — canonical spec v1.0
 
 **Status:** canonical. Every reviewer skill and the review auditor (the plain-Python
 checker that verifies reviewer reports on a kanban card — the kanban board is the
 task board where agents pick up and hand off work) point at THIS file. If a skill
 or the auditor disagrees with this file, the skill or auditor is wrong.
-
-**Version history.** v2.0 (kanban card t_80a878f7, principal-engineer ruling
-2026-12-05) renames the severity ladder to the shared one-scale words under
-Evan's one-scale ruling: `major` / `moderate` / `minor` / `critical` replace
-`must-fix` / `should-fix` / `nit`, and `critical` joins the reviewer vocabulary
-(the product manager's definition, verbatim). `pass` stays the product
-manager's spec-check word and is not a reviewer finding word. Grammar,
-decision D2, and the error codes are unchanged. The old words are dead on the
-wire: a finding ending in one fails `E_FINDING`.
 
 **Canonical home once shipped:** `docs/reviewer-comment-format.md` in the
 `elight/hermes-agent` repo (Evan's fork of Hermes Agent, where the review auditor
@@ -27,7 +18,7 @@ reviewer roles post one comment each when a card enters the review lane:
 | Architect 1 | `principal-engineer` | Levi. Keeps its existing profile name. |
 | Architect 2 | `architect2` | Tentative name; if Evan renames it, only the tag changes, never the grammar. |
 | Correctness | `correctness` | Tentative name, same rule. |
-| Test | `test` | Tentative name, same rule. |
+| Test | `test-viewer` | Renamed by Evan 2026-12-04 (`test` is a reserved Hermes profile name); same rule otherwise. |
 
 The auditor is 100% code, no LLM (Evan's rule). A comment that fails any check
 below counts as a reviewer death: the auditor retries that reviewer per the
@@ -81,7 +72,7 @@ One finding = exactly one line, prefix `FINDING: `, in this field order
 (location, then comment, then severity — per the parent card):
 
 ```
-FINDING_RE = ^FINDING: (?P<path>[A-Za-z0-9][A-Za-z0-9._/-]*)#L(?P<start>\d+)-L(?P<end>\d+) (?P<comment>.+) (?P<severity>major|moderate|minor|critical)$
+FINDING_RE = ^FINDING: (?P<path>[A-Za-z0-9][A-Za-z0-9._/-]*)#L(?P<start>\d+)-L(?P<end>\d+) (?P<comment>.+) (?P<severity>must-fix|should-fix|nit)$
 ```
 
 - **location** — GitHub line-range anchor, path from the **repo root**, POSIX
@@ -91,13 +82,13 @@ FINDING_RE = ^FINDING: (?P<path>[A-Za-z0-9][A-Za-z0-9._/-]*)#L(?P<start>\d+)-L(?
   500 characters or fewer (cap is guidance, not auditor-enforced). May contain
   anything except a newline. Because the severity is the **last** space-
   separated token, comment prose that ends in a severity word becomes that
-  severity — do not end prose with `major`, `moderate`, `minor` or `critical`.
-- **severity** — exactly one of `major`, `moderate`, `minor`, `critical`,
-  lowercase, last token on the line. Definitions in §1.5.
+  severity — do not end prose with `must-fix`, `should-fix` or `nit`.
+- **severity** — exactly one of `must-fix`, `should-fix`, `nit`, lowercase,
+  last token on the line.
 - Separators are **exactly one ASCII space**. Two spaces, a tab, or a
   full-width colon fail the regex.
 - **E_RANGE:** `start <= end` (cheap numeric check after the regex).
-- Case-sensitive everywhere: `finding:` / `MAJOR` fail.
+- Case-sensitive everywhere: `finding:` / `MUST-FIX` fail.
 - **Paths containing spaces cannot be expressed** (space is the field
   separator). Known limitation, accepted.
 
@@ -139,29 +130,12 @@ def valid(body: str, author: str) -> list[str]:   # [] == counted
 ```
 
 Only the **latest attempt** per role counts (fan-out card's rule, restated here
-so skills do not be surprised). Severities (spec v2.0 shared ladder; the
-reviewer-side response column is what a finding word means HERE — the blocking
-decision itself belongs to the verdict, and the verdict is the single blocking
-bit):
+so skills do not be surprised). Severities:
 
-- `minor` — a detail is off (naming, wording, a default, a missing
-  convenience). The reader notices and shrugs. Does not block.
-- `moderate` — one requirement partly met, or it works but is clearly worse
-  than asked, and a workaround exists. Does not block by default.
-- `major` — a core requirement of the card is not met: wrong behavior, breaks
-  what worked, no reasonable workaround. Blocks: one `major` finding forces a
-  Request Changes verdict. Does not page Evan.
-- `critical` — the change as written loses or corrupts data, exposes a secret
-  or private data, or takes a service down (the product manager's definition,
-  verbatim). Blocks, and is the one reviewer-side severity that pages Evan —
-  through the existing Escalate verdict (`kanban_block`), not a new mechanism.
-
-`pass` is deliberately absent: it is the product manager's spec-check verdict
-word. On the reviewer side "nothing is wrong" is already said by the exact
-`[<profile>] No findings.` line (§1.2), so `pass` is redundant on a finding
-line and is rejected by the checker (`E_FINDING`). The known quirk that prose
-ending in an ordinary-English severity word parses as that severity (decision
-D2) is preserved, not fixed.
+- `must-fix` — breaks the card's requirement, correctness, security, or data.
+  Blocks approval.
+- `should-fix` — real defect, ship is survivable.
+- `nit` — style or preference. Never blocks.
 
 ---
 
@@ -174,48 +148,37 @@ One per role. These are copied verbatim into the reference checker's self-test
 
 ```
 [principal-engineer] Review of the dispatch retry change, callers-first pass.
-FINDING: hermes_cli/kanban_db_dispatch.py#L2147-L2150 _force_load_skill mutates the shared skill registry instead of a per-run copy, so concurrent reviews cross-load skills; violates Single Responsibility — the claim path should ask, not mutate. major
-FINDING: hermes_cli/kanban_db_dispatch.py#L2224-L2230 the comment says ready and review loops share one budget but nothing enforces it; extract a named Budget class (Extract Class). moderate
+FINDING: hermes_cli/kanban_db_dispatch.py#L2147-L2150 _force_load_skill mutates the shared skill registry instead of a per-run copy, so concurrent reviews cross-load skills; violates Single Responsibility — the claim path should ask, not mutate. must-fix
+FINDING: hermes_cli/kanban_db_dispatch.py#L2224-L2230 the comment says ready and review loops share one budget but nothing enforces it; extract a named Budget class (Extract Class). should-fix
 ```
 
 ### 2.2 `architect2` — Architect 2, precedent-first pass
 
 ```
 [architect2]
-FINDING: plugins/kanban/service.py#L88-L104 this re-implements per-profile lock files; hermes_cli/update_lock.py#L595-L620 already solves profile-scoped locking and is used by two other callers — adopt that precedent (Don't Repeat Yourself) or justify in a comment. moderate
+FINDING: plugins/kanban/service.py#L88-L104 this re-implements per-profile lock files; hermes_cli/update_lock.py#L595-L620 already solves profile-scoped locking and is used by two other callers — adopt that precedent (Don't Repeat Yourself) or justify in a comment. should-fix
 ```
 
 ### 2.3 `correctness` — card says one thing, code does another
 
 ```
 [correctness] Card: "retry 3 times at 3/9/27s". Code:
-FINDING: hermes_cli/review_auditor.py#L140-L152 delay factor is 2 (3s, 6s, 12s), card and spec say factor 3 (3s, 9s, 27s); the retry schedule is wrong for every retry. major
+FINDING: hermes_cli/review_auditor.py#L140-L152 delay factor is 2 (3s, 6s, 12s), card and spec say factor 3 (3s, 9s, 27s); the retry schedule is wrong for every retry. must-fix
 ```
 
-### 2.4 `test` — unhandled input + a test that proves nothing
+### 2.4 `test-viewer` — unhandled input + a test that proves nothing
 
 ```
-[test]
-FINDING: tests/test_review_auditor.py#L201-L218 no test feeds an author/tag mismatch comment; E_AUTHOR has zero coverage and would regress silently. moderate
-FINDING: tests/test_review_auditor.py#L220-L235 test_accept_valid passes the same string on pre- and post-change code (body with no findings predates this change), so it cannot fail on broken code — assert against the old parser's failure too. major
+[test-viewer]
+FINDING: tests/test_review_auditor.py#L201-L218 no test feeds an author/tag mismatch comment; E_AUTHOR has zero coverage and would regress silently. should-fix
+FINDING: tests/test_review_auditor.py#L220-L235 test_accept_valid passes the same string on pre- and post-change code (body with no findings predates this change), so it cannot fail on broken code — assert against the old parser's failure too. must-fix
 ```
 
-### 2.5 No-findings comment (any role; shown for `test`)
+### 2.5 No-findings comment (any role; shown for `test-viewer`)
 
 ```
-[test] No findings.
+[test-viewer] No findings.
 ```
-
-### 2.6 `critical` (spec v2.0) — a reviewer who found a data-eater
-
-```
-[correctness]
-FINDING: hermes_cli/kanban_db.py#L88-L95 the migration rewrites the status column in place with no backup and no rollback path; a crash mid-migration loses card state. critical
-```
-
-`critical` is rare by definition. Filing one means the reviewer's verdict is
-Escalate (`kanban_block`), which is the machinery that pages Evan — the finding
-word itself does not page anyone.
 
 ---
 
@@ -223,18 +186,16 @@ word itself does not page anyone.
 
 | # | author (recorded) | body | error(s) | why |
 |---|---|---|---|---|
-| 1 | `correctness` | `correctness: found two issues\nFINDING: src/a.py#L1-L2 bad major` | E_TAG | no square brackets on line 1. |
-| 2 | `correctness` | `[test]\nFINDING: src/a.py#L1-L2 bad major` | E_AUTHOR | tag says `test`, author is `correctness` — signing as another reviewer. |
-| 3 | `test` | `[test]` | E_NO_REPORT | bare tag: neither findings nor the exact no-findings sentence. |
-| 4 | `test` | `[test]\nFINDING: src/a.py#L1-L2 bad` | E_FINDING | severity token missing. |
-| 5 | `test` | `[test]\nFINDING: src/a.py bad, see lines 1-2, major` | E_FINDING | no `#Lstart-Lend` GitHub anchor. |
-| 6 | `test` | `[test]\nFINDING: src/a.py#L2-L1 inverted range, minor` | E_RANGE | start > end. |
-| 7 | `test` | `[test]\nFINDING: src/a.py#L5-L5 the cache key ignores the profile name\nso two profiles collide moderate` | E_FINDING | finding wrapped across two lines: the `FINDING:` line has no trailing severity (the wrapped tail fell into ignored prose), so the line fails the shape check — keep one finding on one line. |
-| 8 | `test` | `[test] LGTM. No findings.` | E_NO_REPORT | no-findings body must be the exact sentence; extra prose makes it a body with zero findings that is not the exact sentence. |
-| 9 | `test` | `[test]\nFINDING: src/a.py#L1-L2 wrong MAJOR` | E_FINDING | severity is case-sensitive, lowercase only. |
-| 10 | `test` | `[test]\nFINDING: /abs/src/a.py#L1-L2 path from repo root required minor` | E_FINDING | leading `/` — path must be repo-root-relative. |
-| 11 | `test` | `[test]\nFINDING: src/a.py#L1-L2 still filed with the retired word must-fix` | E_FINDING | spec v2.0: the pre-2026-12-05 ladder words are dead on the wire. |
-| 12 | `test` | `[test]\nFINDING: src/a.py#L1-L2 nothing is wrong pass` | E_FINDING | `pass` is the product manager's spec-check word, never a reviewer finding word (§1.5). |
+| 1 | `correctness` | `correctness: found two issues\nFINDING: src/a.py#L1-L2 bad must-fix` | E_TAG | no square brackets on line 1. |
+| 2 | `correctness` | `[test-viewer]\nFINDING: src/a.py#L1-L2 bad must-fix` | E_AUTHOR | tag says `test-viewer`, author is `correctness` — signing as another reviewer. |
+| 3 | `test-viewer` | `[test-viewer]` | E_NO_REPORT | bare tag: neither findings nor the exact no-findings sentence. |
+| 4 | `test-viewer` | `[test-viewer]\nFINDING: src/a.py#L1-L2 bad` | E_FINDING | severity token missing. |
+| 5 | `test-viewer` | `[test-viewer]\nFINDING: src/a.py bad, see lines 1-2, must-fix` | E_FINDING | no `#Lstart-Lend` GitHub anchor. |
+| 6 | `test-viewer` | `[test-viewer]\nFINDING: src/a.py#L2-L1 inverted range, nit` | E_RANGE | start > end. |
+| 7 | `test-viewer` | `[test-viewer]\nFINDING: src/a.py#L5-L5 the cache key ignores the profile name\nso two profiles collide should-fix` | E_FINDING | finding wrapped across two lines: the `FINDING:` line has no trailing severity (the wrapped tail fell into ignored prose), so the line fails the shape check — keep one finding on one line. |
+| 8 | `test-viewer` | `[test-viewer] LGTM. No findings.` | E_NO_REPORT | no-findings body must be the exact sentence; extra prose makes it a body with zero findings that is not the exact sentence. |
+| 9 | `test-viewer` | `[test-viewer]\nFINDING: src/a.py#L1-L2 wrong MUST-FIX` | E_FINDING | severity is case-sensitive, lowercase only. |
+| 10 | `test-viewer` | `[test-viewer]\nFINDING: /abs/src/a.py#L1-L2 path from repo root required nit` | E_FINDING | leading `/` — path must be repo-root-relative. |
 
 ---
 
@@ -252,7 +213,7 @@ word itself does not page anyone.
   degenerate range.
 - **D4 — exact no-findings sentence, nothing else.** `No findings.` verbatim
   per Evan's words ("says exactly `No findings.`"); any trailing prose kills
-  the comment. Want to explain? File it as a `minor` finding.
+  the comment. Want to explain? File it as a nit.
 - **D5 — tag charset = Hermes' own `_VALID_PROFILE_RE`**, and tag must equal
   the recorded `author` column. Two independent anti-forgery layers per the
   fan-out card.

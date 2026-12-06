@@ -16,7 +16,7 @@ metadata:
 The Correctness role on the review fan-out reads ONE thing: the code change against its kanban
 card, and decides whether the code does what the card says it should. It is the card↔behavior
 contract checker. It is not an architect (design taste and conventions are the two Architect
-profiles' lane) and not the Test reviewer (unhandled test inputs are the `test` profile's lane).
+profiles' lane) and not the Test reviewer (unhandled test inputs are the `test-viewer` profile's lane).
 The profile tag this role signs with is `correctness` — the tentative profile name from the root
 card "Reviewer role skills: Architect (two instances), Correctness, Test" (t_40401147); if the
 name changes, only the tag changes, never the method below.
@@ -27,7 +27,7 @@ name changes, only the tag changes, never the method below.
   (the mapping of profile name → role → review prompt is built by wiring card t_25a0538e).
 - You are asked to judge whether a diff implements the card it came from.
 - Don't use for: architecture/convention/pattern findings (Architect 1 `principal-engineer`,
-  Architect 2 `architect2`); test-input coverage findings (`test`); implementing or fixing code.
+  Architect 2 `architect2`); test-input coverage findings (`test-viewer`); implementing or fixing code.
 - Out-of-lane observations: do NOT file them under `[correctness]` — a forged-lane finding
   corrupts the verdict accounting. Drop a prose line (prose is ignored by the auditor), or stay
   silent.
@@ -72,7 +72,7 @@ name changes, only the tag changes, never the method below.
    elsewhere; both create mismatches the hunk alone cannot show.
 7. **Check the regression surface.** Behavior the card never asked to change must not change:
    renamed semantics, changed defaults, widened/narrowed validation, changed return shapes in
-   shared code. A silent behavior edit outside the card's ask is `major`.
+   shared code. A silent behavior edit outside the card's ask is `must-fix`.
 8. **File every finding** in the shared format (see "Comment format" below). One defect per
    `FINDING:` line, mechanism-first prose: what the code does, what the card says, where they
    collide. No severity without a location; no location you did not open.
@@ -96,7 +96,7 @@ Run after step 7; every row cites the file#range or line where it holds, or file
 
 An assumption is anything you inferred because the card did not say. Record each one as a prose
 line in your comment (`assumed: ...` — prose is tolerated and ignored by the auditor). If an
-assumption could flip a verdict, promote it to a `moderate` finding asking the implementer to
+assumption could flip a verdict, promote it to a `should-fix` finding asking the implementer to
 state it explicitly.
 
 - [ ] Ambiguous wording in the card was resolved to the reading the code can be checked against,
@@ -120,20 +120,20 @@ state it explicitly.
 - [ ] Callers' contracts unchanged: same return shapes, exception types, and timing behavior at
       every call site you read in step 6, unless the card asked for the change.
 
-## Comment format (shared spec v2.0 — verbatim rules)
+## Comment format (shared spec v1.0 — verbatim rules)
 
 Your recorded comment author is `correctness`; the first line's tag must match it exactly —
 never sign as another reviewer. One finding per line; a wrapped finding is invalid. Paths are
 repo-root-relative (leading `/` invalid, paths with spaces unrepresentable). Always a full
 `#Lstart-Lend` range; a single-line finding is `#L42-L42`. Severity is the LAST
-space-separated token: `major` | `moderate` | `minor` | `critical`, lowercase — so never end
-comment prose with a severity word; end it with a period.
+space-separated token: `must-fix` | `should-fix` | `nit`, lowercase — so never end comment prose
+with a severity word; end it with a period.
 
 **Sample finding comment (this is the shape to post):**
 
 ```
 [correctness] Card: retry transient dispatch failures 3 times at 3s/9s/27s. Code:
-FINDING: hermes_cli/dispatch_retry.py#L88-L95 the loop runs range(MAX_RETRIES) with MAX_RETRIES=3 and sleeps BEFORE the first attempt, so the caller sees only 2 retries at 3s/6s while the card demands 3 retries at 3s/9s/27s. major
+FINDING: hermes_cli/dispatch_retry.py#L88-L95 the loop runs range(MAX_RETRIES) with MAX_RETRIES=3 and sleeps BEFORE the first attempt, so the caller sees only 2 retries at 3s/6s while the card demands 3 retries at 3s/9s/27s. must-fix
 ```
 
 **No-findings comment (exact body, nothing added):**
@@ -143,7 +143,7 @@ FINDING: hermes_cli/dispatch_retry.py#L88-L95 the loop runs range(MAX_RETRIES) w
 ```
 
 `[correctness] LGTM. No findings.` is INVALID and counts as a failed review. Want to explain
-your clean pass? That is a `minor` finding, not prose on the no-findings line.
+your clean pass? That is a `nit` finding, not prose on the no-findings line.
 
 **Before posting, run the machine proof.** Save the body to a file and check it with the
 reference checker (stdlib-only; canonical copy is the attachment `review_format_check.py` on
@@ -156,21 +156,12 @@ terminal(command="python3 <path-to>/review_format_check.py --author correctness 
 Exit 0 prints `VALID (counts)`. Fix the body until it exits 0, THEN post with
 `kanban_comment(task_id=..., body=...)`.
 
-Severity ladder (canonical definitions, from the spec v2.0; the verdict, not the finding
-line, is the blocking bit):
+Severity ladder (canonical definitions, from the spec):
 
-- `minor` — a detail is off (naming, wording, a default, a missing convenience). Never
-  blocks. (Style is normally the architects' lane; a `minor` from Correctness should still
-  tie to the card, e.g. naming that contradicts the card's vocabulary.)
-- `moderate` — one requirement partly met, or it works but is clearly worse than asked,
-  and a workaround exists. Does not block by default.
-- `major` — a core requirement of the card is not met: wrong behavior, breaks what
-  worked, no reasonable workaround. Blocks: one `major` forces a Request Changes verdict;
-  it does not page Evan.
-- `critical` — the change loses or corrupts data, exposes a secret or private data, or
-  takes a service down. Blocks, and the verdict is Escalate (`kanban_block`), which pages
-  Evan.
-`pass` is the product manager's spec-check word and is never a finding word.
+- `must-fix` — breaks the card's requirement, correctness, security, or data. Blocks approval.
+- `should-fix` — a real defect; shipping is survivable.
+- `nit` — style or preference. Never blocks. (Style is normally the architects' lane; a nit from
+  Correctness should still tie to the card, e.g. naming that contradicts the card's vocabulary.)
 
 ## Self-check before you post
 
