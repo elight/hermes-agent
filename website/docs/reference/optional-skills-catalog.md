@@ -230,6 +230,15 @@ hermes skills uninstall <skill-name>
 | [**rss-feeds**](../user-guide/skills/optional/research/research-rss-feeds.md) | Read RSS, Atom, JSON feeds; discover feeds behind a page. |
 | [**scrapling**](../user-guide/skills/optional/research/research-scrapling.md) | Scrape sites with stealth browsing and Cloudflare bypass. |
 
+## review
+
+| Skill | Description |
+|-------|-------------|
+| [**architect1-review**](../user-guide/skills/optional/review/review-architect1-review.md) | Judge architecture, conventions, and patterns; never taste. |
+| [**architect2-review**](../user-guide/skills/optional/review/review-architect2-review.md) | Judge architecture, conventions, and patterns; never taste. |
+| [**correctness-review**](../user-guide/skills/optional/review/review-correctness-review.md) | Judge whether the code does what its card says. |
+| [**test-review**](../user-guide/skills/optional/review/review-test-review.md) | Review tests for unhandled inputs and vacuous tests. |
+
 ## security
 
 | Skill | Description |
