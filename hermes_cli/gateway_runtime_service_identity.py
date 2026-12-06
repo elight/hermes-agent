@@ -27,9 +27,18 @@ SYSTEMD_OMITTED_WHEN_EMPTY = ("EnvironmentFiles", "ExecStartPre", "ExecCondition
 class Unverified(ValueError):
     """``str()`` stays the reason code callers map; ``check`` names the rule the definition broke."""
 
-    def __init__(self, check: str):
+    def __init__(self, check: str, identity_at_start: bool = False, fired: tuple = ()):
         super().__init__("service_identity_unverified")
         self.check = check
+        # True when the fired rule rejected loaded systemd properties that can change the unit's
+        # identity at start. The ensure path does not accept a single dirty sample: it re-reads
+        # the manager, and if both reads agree it corroborates the fired properties against the
+        # unit and drop-ins on disk, repairing a diverging (stale) manager parse with one
+        # ``daemon-reload`` before any refusal becomes final (the 2026-11-30 storm refused
+        # eight cards on samples the unit file did not carry). ``fired`` names the properties
+        # the rule rejected, so corroboration checks those, not the whole candidate list.
+        self.identity_at_start = identity_at_start
+        self.fired = tuple(fired)
 
 
 def _unverified(check: str) -> NoReturn:
@@ -183,6 +192,106 @@ def environment_pairs(value: str) -> dict[str, str]:
     return result
 
 
+def apply_unset_environment(env: dict[str, str], value: str) -> dict[str, str]:
+    """systemd's ``UnsetEnvironment=`` *value* (as ``systemctl show`` prints it), applied last to *env*: a
+    ``NAME`` drops the variable, a ``NAME=VALUE`` only that exact assignment (systemd.exec(5))."""
+    for item in shlex.split(value):
+        key, sep, val = item.partition("=")
+        if not sep or env.get(key) == val:
+            env.pop(key, None)
+    return env
+
+
+def _identity_at_start_mutations(props: dict[str, str]) -> list[tuple[str, str]]:
+    """The (property, loaded value) pairs in *props* that can change the unit's identity at start:
+    they alter the execution account, environment or mount namespace between verification and start,
+    and ``show`` does not expose the resulting identity. ``props`` is the manager-loaded view, not
+    the unit file: a drop-in (or ``systemctl set-property``) can set these invisibly to the file."""
+    mutations: list[tuple[str, str]] = []
+    if props["DynamicUser"] != "no":
+        mutations.append(("DynamicUser", props["DynamicUser"]))
+    mutations += [(key, value) for key in ("EnvironmentFiles", "PAMName", "RootDirectory",
+                                           "RootImage", "ExecStartPre", "ExecCondition")
+                  if (value := props[key])]
+    return mutations
+
+
+def _identity_at_start_refusal(fired: list[tuple[str, str]], props: dict[str, str]) -> str:
+    """The static candidate list hid WHICH rule fired through the whole 2026-11-30 storm; name the
+    fired property and its loaded value first, then the loaded drop-ins — the usual reason a
+    property appears that the unit file on disk does not contain."""
+    tripping = ", ".join(f"{key}={value[:80]}" for key, value in fired)
+    refusal = f"the loaded unit sets {tripping}, which can change its identity at start"
+    if dropins := (props.get("DropInPaths") or "").split():
+        refusal += "; loaded drop-ins: " + " ".join(dropins)
+    return refusal
+
+
+# Disk spellings that name the same setting as a modern property: ``EnvironmentFile=`` on
+# systemd < 257, which still loads as the ``EnvironmentFiles`` the manager reports.
+_DISK_SPELLINGS = {"environmentfile": "environmentfiles"}
+# A directive holding the property's default declares no mutation, mirroring
+# ``_identity_at_start_mutations`` (which rejects DynamicUser only when != "no").
+_DEFAULTS_WITHOUT_MUTATION = {"dynamicuser": "no"}
+
+
+def _service_section_directives(text: str) -> list[tuple[str, str]]:
+    """``(lowercased key, value)`` of every directive in the text's ``[Service]`` section, joined
+    across backslash continuations and blind to comments and other sections — how systemd loads
+    a unit fragment, because corroboration is only as honest as the parse it trusts."""
+    directives: list[tuple[str, str]] = []
+    section, pending = "", ""
+
+    def consume(line: str) -> None:
+        nonlocal section
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("#", ";")):
+            return
+        if stripped.startswith("[") and stripped.endswith("]"):
+            section = stripped[1:-1].lower()
+            return
+        if section == "service" and "=" in stripped:
+            key, _, value = stripped.partition("=")
+            directives.append((key.strip().lower(), value.strip().strip('"')))
+
+    for raw in text.splitlines():
+        line = pending + raw
+        if line.endswith("\\"):
+            pending = line[:-1]
+            continue
+        pending = ""
+        consume(line)
+    if pending:
+        consume(pending)
+    return directives
+
+
+def identity_mutations_declared_on_disk(fired, fragments) -> bool:
+    """Whether any on-disk fragment declares a fired identity-mutating property with an effect.
+
+    The manager parses each fragment at load time and keeps that copy until the next reload, so
+    disk agreeing with the loaded dirty value means the mutation is the unit's real state (a
+    reload changes nothing — refuse). Disk declaring nothing while the loaded state carries the
+    property is the stale-parse divergence of the 2026-11-30 storm, which one daemon-reload
+    repairs. A directive set to the property's default or an empty exec/env list declares no
+    mutation. Unreadable fragments declare nothing here; loading them is a separate failure."""
+    names = {name.lower() for name in fired}
+    for fragment in fragments:
+        try:
+            text = Path(fragment).read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            continue
+        for key, value in _service_section_directives(text):
+            if _DISK_SPELLINGS.get(key, key) not in names:
+                continue
+            if key in _DEFAULTS_WITHOUT_MUTATION:
+                if value != _DEFAULTS_WITHOUT_MUTATION[key]:
+                    return True
+            elif value:
+                return True
+    return False
+
+
 def verify_systemd(props: dict[str, str], manager_env: str, home: Path, *, system: bool) -> None:
     import pwd
 
@@ -191,13 +300,9 @@ def verify_systemd(props: dict[str, str], manager_env: str, home: Path, *, syste
     props = {**{key: "" for key in SYSTEMD_OMITTED_WHEN_EMPTY}, **props}
     if not all(key in props for key in SYSTEMD_IDENTITY_PROPERTIES):
         _unverified("systemctl show omitted an identity property")
-    # These can change the execution account, environment, mount namespace, or
-    # definitions at start time; show does not expose their resulting identity.
-    if props["DynamicUser"] != "no" or any(props[key] for key in (
-        "EnvironmentFiles", "PAMName", "RootDirectory", "RootImage", "ExecStartPre", "ExecCondition",
-    )):
-        _unverified("the unit can change its identity at start (DynamicUser, EnvironmentFiles, PAMName, "
-                    "RootDirectory, RootImage, ExecStartPre or ExecCondition)")
+    if fired := _identity_at_start_mutations(props):
+        raise Unverified(_identity_at_start_refusal(fired, props), identity_at_start=True,
+                         fired=tuple(key for key, _ in fired))
     user = props["User"]
     uid = os.getuid()  # windows-footgun: ok — native systemd only
     if user:
@@ -212,10 +317,7 @@ def verify_systemd(props: dict[str, str], manager_env: str, home: Path, *, syste
     inherited = environment_pairs(manager_env)
     env = inherited if not system else {k: v for k, v in inherited.items() if k in props["PassEnvironment"].split()}
     env.update(environment_pairs(props["Environment"]))
-    for item in shlex.split(props["UnsetEnvironment"]):
-        key, sep, value = item.partition("=")
-        if not sep or env.get(key) == value:
-            env.pop(key, None)
+    apply_unset_environment(env, props["UnsetEnvironment"])
     configured = env.get("HERMES_HOME", "").strip()
     if not configured:
         configured = str(_absolute(env.get("HOME") or pwd.getpwuid(uid).pw_dir) / ".hermes")
@@ -428,7 +530,39 @@ def _vbs_identity(script: str) -> tuple[str, list[str]]:
     return env.get("HERMES_HOME", ""), argv
 
 
-def verify_windows_task(xml: str | bytes, home: Path, account: str, sid: str) -> None:
+class LogonOnlyTask(Exception):
+    """The task is the one installers before the wscript launcher registered for this home: a logon
+    trigger whose single action is the installer's own ``.cmd`` wrapper. It starts the gateway at
+    logon and nothing else, so it is neither run nor a reason to refuse this home."""
+
+
+def _is_own_cmd_wrapper(command: str, arguments: str, home: Path, task_name: str) -> bool:
+    """Whether a task action is exactly ``<home>/gateway-service/<task>.cmd`` with no arguments, the
+    action ``schtasks /Create /TR <wrapper>`` registered before the task ran wscript.exe."""
+    from hermes_cli.gateway_windows import _sanitize_filename
+    value = command.strip()
+    if len(value) >= 2 and value[0] == value[-1] == '"':  # /TR quoted a wrapper path with spaces
+        value = value[1:-1]
+    if arguments.strip() or not Path(value).is_absolute():
+        return False
+    wrapper = home.resolve() / "gateway-service" / f"{_sanitize_filename(task_name)}.cmd"
+    # The file name as registered, in the folder this home resolves to: the wrapper need not exist.
+    return (os.path.normcase(Path(value).name) == os.path.normcase(wrapper.name)
+            and os.path.normcase(str(Path(value).parent.resolve())) == os.path.normcase(str(wrapper.parent)))
+
+
+def _starts_at_logon_only(task, ns: dict[str, str]) -> bool:
+    """One plain logon trigger and no restart policy: Task Scheduler starts the action at logon, once."""
+    triggers = task.find("t:Triggers", ns)
+    return (triggers is not None and len(triggers) == 1 and triggers[0].tag == '{' + ns['t'] + '}LogonTrigger'
+            and triggers[0].find("t:Repetition", ns) is None
+            and task.find("t:Settings/t:RestartOnFailure", ns) is None)
+
+
+def verify_windows_task(xml: str | bytes, home: Path, account: str, sid: str, *,
+                        task_name: str | None = None) -> None:
+    """``task_name``: the task queried. With it, this home's pre-wscript registration raises
+    ``LogonOnlyTask`` once its principal and enabled state have passed, instead of being refused."""
     import xml.etree.ElementTree as ET
 
     try:
@@ -455,6 +589,9 @@ def verify_windows_task(xml: str | bytes, home: Path, account: str, sid: str) ->
     if task.findtext("t:Settings/t:Enabled", "true", ns) != "true":
         raise ValueError("service_disabled")
     action = actions[0]
+    if task_name and action.tag == '{' + ns['t'] + '}Exec' and _starts_at_logon_only(task, ns) and _is_own_cmd_wrapper(
+            action.findtext('t:Command', '', ns), action.findtext('t:Arguments', '', ns), home, task_name):
+        raise LogonOnlyTask
     if action.tag != '{' + ns['t'] + '}Exec' or action.findtext('t:Command', '', ns).lower() not in {"wscript.exe", r"c:\windows\system32\wscript.exe"}:
         _unverified(f"the task runs {action.findtext('t:Command', '', ns) or action.tag!r}, not wscript.exe")
     args = action.findtext("t:Arguments", "", ns)

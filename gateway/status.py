@@ -23,9 +23,11 @@ from typing import Any, Callable, Iterable, NamedTuple, Optional
 from hermes_dir_acl import make_user_dir
 
 from gateway.status_inline_source import (
+    _gateway_command_subcommand,
     command_line_runs_inline_source,
     inline_bootstrap_argv,
     inline_source_flag_index,
+    profile_flag_value,
 )
 from hermes_constants import _get_platform_default_hermes_home, get_hermes_home, get_process_hermes_home
 from hermes_cli._subprocess_compat import pid_exists_stdlib, process_start_time_stdlib
@@ -272,18 +274,15 @@ def recorded_gateway_home_conflicts(
         return True
 
 
-# Mirrors hermes_cli.profiles._PROFILE_ID_RE -- duplicated so gateway identity code
-# stays import-light (hermes_constants + stdlib only).
-_PROFILE_LABEL_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
-
-
 def _profile_label_for_home(home: Path | str) -> Optional[str]:
     """Best-effort label: ``<root>/profiles/<name>`` -> name, root home -> "default", else None."""
+    from hermes_constants import PROFILE_ID_RE
+
     try:
         canonical = _canonical_hermes_home(home)
     except Exception:
         return None
-    if canonical.parent.name == "profiles" and _PROFILE_LABEL_RE.match(canonical.name):
+    if canonical.parent.name == "profiles" and PROFILE_ID_RE.match(canonical.name):
         return canonical.name
     import hermes_constants
     default_homes = (hermes_constants.get_default_hermes_root, _get_platform_default_hermes_home)
@@ -297,10 +296,12 @@ def _profile_label_for_home(home: Path | str) -> Optional[str]:
 def scoped_lock_owner_label(record: Optional[dict[str, Any]]) -> Optional[str]:
     """Profile label of a scoped-lock owner (None: PID-only wording): the validated ``profile``
     field stamped by :func:`acquire_scoped_lock`, else inferred from ``hermes_home`` (old locks)."""
+    from hermes_constants import PROFILE_ID_RE
+
     if not isinstance(record, dict):
         return None
     profile = record.get("profile")
-    if isinstance(profile, str) and _PROFILE_LABEL_RE.match(profile.strip()):
+    if isinstance(profile, str) and PROFILE_ID_RE.match(profile.strip()):
         return profile.strip()
     home = record.get("hermes_home")
     return _profile_label_for_home(home) if isinstance(home, str) and home.strip() else None
@@ -375,6 +376,10 @@ def normalize_updated_at(value: Any) -> Optional[str]:
 # ``exit_reason`` values the out-of-loop watchdogs (gateway/shutdown_watchdog.py) stamp together with
 # ``gateway_state: degraded`` right before they hard-exit a wedged process (#113372).
 WATCHDOG_EXIT_REASONS = frozenset({"loop_liveness_watchdog", "shutdown_watchdog"})
+
+
+def is_watchdog_exit_reason(reason: Any) -> bool:  # str check first: an unhashable one would raise
+    return isinstance(reason, str) and reason in WATCHDOG_EXIT_REASONS
 
 
 def retained_gateway_state(runtime: Any) -> str:
@@ -535,70 +540,6 @@ def _read_process_cmdline(pid: int) -> Optional[str]:
     return None
 
 
-def _gateway_command_subcommand(command: str | None) -> str | None:
-    """Hermes gateway lifecycle subcommand from a command line, or None. No loose substring matches
-    (``"gateway" in cmdline`` also matched ``gateway status`` / ``python -m tui_gateway``): needs a
-    Hermes entrypoint plus the ``gateway`` subcommand, or a gateway-dedicated entrypoint. Tokenizes
-    quote-aware (Windows paths with spaces); ``--profile``/``-p`` selectors are stripped anywhere in
-    argv since ``_apply_profile_override`` removes them before argparse."""
-    if not command:
-        return None
-    try:
-        raw_tokens = shlex.split(command, posix=False)
-    except ValueError:
-        raw_tokens = command.split()
-    # Strip surrounding quotes, normalize slashes + case per token.
-    cased_tokens = [t.strip("\"'").replace("\\", "/") for t in raw_tokens]
-    tokens = [t.lower() for t in cased_tokens]
-    if not tokens:
-        return None
-    basenames = [t.rsplit("/", 1)[-1] for t in tokens]
-    # ``python -c <src> … -m hermes_cli.main gateway run``: the trailing argv belongs to the program
-    # the inline source will spawn later, not to this process (#107002). Case-preserving tokens:
-    # the operand-taking ``-X``/``-W``/``-Q`` must not be conflated with ``-q``/``-b``.
-    if command_line_runs_inline_source(cased_tokens):
-        # …unless the source is a Hermes bootstrap running the entry point in THIS process (store
-        # launcher, launcher script, venv_sync re-entry): then its argv is this process's (#124318).
-        cased_tokens = inline_bootstrap_argv(cased_tokens)
-        if cased_tokens is None:
-            return None
-        tokens = [t.lower() for t in cased_tokens]
-        basenames = [t.rsplit("/", 1)[-1] for t in tokens]
-    # The launchd job's osascript wrapper (gateway_launchd.launchd_program_arguments) carries the gateway argv
-    # inside one JXA script string; the gateway itself is its child and is matched on its own command line.
-    if basenames[0] == "osascript":
-        return None
-    # Gateway-dedicated entrypoints carry no subcommand to inspect (``python -m gateway.run`` is the
-    # module spelling of the same script: its PID record renders argv as ``gateway/run.py``, and a
-    # liveness probe that read the live ``-m`` cmdline as "not a gateway" made every fixture-launched
-    # standalone owner invisible to the multiplex preflight).
-    if any(t == "gateway/run.py" or t.endswith("/gateway/run.py") for t in tokens):
-        return "run"
-    if any(tokens[i] == "-m" and tokens[i + 1] == "gateway.run" for i in range(len(tokens) - 1)):
-        return "run"
-    # Atomic Hermes' bundled desktop runner shares HERMES_HOME with the CLI; without this,
-    # `gateway run --replace` does not recognise it as a running gateway, skips the
-    # terminate-and-scoped-lock-handoff path, and collides with its still-held scoped locks
-    # (e.g. the Discord bot-token lock). See #22418.
-    if any(b == "desktop-gateway.py" for b in basenames):
-        return "run"
-    if any(b in ("hermes-gateway", "hermes-gateway.exe") for b in basenames):
-        return "run"
-    joined = " ".join(tokens)
-    if "hermes_cli.main" not in joined and "hermes_cli/main.py" not in joined and not any(
-        b in ("hermes", "hermes.exe") for b in basenames
-    ):
-        return None
-    # Drop --profile X / -p X / --profile=X / -p=X (consumes a VALUE of "gateway" too).
-    filtered = [t for i, t in enumerate(tokens) if t not in ("--profile", "-p")
-                and not t.startswith(("--profile=", "-p=")) and not (i and tokens[i - 1] in ("--profile", "-p"))]
-    if "gateway" not in filtered:
-        return None
-    # Gateway-level flags may precede the action (`gateway --accept-hooks run`); bare `gateway` runs.
-    rest = filtered[filtered.index("gateway") + 1:]
-    return None if {"-h", "--help"} & set(rest) else next((t for t in rest if not t.startswith("-")), "run")
-
-
 def gateway_spawn_intent_subcommand(command: str | None) -> str | None:
     """Gateway lifecycle subcommand a command line would EVENTUALLY launch, or None.
 
@@ -662,18 +603,6 @@ def _record_looks_like_gateway(record: dict[str, Any]) -> bool:
 def _profile_name_for_home(profile_home: Path) -> Optional[str]:
     """Profile id for ``<root>/profiles/<name>``; None for the root/default home (bare gateway)."""
     return profile_home.name if profile_home.parent.name == "profiles" else None
-
-
-def profile_flag_value(command: str) -> Optional[str]:
-    """Lowercased ``-p``/``--profile`` argument of a case-preserved command line (a bootstrap's interpreter
-    ``-P`` is no ``-p``, #127865), or None. Token equality: ``-p ops`` must not claim ``-p ops-2``."""
-    tokens = [t.lower() for t in inline_bootstrap_argv(command.split()) or command.split()]
-    for i, tok in enumerate(tokens):
-        if tok.startswith("--profile="):
-            return tok.partition("=")[2]
-        if tok in ("-p", "--profile") and i + 1 < len(tokens):
-            return tokens[i + 1]
-    return None
 
 
 _HERMES_HOME_ASSIGNMENT_RE = re.compile(r"(?:^|\s)hermes_home=(?:\"([^\"]*)\"|'([^']*)'|(\S+))")
@@ -1395,9 +1324,7 @@ def resolve_gateway_liveness(
         if alive:
             # Display-only PID: it belongs to the remote container.
             remote_pid = health_body.get("pid") if health_body else None
-            return GatewayLiveness(
-                running=True, pid=remote_pid, source="health", health_body=health_body
-            )
+            return GatewayLiveness(running=True, pid=remote_pid, source="health", health_body=health_body)
     if runtime is _UNSET:
         reader_kwargs = {"path": profile_dir / "gateway_state.json"} if scoped else {}
         runtime = guarded(_runtime_reader, **reader_kwargs)
@@ -1407,9 +1334,7 @@ def resolve_gateway_liveness(
     probe_kwargs = {"expected_home": profile_dir} if scoped else {}
     runtime_pid = guarded(_runtime_pid_probe, {} if (scoped and runtime is None) else runtime, **probe_kwargs)
     if runtime_pid is not None:
-        return GatewayLiveness(
-            running=True, pid=runtime_pid, source="runtime_status", health_body=health_body
-        )
+        return GatewayLiveness(running=True, pid=runtime_pid, source="runtime_status", health_body=health_body)
     # (4) A named profile served by the live default multiplexer: no identity files of its own, but
     # the multiplexer IS its gateway (mirrors `hermes -p X status` / `gateway list`). Unscoped, the
     # question is about the process's OWN home — which is a named profile inside a pooled

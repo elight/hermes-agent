@@ -26,6 +26,8 @@ WAKE_TURN_TIMEOUT_SECONDS = 600.0
 # is worth waiting out.
 _RETRY_DELAYS_SECONDS = (2.0, 5.0, 10.0)
 
+_RECEIPT_CHARS = 200
+
 
 def adapter_supports_push(adapter: Any) -> bool:
     """Whether this adapter can push a message to the user after a turn ends. Reads
@@ -43,6 +45,49 @@ def adapter_supports_push(adapter: Any) -> bool:
 # (``runtime_draining`` during a restart's after-turn wait or a parked profile, ``queue_full``,
 # ``session_busy``, ``stale_epoch``, ...) clears on its own: back off, never give the notice up.
 PERMANENT_REFUSAL_REASONS = frozenset({'not_found', 'invalid_params'})
+# Receipt checks whose failure is FINAL: healthy operation advances a local session's lineage
+# (parent-end + child + receipt in ONE transaction, persistence/sqlite/conversation/_store/
+# compression_publish.publish_compression_child), so a committed store is either at old valid
+# state or new valid state, never half-written. A receipt that fails one of these checks cannot
+# heal on its own; only the repair path or a delete changes those rows. Refusals from these
+# checks are therefore permanent: producers must stop retrying (t_a4202026: one dead receipt
+# produced 15,041 restore WARNINGs in one day). A storage fault (disk, half-delete) raises the
+# same reason from a DIFFERENT check and stays transient — permanence requires the check.
+PERMANENT_RECEIPT_CHECKS = frozenset({'validate_local_lineage'})
+
+
+def permanent_receipt_check(exc: BaseException) -> Optional[str]:
+    """The name of the final receipt check that raised *exc*, or None.
+
+    ``prepare_local_session`` wraps whatever the store raised, so the proof is read from the
+    whole exception chain (``__cause__``/``__context__``): a stored ``refused_check`` mark, else
+    the raising frame's function name. Only ``validate_local_lineage`` raises
+    ``storage_unavailable`` from inside the lineage validation itself; a disk fault or a
+    half-delete fails a different check and stays transient."""
+    node: Optional[BaseException] = exc
+    seen: set[int] = set()
+    while node is not None and id(node) not in seen:
+        seen.add(id(node))
+        if (marked := getattr(node, 'refused_check', None)) in PERMANENT_RECEIPT_CHECKS:
+            return marked
+        if node.__traceback__ is not None:
+            frame = node.__traceback__
+            while frame.tb_next is not None:
+                frame = frame.tb_next
+            if frame.tb_frame.f_code.co_name in PERMANENT_RECEIPT_CHECKS:
+                return frame.tb_frame.f_code.co_name
+        node = node.__cause__ or node.__context__
+    return None
+
+
+def refusal_proven_permanent(exc: Exception) -> bool:
+    """True when an ``AuthorityRefusal`` can never succeed for this destination: an unknown or
+    malformed pin (``not_found``/``invalid_params``), or a receipt refused by a check whose
+    failure is final (``PERMANENT_RECEIPT_CHECKS``). A ``session_busy``/``queue_full``/
+    ``runtime_draining``/``stale_epoch`` refusal may clear; a bare ``admission_conflict`` (the
+    route points at another session, e.g. a compression between build and delivery) is retryable
+    — the old session may still finish and retire. Permanence only on proof."""
+    return getattr(exc, 'reason', None) in PERMANENT_REFUSAL_REASONS or permanent_receipt_check(exc) is not None
 
 
 class WakeNotAccepted(RuntimeError):
@@ -51,10 +96,11 @@ class WakeNotAccepted(RuntimeError):
     adapter path refused it during a drain (None: the adapter did not accept);
     ``permanent`` is set once the refusal is proven final (``refusal_proven_permanent``)."""
 
-    def __init__(self, message: str = "internal wake not accepted by adapter", *, reason: Optional[str] = None):
+    def __init__(self, message: str = "internal wake not accepted by adapter", *, reason: Optional[str] = None,
+                 permanent: bool = False):
         super().__init__(message)
         self.reason = reason
-        self.permanent = False
+        self.permanent = permanent
 
 
 def session_owned_by_profile(config: Any, profile: Optional[str], session_id: Any) -> bool:
@@ -120,13 +166,25 @@ def _runner_draining(adapter: Any) -> bool:
     return getattr(getattr(adapter, "gateway_runner", None), "_draining", False) is True
 
 
+def _local_receipt(source: Any, display_text: str) -> dict:
+    from gateway.config import Platform
+    receipt = " ".join(str(display_text or "").split())[:_RECEIPT_CHARS]
+    if not receipt or getattr(source, "platform", None) != Platform.LOCAL:
+        return {}
+    from gateway.response_filters import INTERNAL_NOTIFICATION_DISPLAY_KIND
+    return {"display_kind": INTERNAL_NOTIFICATION_DISPLAY_KIND, "display_text": receipt}
+
+
 async def deliver_wake(adapter: Any, *, text: str, session_id: str = "", source: Any = None,
-                       notification_category: str = "result", profile: Optional[str] = None) -> None:
+                       notification_category: str = "result", profile: Optional[str] = None,
+                       display_text: str = "") -> None:
     """Deliver a wake turn to the session behind ``adapter``. ``session_id`` is the RAW session id
     (``X-Hermes-Session-Id`` / state.db key) — required for non-push adapters. ``source`` is the
     ``SessionSource`` for the synthetic event — required for push-capable adapters. ``profile``
     names the served profile that canonically owns a non-push destination; a non-default value is
     delivered in-process under the caller's profile scope (see ``_self_post_chat_completion``).
+    ``display_text`` (collapsed to one line of at most 200 characters; blank means none) becomes the
+    card on a LOCAL source's authority-admitted wake, which an idle classic CLI needs to open the turn.
     Raises on failure so the caller can rewind/retry."""
     if adapter_supports_push(adapter):
         if source is None:
@@ -138,10 +196,12 @@ async def deliver_wake(adapter: Any, *, text: str, session_id: str = "", source:
             from persistence.core.errors import AuthorityRefusal
             category = {"notification_category": notification_category} if notification_category != "result" else {}
             try:
-                if await admit_route_wake(runner, adapter, source, text, "kanban-wake", category):
+                if await admit_route_wake(runner, adapter, source, text, "kanban-wake",
+                                          category | _local_receipt(source, display_text)):
                     return  # committed to the session FIFO: never interrupts the admitted turn
             except AuthorityRefusal as exc:
-                raise WakeNotAccepted(str(exc), reason=exc.reason) from exc
+                raise WakeNotAccepted(str(exc), reason=exc.reason,
+                                      permanent=refusal_proven_permanent(exc)) from exc
         synth_event = MessageEvent(text=text, message_type=MessageType.TEXT, source=source, internal=True,
                                    metadata={"notification_category": notification_category})
         await admit_internal_event(adapter, synth_event)

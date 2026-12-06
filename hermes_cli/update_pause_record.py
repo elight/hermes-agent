@@ -713,16 +713,65 @@ def _prune_retired(path: Path) -> None:
             _retired_path(path).unlink()
 
 
+def _deleted_recorded_root(body: dict) -> Path | None:
+    """The deleted checkout named by the record's ``install_root``, or ``None`` when it is there.
+
+    A recorded root can die while its obligation is parked: prod retired a test Hermes and deleted
+    its checkout while its interrupted update's custody still owed a restart (t_37546fb7). Code
+    running from a deleted tree's non-editable dependency install still resolves
+    ``install_root()`` to it, so the identity gate keeps matching: every claim replayed the
+    dependency install for a tree that no longer exists, the gateway start then failed (exit 78
+    on a single-gateway host), and the backoff kept the debt — and the orphan install's mtime,
+    safe from the janitor's freshness guard — alive forever. A deleted root can never complete
+    an obligation, so it is never claimed: the custody is dropped where every replay path
+    (:func:`recover`, :func:`adopt_orphans`) passes through this gate.
+    """
+    recorded = body.get("install_root")
+    if not recorded:
+        return None
+    root = Path(recorded)
+    return None if root.is_dir() else root
+
+
+def _custody_profiles(token: dict) -> str:
+    """Who the obligation names, for the drop line: a home under ``profiles/`` names its profile,
+    anything else is named by its home. Pure path shape — no filesystem, no import: a log path
+    in a recovery boundary must not do I/O that can fail."""
+    names = {str(name) for name in (token.get("profiles") or {})}
+    names |= {str(name) for name in (token.get("cold_start_profiles") or [])}
+    for key in ("unmapped", "posix_units"):
+        for entry in token.get(key) or []:
+            home = str(entry.get("home") or "")
+            path = Path(home)
+            names.add(path.name if path.parent.name == "profiles" else home or "unknown")
+    return ", ".join(sorted(names)) or "no named profile"
+
+
+def _drop_deleted_checkout(path: Path, src: Path, body: dict, root: Path) -> None:
+    """Complete an obligation whose recorded checkout is gone (call under the mutex): the replay
+    would reinstall dependencies into a tree that is not there and fail to start the gateway,
+    forever. One clear line names the profiles, the root and the reason."""
+    _retire(path, [(src, body)])
+    print(f"  ↷ Dropped paused-gateway custody: the recorded project root {root} no longer exists"
+          f" (profiles: {_custody_profiles(body['token'])}); no dependency install and no gateway"
+          " restart were attempted", file=sys.stderr)
+
+
 def claim(src: Path) -> tuple[Path, dict] | None:
     """Take *src* (an orphaned record or a dead claimer's claim) for this process; ``None`` when a
     concurrent launch won it or holds the mutex. The claim is published with our identity inside,
-    then the source is retired; a crash between leaves a same-id copy :func:`_redundant` drops."""
+    then the source is retired; a crash between leaves a same-id copy :func:`_redundant` drops.
+    An obligation whose recorded checkout no longer exists is retired here, never claimed:
+    :func:`_deleted_recorded_root`."""
     path = record_path()
     mine = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.claim")
     try:
         with _mutex():
             body = read(src)
             if body is None or body.get("install_root") != str(install_root()):
+                return None
+            if (gone := _deleted_recorded_root(body)) is not None:
+                _drop_deleted_checkout(path, src, body, gone)
                 return None
             _found, held, redundant = _survey(path)
             if src in held or src in redundant or src not in {s for s, _ in _found}:

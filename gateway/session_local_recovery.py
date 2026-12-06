@@ -65,7 +65,13 @@ def _refused_check(exc):
 
 
 class _ReceiptRefused(AuthorityRefusal):
-    """A refused receipt ``restore_local_session`` already logged with its failing check."""
+    """A refused receipt ``restore_local_session`` already logged with its failing check.
+
+    ``refused_check`` names the check that proved the refusal FINAL (set when
+    ``wake.permanent_receipt_check`` matches), so the mark stays visible to wake producers
+    when the exception is re-raised from the process-wide record."""
+
+    refused_check: str | None = None
 
 
 class _CatchUpPending(AuthorityRefusal):
@@ -169,21 +175,25 @@ def _stray_route_target(authority, receipt, session_id):
     return True
 
 
-def restore_local_session(authority, sid):
-    from gateway.session_authority import LiveSession
-    from gateway.session_local import LocalSessionAdapter
+def prepare_local_session(authority, sid, *, catch_up=True):
+    """Blocking receipt validation, with no live-session publication.
+
+    Startup uses ``catch_up=False``: any intervening compression is handed back to the
+    coordinator, never adopted as an untracked write merely because this is a worker.
+    """
     from gateway.session_policy import restore_policy
     try:
         # The catch-up writes, so the receipt as stored must already be this owner's (#140060).
         receipt, source, route, entry = owned_receipt(authority, sid)
-        chat_id, store = source.chat_id, authority.runner.session_store
-        adopted = _with_untracked_compression(authority, sid, receipt)
+        adopted = _with_untracked_compression(authority, sid, receipt) if catch_up else receipt
         policy = restore_policy(adopted['policy'])
         if adopted is not receipt:  # re-read after a catch-up: check the copy that will be served
             receipt, entry = adopted, _checked_entry(authority, adopted, source, route)
-        target = entry.session_id
         from gateway.session_local_adoption import _binding
-        authority_persistence(authority).bindings.validate_lineage(_binding(receipt))
+        bindings, binding = authority_persistence(authority).bindings, _binding(receipt)
+        if not catch_up and bindings.compression_adoptable(binding):
+            raise _CatchUpPending('storage_unavailable')
+        bindings.validate_lineage(binding)
     except _CatchUpPending:
         raise
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
@@ -192,6 +202,34 @@ def restore_local_session(authority, sid):
         if isinstance(exc, AuthorityRefusal):
             raise _ReceiptRefused(exc.reason, field=exc.field, detail=exc.detail) from exc
         raise _ReceiptRefused('storage_unavailable') from exc
+    return receipt, source, route, entry, policy
+
+
+def restore_local_session(authority, sid):
+    cached = _permanent_receipt_refusals.get(sid)
+    if cached is not None:
+        # Refused by a FINAL check earlier in this process (t_a4202026): re-running the restore
+        # would read the same immutable rows to the same answer, and re-logging it produced
+        # 15k WARNINGs/day behind one dead receipt. The stored exception carries the original
+        # raise-site, so every consumer's log and permanence proof sees the check that fired.
+        raise cached
+    try:
+        prepared = prepare_local_session(authority, sid)
+        return publish_local_session(authority, sid, prepared)
+    except _ReceiptRefused as refused:
+        from gateway.wake import permanent_receipt_check
+        if (check := permanent_receipt_check(refused)) is not None:
+            refused.refused_check = check  # the proof survives for the producer's log
+            _permanent_receipt_refusals[sid] = refused
+        raise
+
+
+def publish_local_session(authority, sid, prepared, *, route_proof=None):
+    """Publish on the owner loop. Startup supplies a locked, read-only route proof."""
+    from gateway.session_authority import LiveSession
+    from gateway.session_local import LocalSessionAdapter
+    receipt, source, route, entry, policy = prepared
+    chat_id, target, store = source.chat_id, entry.session_id, authority.runner.session_store
     adapter = local_adapter(authority)
     if not isinstance(adapter, LocalSessionAdapter) or adapter.authority is not authority:
         raise AuthorityRefusal('runtime_draining')
@@ -199,11 +237,13 @@ def restore_local_session(authority, sid):
     from gateway.session_history_mount import is_history_mount
     if live is None or is_history_mount(live):
         source = adapter.kept_source(source)
-        with store._lock:
-            store._ensure_loaded_locked()
+        with store._lock if route_proof is None else contextlib.nullcontext():
+            if route_proof is None:
+                store._ensure_loaded_locked()
             current = store._entries.get(route)
             if current is not None and current.session_id != target:
-                if not _stray_route_target(authority, receipt, current.session_id):
+                if not (_stray_route_target(authority, receipt, current.session_id)
+                        if route_proof is None else route_proof[1]):
                     raise AuthorityRefusal('admission_conflict')
                 current = None
             # The receipt is the creation copy; a persisted entry for the same target keeps the
@@ -229,15 +269,16 @@ def restore_local_session(authority, sid):
     elif _route_already_restored(store, route, target, receipt.get('lineage', [sid])):
         pass  # every claim of a live session lands here: no write, so no wait on the store lock
     else:
-        with store._lock:
-            current = store._entry_locked(route)
+        with store._lock if route_proof is None else contextlib.nullcontext():
+            current = store._entry_locked(route) if route_proof is None else store._entries.get(route)
             if current is None:
                 # A route the loaded store cannot see (an older release's scope, a pruned row) is the
                 # receipt's to rebuild, as on a cold restore: refusing wedges every claim until a restart.
                 entry.origin = source
                 store._entries[route] = entry
             elif (current.session_id not in receipt.get('lineage', [sid])
-                    and not _stray_route_target(authority, receipt, current.session_id)):
+                    and not (_stray_route_target(authority, receipt, current.session_id)
+                             if route_proof is None else route_proof[1])):
                 raise AuthorityRefusal('admission_conflict')
             else:
                 current.session_id = target
@@ -425,15 +466,40 @@ def reset_local_session(store, old_entry, session_id, now, display_name):
     return entry
 
 
+# Receipts this process has seen refused by a FINAL lineage check (t_a4202026). The store rows
+# behind such a refusal do not change on their own, so a second restore would answer identically:
+# the background completion path keeps the marked refusal here and answers every later wake from
+# it — one WARNING per session per process, then quiet. A gateway restart clears it and may
+# re-check once. Direct callers (a viewer's touch, startup recovery) still get the refusal raised.
+_permanent_receipt_refusals: dict = {}
+
+
+def permanent_receipt_refusal(session_id):
+    """The marked permanent refusal recorded for *session_id* in this process, else None.
+    Read-only and cheap: wake producers consult it before falling through to a path that
+    rewinds forever. The stored exception keeps its original raise-site traceback, so the
+    producer's log names the same check the first refusal did."""
+    return _permanent_receipt_refusals.get(session_id)
+
+
 def restore_completion_route(runner, session_key):
     """Background work that outlived its local session reports after a restart: boot left that ended
     session unrestored, so restore it first, as ``authorize`` does on a viewer's first touch, and its
-    completion is noted on it as before. Anything else is left to the delivery's own checks."""
+    completion is noted on it as before. Anything else is left to the delivery's own checks.
+
+    A receipt refused by a FINAL check (``wake.PERMANENT_RECEIPT_CHECKS``) is recorded and never
+    re-attempted in this process: the stored rows behind it do not change on their own, and the old
+    suppress-without-record turned one dead receipt into ~36 restores and WARNINGs a minute, forever
+    (t_a4202026). One WARNING per session per process, then quiet — ADR-239's ``announce()`` pattern
+    on the llmbox side; a gateway restart clears the record and may re-check once. Transient refusals
+    are NOT recorded: they may clear, and stay today's suppress-and-let-the-producer-retry."""
     from gateway.run import _parse_session_key
     from gateway.session_authorities import active_authority
     authority, parsed = active_authority(runner), _parse_session_key(session_key) or {}
     if authority is None or parsed.get('platform') != Platform.LOCAL.value or parsed['chat_id'] in authority.sessions:
         return
+    if parsed['chat_id'] in _permanent_receipt_refusals:
+        return  # the restore and its WARNING ran once in this process, not once per producer wake
     with contextlib.suppress(AuthorityRefusal):
         restore_local_session(authority, parsed['chat_id'])
 

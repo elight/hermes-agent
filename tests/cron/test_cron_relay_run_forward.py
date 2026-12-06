@@ -132,6 +132,16 @@ class TestForwardRelayFrontedRun:
             )
         assert sent["json"] == {"prompt": "focus on EU numbers"}
 
+    def test_paused_job_is_not_forwarded(self):
+        """The gateway's run route resumes the job and a local run has no relay sender: refuse."""
+        paused = {"id": "j1", "enabled": False, "state": "paused", "paused_at": "2026-11-24T00:00:00"}
+        with patch.object(
+            cronjob_tools, "_relay_fronted_delivery_platforms", return_value={"discord"}
+        ), patch("httpx.post") as post:
+            out = json.loads(cronjob_tools._forward_relay_fronted_run(paused))
+        post.assert_not_called()
+        assert out == {"success": False, "error": "Job is paused/disabled; resume it before running."}
+
 
 
 class TestManualRunPromptConsumption:
@@ -197,11 +207,15 @@ class TestManualRunPromptConsumption:
 
 
 class TestTriggerJobPromptStamp:
-    def test_trigger_stamps_and_mark_run_clears(self, tmp_path, monkeypatch):
+    def test_trigger_stamps_and_mark_run_clears(self, tmp_path, monkeypatch, request):
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
         import cron.jobs as jobs_mod
         import importlib
+        from tests._fixtures.module_state import snapshot_for_restore
 
+        # Undo the reload on teardown so later tests keep their import-time
+        # module identities (see tests/_fixtures/module_state).
+        request.addfinalizer(snapshot_for_restore(jobs_mod))
         importlib.reload(jobs_mod)
         job = jobs_mod.create_job(
             prompt="daily report", schedule="0 9 * * *", name="stamp-test"
@@ -215,11 +229,15 @@ class TestTriggerJobPromptStamp:
         assert "manual_run_prompt" not in after
         assert "manual_run_at" not in after
 
-    def test_retrigger_without_prompt_clears_stale_stamp(self, tmp_path, monkeypatch):
+    def test_retrigger_without_prompt_clears_stale_stamp(self, tmp_path, monkeypatch, request):
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
         import cron.jobs as jobs_mod
         import importlib
+        from tests._fixtures.module_state import snapshot_for_restore
 
+        # Undo the reload on teardown so later tests keep their import-time
+        # module identities (see tests/_fixtures/module_state).
+        request.addfinalizer(snapshot_for_restore(jobs_mod))
         importlib.reload(jobs_mod)
         job = jobs_mod.create_job(
             prompt="daily report", schedule="0 9 * * *", name="stamp-test-2"

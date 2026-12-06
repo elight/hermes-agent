@@ -398,6 +398,21 @@ class TestCreateProfile:
         assert not any((profile_dir / "cron").iterdir())
         assert yaml.safe_load((profile_dir / "config.yaml").read_text(encoding="utf-8-sig"))["model"] == "test"
 
+    def test_clone_all_does_not_carry_the_sources_backend_migration(self, profile_env):
+        """The migration record and its backups name the source home's files and units: a clone that
+        inherited them would restore or roll back the source from the clone."""
+        default_home = profile_env / ".hermes"
+        (default_home / "config.yaml").write_text("model: test", encoding="utf-8")
+        (default_home / "backend_migration.json").write_text(json.dumps({"state": "done"}), encoding="utf-8")
+        (default_home / "backend_migration").mkdir()
+        (default_home / "backend_migration" / "env.bak").write_text("KEY=value\n", encoding="utf-8")
+
+        profile_dir = create_profile("coder", clone_all=True, no_alias=True)
+
+        assert not (profile_dir / "backend_migration.json").exists()
+        assert not (profile_dir / "backend_migration").exists()
+        assert (profile_dir / "config.yaml").exists()
+
     def test_clone_all_does_not_inherit_the_source_screen_or_browser_process_artifacts(self, profile_env):
         """A clone keeps browser data, never the source's screen or Chromium runtime files."""
         default_home = profile_env / ".hermes"
@@ -877,6 +892,14 @@ class TestListProfiles:
         synchronous ``list_profiles()`` still walks and reports the fresh number."""
         import threading
         import tui_gateway.server as srv
+        from hermes_cli.profiles import roster_cache
+
+        # This file pins lazy skill-count semantics, not roster-cache TTL. The
+        # process-wide roster cache would serve a pre-refresh preview for up to
+        # one TTL (test_profiles_list_cache.py owns those semantics), so bypass
+        # it here: every polled read walks, and skill-count visibility timing is
+        # the only thing under test.
+        monkeypatch.setattr(roster_cache, "get_roster_list_ttl_s", lambda: 0.0)
 
         skills = profile_env / ".hermes" / "skills" / "cat"
         for i in range(3):
@@ -1703,7 +1726,8 @@ class TestProfilesToServe:
     def test_default_profile_with_key_still_served_with_one_warning(self, profile_env, caplog):
         """The default profile IS the host: the key is ignored (still served, never
         standalone) with exactly one warning per process."""
-        profiles._STANDALONE_WARNED = False
+        from hermes_cli.profiles import standalone as standalone_mod
+        standalone_mod._STANDALONE_WARNED = False  # lives in the topic module since the package split
         default_home = _get_default_hermes_home()
         (default_home / "config.yaml").write_text("gateway:\n  standalone: true\n", encoding="utf-8")
         caplog.clear()

@@ -27,6 +27,7 @@ def review_worker(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> str:
     kb.init_db()
     with kbc.connect() as conn:
         task_id = kb.create_task(conn, title="Review tool contract", assignee="builder")
+        kb.add_comment(conn, task_id, "fixture", "deliverable: none")
         task = kb.claim_task(conn, task_id, claimer="builder:1")
         assert task is not None
     monkeypatch.setenv("HERMES_KANBAN_TASK", task_id)
@@ -130,6 +131,7 @@ def test_review_cli_round_trip_preserves_handoff(
 
     with kbc.connect() as conn:
         task_id = kb.create_task(conn, title="CLI review", assignee="builder")
+        kb.add_comment(conn, task_id, "fixture", "deliverable: none")
         implementation = kb.claim_task(conn, task_id, claimer="builder:1")
         assert implementation is not None
     monkeypatch.setenv("HERMES_KANBAN_TASK", task_id)
@@ -147,7 +149,7 @@ def test_review_cli_round_trip_preserves_handoff(
         assert task.assignee == "reviewer"
         handoff = kb.latest_run(conn, task_id)
         assert handoff is not None
-        assert handoff.metadata == {"tests_run": 3}
+        assert handoff.metadata == {"tests_run": 3, "deliverables_warning": "no manifest"}
         review = kb.claim_review_task(conn, task_id, claimer="reviewer:1")
         assert review is not None
     monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(review.current_run_id))
@@ -174,6 +176,7 @@ def test_domain_and_cli_review_handoffs_redact_before_persistence(
 
     with kbc.connect() as conn:
         direct_id = kb.create_task(conn, title="direct redaction", assignee="builder")
+        kb.add_comment(conn, direct_id, "fixture", "deliverable: none")
         direct_run = kb.claim_task(conn, direct_id)
         assert direct_run is not None
         assert kb.request_review(
@@ -211,6 +214,7 @@ def test_domain_and_cli_review_handoffs_redact_before_persistence(
         assert secret not in json.dumps(event.payload)
 
         cli_id = kb.create_task(conn, title="CLI redaction", assignee="builder")
+        kb.add_comment(conn, cli_id, "fixture", "deliverable: none")
     cli_output = kc.run_slash(
         f'request-review {cli_id} --summary "cli {secret}" '
         f"--metadata '{{\"token\":\"{secret}\"}}'"
@@ -242,7 +246,7 @@ def test_cli_reopen_review_is_transition_first_and_redacts_reason(
     with kbc.connect() as conn:
         invalid_id = kb.create_task(conn, title="not review", assignee="builder")
         review_id = kb.create_task(conn, title="review", assignee="builder")
-        assert kb.request_review(conn, review_id, summary="ready")
+        assert kb.request_review(conn, review_id, summary="ready", force=True)
 
     invalid_output = kc.run_slash(
         f'reopen-review {invalid_id} --reason "invalid {secret}"'
@@ -283,6 +287,7 @@ def test_goal_mode_review_handoff_cannot_bypass_judge(
             assignee="builder",
             goal_mode=True,
         )
+        kb.add_comment(conn, tool_task, "fixture", "deliverable: none")
         claimed = kb.claim_task(conn, tool_task, claimer="builder:1")
         assert claimed is not None
     monkeypatch.setenv("HERMES_KANBAN_TASK", tool_task)
@@ -318,6 +323,7 @@ def test_goal_mode_review_handoff_cannot_bypass_judge(
             assignee="builder",
             goal_mode=True,
         )
+        kb.add_comment(conn, cli_task, "fixture", "deliverable: none")
         cli_claimed = kb.claim_task(conn, cli_task, claimer="builder:2")
         assert cli_claimed is not None
     monkeypatch.setenv("HERMES_KANBAN_TASK", cli_task)
@@ -381,12 +387,14 @@ def test_cli_and_dashboard_receive_graph_aware_deadlock_diagnostic(
 
     with kbc.connect() as conn:
         parent_id = kb.create_task(conn, title="Implementation", assignee="builder")
+        kb.add_comment(conn, parent_id, "fixture", "deliverable: none")
         child_id = kb.create_task(
             conn,
             title="Review",
             assignee="reviewer",
             parents=[parent_id],
         )
+        kb.add_comment(conn, child_id, "fixture", "deliverable: none")
         parent = kb.claim_task(conn, parent_id, claimer="builder:1")
         assert parent is not None
         assert kb.block_task(
