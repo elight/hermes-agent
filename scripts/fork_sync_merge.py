@@ -39,7 +39,9 @@ Non-negotiable rules encoded here:
 - A conflicted merge is aborted and the target branch left byte-for-byte as it
   was found: nothing is committed, nothing is pushed. The same clean-stop
   applies when the remote tip moved while we were merging (we bail instead of
-  racing), and when the mirror cannot fast-forward.
+  racing), when the mirror cannot fast-forward, and when the fork refuses the
+  mirror push (the tick stops before upstream enters nmm through a pointer
+  that never moved).
 - Every stop that a human must see files one kanban card, deduplicated by an
   idempotency key of ``<kind>:<sha>`` so one break gives one card, not one per
   cron tick. ``FORKSYNC_CARD_MODE=print`` writes the card to stdout instead —
@@ -157,8 +159,42 @@ class Git:
         return sorted(line for line in porcelain.splitlines() if line)
 
 
-def ensure_clone(cfg: Config) -> Git:
-    """Create or adopt the automation's private clone. Never the canonical clone."""
+def recover_state_clone(git: Git) -> None:
+    """Heal a crashed merge before it wedges every later tick.
+
+    If the process dies between ``git merge`` and its commit/abort, the clone
+    keeps MERGE_HEAD and a conflicted index; the next tick's ``checkout -B``
+    then dies ("you need to resolve your current index first") and every
+    later run exits 20 until a human resets by hand. Heal at run start
+    instead. The wipe is gated on the clone carrying our own identity: a
+    checkout that someone else is using is never reset by us.
+    """
+    merge_head = Path(git.out("rev-parse", "--git-path", "MERGE_HEAD"))
+    if not merge_head.is_absolute():
+        merge_head = git.repo_dir / merge_head
+    mid_merge = merge_head.exists()
+    dirty = git.run("status", "--porcelain", check=False).stdout.splitlines()
+    if not mid_merge and not dirty:
+        return
+    name = git.run("config", "--local", "user.name", check=False).stdout.strip()
+    if name != IDENTITY[0]:
+        raise GitError(
+            f"{git.repo_dir} is mid-merge or dirty and does not carry the "
+            f"'{IDENTITY[0]}' identity; refusing to reset a checkout that may "
+            f"be somebody else's work in progress")
+    git.run("merge", "--abort", check=False)
+    git.run("reset", "--hard", "HEAD", check=False)
+    log("state_clone_recovered", mid_merge=mid_merge, dirty_files=len(dirty))
+
+
+def ensure_clone(cfg: Config, recover: bool = True) -> Git:
+    """Create or adopt the automation's private clone. Never the canonical clone.
+
+    ``recover`` heals a crashed merge (see ``recover_state_clone``). Only
+    commands that hold the merge lock may pass True: report-deploy-fail
+    runs past the lock on purpose, and healing a mid-merge clone it finds
+    could abort another process's LIVE merge.
+    """
     cfg.state_dir.parent.mkdir(parents=True, exist_ok=True)
     git = Git(cfg.state_dir)
     if not (cfg.state_dir / ".git").is_dir():
@@ -179,6 +215,8 @@ def ensure_clone(cfg: Config) -> Git:
             f"{cfg.state_dir} upstream is {git.out('remote', 'get-url', 'upstream')}, "
             f"not {cfg.upstream_url}; refuse to mirror from the wrong repo"
         )
+    if recover:
+        recover_state_clone(git)  # before identity re-stamping: only wipe our own mess
     git.run("config", "--local", "user.name", IDENTITY[0])
     git.run("config", "--local", "user.email", IDENTITY[1])
     return git
@@ -382,33 +420,71 @@ def cmd_merge_main(git: Git, cfg: Config) -> Exit:
     return merge_branch(git, cfg, source_ref, source_sha, "main->nmm")
 
 
-def cmd_sync_upstream(git: Git, cfg: Config) -> Exit:
-    upstream_sha = fetch_upstream_main(git)
+def _stop_mirror_push(cfg: Config, upstream_sha: str) -> None:
+    """Book the one stop that leaves the mirror pointer where it was.
+
+    ``push_ref`` has already logged the refusal itself; this adds the card.
+    A mirror the automation cannot move is invisible otherwise, and the
+    whole tick is about to stop because of it.
+    """
+    file_card(
+        "mirror-push", upstream_sha,
+        f"fork-sync: {cfg.mirror_branch} could not be moved to {upstream_sha[:10]}",
+        f"The fork refused the push that moves `{cfg.mirror_branch}` to upstream main "
+        f"({upstream_sha}). The tick stopped here: nothing was merged into "
+        f"`{cfg.target_branch}`, so the law `{cfg.target_branch} = main + "
+        f"{cfg.mirror_branch}` still holds — it just describes yesterday's upstream.\n\n"
+        f"Check branch protection and push rights on `{cfg.mirror_branch}`. This "
+        f"script reports refusals and never overrides them; re-run "
+        f"`sync-upstream` once the push can land.",
+    )
+    log("mirror_push_refused_stop", mirror=cfg.mirror_branch, to=upstream_sha[:10])
+
+
+def _advance_mirror(git: Git, cfg: Config, upstream_sha: str) -> tuple[Exit, str]:
+    """Move the mirror to the upstream tip; report (stop-code, sha to merge).
+
+    Exit.OK plus the mirror SHA when nmm may merge it; (stop-code, "") when
+    a human is needed. A refused push stops the whole tick, not just the
+    mirror leg: the branch law is ``nmm = main + upstream-main``, so merging
+    upstream into nmm while the mirror pointer is stale would let the two
+    fork branches tell different stories about where upstream is — and the
+    log would book ``mirror_fast_forwarded`` for a push that never happened.
+    """
     mirror_tip = fetch_fork_ref(git, cfg.mirror_branch)
     if mirror_tip is None:
-        push_ref(git, upstream_sha, cfg.mirror_branch, cfg)
+        if not push_ref(git, upstream_sha, cfg.mirror_branch, cfg):
+            _stop_mirror_push(cfg, upstream_sha)
+            return Exit.PUSH_REJECTED, ""
         log("mirror_created", mirror=upstream_sha[:10])
-        mirror_sha = upstream_sha
-    elif git.contains(mirror_tip, upstream_sha):
-        push_ref(git, upstream_sha, cfg.mirror_branch, cfg)
+        return Exit.OK, upstream_sha
+    if git.contains(mirror_tip, upstream_sha):
+        if not push_ref(git, upstream_sha, cfg.mirror_branch, cfg):
+            _stop_mirror_push(cfg, upstream_sha)
+            return Exit.PUSH_REJECTED, ""
         log("mirror_fast_forwarded", mirror=mirror_tip[:10], to=upstream_sha[:10])
-        mirror_sha = upstream_sha
-    elif mirror_tip == upstream_sha:
+        return Exit.OK, upstream_sha
+    if mirror_tip == upstream_sha:
         log("mirror_current", mirror=mirror_tip[:10])
-        mirror_sha = upstream_sha
-    else:
-        file_card(
-            "mirror-not-ff", upstream_sha,
-            f"fork-sync: {cfg.mirror_branch} cannot fast-forward to {upstream_sha[:10]}",
-            f"The mirror branch `{cfg.mirror_branch}` (fork tip {mirror_tip[:10]}) is not an "
-            f"ancestor of upstream main ({upstream_sha[:10]}). The mirror law says upstream "
-            f"main is mirrored verbatim by fast-forward only, so automation refused. Either "
-            f"our commits landed on the mirror (they must not) or upstream rewrote history. "
-            f"A human decides which side is wrong; this script never force-pushes.",
-        )
-        log("mirror_not_ff", fork=mirror_tip[:10], upstream=upstream_sha[:10])
-        return Exit.NOT_FF
+        return Exit.OK, upstream_sha
+    file_card(
+        "mirror-not-ff", upstream_sha,
+        f"fork-sync: {cfg.mirror_branch} cannot fast-forward to {upstream_sha[:10]}",
+        f"The mirror branch `{cfg.mirror_branch}` (fork tip {mirror_tip[:10]}) is not an "
+        f"ancestor of upstream main ({upstream_sha[:10]}). The mirror law says upstream "
+        f"main is mirrored verbatim by fast-forward only, so automation refused. Either "
+        f"our commits landed on the mirror (they must not) or upstream rewrote history. "
+        f"A human decides which side is wrong; this script never force-pushes.",
+    )
+    log("mirror_not_ff", fork=mirror_tip[:10], upstream=upstream_sha[:10])
+    return Exit.NOT_FF, ""
 
+
+def cmd_sync_upstream(git: Git, cfg: Config) -> Exit:
+    upstream_sha = fetch_upstream_main(git)
+    status, mirror_sha = _advance_mirror(git, cfg, upstream_sha)
+    if status is not Exit.OK:
+        return status
     source_ref = f"refs/remotes/origin/{cfg.mirror_branch}"
     if not cfg.dry_run:
         git.run("update-ref", source_ref, mirror_sha)
@@ -430,9 +506,13 @@ def cmd_check_ci(git: Git, cfg: Config) -> Exit:
     if target_sha is None:
         raise GitError(f"fork branch {cfg.target_branch} not found")
     status = _gh_status(target_sha)
+    # GitHub reports a job that never ran (infra killed, timeout, bad config)
+    # as state "error", not "failure". Both mean the gate did not pass; a
+    # check that cards only on "failure" stays silent exactly when the CI
+    # plumbing itself broke.
     failing = [row for row in status.get("statuses", [])
                if str(row.get("context", "")).startswith(WOODPECKER_CONTEXT_PREFIX)
-               and row.get("state") == "failure"]
+               and row.get("state") in ("failure", "error")]
     if not failing:
         log("ci_ok_or_pending", target=target_sha[:10],
             state=str(status.get("state", "unknown")))
@@ -589,6 +669,9 @@ def acquire_lock(state_dir: Path):
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         handle.close()
+        # A skipped tick is not a silent tick: a wedged lock holder is
+        # exactly the situation the log must make visible.
+        log("lock_held_skip", lock=str(lock_path))
         raise SystemExit(int(Exit.OK))
     return handle
 
@@ -653,7 +736,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         git: Git | None
         try:
-            git = ensure_clone(cfg)
+            # recover=not report: the report path runs past the lock, and a
+            # mid-merge clone it finds there may be a LIVE merge, not a crash.
+            git = ensure_clone(cfg, recover=not report)
         except GitError as err:
             if not report:
                 raise
