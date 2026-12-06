@@ -144,3 +144,34 @@ def test_non_table_project_key_uses_the_legacy_manifest_declaration(tmp_path):
 
     assert declaration.pyproject is None
     assert declaration.requirements == ("fixturedep>=1,<2",)
+
+
+def test_native_manifest_cache_serves_repeats_and_refuses_stale_bytes(tmp_path, monkeypatch):
+    """Repeated reads skip the YAML parse; any file change re-parses; callers own their dict."""
+    from pm import plugin_declarations
+
+    monkeypatch.setattr(plugin_declarations, "_manifest_cache", {})
+    manifest = tmp_path / "plugin.yaml"
+    manifest.write_text("name: first\ndepends:\n  - requests\n", encoding="utf-8")
+    first = plugin_declarations.read_native_manifest(manifest)
+    assert plugin_declarations.read_native_manifest(manifest) == first
+
+    first["name"] = "mutated"  # a caller's edit must not reach the cache or the next reader
+    assert plugin_declarations.read_native_manifest(manifest)["name"] == "first"
+
+    # Same size, replaced bytes: the stat signature moved, so the cache must re-read.
+    manifest.write_text("name: second\ndepends:\n  - urllib3\n", encoding="utf-8")
+    os.utime(manifest, ns=(manifest.stat().st_atime_ns, manifest.stat().st_mtime_ns + 10**9))
+    assert plugin_declarations.read_native_manifest(manifest)["name"] == "second"
+
+
+def test_native_manifest_cache_preserves_error_semantics(tmp_path, monkeypatch):
+    from pm import plugin_declarations
+
+    monkeypatch.setattr(plugin_declarations, "_manifest_cache", {})
+    manifest = tmp_path / "plugin.yaml"
+    manifest.write_text("- not a mapping\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="must be a mapping"):
+        plugin_declarations.read_native_manifest(manifest)
+    with pytest.raises(ValueError, match="Could not read plugin manifest"):
+        plugin_declarations.read_native_manifest(tmp_path / "absent" / "plugin.yaml")
