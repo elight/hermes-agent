@@ -100,15 +100,17 @@ async def run_task(connection, params):
     from persistence_assembly import store_location
     authority = connection.authority
     store = authority_persistence(authority)
-    # Resolved off-loop up front: no await separates the saved-claim check from session
-    # creation. The Kanban claim check and its marker share one off-loop transaction; a
-    # concurrent retry of the same attempt meets that marker (same session) or a stale claim.
+    # Resolved off-loop up front. The saved-claim read and policy build below may await: a
+    # concurrent retry of the same attempt cannot fork a session — the id is deterministic per
+    # (profile, subject, request_id), bindings.reserve arbitrates the losing creation, and the
+    # claim check and its marker share one off-loop transaction (admit_claim) that re-validates
+    # everything the advisory reads saw.
     owner_db = str(await asyncio.to_thread((store_location(store.scope) or store.scope.profile_dir).resolve))
     # The dispatcher attempt is the durable request identity, including after the
     # task closes. Retry checks the saved claim, never reinterprets updated cards.
     request_id = 'kanban:' + json.dumps([params.get('board'), params.get('task_id'), params.get('run_id')], separators=(',', ':'))
     sid = local_session_id(authority.profile_id, connection.actor.subject, request_id)
-    saved = store.bindings.receipt(sid) if store.sessions.get(sid) is not None else None
+    saved = await asyncio.to_thread(lambda: store.bindings.receipt(sid) if store.sessions.get(sid) is not None else None)
     if saved is not None:
         policy = restore_policy(saved.policy)
         context = json.loads(policy.kanban_json or '{}')
@@ -118,7 +120,7 @@ async def run_task(connection, params):
         from gateway.session_local_recovery import restore_local_session
         ref = restore_local_session(authority, sid)
     else:
-        policy, private = build_kanban_policy(connection, params, _load_gateway_config())
+        policy, private = await asyncio.to_thread(lambda: build_kanban_policy(connection, params, _load_gateway_config()))
         ref = create_local_session(authority, connection.actor, {'request_id': request_id},
                                    trusted_policy=policy, trusted_secrets=private)
     from hermes_cli.kanban_db_connect import connect_closing
