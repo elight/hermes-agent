@@ -177,3 +177,5 @@ def main(argv: list[str] | None = None, *, gh: Any = None,
 
 if __name__ == "__main__":
     sys.exit(main())
+# probe: t_04714e3c gate acceptance (no upstream-touched annotation on this PR on purpose)
+# probe: gate acceptance for t_04714e3c (intentionally unannotated)
