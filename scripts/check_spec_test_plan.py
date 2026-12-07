@@ -6,17 +6,22 @@ t_d368bbd5) writes requirements as ``R-<n>:`` lines and a test plan as
 ``TP-<n> (covers R-<m>):`` lines. This checker makes "every requirement has
 a test" mechanically checkable before the build starts:
 
-- every ``R-<n>`` requirement is named by at least one ``TP-<n>`` item;
+- every ``R-<n>`` requirement is named by the cover clause of at least one
+  ``TP-<n>`` item;
 - every ``TP-<n>`` item names at least one ``R-<m>`` that exists;
 - requirement and item numbers are each used once;
 - a spec with no requirements or no test plan fails: it cannot be checked.
 
-A test item block owns its continuation lines (indented text under the item)
-until the next ``R-``/``TP-`` definition or the next Markdown heading, so a
-PM may wrap a long item. A requirement or item may be a plain line, a bullet
-(``- R-1: ...``) or bold (``**R-1**: ...``). Exit code 0 = every file passes;
-1 = at least one failure, printed to stderr as ``FAIL <file>:<line>: <msg>``.
-Stdlib only; runs on any python3.
+Coverage is attributed ONLY from the ``(covers R-<m>…)`` clause written
+between a TP item's id and its colon. Continuation lines and prose anywhere
+else never add coverage: round-1 review on card t_d368bbd5 measured a spec
+where a malformed adjacent line (``TP-3 (covers R-3):Click``, no space after
+the colon) was folded into the previous item's block and credited to it, and
+the gate went green with R-3 having no live test item. A long item may still
+wrap onto indented lines; those lines are prose. A requirement or item may
+be a plain line, a bullet (``- R-1: ...``) or bold (``**R-1**: ...``). Exit
+code 0 = every file passes; 1 = at least one failure, printed to stderr as
+``FAIL <file>:<line>: <msg>``. Stdlib only; runs on any python3.
 """
 
 from __future__ import annotations
@@ -30,20 +35,22 @@ from pathlib import Path
 # a colon: `R-1: ...`, `- TP-2 (covers R-1): ...`, `**TP-3**: ...`.
 _DEF_PATTERNS = {
     "R": re.compile(r"^\s*(?:[-*]\s+)?(?:\*\*)?R-(\d+)(?:\*\*)?\s*:(?=\s|$)"),
-    # A TP line may carry a cover clause between the id and the colon:
-    # `TP-1 (covers R-1): ...`. The clause holds no second colon.
-    "TP": re.compile(r"^\s*(?:[-*]\s+)?(?:\*\*)?TP-(\d+)(?:\*\*)?[^:]*:(?=\s|$)"),
+    # A TP line carries its cover clause between the id and the colon:
+    # `TP-1 (covers R-1): ...`. The clause holds no second colon, and it is
+    # the ONLY place coverage may be credited (see module docstring).
+    "TP": re.compile(r"^\s*(?:[-*]\s+)?(?:\*\*)?TP-(\d+)(?:\*\*)?([^:]*):(?=\s|$)"),
 }
 _R_REF = re.compile(r"\bR-(\d+)\b")
-_HEADING = re.compile(r"^#{1,6}\s")
 
 
-def _definition(line: str) -> tuple[str, int] | None:
-    """Return (kind, number) when the line defines an R- or TP- entry."""
+def _definition(line: str) -> tuple[str, int, str] | None:
+    """Return (kind, number, cover-clause text) when the line defines an
+    R- or TP- entry. The cover clause is empty for requirements."""
     for kind, pattern in _DEF_PATTERNS.items():
         match = pattern.match(line)
         if match:
-            return kind, int(match.group(1))
+            clause = match.group(2) if match.lastindex and match.lastindex >= 2 else ""
+            return kind, int(match.group(1)), clause
     return None
 
 
@@ -58,13 +65,11 @@ def _parse(text: str) -> tuple[dict, list, list]:
     requirements: dict[int, int] = {}
     items: list[tuple[int, int, set[int]]] = []
     problems: list[tuple[int, str]] = []
-    index = 0
-    while index < len(lines):
-        found = _definition(lines[index])
+    for index, line in enumerate(lines):
+        found = _definition(line)
         if found is None:
-            index += 1
             continue
-        kind, number = found
+        kind, number, clause = found
         line_no = index + 1
         if kind == "R":
             if number in requirements:
@@ -77,21 +82,13 @@ def _parse(text: str) -> tuple[dict, list, list]:
                 )
             else:
                 requirements[number] = line_no
-            index += 1
             continue
-        # A TP item owns its block: lines until the next definition/heading.
-        end = index + 1
-        while end < len(lines):
-            if _definition(lines[end]) is not None or _HEADING.match(lines[end]):
-                break
-            end += 1
-        covered = set()
-        for block_line in lines[index:end]:
-            covered.update(int(n) for n in _R_REF.findall(block_line))
+        # Coverage comes only from the cover clause on this definition
+        # line. Wrapped prose and swallowed adjacent lines never count.
+        covered = {int(ref) for ref in _R_REF.findall(clause)}
         if number in [item[0] for item in items]:
             problems.append((line_no, f"TP-{number} is defined twice"))
         items.append((number, line_no, covered))
-        index = end
     return requirements, items, problems
 
 
@@ -114,8 +111,8 @@ def _check_text(text: str) -> tuple[list, str]:
             problems.append(
                 (
                     line_no,
-                    f"TP-{number} names no requirement "
-                    f"(write '(covers R-<n>)' or 'covers R-<n>')",
+                    f"TP-{number} names no requirement (write "
+                    f"'(covers R-<n>)' between the id and the colon)",
                 )
             )
         for ref in sorted(covered):

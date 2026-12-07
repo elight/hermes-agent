@@ -9,6 +9,10 @@ is pinned here line by line:
 - red: a requirement with no item, an item naming no requirement, an item
   naming a requirement that does not exist, duplicate numbers, and a spec
   with no requirements or no plan at all (it cannot be checked);
+- coverage is attributed ONLY from the ``(covers R-<n>)`` clause on the TP
+  definition line (round-1 review, 2026-12-06): a malformed adjacent line,
+  a continuation line, or a stray prose reference never credits coverage,
+  so no typo can silently drop a test item while the gate stays green;
 - the CLI exit codes (0 green, 1 red) are proven by a real subprocess run.
 
 The script is stdlib-only, so this file loads it by path (same pattern as
@@ -122,8 +126,16 @@ def test_bullet_and_bold_marker_forms_are_accepted(tmp_path: Path) -> None:
     assert mod.main([str(_write(tmp_path, spec))]) == 0
 
 
-def test_reference_on_a_continuation_line_counts(tmp_path: Path) -> None:
-    """The TP block owns its continuation lines until the next item/heading."""
+def test_reference_on_a_continuation_line_does_not_cover(tmp_path: Path) -> None:
+    """Round-1 review: prose under an item never credits coverage.
+
+    The old contract let a wrapped item carry its ``(covers R-1)`` on an
+    indented continuation line. That is what made the fail-open possible
+    (a malformed adjacent line got folded into the neighbour's block and
+    credited to it), so coverage now comes only from the cover clause on
+    the TP definition line. This shape is therefore RED on both counts:
+    TP-1 names no requirement, and R-1 has no covering item.
+    """
     mod = _load_script()
     spec = (
         "## Requirements\n"
@@ -132,7 +144,46 @@ def test_reference_on_a_continuation_line_counts(tmp_path: Path) -> None:
         "TP-1:\n"
         '    Covers R-1. Click "Save", see the toast "Saved".\n'
     )
-    assert mod.main([str(_write(tmp_path, spec))]) == 0
+    assert mod.main([str(_write(tmp_path, spec))]) == 1
+
+
+def test_malformed_adjacent_line_is_red(tmp_path: Path) -> None:
+    """Round-1 review repro, verbatim shape.
+
+    ``TP-3 (covers R-3):Click`` is missing the space after the colon, so
+    it is not a test item at all. It must NOT be swallowed by TP-2's
+    block with its cover clause credited to TP-2: R-3 has no live item
+    and the gate must be RED.
+    """
+    mod = _load_script()
+    spec = (
+        "## Requirements\n"
+        "R-1: Save shows a \"Saved\" toast.\n"
+        "R-2: Reset asks for confirmation.\n"
+        "R-3: Import adds rows.\n"
+        "## Test plan\n"
+        'TP-1 (covers R-1): Click "Save", see the toast "Saved".\n'
+        'TP-2 (covers R-2): Click "Reset", confirm.\n'
+        'TP-3 (covers R-3):Click "Import".\n'
+    )
+    problems = _write(tmp_path, spec)
+    assert mod.main([str(problems)]) == 1
+
+
+def test_reference_outside_the_cover_clause_does_not_cover(tmp_path: Path) -> None:
+    """A stray ``R-<n>`` mention on the item's prose does not credit cover.
+
+    Only the ``(covers R-<n>)`` clause counts; a definition line that
+    merely mentions R-1 in its prose is an item that names no requirement.
+    """
+    mod = _load_script()
+    spec = (
+        "## Requirements\n"
+        'R-1: Save shows a "Saved" toast.\n'
+        "## Test plan\n"
+        'TP-1: Click "Save", see the toast "Saved" (cf. R-1).\n'
+    )
+    assert mod.main([str(_write(tmp_path, spec))]) == 1
 
 
 def test_two_specs_both_passing_are_checked_file_by_file(tmp_path: Path) -> None:
