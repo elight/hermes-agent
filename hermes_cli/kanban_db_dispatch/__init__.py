@@ -65,11 +65,14 @@ from hermes_cli.kanban_db_dispatch.worker_exit_evidence import (
     _exit_code_kind,
     _worker_log_exit_code,
 )
+# Facade surface (t_b670a34c): review-row policy — gates (D2/D3/D4) and, in
+# fan-out mode, four seat runs from code (t_1f2a243c) — lives in
+# review_fanout_lane, which owns the review branch of the queue loop below.
 from hermes_cli.kanban_review_staleness import warn_stale_reviews
 # Crash-text grammar lives in its own module (t_d63d98a8; FILE_LINES: dispatch may only shrink).
 from hermes_cli.kanban_worker_error import WORKER_OUTPUT_SEP, error_fingerprint as _error_fingerprint
-# Review lane (t_1f2a243c): fan-out ownership + auditor tick (facade pattern, no cycle).
-from hermes_cli.kanban_db_dispatch import review_lane
+# Review-lane fan-out (t_1f2a243c): mode resolution + auditor tick (facade pattern, no cycle).
+from hermes_cli.kanban_db_dispatch import review_fanout_lane
 
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import Task
@@ -189,6 +192,18 @@ class DispatchResult:
     """Memory pressure that restricted this tick: ``"critical"`` (no new
     workers), ``"elevated"`` (at most one), ``None`` (no restriction).
     Reclaim/promotion bookkeeping still ran; deferred tasks stay queued."""
+    parked_review_rows: list[tuple[str, str]] = field(default_factory=list)
+    """``(task_id, reason)`` review rows parked by the merged-queue gates
+    (t_b670a34c): ``"upstream unshipped: <parent>"`` (D2 — the parent task is
+    not terminal, so the code under review can still move) or ``"head
+    unchanged since verdict: <sha>"`` (D3 — the re-review names the same head
+    the last verdict acted on, with no new evidence since). Parked, not
+    dropped: the cards stay in ``review`` and hold no spawn slot."""
+    escalated_review_deadlocks: list[str] = field(default_factory=list)
+    """Task ids escalated out of the review lane this tick (t_b670a34c D4):
+    two ``request_changes`` -> ``review_requested`` round trips without a
+    human touch got one ``review_deadlock`` event and were reassigned to
+    ``evan``; auto-dispatch stops until a human re-arms the card."""
 
 
 # Bounded registry of recently-reaped worker exits, filled by the reap loop in
@@ -2051,44 +2066,14 @@ def _tick_spawn_budget(
 
 
 def _lane_rows(conn: sqlite3.Connection, status: str) -> list[sqlite3.Row]:
-    """Unclaimed rows of one lane in dispatch order."""
+    """Unclaimed rows of one lane in dispatch order. ``priority`` and
+    ``created_at`` ride along for the merged cross-lane sort in
+    :func:`_dispatch_once_locked` (t_b670a34c D1)."""
     return conn.execute(
-        "SELECT id, assignee FROM tasks "
+        "SELECT id, assignee, priority, created_at FROM tasks "
         f"WHERE status = '{status}' AND claim_lock IS NULL "
         "ORDER BY priority DESC, created_at ASC"
     ).fetchall()
-
-
-def _any_spawnable_review(
-    conn: sqlite3.Connection,
-    review_rows: list[sqlite3.Row],
-    *,
-    per_profile_cap: Optional[int] = None,
-    per_profile_running: Optional[dict[str, int]] = None,
-) -> bool:
-    """Mirror review dispatch gates before reserving ready-lane capacity.
-
-    Unimportable profiles fail open only when no allowlist is set. A
-    review row that :func:`_dispatch_lane_task` would refuse this tick — its
-    assignee already at the per-profile cap, or respawn-guarded — cannot
-    consume the reservation, so it must not withhold capacity from an
-    otherwise ready task (one such row would pin ``ready_budget`` to 0).
-    """
-    if not review_rows:
-        return False
-    profile_exists = _profile_exists_fn()
-    running = per_profile_running or {}
-    for row in review_rows:
-        assignee = row["assignee"]
-        if not assignee:
-            continue
-        if profile_exists is not None and not profile_exists(assignee):
-            continue
-        if per_profile_cap is not None and running.get(assignee, 0) >= per_profile_cap:
-            continue
-        if check_respawn_guard(conn, row["id"], lane="review") is None:
-            return True
-    return False
 
 
 def _resolve_default_assignee(default_assignee: Optional[str]) -> Optional[str]:
@@ -2146,14 +2131,14 @@ def _dispatch_once_locked(
         return result
 
     ready_rows = _lane_rows(conn, "ready")
-    # Enumerated up front: the budget split must see whether review work exists.
+    # Enumerated up front: both lanes feed ONE priority-ordered queue below
+    # (t_b670a34c D1); the review lane honours the per-home opt-in.
     review_rows = _lane_rows(conn, "review") if review_dispatch_enabled() else []
-    # t_1f2a243c: programmatic reviewer fan-out (ships dark until ops enables it).
-    _kb_rf, _fanout_cfg, _fanout_mode = review_lane.fanout_state()
+    _fanout = review_fanout_lane.fanout_state()  # t_1f2a243c fan-out (dark until ops enables)
     # Per-profile cap. Deferred tasks go to skipped_per_profile_capped, not
     # skipped_unassigned — "busy, retry later" differs from "needs routing".
-    # Resolved BEFORE the review reservation so the reservation can see which
-    # review rows the lane loop would refuse this tick.
+    # Resolved before the queue loop so each row can see whether its assignee
+    # already holds a full set of workers this tick.
     per_profile_cap = max_in_progress_per_profile if (
         # Per-profile concurrency cap (#21582): count each assignee's in-flight workers and refuse spawns past the cap — fan-out must not melt one profile's model/API quota/browser pool while other profiles idle.
         isinstance(max_in_progress_per_profile, int)
@@ -2167,17 +2152,6 @@ def _dispatch_once_locked(
             "GROUP BY assignee"
         ):
             per_profile_running[prow["assignee"]] = int(prow["n"])
-    # Review-lane reservation: the ready loop runs first and would otherwise
-    # consume the ENTIRE shared budget, starving reviews under a sustained ready
-    # backlog. When spawnable review work exists and there is any budget, hold
-    # one slot back. (Skipped in fan-out mode: the fan-out owns the review lane
-    # with its own cap and budget — neither lane can starve the other.)
-    ready_budget = spawn_budget
-    if not _fanout_mode and spawn_budget is not None and spawn_budget > 0 and _any_spawnable_review(
-        conn, review_rows,
-        per_profile_cap=per_profile_cap, per_profile_running=per_profile_running,
-    ):
-        ready_budget = max(spawn_budget - 1, 0)
     lane_kwargs: dict[str, Any] = dict(
         dry_run=dry_run, ttl_seconds=ttl_seconds, board=board,
         failure_limit=failure_limit, spawn_fn=spawn_fn,
@@ -2185,25 +2159,44 @@ def _dispatch_once_locked(
         configured_cap=max_in_progress_per_profile if per_profile_cap is not None else None,
     )
     default_assignee = _resolve_default_assignee(default_assignee)
+    # One priority-ordered queue across BOTH lanes (t_b670a34c D1). Each lane
+    # already sorted by (priority DESC, created_at ASC), but the sort never
+    # crossed the lane boundary: the ready loop ran first and spent the whole
+    # shared budget, leaving the review lane the old one-slot reservation — so
+    # a p8000 review queued behind a p0 ready backlog starved anyway. The
+    # merged queue ranks every row globally: lane fairness IS the priority
+    # field, and the ``ready_budget`` reservation it replaces is gone.
+    # ``spawn_budget`` (max_spawn / host max_in_progress / memory pressure)
+    # stays the single cap (OOF-30); refusals — nonspawnable assignees, caps,
+    # the respawn guard, the review-lane parks below — consume no slot, the
+    # loop just continues to the next queue row.
+    queue = [("ready", row) for row in ready_rows] + [("review", row) for row in review_rows]
+    # Stable sort: an exact (priority, created_at) tie keeps ready rows first —
+    # the least-surprise tie-break inherited from the old loop order (a random
+    # id order would make same-second dispatch order a coin flip).
+    queue.sort(key=lambda item: (-(item[1]["priority"] or 0), item[1]["created_at"]))
     spawned = 0
-    for row in ready_rows:
-        if ready_budget is not None and spawned >= ready_budget:
-            break
+    for lane, row in queue:
+        if spawn_budget is not None and spawned >= spawn_budget:
+            # t_1f2a243c: fan-out-mode review rows ride their own cap, not this budget.
+            if not (_fanout[2] and lane == "review"):
+                break
         row_assignee = row["assignee"]
-        if not row_assignee:
-            row_assignee = _kbda.fill_default_assignee(conn, row["id"], default_assignee, result, dry_run=dry_run)
+        if lane == "ready":
             if not row_assignee:
-                continue
-        if _dispatch_lane_task(conn, row, row_assignee, result, lane="ready", **lane_kwargs):
+                row_assignee = _kbda.fill_default_assignee(conn, row["id"], default_assignee, result, dry_run=dry_run)
+                if not row_assignee:
+                    continue
+        # Review-row policy (unassigned skip, D2/D3/D4 gates with ping-pong
+        # standing down in fan-out mode, fan-out ownership of the row) lives
+        # in review_fanout_lane (t_1f2a243c FILE_LINES shrink).
+        elif review_fanout_lane.review_row_action(
+            conn, row, result, fanout=_fanout, board=board, dry_run=dry_run,
+        ):
+            continue
+        if _dispatch_lane_task(conn, row, row_assignee, result, lane=lane, **lane_kwargs):
             spawned += 1
-
-    # Review lane: fan-out owns it when enabled, else the legacy single-
-    # reviewer dispatch, unchanged. Body lives in review_lane.run_review_lane.
-    spawned = review_lane.run_review_lane(
-        conn, review_rows, result, spawned, spawn_budget=spawn_budget,
-        fanout_mode=_fanout_mode, kb_rf=_kb_rf, fanout_cfg=_fanout_cfg,
-        lane_kwargs=lane_kwargs)
-    review_lane.run_auditor_tick(conn, board, _fanout_cfg)
+    review_fanout_lane.run_auditor_tick(conn, board, _fanout[1])
     return result
 
 
