@@ -91,7 +91,53 @@ def _notif_other_profile_session_owns(sid: str, session: dict, evt: dict) -> boo
     return any(_session_owns_notification_event(other_sid, other, evt) for other_sid, other in candidates)
 
 
+OWNERSHIP_DECISION_TTL_SECONDS = 5.0
+OWNERSHIP_DECISION_CACHE_LIMIT = 4096
+_OWNERSHIP_DECISION_CACHE: dict = {}
+
+
+def _ownership_decision_key(sid: str, evt: dict) -> tuple:
+    """Cache identity: exactly the fields the ownership probe reads from *this* side (sid and the
+    event's addressing fields). Live-session state that also feeds the probe changes far slower
+    than the 0.5 s poll cadence, which is what makes the short TTL sound."""
+    return (str(sid or ""), str(evt.get("session_key") or ""), str(evt.get("origin_ui_session_id") or ""),
+            str(evt.get("type") or ""), str(evt.get("delegation_id") or ""), str(evt.get("session_id") or ""))
+
+
 def _session_owns_notification_event(sid: str, session: dict, evt: dict) -> bool:
+    """Cached view of :func:`_session_owns_notification_event_uncached`.
+
+    Profiling t_fa5d1f82 (flame graphs on the card): every hosted session's poller re-ran the
+    full fan-out for every parked/foreign event on every 0.5 s tick — ~50 % of the dashboard
+    process CPU, dominated by profile-store re-opens (open_persistence refcount churn) and
+    Path.resolve inside the lineage probe. Decisions are stable for a few seconds, so a TTL
+    cache turns N_pollers x M_events per-tick probes into one per TTL window. A FALSE decision
+    may delay parked delivery by at most the TTL (the event stays parked and is re-probed); a
+    TRUE decision cannot go stale wrongly (ownership does not spontaneously lapse within 5 s).
+    ``async_delegation`` startup replays bypass the cache: their live-transport requirement is
+    exactly the kind of state that changes between ticks. So does finalization — a cached TRUE
+    must not outlive the session it was made for."""
+    if session.get("_finalized") or (evt.get("type") == "async_delegation" and evt.get("startup_replay")):
+        return _session_owns_notification_event_uncached(sid, session, evt)
+    key = _ownership_decision_key(sid, evt)
+    now = time.monotonic()
+    hit = _OWNERSHIP_DECISION_CACHE.get(key)
+    if hit is not None and hit[1] > now:
+        return hit[0]
+    decision = _session_owns_notification_event_uncached(sid, session, evt)
+    if len(_OWNERSHIP_DECISION_CACHE) >= OWNERSHIP_DECISION_CACHE_LIMIT:
+        # Pollers run one thread per session; snapshot before pruning so a
+        # concurrent insert cannot rip the dictionary out from under us.
+        expired = [k for k, (_d, exp) in list(_OWNERSHIP_DECISION_CACHE.items()) if exp <= now]
+        for k in expired:
+            _OWNERSHIP_DECISION_CACHE.pop(k, None)
+        if len(_OWNERSHIP_DECISION_CACHE) >= OWNERSHIP_DECISION_CACHE_LIMIT:
+            _OWNERSHIP_DECISION_CACHE.clear()
+    _OWNERSHIP_DECISION_CACHE[key] = (decision, now + OWNERSHIP_DECISION_TTL_SECONDS)
+    return decision
+
+
+def _session_owns_notification_event_uncached(sid: str, session: dict, evt: dict) -> bool:
     """True iff *this* session PROVABLY owns ``evt`` (UI origin is this live session, or ``session_key`` raw/compression-
     resolved matches) — the fail-closed gate for addressed notifications, without the orphan-adoption fallback."""
     if session.get("_finalized"):
