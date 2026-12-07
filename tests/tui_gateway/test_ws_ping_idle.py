@@ -6,7 +6,8 @@ EOF, and ``handle_ws``'s disconnect teardown (detach, orphan reap, notification-
 runs. The 2026-12-06 flap incident measured ~17 such half-open legs from ONE desktop, each pinning a
 session and its ``tui-notif-poller-<sid>`` thread (serve_threads 109 -> 213 in 3h, load-independent).
 
-The fix: a client that has proven it sends ``gateway.ping`` keepalives and then delivers NOTHING for
+The fix: a client that has proven it heartbeats (``gateway.ping`` from desktop/web, bare ``ping``
+from Vory — the ``_WS_READER_HEARTBEAT_RESULTS`` table) and then delivers NOTHING for
 ``_WS_PING_IDLE_S`` has a dead leg — the server closes it so the existing teardown/reap/reattach
 machinery runs. Clients that never ping are left exactly as before.
 """
@@ -16,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 
+from tests.waiting import async_wait_until
 from tui_gateway import server
 from tui_gateway import ws as ws_mod
 
@@ -28,8 +30,8 @@ def _idle(monkeypatch, idle_s: float = 0.2, check_s: float = 0.02) -> None:
     monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 0)
 
 
-def _ping_frame(req_id="hb-1") -> str:
-    return json.dumps({"jsonrpc": "2.0", "id": req_id, "method": "gateway.ping", "params": {}})
+def _ping_frame(req_id="hb-1", method="gateway.ping") -> str:
+    return json.dumps({"jsonrpc": "2.0", "id": req_id, "method": method, "params": {}})
 
 
 class _ScriptedWS:
@@ -78,6 +80,25 @@ def test_pinging_client_that_goes_silent_has_its_leg_closed(monkeypatch):
     assert ws.close_calls and ws.close_calls[0][0] == 1011
 
 
+def test_vory_bare_ping_arms_the_watchdog_too(monkeypatch):
+    """Vory heartbeats with bare ``ping``, not ``gateway.ping`` (the #175 reader table). The
+    heartbeat-silence reaper must arm on that shape as well — a Vory zombie leg pins a session and
+    its poller thread exactly like a desktop one (review finding, t_c137161f)."""
+    _idle(monkeypatch)
+    inbound: asyncio.Queue = asyncio.Queue()
+    ws = _ScriptedWS(inbound)
+
+    async def main():
+        task = asyncio.create_task(ws_mod.handle_ws(ws))
+        inbound.put_nowait(_ping_frame(method="ping"))  # proves the client pings... then silence
+        await asyncio.wait_for(task, timeout=3.0)
+
+    asyncio.run(main())
+    assert ws.close_calls and ws.close_calls[0][0] == 1011
+    # The merged reader kept the table's reply shape for bare ping ({"pong": true}, methods_voice).
+    assert any(msg.get("result") == {"pong": True} for msg in ws.sent)
+
+
 def test_client_that_never_pings_is_never_idle_closed(monkeypatch):
     """Pre-fix compatibility: a non-ping client (legacy/third-party) may idle arbitrarily long; the
     watchdog must not fabricate a close for it."""
@@ -87,7 +108,8 @@ def test_client_that_never_pings_is_never_idle_closed(monkeypatch):
 
     async def main():
         task = asyncio.create_task(ws_mod.handle_ws(ws))
-        await asyncio.sleep(0.5)  # 5x the idle deadline with zero inbound frames
+        # health: allow HX013 -- zero inbound frames for 5x the deadline IS the behaviour under test
+        await asyncio.sleep(0.5)
         inbound.put_nowait(None)  # client leaves on its own
         await asyncio.wait_for(task, timeout=3.0)
 
@@ -125,10 +147,10 @@ def test_healthy_ping_cadence_keeps_the_leg_open(monkeypatch):
     async def main():
         task = asyncio.create_task(ws_mod.handle_ws(ws))
         for i in range(5):  # ping every 0.6*deadline of fake time; watchdog wakes on real 0.02s
-            await asyncio.sleep(0.05)  # let the handler process the previous ping + watchdog poll
             inbound.put_nowait(_ping_frame(f"hb-{i}"))
+            # Condition-based: the handler replies to every ping after stamping last_inbound.
+            await async_wait_until(lambda n=i + 1: len(ws.sent) >= n, what=f"ping reply hb-{i}")
             clock.advance(0.6)
-        await asyncio.sleep(0.05)
         assert 1011 not in [code for code, _ in ws.close_calls], "0.6x gaps must never trip the deadline"
         clock.advance(1.1)  # final ping + past the full deadline: now it is a zombie
         await asyncio.wait_for(task, timeout=3.0)
