@@ -1556,18 +1556,55 @@ def _fenced_getaddrinfo(host, *args, **kwargs):
 socket.getaddrinfo = _fenced_getaddrinfo
 
 
+# tools.skills_hub resolves its hub paths (HERMES_HOME, SKILLS_DIR, HUB_DIR,
+# LOCK_FILE, QUARANTINE_DIR, AUDIT_LOG, TAPS_FILE, INDEX_CACHE_DIR) live via
+# PEP 562 module __getattr__, and its resolvers deliberately treat a real
+# module attribute as a test injection. monkeypatch.setattr / patch.object
+# cannot undo that: hasattr() sees the dynamic value, and their teardown
+# writes it back as a REAL module attribute, shadowing __getattr__ forever
+# after. One test then pins the whole pytest process to its own tmp_path —
+# tests/tools/test_pr_6656_regressions.py did exactly that and leaked its
+# lock file into every later skill-install test (t_9ce6f00d). Restore the
+# fresh-import invariant after each test: none of these names live in the
+# module __dict__.
+_HUB_DYNAMIC_PATH_NAMES = (
+    "HERMES_HOME",
+    "SKILLS_DIR",
+    "HUB_DIR",
+    "LOCK_FILE",
+    "QUARANTINE_DIR",
+    "AUDIT_LOG",
+    "TAPS_FILE",
+    "INDEX_CACHE_DIR",
+)
+
+
+def _restore_hub_dynamic_paths() -> None:
+    hub = sys.modules.get("tools.skills_hub")
+    if hub is not None:
+        for name in _HUB_DYNAMIC_PATH_NAMES:
+            hub.__dict__.pop(name, None)
+
+
 @pytest.hookimpl(wrapper=True)
 def pytest_runtest_protocol(item, nextitem):
     """Open the fence for ``live`` canaries and ``allow_network`` tests (PM toolchain and wheel
     downloads, which run real installs on purpose). The whole protocol is wrapped, so a
-    module-scoped fixture the test sets up downloads under the same opening."""
-    if item.get_closest_marker("live") is None and item.get_closest_marker("allow_network") is None:
-        return (yield)
-    _NETWORK_ALLOWED.set()
+    module-scoped fixture the test sets up downloads under the same opening. Then, after EVERY
+    test (both marker branches, even a raising one), restore tools.skills_hub's dynamic hub
+    paths. This is the module's only ``pytest_runtest_protocol``: a second def of this name
+    here would silently replace this one (ruff F811) — fold new cross-test duties into this
+    wrapper instead."""
     try:
-        return (yield)
+        if item.get_closest_marker("live") is None and item.get_closest_marker("allow_network") is None:
+            return (yield)
+        _NETWORK_ALLOWED.set()
+        try:
+            return (yield)
+        finally:
+            _NETWORK_ALLOWED.clear()
     finally:
-        _NETWORK_ALLOWED.clear()
+        _restore_hub_dynamic_paths()
 
 
 @pytest.fixture
@@ -1758,39 +1795,6 @@ def _forbid_real_hermes_home_io(monkeypatch, request):
     from tests.home_io_guard import HomeIOGuard
 
     HomeIOGuard(lambda: _REAL_HERMES_ROOT_CANDIDATES, lambda: _REAL_INSTALLED_GUI_APPS).install(monkeypatch)
-
-
-# tools.skills_hub resolves its hub paths (HERMES_HOME, SKILLS_DIR, HUB_DIR,
-# LOCK_FILE, QUARANTINE_DIR, AUDIT_LOG, TAPS_FILE, INDEX_CACHE_DIR) live via
-# PEP 562 module __getattr__, and its resolvers deliberately treat a real
-# module attribute as a test injection. monkeypatch.setattr / patch.object
-# cannot undo that: hasattr() sees the dynamic value, and their teardown
-# writes it back as a REAL module attribute, shadowing __getattr__ forever
-# after. One test then pins the whole pytest process to its own tmp_path —
-# tests/tools/test_pr_6656_regressions.py did exactly that and leaked its
-# lock file into every later skill-install test (t_9ce6f00d). Restore the
-# fresh-import invariant after each test: none of these names live in the
-# module __dict__.
-_HUB_DYNAMIC_PATH_NAMES = (
-    "HERMES_HOME",
-    "SKILLS_DIR",
-    "HUB_DIR",
-    "LOCK_FILE",
-    "QUARANTINE_DIR",
-    "AUDIT_LOG",
-    "TAPS_FILE",
-    "INDEX_CACHE_DIR",
-)
-
-
-@pytest.hookimpl(wrapper=True)
-def pytest_runtest_protocol(item, nextitem):
-    result = yield
-    hub = sys.modules.get("tools.skills_hub")
-    if hub is not None:
-        for _name in _HUB_DYNAMIC_PATH_NAMES:
-            hub.__dict__.pop(_name, None)
-    return result
 
 
 @pytest.fixture
