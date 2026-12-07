@@ -100,15 +100,17 @@ async def run_task(connection, params):
     from persistence_assembly import store_location
     authority = connection.authority
     store = authority_persistence(authority)
-    # Resolved off-loop up front: no await separates the saved-claim check from session
-    # creation. The Kanban claim check and its marker share one off-loop transaction; a
-    # concurrent retry of the same attempt meets that marker (same session) or a stale claim.
+    # Resolved off-loop up front. The saved-claim read and policy build below may await: a
+    # concurrent retry of the same attempt cannot fork a session — the id is deterministic per
+    # (profile, subject, request_id), bindings.reserve arbitrates the losing creation, and the
+    # claim check and its marker share one off-loop transaction (admit_claim) that re-validates
+    # everything the advisory reads saw.
     owner_db = str(await asyncio.to_thread((store_location(store.scope) or store.scope.profile_dir).resolve))
     # The dispatcher attempt is the durable request identity, including after the
     # task closes. Retry checks the saved claim, never reinterprets updated cards.
     request_id = 'kanban:' + json.dumps([params.get('board'), params.get('task_id'), params.get('run_id')], separators=(',', ':'))
     sid = local_session_id(authority.profile_id, connection.actor.subject, request_id)
-    saved = store.bindings.receipt(sid) if store.sessions.get(sid) is not None else None
+    saved = await asyncio.to_thread(lambda: store.bindings.receipt(sid) if store.sessions.get(sid) is not None else None)
     if saved is not None:
         policy = restore_policy(saved.policy)
         context = json.loads(policy.kanban_json or '{}')
@@ -118,7 +120,7 @@ async def run_task(connection, params):
         from gateway.session_local_recovery import restore_local_session
         ref = restore_local_session(authority, sid)
     else:
-        policy, private = build_kanban_policy(connection, params, _load_gateway_config())
+        policy, private = await asyncio.to_thread(lambda: build_kanban_policy(connection, params, _load_gateway_config()))
         ref = create_local_session(authority, connection.actor, {'request_id': request_id},
                                    trusted_policy=policy, trusted_secrets=private)
     from hermes_cli.kanban_db_connect import connect_closing
@@ -293,7 +295,7 @@ def _run_worker_turns(agent, frame, history):
             return agent.run_conversation(frame['text'], conversation_history=history, **worker_display_kwargs(),
                                           **({'task_id': task_id} if task_id else {}),
                                           **({'turn_author': author} if author is not None else {}))
-    from hermes_cli.turn_exit import credential_failure_flags, turn_exit_code
+    from hermes_cli.turn_exit import turn_exit_code, worker_failure_flags
     code, last_output = 1, ''
     try:
         result = _run_task_turns(agent, frame, history, context)
@@ -305,12 +307,23 @@ def _run_worker_turns(agent, frame, history):
             last_output = kb.redact_review_value(str(result.get('final_response') or ''))[-500:]
         return result
     except Exception as exc:
-        code = turn_exit_code(None, kanban_worker=True, **credential_failure_flags(exc))
+        code = turn_exit_code(None, kanban_worker=True, **worker_failure_flags(exc))
         # The diagnosis rides into worker_result even though the run never reached a reply:
         # last_output='' is what made every one of these crashes read as flaky infra.
         last_output = _failure_output(exc)
         raise
     finally:
+        # Incident t_0deb97a1 step 3: this run's background jobs (including
+        # persist_on_release ones) die with the attempt, before the result is
+        # booked, so pipes/scopes free deterministically even if the next
+        # dispatcher tick never comes. reap_local_run_jobs never raises.
+        try:
+            from hermes_cli.kanban_db_dispatch.run_jobs import reap_local_run_jobs
+            reap_local_run_jobs(context)
+        except Exception:  # health: allow BLE001 -- cleanup never outranks worker_result booking
+            import logging
+            logging.getLogger(__name__).debug(
+                "run-job reap at attempt end failed", exc_info=True)
         _record_worker_result(context, code, last_output)
 
 
@@ -320,8 +333,8 @@ def record_start_failure(frame, exc):
     context = json.loads(frame['policy'].get('kanban_json') or 'null')
     if context is None:
         return
-    from hermes_cli.turn_exit import credential_failure_flags, turn_exit_code
-    _record_worker_result(context, turn_exit_code(None, kanban_worker=True, **credential_failure_flags(exc)),
+    from hermes_cli.turn_exit import turn_exit_code, worker_failure_flags
+    _record_worker_result(context, turn_exit_code(None, kanban_worker=True, **worker_failure_flags(exc)),
                           _failure_output(exc))
 
 

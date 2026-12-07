@@ -12,6 +12,11 @@ Env vars (config.yaml ``matrix:`` keys alias several — env wins):
   MATRIX_PROCESS_NOTICES, MATRIX_ALLOW_ROOM_MENTIONS, MATRIX_ALLOW_PUBLIC_ROOMS (all default false);
   MATRIX_AUTO_THREAD (default true), MATRIX_DM_AUTO_THREAD, MATRIX_DM_MENTION_THREADS,
   MATRIX_SESSION_SCOPE auto|room|thread; MATRIX_MAX_MESSAGE_LENGTH (UTF-8 bytes, default/max 15000),
+  MATRIX_REQUESTS_ROOM_ID / requests_room_id — REQUESTS room override; else the contract at
+  <hermes home>/state/requests-room.json; in that room the adapter hears ONLY its authority
+  (REQUESTS_EVAN_MXID / authority_user_id / @evan entries in MATRIX_ALLOWED_USERS), and only in
+  threads it participates in or via explicit m.mentions — every other sender is dropped
+  (requests-room contract; MATRIX_REQUESTS_ROOM_DEAFNESS=false disables the strict gate),
   MATRIX_MAX_MEDIA_BYTES, MATRIX_ROOM_IDENTITY_TTL_SECONDS; MATRIX_APPROVAL_REQUIRE_SENDER (default
   true), MATRIX_APPROVAL_TIMEOUT_SECONDS (default 300), MATRIX_APPROVAL_MENTION_HANDLES /
   approval_mention_handles (comma-separated handles an approval prompt names when the turn
@@ -51,7 +56,8 @@ from typing import Any, Dict, Optional, Set
 from agent.i18n import t
 from agent.secret_scope import get_secret
 from gateway.platforms._shared import (
-    apply_yaml_bridge as _apply_yaml_bridge, extra_or_secret as _extra_or_secret,
+    apply_yaml_bridge as _apply_yaml_bridge, csv_set as _csv_set,
+    extra_csv_set as _extra_csv_set, extra_or_secret as _extra_or_secret,
     get_scoped_secret as _get_scoped_secret, send_error
 )
 
@@ -84,6 +90,7 @@ from plugins.platforms.matrix.media_download import MatrixMediaTooLarge, downloa
 from plugins.platforms.matrix.adapter_html import _latex_to_tokens, _pre_sanitize_matrix_markdown, _sanitize_matrix_html
 from plugins.platforms.matrix.session_proxy import matrix_redaction_proxy
 from plugins.platforms.matrix.voice_mention import ParkedVoices, VoiceGate, has_voice_marker, is_voice_event
+from plugins.platforms.matrix import echo_guard as _echo_guard
 
 logger = logging.getLogger(__name__)
 
@@ -349,7 +356,7 @@ def _resolve_max_message_length(config) -> int:
 # the multiplex gateway imports this once and a module constant would collide every profile's Olm
 # identity in one crypto.db.
 # Store directory for E2EE keys and sync state. Mirrors the pairing-store fix (a6397c379). See #89168.
-from hermes_constants import get_hermes_dir as _get_hermes_dir, mkdir_under_hermes_home, named_profile_home
+from hermes_constants import get_hermes_dir as _get_hermes_dir, get_hermes_home, mkdir_under_hermes_home, named_profile_home
 
 _STARTUP_GRACE_SECONDS = 5  # ignore messages older than this many seconds before startup
 
@@ -487,21 +494,9 @@ def _env_number(name: str, default, cast):
         return default
 
 
-def _csv_set(raw: Any) -> set[str]:
-    """Normalize a comma-separated string or list into a set of stripped tokens."""
-    if isinstance(raw, list):
-        return {str(r).strip() for r in raw if str(r).strip()}
-    return {r.strip() for r in str(raw).split(",") if r.strip()}
-
-
 def _thread_root(relates_to: dict) -> Optional[str]:
     """The m.thread root event_id an event belongs to, else None."""
     return relates_to.get("event_id") if relates_to.get("rel_type") == "m.thread" else None
-
-
-def _extra_csv_set(config, key: str, env_name: str) -> set[str]:
-    """Resolve a room/user list: scoped env var → config.extra[key] → empty."""
-    return _csv_set(_extra_or_secret(config.extra, key, env_name, "", blank_is_unset=False))
 
 
 def _csv_ordered(raw: Any) -> tuple[str, ...]:
@@ -743,6 +738,19 @@ class MatrixAdapter(BasePlatformAdapter):
         self._parked_voices = ParkedVoices()  # unmentioned voice awaiting a bare @mention
         self._require_mention: bool = self._parse_require_mention(config)
         self._thread_require_mention: bool = self._parse_thread_require_mention(config)
+        # requests-room deafness (t_ead14519): the REQUESTS approval room hears ONLY the
+        # authority — in threads this adapter participates in, or via explicit m.mentions.
+        # Agent↔agent posts (bridge echoes, adapter cross-mentions) die here before turns
+        # are created, so no seat can re-arm another seat (requests-room Rule 7 wake-loop).
+        self._requests_room_id: str = str(
+            _extra_or_secret(config.extra, "requests_room_id", "MATRIX_REQUESTS_ROOM_ID", "",
+                             blank_is_unset=False) or "").strip() or _echo_guard.requests_room_id_from_state()
+        self._requests_authority_ids: frozenset[str] = _echo_guard.resolve_requests_authorities(config)
+        # Echo-loop guard roster (t_01ff1d9a): peer agents whose alphanumeric-free 1:1 DM
+        # text is loop residue, not a turn. Empty roster = guard off (opt-in).
+        self._agent_echo_roster: frozenset[str] = _echo_guard.parse_agent_roster(config, self._user_id)
+        self._requests_deaf: bool = self._extra_truthy(
+            config, "requests_room_deafness", "MATRIX_REQUESTS_ROOM_DEAFNESS", "true")
         self._free_rooms: set[str] = _extra_csv_set(config, "free_response_rooms", "MATRIX_FREE_RESPONSE_ROOMS")
         # If non-empty, bot ONLY responds in these rooms (whitelist); DMs exempt.
         self._allowed_rooms: set[str] = _extra_csv_set(config, "allowed_rooms", "MATRIX_ALLOWED_ROOMS")
@@ -2042,7 +2050,23 @@ class MatrixAdapter(BasePlatformAdapter):
         chat_type = "dm" if is_dm else "group"
         thread_id = _thread_root(relates_to)
         is_mentioned = mention_claimed or self._content_mentions_bot(body, source_content)
-        if not is_dm:
+        # requests-room deafness (t_ead14519): in the REQUESTS room only the authority is
+        # audible, and only in a thread this adapter participates in or via an explicit
+        # m.mentions. The strict rule REPLACES the legacy mention/thread bypasses (free-room
+        # flags, bot-thread membership, whitelist order must not re-open the echo hole);
+        # agent→agent posts die here, logged, before any turn exists (H3 dies with them).
+        strict_requests_room = (
+            self._requests_deaf and bool(self._requests_room_id) and room_id == self._requests_room_id)
+        if strict_requests_room and not is_dm:
+            if not self._requests_room_may_hear(sender, thread_id, source_content):
+                logger.info(
+                    "Matrix: requests-room drop %s from %s%s — that room hears only its authority "
+                    "(requests-room contract, t_ead14519)",
+                    event_id, sender, f" in thread {thread_id}" if thread_id else "")
+                if voice_gate is not None:  # a parked/armed voice can never be heard here
+                    self._parked_voices.release(room_id, sender, voice_gate)
+                return None
+        if not is_dm and not strict_requests_room:
             # Whitelist first: non-listed rooms are dropped even when @mentioned (DMs exempt).
             if self._allowed_rooms and room_id not in self._allowed_rooms:
                 logger.debug(
@@ -2152,6 +2176,11 @@ class MatrixAdapter(BasePlatformAdapter):
         relates_to: dict) -> None:
         body = source_content.get("body", "") or ""
         if not body:
+            return
+        # Alphanumeric-free residue from a rostered peer agent in a 1:1 agent DM is
+        # echo-loop fuel (t_01ff1d9a): it dies here, before voice-claim or turn
+        # machinery. Human DMs and any text-bearing message are untouched.
+        if await _echo_guard.maybe_drop_agent_glyph_echo(self, room_id, sender, event_id, body):
             return
         # Dict lookup first: the mention regexes only run when a voice is parked or being gated
         # (both only happen under require_mention).
@@ -3018,10 +3047,46 @@ class MatrixAdapter(BasePlatformAdapter):
             return True
         return bool(formatted_body and self._user_id and f"matrix.to/#/{self._user_id}" in formatted_body)
 
+    def _is_requests_authority(self, sender: str) -> bool:
+        """Case-insensitive authority check. A full MXID entry matches exactly; a bare localpart
+        entry (the ``@evan`` fallback) matches that localpart family — evan, evan-alt, evan_2 —
+        on any homeserver."""
+        s = (sender or "").strip().lower()
+        if not s.startswith("@") or ":" not in s:
+            return False
+        local = s[1:].split(":", 1)[0]
+        for authority in self._requests_authority_ids:
+            if ":" in authority:
+                if s == authority:
+                    return True
+            else:
+                base = authority.lstrip("@")
+                if local == base or (local.startswith(base) and not local[len(base)].isalnum()):
+                    return True
+        return False
+
+    def _requests_room_may_hear(self, sender: str, thread_id: Optional[str], source_content: dict) -> bool:
+        """Hearing rule for a REQUESTS-class room: the authority counts when it speaks in a
+        thread this adapter participates in (unmentioned verdicts on our approval asks) or
+        explicitly mentions this bot via MSC3952 m.mentions.user_ids. Everyone else — every
+        other agent, even mentioning us — is deaf. Approval reactions ride a different path
+        (m.reaction handling) and stay available."""
+        if not self._is_requests_authority(sender):
+            return False
+        if thread_id and thread_id in self._threads:
+            return True
+        mentions = source_content.get("m.mentions")
+        user_ids = mentions.get("user_ids") if isinstance(mentions, dict) else None
+        return bool(
+            self._user_id and isinstance(user_ids, list)
+            and self._user_id.lower() in {str(u).lower() for u in user_ids})
+
     def _voice_may_park(self, room_id: str, body: str, content: dict, relates_to: dict,
                         mention_claimed: bool) -> bool:
         """Synchronous pre-check of the ``_resolve_message_context`` park branch (only DM-ness
         needs an await; a DM voice's mark is released as soon as that is known)."""
+        if self._requests_deaf and room_id == self._requests_room_id:
+            return False  # requests-room: a follow-up bare mention could never be heard anyway
         if mention_claimed or not self._require_mention or not is_voice_event(content):
             return False
         if room_id in self._free_rooms or (self._allowed_rooms and room_id not in self._allowed_rooms):

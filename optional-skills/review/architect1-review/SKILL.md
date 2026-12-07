@@ -42,7 +42,7 @@ What the review fan-out (wiring card t_25a0538e) sends, and what triggers what:
 | Architecture review of card `<id>` (implementation pass) | `principal-engineer` | This skill in full, **Starting strategy A** (callers-upward). Reports sign `[principal-engineer]`. |
 | The same architecture-review prompt | `architect2` | This skill in full, **Starting strategy B** (precedent-first). Reports sign `[architect2]`. |
 | Correctness-review prompt | `correctness` | NOT this skill — the `correctness-review` skill answers it. Never answer it under an architect tag. |
-| Test-review prompt | `test` | NOT this skill — the `test-review` skill answers it. Never answer it under an architect tag. |
+| Test-review prompt | `test-viewer` | NOT this skill — the `test-review` skill answers it. Never answer it under an architect tag. |
 
 Profile names other than `principal-engineer` are tentative (per card t_a15f7e2f): if a profile
 is renamed, only the tag and the routing row change — never the method in this file. Both

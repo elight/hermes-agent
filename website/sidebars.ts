@@ -566,6 +566,18 @@ const sidebars: SidebarsConfig = {
                 },
                 {
                   type: 'category',
+                  label: 'review',
+                  key: 'skills-optional-review',
+                  collapsed: true,
+                  items: [
+                    'user-guide/skills/optional/review/review-architect1-review',
+                    'user-guide/skills/optional/review/review-architect2-review',
+                    'user-guide/skills/optional/review/review-correctness-review',
+                    'user-guide/skills/optional/review/review-test-review',
+                  ],
+                },
+                {
+                  type: 'category',
                   label: 'security',
                   key: 'skills-optional-security',
                   collapsed: true,
@@ -611,6 +623,7 @@ const sidebars: SidebarsConfig = {
                     'user-guide/skills/optional/software-development/software-development-pr-lens',
                     'user-guide/skills/optional/software-development/software-development-python-debugpy',
                     'user-guide/skills/optional/software-development/software-development-rest-graphql-debug',
+                    'user-guide/skills/optional/software-development/software-development-smoke-test-authoring',
                     'user-guide/skills/optional/software-development/software-development-subagent-driven-development',
                   ],
                 },

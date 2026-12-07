@@ -2,10 +2,13 @@
 
 One place answers "where do suite temp trees live and when do leftovers die", shared by
 ``scripts/run_tests_parallel.py`` (per-attempt ``r-*`` roots) and ``tests/conftest.py``
-(relocated basetemps, ``b-*``). Both writers emit GB-class bursts and delete them at
-teardown; forcing that churn onto the root disk produced multi-GB free-space swings that
-landed ``hermes-vm`` in ``ENOSPC`` (crash-park storms: parent card t_88e9a1ca, 2-second
-churn log), and mid-run kills left ``r-``/``b-`` trees behind permanently.
+(the routed basetemp of every bare-``pytest`` session, ``b-*``; t_5059d17d moved bare
+runs off pytest's keep-last-3 lane, whose pruning a killed run skips and whose
+installer/e2e sessions hold ~5 GiB each). Both writers emit GB-class bursts and delete
+them at teardown; forcing that churn onto the root disk produced multi-GB free-space
+swings that landed ``hermes-vm`` in ``ENOSPC`` (crash-park storms: parent card
+t_88e9a1ca, 2-second churn log), and mid-run kills left ``r-``/``b-`` trees behind
+permanently.
 
 Selection, in order:
 
@@ -49,7 +52,7 @@ DEFAULT_MIN_FREE_MB = 1024
 #: The disk-era root. Named by the env var the pre-FHS122 world used for it; read once
 #: so tests can aim it somewhere harmless.
 DISK_TEMP_ROOT = "/var/tmp"
-#: Per-attempt roots (the runner) and relocated basetemps (conftest) — the prefixes this
+#: Per-attempt roots (the runner) and routed session basetemps (conftest) — the prefixes this
 #: lane owns. A GC pass never sees any other name.
 RUN_PREFIXES = ("r-",)
 SESSION_PREFIXES = ("b-",)
@@ -65,8 +68,9 @@ MEMINFO_FILE_ENV = "HERMES_TEST_SCRATCH_MEMINFO_FILE"
 MOUNTS_FILE = os.environ.get(MOUNTS_FILE_ENV) or "/proc/mounts"
 MEMINFO_FILE = os.environ.get(MEMINFO_FILE_ENV) or "/proc/meminfo"
 
-#: A full-suite run peaks ~2-3 GB of scratch; refuse the tmpfs arm unless the host has
-#: at least this much RAM free on top of that headroom.
+#: A minimum-viability gate for the tmpfs arm, not a reservation: RAM this free does
+#: not absorb a wave of installer/e2e sessions (~5 GiB of sandbox each, t_5059d17d),
+#: so hosts that run that family in parallel pin the disk arm via HERMES_TEST_SCRATCH_POLICY.
 _TMPFS_MEM_FLOOR_BYTES = 1 * 1024**3
 
 
@@ -243,7 +247,7 @@ def gc_suite_scratch(
 
     ``run_idle_hours`` reaps per-attempt ``r-*`` trees and must exceed the runner's
     worst-case live attempt (it is computed from the file timeout for exactly that).
-    ``b-*`` relocated basetemps belong to the session bound instead, so a long suite
+    ``b-*`` routed session basetemps belong to the session bound instead, so a long suite
     with short attempts never loses its live basetemp. Only this lane's prefixes are
     ever visible; foreign neighbours in a shared root are untouched at any age.
     """

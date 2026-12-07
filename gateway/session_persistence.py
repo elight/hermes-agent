@@ -363,6 +363,9 @@ class SessionPersistenceMixin:
         """Load sessions index from disk if not already loaded."""
         with self._lock:
             self._ensure_loaded_locked()
+        # Boot writes (mirror retire, stale prune) queued themselves rather than
+        # hold ``_lock`` across I/O (t_7c5ed02d); land them now that it is released.
+        self._persist_deferred_routing_saves()
 
     def _entry_locked(self, session_key: str) -> Optional[SessionEntry]:
         """Load the index and return the entry for *session_key*. Lock held."""
@@ -491,15 +494,14 @@ class SessionPersistenceMixin:
         self._routing_fallback_baseline = None if db_load_succeeded else self._routing_data_locked()
         if mirror_retired and db_load_succeeded:
             # Rewrite the mirror while the fences that kept those routes out still hold: a prune's
-            # ages out, and the import would then restore the retired route.
-            self._save()
+            # ages out, and the import would then restore the retired route. The write itself is
+            # queued and lands once ``_ensure_loaded`` releases ``_lock`` (t_7c5ed02d).
+            self._defer_routing_save_locked()
             if not getattr(self, "_write_sessions_json", True):
-                # That save left an existing mirror as it was: strip the routes from it directly,
-                # or every later start imports them again.
-                try:
-                    self.strip_retired_mirror_routes()
-                except Exception:
-                    logger.warning("gateway.session: could not strip retired routes from sessions.json", exc_info=True)
+                # That save left an existing mirror as it was: strip the routes from it
+                # directly (queued — the boot strip is I/O too, t_7c5ed02d), or every
+                # later start imports them again.
+                self._pending_mirror_strip = True
         # A hard crash skips graceful shutdown and leaves sessions.json pointing at ended sessions.
         self._prune_stale_sessions_locked()
 
@@ -598,7 +600,7 @@ class SessionPersistenceMixin:
             return
         self._drop_routes_locked(stale_keys)
         if stale_keys or recovered_keys:
-            self._save()
+            self._defer_routing_save_locked()
 
     def _stale_entry_verdict(self, key: str, entry, row):
         """For a routing entry whose row has ended: ``"prune"``, a replacement entry (repoint), or
@@ -664,8 +666,42 @@ class SessionPersistenceMixin:
         return {key: entry.to_dict() for key, entry in self._entries.items()}
 
     def _save(self) -> None:
-        """Persist the routing index while the caller holds ``_lock``."""
+        """Persist the routing index while the caller holds ``_lock``.
+
+        LEGACY / test path only. This holds ``_lock`` across the whole disk write,
+        which is precisely the loop stall that killed the gateway on 2026-12-06
+        (t_7c5ed02d: the owner loop blocked on ``_lock`` in ``publish_local_session``
+        while a turn thread sat inside ``replace_routing_entries``; the liveness
+        watchdog fired, exit 75). Production code snapshots under ``_lock``
+        (``_snapshot_routing_locked``) and persists after releasing it, or queues via
+        ``_defer_routing_save_locked`` when a caller higher up holds the lock.
+        """
         self._persist_routing_data(*self._snapshot_routing_locked())
+
+    def _defer_routing_save_locked(self) -> None:
+        """Queue a routing-index save from a site that holds ``_lock`` but cannot
+        persist before releasing it — a ``*_locked`` helper whose caller acquires
+        further up. The write belongs after ``_lock`` is released (t_7c5ed02d). The
+        single queue slot holds the latest snapshot, and any snapshot-then-persist
+        acquirer supersedes it: the newer generation contains everything an older
+        snapshot contained, because entries are mutated in place under ``_lock``.
+        Lock held."""
+        self._pending_routing_save = self._snapshot_routing_locked()
+
+    def _persist_deferred_routing_saves(self) -> None:
+        """Do whatever ``_defer_routing_save_locked`` and the boot mirror-strip queued.
+        Call AFTER releasing ``_lock``. Raises only what ``_persist_routing_data`` raises."""
+        if getattr(self, "_pending_mirror_strip", False):
+            self._pending_mirror_strip = False
+            try:
+                self.strip_retired_mirror_routes()
+            except Exception:
+                logger.warning("gateway.session: could not strip retired routes from sessions.json", exc_info=True)
+        pending = getattr(self, "_pending_routing_save", None)
+        if pending is None:
+            return
+        self._pending_routing_save = None
+        self._persist_routing_data(*pending)
 
     def _next_routing_generation_locked(self) -> int:
         """Bump and return the shared routing counter (lock held). Full snapshots AND single-entry

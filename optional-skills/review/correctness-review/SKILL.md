@@ -16,7 +16,7 @@ metadata:
 The Correctness role on the review fan-out reads ONE thing: the code change against its kanban
 card, and decides whether the code does what the card says it should. It is the card↔behavior
 contract checker. It is not an architect (design taste and conventions are the two Architect
-profiles' lane) and not the Test reviewer (unhandled test inputs are the `test` profile's lane).
+profiles' lane) and not the Test reviewer (unhandled test inputs are the `test-viewer` profile's lane).
 The profile tag this role signs with is `correctness` — the tentative profile name from the root
 card "Reviewer role skills: Architect (two instances), Correctness, Test" (t_40401147); if the
 name changes, only the tag changes, never the method below.
@@ -27,7 +27,7 @@ name changes, only the tag changes, never the method below.
   (the mapping of profile name → role → review prompt is built by wiring card t_25a0538e).
 - You are asked to judge whether a diff implements the card it came from.
 - Don't use for: architecture/convention/pattern findings (Architect 1 `principal-engineer`,
-  Architect 2 `architect2`); test-input coverage findings (`test`); implementing or fixing code.
+  Architect 2 `architect2`); test-input coverage findings (`test-viewer`); implementing or fixing code.
 - Out-of-lane observations: do NOT file them under `[correctness]` — a forged-lane finding
   corrupts the verdict accounting. Drop a prose line (prose is ignored by the auditor), or stay
   silent.

@@ -36,76 +36,18 @@ from hermes_cli.kanban_skill_guard import (
     validate_task_preload_on_assign,
 )
 from hermes_cli.kanban_db.task_skills import KNOWN_TOOLSET_NAMES, _normalize_task_skills
+from hermes_cli.kanban_db.microhelpers import (  # facade surface: callers use kb._row_get etc.
+    _env_int, _git_out, _head_sha_pair, _json_dict, _json_or, _lossy_text, _row_get,
+)
+from hermes_cli.kanban_db.self_closed import (
+    CLOSE_CAS_CLAUSE, amend_blocked_reason, owns_self_closed_block,
+)
+from hermes_cli.worker_exit_codes import (  # facade surface: callers import these from this package
+    KANBAN_OWNER_WIRE_LOSS_EXIT_CODE, KANBAN_RATE_LIMIT_EXIT_CODE, KANBAN_TERMINAL_PROVIDER_EXIT_CODE,
+)
 from utils import unlink_files_older_than
 
 _log = logging.getLogger(__name__)
-
-
-# --- Shared micro-helpers (row access, JSON, env, git) ---
-
-def _lossy_text(value: Any) -> Any:
-    """``bytes`` -> ``str`` with U+FFFD for undecodable sequences; anything else passes through.
-
-    Installed as every board connection's ``text_factory`` (a TEXT cell holding
-    invalid UTF-8 otherwise aborts the whole ``fetchall`` with "Could not decode
-    to UTF-8") and applied to BLOB-typed cells in the ``from_row`` constructors
-    (task, comment, event, run), so one
-    corrupt row degrades to replacement characters instead of taking the board
-    listing down."""
-    if isinstance(value, bytes):
-        return value.decode("utf-8", errors="replace")
-    return value
-
-
-def _row_get(row: Any, col: str, default: Any = None) -> Any:
-    """``row[col]`` tolerant of the column being absent from the SELECT / schema."""
-    if row is None or col not in row.keys():
-        return default
-    return row[col]
-
-
-def _json_or(value: Any, default: Any = None) -> Any:
-    """Decode a JSON text column; any decode failure or empty value yields ``default``."""
-    if not value:
-        return default
-    try:
-        return json.loads(value)
-    except Exception:
-        return default
-
-
-def _json_dict(value: Any) -> dict:
-    """Decode a JSON text column that must be an object; anything else yields ``{}``."""
-    parsed = _json_or(value, {})
-    return parsed if isinstance(parsed, dict) else {}
-
-
-def _env_int(name: str, default: int, *, minimum: int = 0) -> int:
-    """Integer env override: absent/empty/non-integer/below ``minimum`` falls back to ``default``."""
-    raw = os.environ.get(name, "").strip()
-    if raw:
-        try:
-            parsed = int(raw)
-        except ValueError:
-            return default
-        if parsed >= minimum:
-            return parsed
-    return default
-
-
-def _git_out(cwd: Path, *args: str, timeout: int = 30) -> Optional[str]:
-    """Run ``git -C cwd args`` and return stripped stdout, or ``None`` on any failure / empty output."""
-    try:
-        result = subprocess.run(
-            ["git", "-C", str(cwd), *args],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=timeout, check=False,
-        )
-    except Exception:
-        return None
-    if result.returncode != 0:
-        return None
-    return (result.stdout or "").strip() or None
 
 
 # --- Constants ---
@@ -237,10 +179,10 @@ def notify_task_updated(
 
 # DispatchResult counters whose non-zero value means the tick did something.
 _TICK_ACTIVITY_FIELDS = (
-    "spawned", "reclaimed", "promoted", "reconciled_orphans", "reaped_terminal_workers", "crashed", "stale",
+    "spawned", "reclaimed", "promoted", "reconciled_orphans", "reaped_terminal_workers", "reaped_run_jobs", "crashed", "stale",
     "timed_out", "auto_blocked", "rate_limited", "auto_assigned_default",
     "respawn_guarded", "skipped_per_profile_capped", "skipped_unassigned",
-    "skipped_nonspawnable",
+    "skipped_nonspawnable", "skipped_parked_profile", "parked_review_rows", "escalated_review_deadlocks",
 )
 
 
@@ -309,14 +251,8 @@ def _resolve_claim_ttl_seconds(ttl_seconds: Optional[int] = None) -> int:
 # fork -> /proc window can report a fresh worker dead.
 DEFAULT_CRASH_GRACE_SECONDS = 30
 
-# Worker exit "provider rate-limited": released WITHOUT counting a failure (the
-# breaker must never trip on a throttle). 75 == BSD EX_TEMPFAIL.
-KANBAN_RATE_LIMIT_EXIT_CODE = 75
-
-# Worker exit "provider rejected the configuration": credential revoked (401/403), model gone
-# (404), TLS chain broken — a retry cannot fix it, so the dispatcher parks the card blocked on
-# the FIRST occurrence instead of spending ``failure_limit`` identical spawns. 78 == BSD EX_CONFIG.
-KANBAN_TERMINAL_PROVIDER_EXIT_CODE = 78
+# Worker exit codes 75 / 78 / 79 live in ``worker_exit_codes.py`` next to the rest of that
+# vocabulary and are re-exported above; this file is over the FILE_LINES cap and may only shrink.
 
 
 def _resolve_crash_grace_seconds() -> int:
@@ -2628,7 +2564,14 @@ def complete_task(
                 """
         params: tuple = (result, now, task_id)
         if expected_run_id is not None:
-            sql += " AND current_run_id = ?"
+            if owns_self_closed_block(conn, task_id, expected_run_id):
+                # The caller is the worker that parked this card with its own
+                # block; its run ended inside block_task, so the ordinary
+                # ``current_run_id = ?`` CAS can never match. Authority and
+                # invariants: ``kanban_db.self_closed`` (incident t_6a1b47ea).
+                sql += CLOSE_CAS_CLAUSE
+            else:
+                sql += " AND current_run_id = ?"
             params = (*params, int(expected_run_id))
         if conn.execute(sql, params).rowcount != 1:
             return False
@@ -3061,6 +3004,10 @@ def block_task(
     audit event is appended, while status, failure evidence and the terminal
     runs stay exactly as the breaker left them. A typed block, a card with a
     live run, or a kind-less call on a blocked card are still refused.
+
+    The ONE already-blocked card this call may act on again is the one the
+    caller's own run blocked: the same ``reason`` channel then amends the
+    stored reason in place (see ``kanban_db.self_closed``, t_6a1b47ea).
     """
     if kind is not None and kind not in VALID_BLOCK_KINDS:
         raise ValueError(f"block kind must be one of {sorted(VALID_BLOCK_KINDS)} or None")
@@ -3075,9 +3022,18 @@ def block_task(
         # supervisor's, not the kernel's -- but the transition guard below only
         # matches running/ready, so that policy could never be attached later
         # (#117363). Classify in place; never re-type or flap status. A caller
-        # asserting run ownership (``expected_run_id``) cannot own a parked
-        # card -- its run is over -- so it is refused like any stale worker.
+        # asserting run ownership (``expected_run_id``) cannot own a BREAKER-
+        # parked card -- its run died -- so it is refused like any stale worker;
+        # the sole admitted already-blocked caller is its own blocker (below).
         if cur_row["status"] == "blocked":
+            # The card's own blocker may correct its reason in place (one
+            # amended ``blocked`` event, no flap/bump); ``amend_blocked_reason``
+            # refuses every other caller. Retyping stays refused below.
+            if amend_blocked_reason(
+                conn, cur_row, task_id,
+                reason=reason, kind=kind, expected_run_id=expected_run_id,
+            ):
+                return True
             if kind is None or expected_run_id is not None or _row_get(cur_row, "block_kind") is not None:
                 return False
             classified = conn.execute(
@@ -3302,7 +3258,7 @@ def request_review(
                              "implementer": implementer, "reviewer": reviewer}
             if staged := _cleaned_artifact_paths(metadata):
                 payload["artifacts"] = staged
-            _append_event(conn, task_id, "review_requested", payload, run_id=run_id)
+            _append_event(conn, task_id, "review_requested", {**payload, **_head_sha_pair(metadata)}, run_id=run_id)
     except Exception:
         if staged_copies:
             _discard_staged_copies(staged_copies, staged_copies[0].parent)

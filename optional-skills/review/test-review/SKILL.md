@@ -23,7 +23,7 @@ decide whether the code matches the card (that is Correctness's lane).
 
 ## When to Use
 
-- A card you are assigned to review is in the review lane and you are the `test`
+- A card you are assigned to review is in the review lane and you are the `test-viewer`
   role: the change under review adds or modifies test files, or adds behavior
   that tests should cover.
 - **Don't use for:** reviewing implementation style or design (architect lane),
@@ -41,7 +41,7 @@ The single written definition lives at `docs/reviewer-comment-format.md` in the
 comment format"). That spec is authoritative; this section is a summary, and if
 they disagree, the spec wins.
 
-- First line starts with `[test]` (your profile tag; it must equal the comment's
+- First line starts with `[test-viewer]` (your profile tag; it must equal the comment's
   recorded author — never sign as another reviewer).
 - Each finding is exactly **one line**:
   `FINDING: <path-from-repo-root>#L<start>-L<end> <comment> <severity>`
@@ -51,7 +51,7 @@ they disagree, the spec wins.
     Do not end your comment prose on a severity word.
   - One finding per line; a wrapped finding is invalid and dies.
 - Prose lines without the `FINDING: ` prefix are ignored — never rely on them.
-- With nothing to report, post **exactly** `[test] No findings.` and nothing else.
+- With nothing to report, post **exactly** `[test-viewer] No findings.` and nothing else.
 
 Every finding you write must carry a location and a severity. A finding without
 either is not a finding; it is prose, and prose is not counted.
@@ -80,7 +80,7 @@ either is not a finding; it is prose, and prose is not counted.
    early return in the implementation, is there a test executing both arms?
    A cold branch is a finding. Completion criterion: every new branch accounted
    for.
-6. **Write the report** in the shared format, tag `[test]`, one finding per line
+6. **Write the report** in the shared format, tag `[test-viewer]`, one finding per line
    with location and severity. Use the exact no-findings sentence if clean.
    Completion criterion: every gap from steps 2–5 either became a `FINDING:`
    line or was consciously dropped as out of your lane (note dropped items in
@@ -143,12 +143,12 @@ Per new/changed test:
 
 ## Sample findings (verified against the format checker)
 
-This whole block is one valid report body for author `test`; it was fed through
-the canonical reference checker (`review_format_check.py --author test
---body-file …`, see Verification) and produced zero errors:
+This whole block is one valid report body for author `test-viewer`; it was fed
+through the canonical reference checker (`review_format_check.py --author
+test-viewer --body-file …`, see Verification) and produced zero errors:
 
 ```
-[test] Test review of the auditor retry change: 7 new tests, 3 findings.
+[test-viewer] Test review of the auditor retry change: 7 new tests, 3 findings.
 FINDING: tests/test_review_auditor.py#L88-L95 test_retry_delays_grow asserts delays >= 0, so it passes on both the old constant-3s code and the new 3/9/27s code; a test that passes either way proves nothing — assert the exact sequence (3, 9, 27). must-fix
 FINDING: tests/test_review_auditor.py#L120-L140 no test feeds a wrapped two-line FINDING report (spec section 3 row 7), so E_FINDING regression on wrapped findings would ship untested. should-fix
 FINDING: tests/test_review_auditor.py#L155-L161 test_retry_waits reads the real system clock, so the 27-minute delay assertion flakes under clock skew; inject a fake clock. nit
@@ -157,7 +157,7 @@ FINDING: tests/test_review_auditor.py#L155-L161 test_retry_waits reads the real 
 The clean-review body is exactly (one line, nothing else):
 
 ```
-[test] No findings.
+[test-viewer] No findings.
 ```
 
 ## Severity policy for the test lane
@@ -201,7 +201,7 @@ Before posting your report:
 2. If the canonical checker is reachable in this environment (it ships as
    `review_format_check.py` attached to card t_a15f7e2f, later vendored with
    the auditor), run:
-   `python3 review_format_check.py --author test --body-file <report.txt>` —
+   `python3 review_format_check.py --author test-viewer --body-file <report.txt>` —
    zero error lines means your comment will count. If it is not reachable,
    walk the Output contract bullets by hand for every line.
 3. Confirm your counts: findings in the body == gaps you accepted in steps

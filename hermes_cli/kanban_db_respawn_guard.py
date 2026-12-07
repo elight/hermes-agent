@@ -65,6 +65,7 @@ _RESPAWN_STAMP_SUPERSEDED = frozenset({
 })
 
 
+# house: t_fce58510 — owner-wire loss is infrastructure: respawn, never block the card
 def check_respawn_guard(
     conn: sqlite3.Connection, task_id: str, *, lane: str = "ready",
 ) -> Optional[str]:
@@ -101,6 +102,10 @@ def check_respawn_guard(
     #    An infrastructure spawn refusal (#114720) shares the cooldown: the host
     #    condition is not the card's (its text may still say 403), so it retries
     #    forever, spaced, and reaches neither the breaker nor blocker_auth.
+    #    A crash-path infrastructure death (t_fce58510: the owner-wire-loss exit code) carries
+    #    the same flag under outcome ``crashed``, because that worker really did die. Keying on
+    #    ``spawn_failed`` alone would let it respawn at tick rate forever — ready, claimed, dead
+    #    in seconds — which is exactly the stampede this spacing exists to prevent.
     rl_cooldown = _kb._resolve_rate_limit_cooldown_seconds()
     latest_run = conn.execute(
         "SELECT outcome, ended_at, metadata FROM task_runs "
@@ -108,7 +113,8 @@ def check_respawn_guard(
         "ORDER BY ended_at DESC, id DESC LIMIT 1",  # runs end on whole seconds: the later insert wins a tie
         (task_id,),
     ).fetchone()
-    infrastructure = (latest_run is not None and latest_run["outcome"] == "spawn_failed"
+    infrastructure = (latest_run is not None
+                      and latest_run["outcome"] in ("spawn_failed", "crashed")
                       and bool(_kb._json_dict(latest_run["metadata"]).get("infrastructure")))
     ended_at = _kb._to_epoch(latest_run["ended_at"]) if latest_run is not None and infrastructure else None
     if rl_cooldown > 0 and ended_at is not None and (now - ended_at) < rl_cooldown:

@@ -1,14 +1,20 @@
-"""pytest's basetemp must never sit inside the operator's platform-native Hermes home.
+"""pytest's basetemp must ride the suite scratch lane, never the operator's home.
 
 Every per-test sandbox is ``<basetemp>/.../hermes_test`` and ``get_default_hermes_root()``
 prefers the platform-native home whenever ``HERMES_HOME`` sits *under* it — so a basetemp
-inside the home silently turns the sandbox back into the live install (#111101).
+inside the home silently turns the sandbox back into the live install (#111101). And
+pytest's own default lane (``/tmp/pytest-of-<user>/pytest-N``, keep-last-3, pruned only
+when the *next* session starts) skips its cull for any run killed mid-suite — a wave of
+killed installer/e2e sessions (~5 GiB of sandbox each) filled the RAM-backed ``/tmp`` of
+hermes-vm to 91% with swap exhausted (t_c5b9d9f2). So bare runs get a routed ``b-*``
+session root on the scratch lane (``scripts/suite_scratch.py``): deleted at unconfigure
+on a clean exit, swept by the next run on a killed one.
 
-The relocated root is the suite scratch root (``scripts/suite_scratch.py``): tmpfs-backed
-when the host can afford it, with the legacy disk-era roots swept beside it (t_766f760e).
-These tests pin a fake host — fake system temp, non-tmpfs mounts, roomy disk — so they
-exercise the selection logic identically on CI, on a full disk, and inside a Hermes
-worker session whose ambient ``TMPDIR`` lives inside the real home.
+The scratch root is tmpfs-backed when the host can afford it, disk-backed otherwise, with
+the legacy disk-era roots swept beside it (t_766f760e). These tests pin a fake host —
+fake system temp, non-tmpfs mounts, roomy disk — so they exercise the selection logic
+identically on CI, on a full disk, and inside a Hermes worker session whose ambient
+``TMPDIR`` lives inside the real home.
 """
 from __future__ import annotations
 
@@ -68,13 +74,13 @@ def _config_with_basetemp(given: Path | None) -> SimpleNamespace:
     )
 
 
-def test_basetemp_inside_the_native_home_is_relocated_outside_it(_fake_host, tmp_path, monkeypatch):
+def test_basetemp_inside_the_native_home_is_routed_outside_it(_fake_host, tmp_path, monkeypatch):
     native = tmp_path / "native-home"
     native.mkdir()
     monkeypatch.setattr(hermes_constants, "_get_platform_default_hermes_home", lambda: native)
     config = _config_with_basetemp(native / ".repro")
 
-    suite_conftest._relocate_basetemp_outside_operator_home(config)
+    suite_conftest._route_basetemp_to_scratch_lane(config)
 
     relocated = config._tmp_path_factory._given_basetemp
     assert relocated is not None and not relocated.resolve().is_relative_to(native.resolve())
@@ -90,17 +96,56 @@ def test_basetemp_inside_the_native_home_is_relocated_outside_it(_fake_host, tmp
     assert hermes_constants.get_default_hermes_root() == relocated / "t0" / "hermes_test"
 
 
-def test_basetemp_outside_the_native_home_is_left_alone(tmp_path, monkeypatch):
+def test_explicit_basetemp_outside_the_native_home_is_left_alone(tmp_path, monkeypatch):
     native = tmp_path / "native-home"
     native.mkdir()
     monkeypatch.setattr(hermes_constants, "_get_platform_default_hermes_home", lambda: native)
     given = tmp_path / "elsewhere"
     config = _config_with_basetemp(given)
 
-    suite_conftest._relocate_basetemp_outside_operator_home(config)
+    suite_conftest._route_basetemp_to_scratch_lane(config)
 
     assert config._tmp_path_factory._given_basetemp == given
     assert config.option.basetemp == str(given)
+
+
+def test_bare_run_gets_a_scratch_lane_basetemp_even_outside_the_home(_fake_host, tmp_path, monkeypatch):
+    """The t_5059d17d invariant: a bare ``pytest`` run never keeps pytest's own
+    keep-last-3 lane, because a run killed mid-suite skips that lane's pruning and
+    its whole tree (installer/e2e: ~5 GiB) outlives it. The routed ``b-*`` root is
+    deleted at unconfigure and swept by the next run otherwise."""
+    native = tmp_path / "native-home"
+    native.mkdir()
+    monkeypatch.setattr(hermes_constants, "_get_platform_default_hermes_home", lambda: native)
+    monkeypatch.delenv("PYTEST_DEBUG_TEMPROOT", raising=False)
+    config = _config_with_basetemp(None)
+
+    suite_conftest._route_basetemp_to_scratch_lane(config)
+
+    routed = config._tmp_path_factory._given_basetemp
+    assert routed is not None and not routed.resolve().is_relative_to(native.resolve())
+    assert routed.parent == _fake_host.fake_temp / suite_scratch.root_name()
+    assert routed.name.startswith("b-")
+    assert config.option.basetemp == str(routed)
+    assert config._hermes_routed_basetemp == routed
+    suite_conftest.pytest_unconfigure(config)
+    assert not routed.exists()
+
+
+def test_runner_temproot_lane_is_not_double_wrapped(_fake_host, tmp_path, monkeypatch):
+    """The per-file runner already routes each attempt into its own ``r-*`` scratch
+    root and GCs it on its own bounds; conftest must not wrap a second session root
+    around it (that would move the attempt's scratch out of the runner's GC scope)."""
+    native = tmp_path / "native-home"
+    native.mkdir()
+    monkeypatch.setattr(hermes_constants, "_get_platform_default_hermes_home", lambda: native)
+    monkeypatch.setenv("PYTEST_DEBUG_TEMPROOT", str(tmp_path / "r-attempt"))
+    config = _config_with_basetemp(None)
+
+    suite_conftest._route_basetemp_to_scratch_lane(config)
+
+    assert config._tmp_path_factory._given_basetemp is None
+    assert not hasattr(config, "_hermes_routed_basetemp")
 
 
 def test_fallback_root_escapes_a_repo_checked_out_inside_the_native_home(_fake_host, tmp_path, monkeypatch):
@@ -113,7 +158,7 @@ def test_fallback_root_escapes_a_repo_checked_out_inside_the_native_home(_fake_h
     monkeypatch.delenv("PYTEST_DEBUG_TEMPROOT", raising=False)
     config = _config_with_basetemp(None)
 
-    suite_conftest._relocate_basetemp_outside_operator_home(config)
+    suite_conftest._route_basetemp_to_scratch_lane(config)
 
     relocated = config._tmp_path_factory._given_basetemp
     assert relocated is not None and not relocated.resolve().is_relative_to(native.resolve())

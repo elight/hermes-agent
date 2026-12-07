@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- +25 lines for the hermes-aux lane marker (t_010dc2b8), placed at the request-build seams this file owns; the ratchet's folder-split remedy is a dedicated refactor (the suite monkeypatches this module's namespace wholesale) and is disproportionate for an attribution marker.
 """Shared auxiliary client router for side tasks (compression, search, vision, ...).
 
 Text auto chain: main provider+model → OpenRouter → Nous Portal → custom endpoint →
@@ -949,6 +950,24 @@ from hermes_cli.version_info import hermes_user_agent
 def _ai_gateway_headers() -> dict[str, str]:
     return {"HTTP-Referer": "https://hermes-agent.nousresearch.com", "X-Title": "Hermes Agent",
             "User-Agent": hermes_user_agent("HermesAgent")}
+
+
+def _ensure_aux_lane_ua(headers: dict | None) -> dict:
+    """Fallback User-Agent for the auxiliary lane: ``hermes-aux/<version>``.
+
+    Names this lane's traffic for endpoint-side caller attribution (llmbox gpud keys
+    services/llm-clients.json on IP + User-Agent + bearer key; the ``hermes`` row matches the
+    agent VM alone, so aux calls — LCM-X compression, titles, summaries — logged inseparably
+    from chat). Additive only: any existing User-Agent (a route UA like kimi's
+    ``claude-code/0.1.0``, a named entry's ``extra_headers``, the user's merged
+    ``model.default_headers``) wins and the headers are returned unchanged. Where the user's
+    override must win, run this BEFORE ``_apply_user_default_headers`` (user merge last).
+    Never log the resolved values from callers that merge secrets alongside.
+    """
+    if headers and any(str(k).lower() == "user-agent" for k in headers):
+        return headers
+    return {"User-Agent": hermes_user_agent("hermes-aux"), **(headers or {})}
+
 
 # Nous Portal attribution tags, built per call. They come from agent.portal_tags so the client=
 # marker tracks the canonical base version — never inline a literal here.
@@ -2173,6 +2192,8 @@ def _resolve_api_key_provider() -> tuple[Optional[OpenAI], Optional[str]]:
             headers = build_nvidia_nim_headers(base_url)
         else:
             headers = _route_client_headers(base_url, provider_id) or _profile_default_headers(provider_id)
+        # Aux-lane hermes-aux/<ver> fallback; the route UAs assigned above are never overridden.
+        headers = _ensure_aux_lane_ua(headers)
         extra = {"default_headers": headers} if headers else {}
         merged = _apply_user_default_headers(extra.get("default_headers"))
         if merged:
@@ -2864,7 +2885,8 @@ def _try_custom_endpoint() -> tuple[Optional[Any], Optional[str]]:
     _clean_base, _dq = _extract_url_query_params(custom_base)
     _extra = {"default_query": _dq} if _dq else {}
     # User model.default_headers override SDK fingerprint headers (as on the main client) for strict gateways/WAFs.
-    _custom_headers = _apply_user_default_headers(None)
+    # hermes-aux/<ver> lane marker; a user User-Agent (merged first) wins.
+    _custom_headers = _ensure_aux_lane_ua(_apply_user_default_headers(None))
     if _custom_headers:
         _extra["default_headers"] = _custom_headers
     if custom_mode == "codex_responses":
@@ -4917,6 +4939,8 @@ def _resolve_custom_branch(req: _ResolveRequest) -> _ResolveResult:
         from hermes_cli.config import get_custom_provider_extra_headers  # this endpoint's entry, as agent_init
         _custom_headers = {**(_endpoint_default_headers(custom_base, provider, is_vision=req.is_vision) or {}),
                            **get_custom_provider_extra_headers(custom_base)}
+        # hermes-aux/<ver> lane marker; route/entry UAs (merged above) win.
+        _custom_headers = _ensure_aux_lane_ua(_custom_headers)
         if _custom_headers:
             extra["default_headers"] = _custom_headers
         client = _create_openai_client(api_key=custom_key, base_url=_clean_base, **extra)
@@ -4945,7 +4969,9 @@ def _named_custom_openai_wire_client(custom_base: str, custom_key: Any, extra_he
     runtime lifts it onto every request, so aux must too (#109595). SECURITY: never log the values."""
     _clean_base, _dq = _extract_url_query_params(_to_openai_base_url(custom_base))
     _extra = {"default_query": _dq} if _dq else {}
-    _headers = _apply_user_default_headers(None)
+    # hermes-aux/<ver> lane marker; a user User-Agent (merged first) and the entry's own
+    # header block (merged below) both win over it.
+    _headers = _ensure_aux_lane_ua(_apply_user_default_headers(None))
     if extra_headers:
         _headers = {**(_headers or {}), **extra_headers}
     if _headers:
