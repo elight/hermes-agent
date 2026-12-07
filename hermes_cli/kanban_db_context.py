@@ -69,7 +69,7 @@ def _ctx_metadata_line(metadata: Any) -> Optional[str]:
         return None
     try:
         return f"_metadata_: `{_ctx_cap(json.dumps(metadata, ensure_ascii=False, sort_keys=True))}`"
-    except Exception:
+    except Exception:  # health: allow BLE001 -- context rendering never breaks on one bad payload
         return None
 
 
@@ -214,6 +214,63 @@ def _ctx_role_history(lines: list[str], conn: sqlite3.Connection, task: Task, no
         lines.append(
             f"- {row['id']} — {row['title']} ({_ctx_stamp(_kb._to_epoch(row['ended_at']) or 0, now)}): {first}"
         )
+    lines.append("")
+
+
+def _ctx_deployer_seat(lines: list[str], conn: sqlite3.Connection, task) -> None:
+    """Ship-chain section for cards touching the deployer seat: the exact
+    merge-gate command, the mergedAt-completion rule, and the deployer seat's
+    standing instructions (``docs/pipeline-prompts/deployer.md``). Rendered
+    only when a live ``kanban.reviewer_roles`` table exists AND the card is in
+    the chain (assignee is the deployer, a ``pr-merged`` contract, or a
+    landed deployer hand-off) — boards without the table read byte-identical
+    contexts."""
+    try:
+        from hermes_cli import reviewer_roles
+
+        decider, deployer = reviewer_roles.seat_profiles()
+    except Exception:  # health: allow BLE001 -- seat rendering is advisory, never fatal to a context build
+        return
+    if not decider or not deployer:
+        return
+    assignee = (task.assignee or "").lower()
+    in_chain = (
+        assignee == deployer.lower()
+        or getattr(task, "completion_contract", None) == "pr-merged"
+        or _kb._latest_event(conn, task.id, "deployer_handoff") is not None
+    )
+    if not in_chain:
+        return
+    lines.append("## Deployer seat (kanban.reviewer_roles)")
+    if assignee == deployer.lower():
+        lines.append(f"You hold the deployer seat (`{deployer}`) on this board's ship chain.")
+    else:
+        lines.append(f"Ship-chain seats on this board: decider=`{decider}`, deployer=`{deployer}`.")
+    lines.append(
+        f"- Merge/ship ONLY through the gate: `cd ~/.hermes/hermes-agent; export "
+        f"GH_TOKEN=\"$(gh auth token)\"; .venv/bin/python -m hermes_cli.deploy_gate "
+        f"--repo <owner>/<repo> --pr <n> --task {task.id}` — merge only on GO (exit 0); "
+        "paste the `[gate]` evidence lines as a comment either way. CI must be green at "
+        "the head you merge; never force-push or rewrite the reviewed branch."
+    )
+    lines.append(
+        "- Complete with metadata.published_pr = the exact PR URL; the card stays refused "
+        "until GitHub reports mergedAt non-null, so an unmerged PR cannot close the card."
+    )
+    lines.append(
+        "- Never deploy unreviewed code, invent or repair deploy steps, or touch "
+        "production data beyond the card's literal steps (docs/ops/deploy-runbook.md)."
+    )
+    # Producer is reviewer_roles.deployer_seat_context(), which stores the
+    # prompt_file body under 'prompt_text' (pinned by
+    # test_seat_prompt_text_lands_under_the_documented_key). The old
+    # 'deployer_prompt' lookup here read None for every board: header only,
+    # prompt silently dropped (Levi, PR #183 round 2).
+    prompt = reviewer_roles.deployer_seat_context().get("prompt_text")
+    if prompt:
+        lines.append("")
+        lines.append("### Deployer seat instructions")
+        lines.append(_ctx_cap(prompt.strip()))
     lines.append("")
 
 
