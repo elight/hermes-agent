@@ -35,6 +35,31 @@ def _default_board_display_name(slug: str) -> str:
     return " ".join(part.capitalize() for part in slug.replace("_", "-").split("-") if part) or slug
 
 
+def canonical_kanban_db_path(board: Optional[str] = None) -> Path:
+    """Filesystem-conventional ``kanban.db`` location for ``board``, ignoring the
+    process-local ``HERMES_KANBAN_DB`` pin.
+
+    Board *registry* reads (``hermes kanban boards list``, the dashboard board
+    list, per-board task counts) describe where each board's DB lives — an
+    on-disk fact, not a property of the calling process. A dispatched worker /
+    delegated child carries the pin plus fence markers, and
+    ``kanban_db.kanban_db_path`` lets the pin outrank every enumerated slug
+    there, so ALL rows used to report the pinned DB's path and contents
+    (t_c83bbe1e).
+
+    Exception: inside ``kanban_db.pin_first_board_resolution`` the pin IS the
+    requested view — machine flows that enumerate slugs as iteration variables
+    and dedupe on the resolved path (gateway notifier tick) opt into it
+    explicitly; keep them resolving pin-first.
+    """
+    if _kb._PIN_FIRST_BOARD_RESOLUTION.get():
+        return _kb.kanban_db_path(board=board)
+    slug = _kb._slug_or_default(board)
+    if slug == _kb.DEFAULT_BOARD:
+        return _kb.kanban_home() / "kanban.db"
+    return _kb.board_dir(slug) / "kanban.db"
+
+
 def read_board_metadata(board: Optional[str] = None) -> dict:
     """``board.json`` merged over defaults, plus ``slug`` and ``db_path``. Never
     raises — a missing/malformed file yields the synthesized entry."""
@@ -66,8 +91,8 @@ def read_board_metadata(board: Optional[str] = None) -> dict:
     # so a fenced worker shell (HERMES_KANBAN_DB + task markers) still sees one
     # distinct path per slug instead of the pinned DB aliased onto every row
     # (t_c83bbe1e); the pin-first machine view is preserved inside
-    # kanban_db.canonical_kanban_db_path.
-    meta["db_path"] = str(_kb.canonical_kanban_db_path(slug))
+    # canonical_kanban_db_path.
+    meta["db_path"] = str(canonical_kanban_db_path(slug))
     return meta
 
 
@@ -101,7 +126,7 @@ def write_board_metadata(
     path.write_text(
         json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8",
     )
-    meta["db_path"] = str(_kb.canonical_kanban_db_path(slug))
+    meta["db_path"] = str(canonical_kanban_db_path(slug))
     return meta
 
 
