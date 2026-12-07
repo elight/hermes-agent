@@ -42,6 +42,12 @@ from hermes_cli.kanban_db.microhelpers import (  # facade surface: callers use k
 from hermes_cli.kanban_db.self_closed import (
     CLOSE_CAS_CLAUSE, amend_blocked_reason, owns_self_closed_block,
 )
+from hermes_cli.kanban_db.deployer_seat import (  # facade surface: callers use kb.DeployerSeatVerdictError
+    DeployerSeatVerdictError, try_decider_handoff,
+)
+from hermes_cli.kanban_db.live_claims import (  # facade surface: callers use kb.LiveClaimError etc.
+    LiveClaimError, _claim_is_live, _prefence_live_claim,
+)
 from hermes_cli.worker_exit_codes import (  # facade surface: callers import these from this package
     KANBAN_OWNER_WIRE_LOSS_EXIT_CODE, KANBAN_RATE_LIMIT_EXIT_CODE, KANBAN_TERMINAL_PROVIDER_EXIT_CODE,
 )
@@ -2461,63 +2467,6 @@ class ArtifactPreservationError(RuntimeError):
     """Raised when a declared scratch deliverable cannot be preserved."""
 
 
-def _prefence_live_claim(conn: sqlite3.Connection, task_id: str) -> bool:
-    """Cheap pre-read of the live-claim fence; the authoritative check re-runs
-    inside each write txn. Ownership outranks deliverable evidence ordering."""
-    row = conn.execute("SELECT status, claim_lock, worker_pid, worker_started_at FROM tasks WHERE id = ?", (task_id,)).fetchone()
-    return bool(row and _claim_is_live(row))
-
-
-class LiveClaimError(ValueError):
-    """``complete_task`` refused: the task is ``running`` under a live claim and
-    the caller neither owns its run (``expected_run_id``) nor passed ``force``.
-    Completing anyway would close the worker's run row underneath a process
-    that is still executing. A ``ValueError`` so tool error handlers treat it
-    as recoverable."""
-
-    def __init__(self, task_id: str):
-        super().__init__(
-            f"{task_id} is running under a live worker claim; pass expected_run_id "
-            "(worker ownership) or force=True (explicit operator override) instead "
-            "of closing the live run"
-        )
-
-
-class DeployerSeatVerdictError(ValueError):
-    """``complete_task`` refused at the decider seat: the board's live
-    ``kanban.reviewer_roles`` table makes the decider's complete a *hand-off*
-    to the deployer seat, and a hand-off needs a verdict the deployer can act
-    on. Either the summary's first line was not ``[<profile>] VERDICT: go``
-    (the same contract ``deploy_gate`` reads from board comments), or the
-    verdict was ``no-go`` — which must travel back to the author via
-    :func:`request_changes`, never to a deployer.
-
-    Nothing was mutated except an audit event; the reviewer corrects the
-    summary and calls ``kanban_complete`` again (go) or
-    ``kanban_request_changes`` (no-go). ``ValueError`` so tool handlers treat
-    it as recoverable.
-    """
-
-    def __init__(self, task_id: str, deployer: str, reason: str):
-        self.task_id = task_id
-        self.deployer = deployer
-        super().__init__(f"{task_id}: decider-seat completion refused — {reason}")
-
-
-def _claim_is_live(trow) -> bool:
-    """True when a ``running`` task's claim still protects a run: the worker process
-    it spawned exists (PID + start-time fingerprint). A claim whose worker is gone,
-    or a library/CLI claim that never spawned one, has no run to protect. TTL expiry
-    is deliberately not consulted: ``reclaim_stale_tasks`` extends, not reclaims, the
-    claim of a live worker, so the process is the liveness authority here too."""
-    return bool(
-        trow["status"] == "running"
-        and trow["claim_lock"] is not None
-        and trow["worker_pid"]
-        and _worker_alive(trow["worker_pid"], trow["worker_started_at"])
-    )
-
-
 def complete_task(
     conn: sqlite3.Connection, task_id: str, *, result: Optional[str] = None,
     summary: Optional[str] = None, metadata: Optional[dict] = None,
@@ -2551,20 +2500,14 @@ def complete_task(
     # answers "may you touch this?"; the gate answers "anything to hand off?".
     if expected_run_id is None and not force and _prefence_live_claim(conn, task_id):
         raise LiveClaimError(task_id)
-    # Decider-seat hand-off (kanban.reviewer_roles + docs/ops/deploy-runbook.md):
-    # on a board with a live seat table, the decider's review-lane
-    # ``complete_task`` is not terminal — ``VERDICT: go`` is recorded as a
-    # verdict comment by the decider (the exact record ``deploy_gate`` reads
-    # from the board) and the card is reassigned to the deployer seat, which
-    # merges and completes under a ``pr-merged`` contract. Boards without the
-    # table take the legacy terminal path below, byte-for-byte unchanged.
-    seat = _deployer_seat_plan(conn, task_id, expected_run_id, force=force, summary=handoff_summary)
-    if seat is not None:
-        if seat["verdict"] != "go":
-            _refuse_decider_completion(conn, task_id, seat)
-        return _apply_deployer_handoff(
-            conn, task_id, seat, result=result, summary=handoff_summary, metadata=metadata,
-        )
+    # Decider-seat hand-off: on a board with a live reviewer_roles table the
+    # decider's review-lane complete is a hand-off to the deployer, not a
+    # close (hermes_cli.kanban_db.deployer_seat; docs/ops/deploy-runbook.md).
+    handoff = try_decider_handoff(
+        conn, task_id, expected_run_id, force=force, summary=handoff_summary,
+        result=result, metadata=metadata)
+    if handoff is not None:
+        return handoff
     metadata = gate_deliverable(conn, task_id, "complete", prose=(handoff_summary, result), metadata=metadata, force=force, verified_cards=verified_cards)
     acceptance = prepare_acceptance(conn, task_id, expected_run_id, metadata)
     if acceptance is False:
@@ -2645,135 +2588,6 @@ def complete_task(
 
 
 _REVIEW_APPROVED_NOTE = "Review approved without additional evidence."
-
-
-def _deployer_seat_plan(
-    conn: sqlite3.Connection, task_id: str, expected_run_id: Optional[int],
-    *, force: bool, summary: Optional[str],
-) -> Optional[dict]:
-    """Is this completing run the decider seat's review run? ``None`` if not.
-
-    A plan (seat profiles, run id, parsed verdict) exists only when ALL hold:
-    the live ``kanban.reviewer_roles`` table names distinct ``decider`` and
-    ``deployer`` profiles; the card is ``running`` under exactly this run; the
-    run was a review-lane run (its ``claimed`` event carries
-    ``source_status == "review"`` — the same evidence :func:`request_changes`
-    demands); and the run's profile is the decider. ``force=True`` is the
-    operator override and keeps the plain terminal close: the seat routes
-    agents, never a human's explicit override. The verdict is parsed from the
-    summary's FIRST line only, per the contract line rule in
-    :mod:`hermes_cli.pr_pipeline` — prose mentioning a verdict never plans a
-    hand-off.
-    """
-    if expected_run_id is None or force:
-        return None
-    from hermes_cli import reviewer_roles
-
-    decider, deployer = reviewer_roles.seat_profiles()
-    if not decider:
-        return None
-    row = conn.execute(
-        "SELECT status, assignee, current_run_id FROM tasks WHERE id = ?", (task_id,),
-    ).fetchone()
-    if row is None or row["status"] != "running" or row["current_run_id"] != int(expected_run_id):
-        return None
-    run = conn.execute(
-        "SELECT profile FROM task_runs WHERE id = ?", (int(expected_run_id),),
-    ).fetchone()
-    reviewer = str((run["profile"] if run else None) or row["assignee"] or "").strip()
-    if reviewer.lower() != decider.lower():
-        return None
-    claimed = _latest_event(conn, task_id, "claimed", int(expected_run_id))
-    if not claimed or _json_dict(_row_get(claimed, "payload")).get("source_status") != "review":
-        return None  # a ready-lane run of the same profile is not a review
-    from hermes_cli.pr_pipeline import _GO_WORDS, verdict_from_first_line
-
-    raw = verdict_from_first_line(summary, decider)
-    return {
-        "decider": decider,
-        "deployer": deployer,
-        "run_id": int(expected_run_id),
-        # deploy_gate's own vocabulary: approve and go both mean hand-off.
-        "verdict": "go" if raw in _GO_WORDS else raw,
-    }
-
-
-def _refuse_decider_completion(conn: sqlite3.Connection, task_id: str, seat: dict) -> None:
-    """Audit and raise; runs before the hand-off txn, so nothing else touched
-    the card. The reviewer fixes the summary (go) or switches to
-    ``request_changes`` (no-go) — both retries stay inside its own live run."""
-    if seat["verdict"] == "no-go":
-        reason = (
-            "the verdict is no-go. A no-go travels back to the author via "
-            f"kanban_request_changes (cite the findings verbatim) — never to "
-            f"{seat['deployer']}, and never as a completion."
-        )
-    else:
-        reason = (
-            f"the summary's first line was not `[{seat['decider']}] VERDICT: go`. "
-            "This board runs the ship chain: complete the review with that exact "
-            "contract line first (bracket tag = your profile), followed by the "
-            "review evidence; deploy_gate reads that record off the board. "
-            "No-go instead? kanban_request_changes. See docs/ops/deploy-runbook.md."
-        )
-    with write_txn(conn):
-        _append_event(conn, task_id, "deployer_handoff_refused", {
-            "reviewer": seat["decider"], "deployer": seat["deployer"],
-            "verdict": seat["verdict"], "reason": _first_line(reason, 500),
-        }, run_id=seat["run_id"])
-    raise DeployerSeatVerdictError(task_id, seat["deployer"], reason)
-
-
-def _apply_deployer_handoff(
-    conn: sqlite3.Connection, task_id: str, seat: dict, *,
-    result: Optional[str], summary: Optional[str], metadata: Optional[dict],
-) -> bool:
-    """Record the verdict comment, close the decider's run, reassign the card
-    to the deployer seat (``ready``: the dispatcher spawns the deployer worker).
-
-    Returns ``True`` when the hand-off landed — the card is deliberately NOT
-    done — and ``False`` when the card moved under the CAS (same stale-run
-    report as a completion miss). ``consecutive_failures`` is PRESERVED, per
-    the :func:`request_changes` precedent: a review transition is not evidence
-    the implementer-side pathology cleared; only ``complete_task`` resets it.
-    """
-    from hermes_cli.kanban_pr_acceptance import _PR
-
-    text = ((summary if summary is not None else result) or "").strip()
-    handoff: dict = {"reviewer": seat["decider"], "deployer": seat["deployer"], "verdict": "go"}
-    # A PR named in the handoff is the payload the deployer seat acts on; the
-    # pr-merged gate itself trusts metadata.published_pr, never this prose.
-    pr_match = _PR.search(text)
-    if pr_match:
-        handoff["pr_url"] = pr_match.group(0)
-    handoff_meta = dict(metadata) if isinstance(metadata, dict) else {}
-    handoff_meta["deployer_handoff"] = handoff
-    with write_txn(conn):
-        # Same reopen race the terminal completion re-checks inside its txn.
-        if not _parents_satisfied(conn, task_id):
-            return False
-        cur = conn.execute(
-            "UPDATE tasks SET status = 'ready', assignee = ?, claim_lock = NULL, "
-            "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
-            "block_kind = NULL, block_recurrences = 0 "
-            "WHERE id = ? AND status = 'running' AND current_run_id = ?",
-            (seat["deployer"], task_id, int(seat["run_id"])),
-        )
-        if cur.rowcount != 1:
-            return False
-        # Author = the decider profile verbatim: deploy_gate's
-        # verdict_from_comments requires comment.author == the reviewer
-        # profile exactly, and tag == profile case-insensitively.
-        add_comment(conn, task_id, seat["decider"], text)
-        run_id = _end_run(
-            conn, task_id, outcome="completed", status="ready",
-            summary=text or None, metadata=handoff_meta,
-        )
-        _append_event(
-            conn, task_id, "deployer_handoff",
-            {**handoff, "summary": _first_line(text, 400)}, run_id=run_id,
-        )
-    return True
 
 
 def _gate_created_cards(

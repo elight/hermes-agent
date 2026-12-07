@@ -979,7 +979,8 @@ def _handle_request_review(args: dict, **kw) -> str:
             from hermes_cli import reviewer_roles
 
             decider, deployer = reviewer_roles.seat_profiles()
-        except Exception:
+        except Exception:  # health: allow BLE001 -- advisory text only; a seat-table fault must never fail a review request
+            logger.warning("kanban_request_review: deployer-seat context unavailable", exc_info=True)
             decider = deployer = ""
         if decider and deployer:
             # Advisory only — the kernel enforces the chain at the decider's

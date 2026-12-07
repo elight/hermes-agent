@@ -143,9 +143,10 @@ def deployer_seat_context() -> dict[str, Any]:
     row = dict(roles["deployer"])
     prompt_file = row.get("prompt_file")
     if isinstance(prompt_file, str) and prompt_file.strip():
-        candidate = Path(__file__).resolve().parents[1] / prompt_file.strip()
+        from hermes_cli._startup_fast import project_root_str  # health: install-root sites go through the canonical resolver
+        candidate = Path(project_root_str()) / prompt_file.strip()
         try:
-            row["prompt_text"] = candidate.read_text(encoding="utf-8")
+            row["prompt_text"] = candidate.read_text(encoding="utf-8-sig")
         except OSError:
             logger.warning("reviewer_roles: deployer prompt_file %s unreadable; omitting", candidate)
     return row

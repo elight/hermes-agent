@@ -143,6 +143,56 @@ def _assignee_profile_home(assignee: str | None) -> str | None:
         raise _GateAuthError(f"assignee profile {assignee!r} cannot be resolved") from None
 
 
+def _collect_pr_merged(receipt: dict, published_pr: str | None, profile_home: str | None) -> dict:
+    """``pr-merged`` contract arm — kept separate so ``collect_acceptance``
+    stays inside the complexity cap. Merged-PR gate: fetch only merge facts,
+    never the check suite — deploy_gate already gated CI at head before ops
+    merged, and this gate's whole job is that mergedAt is non-null.
+    """
+    match = _PR.fullmatch(published_pr or "")
+    if not match:
+        receipt["detail"] = (
+            "pr-merged cards name their PR: pass metadata.published_pr "
+            "(the exact https://github.com/OWNER/REPO/pull/N URL that shipped)."
+        )
+        return receipt
+    repo, number = match[1], int(match[2])
+    receipt["pr_url"] = published_pr
+    owner, name = repo.split("/")
+    query = (
+        "{repository(owner:" + json.dumps(owner) + ",name:" + json.dumps(name)
+        + "){pullRequest(number:" + str(number)
+        + "){state mergedAt mergeCommit{oid}}}}}"
+    )
+    repository = _api("graphql", query=query, profile_home=profile_home)["data"]["repository"]
+    pr = (repository or {}).get("pullRequest")
+    if pr is None:  # a PR under a repo the login cannot read resolves to null too
+        raise _GateAuthError(f"GraphQL returned no pull request for {repo}#{number}")
+    receipt["pr_state"] = pr["state"]
+    receipt["merged_at"] = pr.get("mergedAt")
+    receipt["merge_commit"] = (pr.get("mergeCommit") or {}).get("oid")
+    if pr["state"] == "MERGED" and pr.get("mergedAt"):
+        receipt["ok"] = True
+        receipt["classification"] = "merged"
+        receipt["recovery"] = ""
+    elif pr["state"] == "CLOSED":
+        receipt["classification"] = "closed"
+        receipt["detail"] = f"PR {published_pr} was closed without merging."
+        receipt["recovery"] = (
+            "The deliverable did not land — do not complete. Reopen the PR or "
+            "hand the card back for rework."
+        )
+    else:
+        receipt["classification"] = "unmerged"
+        receipt["detail"] = f"PR {published_pr} is state {pr['state']} with mergedAt null."
+        receipt["recovery"] = (
+            "Merge it first: run the deploy gate (python -m hermes_cli.deploy_gate) "
+            "and merge only on its GO, then retry completion. This card is gated "
+            "on mergedAt by its pr-merged completion contract."
+        )
+    return receipt
+
+
 def collect_acceptance(contract: str, published_pr: str | None,
                        assignee: str | None = None) -> dict:
     receipt = {"ok": False, "classification": "missing", "head_sha": None,
@@ -152,51 +202,7 @@ def collect_acceptance(contract: str, published_pr: str | None,
     try:
         profile_home = _assignee_profile_home(assignee)
         if contract == "pr-merged":
-            # Merged-PR gate: fetch only merge facts, never the check suite —
-            # deploy_gate already gated CI at head before ops merged, and this
-            # gate's whole job is that mergedAt is non-null.
-            match = _PR.fullmatch(published_pr or "")
-            if not match:
-                receipt["detail"] = (
-                    "pr-merged cards name their PR: pass metadata.published_pr "
-                    "(the exact https://github.com/OWNER/REPO/pull/N URL that shipped)."
-                )
-                return receipt
-            repo, number = match[1], int(match[2])
-            receipt["pr_url"] = published_pr
-            owner, name = repo.split("/")
-            query = (
-                "{repository(owner:" + json.dumps(owner) + ",name:" + json.dumps(name)
-                + "){pullRequest(number:" + str(number)
-                + "){state mergedAt mergeCommit{oid}}}}}"
-            )
-            repository = _api("graphql", query=query, profile_home=profile_home)["data"]["repository"]
-            pr = (repository or {}).get("pullRequest")
-            if pr is None:  # a PR under a repo the login cannot read resolves to null too
-                raise _GateAuthError(f"GraphQL returned no pull request for {repo}#{number}")
-            receipt["pr_state"] = pr["state"]
-            receipt["merged_at"] = pr.get("mergedAt")
-            receipt["merge_commit"] = (pr.get("mergeCommit") or {}).get("oid")
-            if pr["state"] == "MERGED" and pr.get("mergedAt"):
-                receipt["ok"] = True
-                receipt["classification"] = "merged"
-                receipt["recovery"] = ""
-            elif pr["state"] == "CLOSED":
-                receipt["classification"] = "closed"
-                receipt["detail"] = f"PR {published_pr} was closed without merging."
-                receipt["recovery"] = (
-                    "The deliverable did not land — do not complete. Reopen the PR or "
-                    "hand the card back for rework."
-                )
-            else:
-                receipt["classification"] = "unmerged"
-                receipt["detail"] = f"PR {published_pr} is state {pr['state']} with mergedAt null."
-                receipt["recovery"] = (
-                    "Merge it first: run the deploy gate (python -m hermes_cli.deploy_gate) "
-                    "and merge only on its GO, then retry completion. This card is gated "
-                    "on mergedAt by its pr-merged completion contract."
-                )
-            return receipt
+            return _collect_pr_merged(receipt, published_pr, profile_home)
         declared = _PR.fullmatch(contract)
         url = contract if declared else published_pr
         match = _PR.fullmatch(url or "")
