@@ -310,16 +310,197 @@ def test_cli_attach_attachments_and_rm(kanban_home, tmp_path):
         att_id = atts[0].id
         assert atts[0].filename == "upload.txt"
         assert Path(atts[0].stored_path).read_bytes() == b"cli file body"
+        # t_c02edf6e: every write through the shared store path carries the
+        # sha256 of the stored bytes...
+        import hashlib
+        assert atts[0].content_hash == hashlib.sha256(b"cli file body").hexdigest()
+        # ...while a CLI writer (no admission context) leaves the ``attached``
+        # event run_id NULL — that NULL is the out-of-band signal, by design.
+        attached = [e for e in kb.list_events(conn, task_id) if e.kind == "attached"]
+        assert [e.run_id for e in attached] == [None]
     finally:
         conn.close()
 
     listed = run_slash(f"attachments {task_id}")
     assert "upload.txt" in listed
+    assert "sha256=" in listed, "human listing must surface the content hash"
 
     removed = run_slash(f"attach-rm {att_id}")
     assert "Deleted attachment" in removed
     conn = kbc.connect()
     try:
         assert kb.list_attachments(conn, task_id) == []
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Run attribution + content hashing (t_c02edf6e)
+# ---------------------------------------------------------------------------
+
+
+def _events_of_kind(conn, task_id, kind):
+    return [e for e in kb.list_events(conn, task_id) if e.kind == kind]
+
+
+def test_store_attachment_bytes_records_content_hash(kanban_home):
+    """sha256 on store; stable across a re-attach of identical bytes."""
+    import hashlib
+
+    conn = kbc.connect()
+    try:
+        task_id = _make_task(conn)
+        data = b"hash me if you can"
+        want = hashlib.sha256(data).hexdigest()
+        first = kb.store_attachment_bytes(conn, task_id, "log.txt", data)
+        # Re-attach of the same bytes lands as "log (1).txt"; the digest must
+        # match, which is exactly how a reviewer proves "same files attached".
+        second = kb.store_attachment_bytes(conn, task_id, "log.txt", data)
+        third = kb.store_attachment_bytes(conn, task_id, "log.txt", b"different bytes")
+        hashes = [kb.get_attachment(conn, i).content_hash for i in (first, second, third)]
+        assert hashes[0] == hashes[1] == want
+        assert hashes[2] != want
+    finally:
+        conn.close()
+
+
+def test_attach_events_carry_run_id_when_the_writer_has_one(kanban_home):
+    """The kernel API stamps run_id when the writer context carries it;
+    writers without one (CLI, dashboard) keep the NULL out-of-band signal."""
+    conn = kbc.connect()
+    try:
+        task_id = _make_task(conn)
+        dest_dir = kb.task_attachments_dir(task_id)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        blob = dest_dir / "in-band.txt"
+        blob.write_bytes(b"in band")
+
+        att_id = kb.add_attachment(
+            conn, task_id, filename="in-band.txt", stored_path=str(blob),
+            size=blob.stat().st_size, run_id=41,
+        )
+        assert _events_of_kind(conn, task_id, "attached")[-1].run_id == 41
+
+        kb.delete_attachment(conn, att_id, run_id=42)
+        assert _events_of_kind(conn, task_id, "attachment_removed")[-1].run_id == 42
+
+        kb.store_attachment_bytes(conn, task_id, "out-of-band.txt", b"x")
+        assert _events_of_kind(conn, task_id, "attached")[-1].run_id is None
+    finally:
+        conn.close()
+
+
+def _insert_legacy_attachment(conn, task_id, name, stored_path):
+    """Raw INSERT with the pre-column column list — simulates a row written
+    before content hashing existed."""
+    import time as _time
+    cur = conn.execute(
+        "INSERT INTO task_attachments "
+        "(task_id, filename, stored_path, content_type, size, uploaded_by, created_at) "
+        "VALUES (?, ?, ?, NULL, 1, 'legacy', ?)",
+        (task_id, name, stored_path, int(_time.time())),
+    )
+    conn.commit()
+    return int(cur.lastrowid)
+
+
+def test_backfill_attachment_hashes_fills_legacy_rows(kanban_home):
+    conn = kbc.connect()
+    try:
+        task_id = _make_task(conn)
+        dest_dir = kb.task_attachments_dir(task_id)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        blob = dest_dir / "old.txt"
+        blob.write_bytes(b"old bytes")
+        hashed_id = _insert_legacy_attachment(conn, task_id, "old.txt", str(blob))
+        ghost_id = _insert_legacy_attachment(conn, task_id, "gone.txt", str(dest_dir / "gone.txt"))
+        assert kb.get_attachment(conn, hashed_id).content_hash is None
+
+        report = kb.backfill_attachment_hashes(conn)
+        assert report["hashed"] == 1
+        assert report["missing"] == 1
+
+        import hashlib
+        assert kb.get_attachment(conn, hashed_id).content_hash == \
+            hashlib.sha256(b"old bytes").hexdigest()
+        # A row whose blob is gone cannot be hashed — stays NULL (and stays
+        # visible as an anomaly instead of being fake-filled).
+        assert kb.get_attachment(conn, ghost_id).content_hash is None
+
+        # Idempotent: a second pass finds nothing left to do.
+        again = kb.backfill_attachment_hashes(conn)
+        assert again["hashed"] == 0
+    finally:
+        conn.close()
+
+
+def test_backfill_dry_run_writes_nothing(kanban_home):
+    conn = kbc.connect()
+    try:
+        task_id = _make_task(conn)
+        dest_dir = kb.task_attachments_dir(task_id)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        blob = dest_dir / "old.txt"
+        blob.write_bytes(b"old bytes")
+        att_id = _insert_legacy_attachment(conn, task_id, "old.txt", str(blob))
+        report = kb.backfill_attachment_hashes(conn, dry_run=True)
+        assert report["hashed"] == 1
+        assert kb.get_attachment(conn, att_id).content_hash is None
+    finally:
+        conn.close()
+
+
+def test_cli_attach_backfill_fills_legacy_rows(kanban_home, monkeypatch):
+    from hermes_cli.kanban import run_slash
+
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    monkeypatch.delenv("HERMES_KANBAN_RUN_ID", raising=False)
+    conn = kbc.connect()
+    try:
+        task_id = _make_task(conn, title="legacy-attach")
+        dest_dir = kb.task_attachments_dir(task_id)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        blob = dest_dir / "old.txt"
+        blob.write_bytes(b"old bytes")
+        att_id = _insert_legacy_attachment(conn, task_id, "old.txt", str(blob))
+    finally:
+        conn.close()
+
+    dry = run_slash("attach-backfill --dry-run")
+    assert "filled=1" in dry, dry
+    conn = kbc.connect()
+    try:
+        assert kb.get_attachment(conn, att_id).content_hash is None
+    finally:
+        conn.close()
+
+    out = run_slash("attach-backfill")
+    assert "filled=1" in out, out
+    conn = kbc.connect()
+    try:
+        import hashlib
+        assert kb.get_attachment(conn, att_id).content_hash == \
+            hashlib.sha256(b"old bytes").hexdigest()
+    finally:
+        conn.close()
+
+
+def test_legacy_db_gains_content_hash_column(kanban_home):
+    """A board created before the column existed migrates on next connect;
+    historical rows read back with a NULL hash rather than crashing."""
+    conn = kbc.connect()
+    conn.execute("ALTER TABLE task_attachments DROP COLUMN content_hash")
+    task_id = _make_task(conn)
+    legacy_id = _insert_legacy_attachment(conn, task_id, "old.txt", "/tmp/old.txt")
+    conn.commit()
+    conn.close()
+    kb._INITIALIZED_PATHS.clear()
+
+    conn = kbc.connect()
+    try:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(task_attachments)")}
+        assert "content_hash" in cols
+        att = kb.get_attachment(conn, legacy_id)
+        assert att is not None and att.content_hash is None
     finally:
         conn.close()

@@ -1466,6 +1466,66 @@ def test_attach_url_happy_path_public_host(worker_env, default_url_guard, monkey
         conn.close()
 
 
+def test_attach_stamps_run_id_and_surfaces_content_hash(worker_env):
+    """t_c02edf6e: a kanban_attach from an admitted worker is bound to that
+    worker's run (run_id on the ``attached`` event), and the listing surfaces
+    the sha256 so a reviewer can prove byte-identity without downloading."""
+    import base64
+    import hashlib
+    import os
+
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from tools import kanban_tools as kt
+
+    payload = b"stamped evidence"
+    out = json.loads(kt._handle_attach({
+        "filename": "receipt.txt",
+        "content_base64": base64.b64encode(payload).decode(),
+    }))
+    assert out.get("ok") is True, out
+
+    conn = kbc.connect()
+    try:
+        events = [e for e in kb.list_events(conn, worker_env) if e.kind == "attached"]
+        assert [e.run_id for e in events] == [int(os.environ["HERMES_KANBAN_RUN_ID"])]
+        listed = json.loads(kt._handle_attachments({"task_id": worker_env}))
+        assert listed["attachments"][0]["content_hash"] == hashlib.sha256(payload).hexdigest()
+    finally:
+        conn.close()
+
+
+def test_attach_without_run_env_leaves_run_id_null(worker_env, monkeypatch):
+    """A writer whose context carries no run (HERMES_KANBAN_RUN_ID unset —
+    CLI, dashboard, or an unadmitted caller) must leave run_id NULL. NULL is
+    the out-of-band signal; the kernel must not guess or backfill it."""
+    import base64
+    import hashlib
+
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from tools import kanban_tools as kt
+
+    monkeypatch.delenv("HERMES_KANBAN_RUN_ID", raising=False)
+    payload = b"out of band evidence"
+    out = json.loads(kt._handle_attach({
+        "filename": "ghost.txt",
+        "content_base64": base64.b64encode(payload).decode(),
+    }))
+    assert out.get("ok") is True, out
+
+    conn = kbc.connect()
+    try:
+        events = [e for e in kb.list_events(conn, worker_env) if e.kind == "attached"]
+        assert [e.run_id for e in events] == [None]
+        # Hashing is orthogonal to attribution: even out-of-band writes are
+        # content-verified.
+        listed = json.loads(kt._handle_attachments({"task_id": worker_env}))
+        assert listed["attachments"][0]["content_hash"] == hashlib.sha256(payload).hexdigest()
+    finally:
+        conn.close()
+
+
 class TestDefaultTaskId:
     def test_numeric_task_id_is_coerced(self, monkeypatch):
         from tools import kanban_tools as kt
