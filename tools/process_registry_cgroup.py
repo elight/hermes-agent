@@ -259,3 +259,42 @@ class ProcessScopeOomMixin:
             if code < 0:
                 return 128 - code, "killed", "memory_limit"
         return code, "exited", ""
+
+
+def _stop_systemd_unit(unit_name: str) -> bool:
+    """Stop a transient systemd user scope by unit name.
+    Reaps the *entire* cgroup — catching double-forked descendants reparented to init
+    inside the scope that survive a plain PID signal (SIGTERM all, SIGKILL after
+    ``TimeoutStopSec``). True if stopped or already gone; False if ``systemctl`` is
+    unavailable or the stop failed.
+
+    See #70716. Lives here (the scope/cgroup module) because ``tools/process_registry.py``
+    is at its FILE_LINES cap; re-exported from there for existing importers.
+    """
+    import shutil  # health: allow PLC0415 -- unit-stop-only; keeps this module's import surface minimal
+    import subprocess  # health: allow PLC0415 -- unit-stop-only; keeps this module's import surface minimal
+
+    from tools.process_registry import systemd_user_bus_env  # health: allow PLC0415 -- top-level is a cycle: process_registry imports this module
+
+    binary = shutil.which("systemctl")
+    if binary is None:
+        return False
+    try:
+        result = subprocess.run(
+            [binary, "--user", "stop", unit_name],
+            capture_output=True,
+            timeout=15,
+            stdin=subprocess.DEVNULL,
+            env=systemd_user_bus_env(),
+            check=False,
+        )
+        if result.returncode != 0:
+            stderr = (result.stderr or b"").decode(errors="replace").strip()
+            if any(marker in stderr.lower() for marker in ("not loaded", "not found", "does not exist")):
+                return True
+            logger.debug("systemctl --user stop %s exited %d: %s", unit_name, result.returncode, stderr)
+            return False
+        return True
+    except Exception as exc:  # health: allow BLE001 -- best-effort reap on shutdown paths; any failure answers False, never crashes the caller
+        logger.debug("systemctl --user stop %s failed: %s", unit_name, exc)
+        return False

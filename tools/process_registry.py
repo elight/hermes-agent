@@ -36,7 +36,9 @@ from agent.completion_notices.rendering import (
     format_process_notification, heartbeat_output_tail, is_child_process_notification, should_surface_notification)
 from tools.process_registry_checkpoint import ProcessCheckpointMixin
 from tools.process_registry_env_scope import ProcessEnvScopeMixin
-from tools.process_registry_output_log import ProcessOutputLogMixin, open_output_log, record_exit_command, worker_output_log
+from tools.process_registry_output_log import (
+    ProcessOutputLogMixin, open_output_log, record_exit_command,
+    transform_process_output, worker_output_log, _redact_process_result)
 from tools.process_registry_ownership import ProcessOwnershipMixin
 from tools.process_registry_termination import ProcessTerminationMixin
 from tools.process_registry_results import load_completed_results, save_completed_result
@@ -46,6 +48,7 @@ from tools.process_registry_cgroup import (
     ProcessScopeOomMixin, _worker_memory_max_bytes,
     runs_under_supervised_gateway as _runs_under_supervised_gateway)
 from tools.process_registry_wait import max_wait_timeout
+from tools.process_registry_run_jobs import ProcessRunJobsMixin, stamp_run_ownership
 
 logger = logging.getLogger(__name__)
 
@@ -164,6 +167,9 @@ class ProcessSession:
     handoff_note: str = ""                      # why a subagent handed this process to its parent (rides the notice)
     persist_on_release: bool = False           # opt out of agent-lifecycle cleanup (release()/turn-abandon kill
                                                 # sweeps), per terminal(background=true, persist_on_release=true) (#41225)
+    kanban_task_id: str = ""                    # owning kanban run (t_055dd556): stamped from a granted
+    kanban_run_id: int = 0                      # admission at spawn; unstamped == intentionally detached (#41225)
+    kanban_board: str = ""                      # board slug the stamp was validated against
     output_log: str = ""                        # file the process writes to (worker spawns; no pipe to lose)
     pty_fallback: str = ""                      # why a pty=true local spawn runs in pipe mode instead
     # Watcher/notification routing (persisted for crash recovery)
@@ -257,7 +263,8 @@ _CHECKPOINT_FIELDS = (
     "started_at", "task_id", "owner_task_id", "session_key",
     *(f"watcher_{k}" for k in _WATCHER_ROUTE_KEYS), "watcher_interval",
     "parent_session_id", "notify_on_complete", "completion_output_chars", "watch_patterns",
-    "heartbeat_seconds", "persist_on_release", "output_log")
+    "heartbeat_seconds", "persist_on_release", "output_log",
+    "kanban_task_id", "kanban_run_id", "kanban_board")
 _CHECKPOINT_DEFAULTS = {
     f.name: ([] if f.name == "watch_patterns" else f.default)
     for f in ProcessSession.__dataclass_fields__.values()
@@ -272,7 +279,7 @@ _WSL_CHAIN_NOTE = (
 )
 
 
-class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOutputLogMixin, ProcessOwnershipMixin, ProcessEnvScopeMixin, ProcessScopeOomMixin):
+class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOutputLogMixin, ProcessOwnershipMixin, ProcessEnvScopeMixin, ProcessScopeOomMixin, ProcessRunJobsMixin):
     """In-memory registry of running and finished background processes.
     Thread-safe: accessed from executor threads (terminal_tool, process handlers),
     the gateway asyncio loop (watchers, reset checks) and the cleanup thread."""
@@ -742,6 +749,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
 
     def _track_started(self, session: ProcessSession, reader_target, reader_name: str, extra_args=()) -> None:
         """Register before the reader can publish completion, even for an exited child."""
+        stamp_run_ownership(session)  # granted kanban admission, if any (t_055dd556)
         from contextvars import copy_context
 
         # Reader completion must retain the producer's multiplex profile scope.
@@ -2162,44 +2170,4 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         self._completion_consumed &= tracked
         self._poll_observed &= tracked
 
-
-
-
 process_registry = ProcessRegistry()
-
-
-def transform_process_output(output: str, *, command: str, returncode: Optional[int], task_id: str = "") -> str:
-    """``transform_terminal_output`` seam for background-process output — the poll/wait/log/kill
-    results and the completion/heartbeat/watch notifications — so a plugin that rewrites terminal
-    output sees the same command output whether it ran in the foreground or not (#70760).
-    Same helper as the foreground path; callers redact AFTER it, never before, so a replacement
-    the plugin returns is still masked. ``returncode`` is None while the process is running and
-    ``env_type`` is not recorded per process, so it is passed empty."""
-    from tools.terminal_tool_result import _apply_output_transform_hook
-    return _apply_output_transform_hook(command, output, returncode, task_id or "", "")
-
-
-def _redact_process_result(result: dict) -> dict:
-    """Transform, then redact secrets from background-process output before it reaches the
-    model, session.db and CLI, mirroring the foreground ``terminal`` pipeline (hook first,
-    redaction after) so the two surfaces can't diverge. Respects ``security.redact_secrets``;
-    ``redact_terminal_output`` picks ``code_file`` from the recorded command.
-
-    The command string itself is also redacted in case it carried an inline credential. See #43025.
-    """
-    if not isinstance(result, dict):
-        return result
-    from agent.redact import redact_sensitive_text, redact_terminal_output
-
-    command = result.get("command") or ""
-    # The hook's task_id is the process OWNER's (poll/log/wait results carry only session_id).
-    task_id = str(result.get("task_id") or "")
-    if not task_id and (session := process_registry.get(str(result.get("session_id") or ""))) is not None:
-        task_id = str(getattr(session, "task_id", "") or "")
-    for key in ("output", "output_preview"):
-        if isinstance(value := result.get(key), str) and value:
-            value = transform_process_output(value, command=command, returncode=result.get("exit_code"), task_id=task_id)
-            result[key] = redact_terminal_output(value, command)
-    if isinstance(command, str) and command:
-        result["command"] = redact_sensitive_text(command, code_file=True)
-    return result
