@@ -369,6 +369,40 @@ def test_pm_spec_quotes_evan_verbatim_and_hands_off_to_the_decider() -> None:
     assert "observable" in text.lower(), "acceptance criteria must be in product terms"
 
 
+def test_pm_spec_teaches_the_numbered_test_plan() -> None:
+    """Test-plan template (card t_d368bbd5): R- requirements, TP- items, script.
+
+    Evan's rule (card t_61683c4b, comment 2): the PM writes the test plan from
+    the spec BEFORE the build starts; it drives the PM hand-test and the smoke
+    tests. The template is mechanically checkable by
+    ``scripts/check_spec_test_plan.py``, which the prompt itself names.
+    """
+    text = _pm_text("pm-spec.md")
+    assert "## Requirements" in text and "## Test plan" in text
+    assert "TP-1" in text
+    assert "(covers R-" in text, "each TP names its requirement in the fixed shape"
+    assert "visible label" in text, "items name things by what the user sees"
+    assert "before the build starts" in text, "the plan precedes the build"
+    assert "check_spec_test_plan.py" in text, "the PM self-checks with the script"
+
+
+def test_pm_check_records_results_by_tp_number() -> None:
+    """pm-check runs the plan item by item and greps by TP- number.
+
+    The per-item line is a sibling of the verdict line, not a replacement:
+    it must never match the verdict-line regex, so the two greps stay
+    independent (same separation the verdict line keeps from reviewer tags).
+    """
+    text = _pm_text("pm-check.md")
+    assert "spec_check tp=TP-<n> result=met" in text
+    assert "not_met" in text, "an unrunnable item records not_met, honestly"
+    assert "TP-" in text
+    probe = "spec_check tp=TP-1 result=met evidence=toast 'Saved' appeared\n"
+    assert not SPEC_CHECK_LINE_RE.search(probe), (
+        "per-item lines must not match the severity verdict grep"
+    )
+
+
 @pytest.mark.parametrize("name", sorted(PM_PROMPT_FILES))
 def test_pm_prompts_carry_the_fallback_two_subagent_rule(name: str) -> None:
     """On the Flashnext fallback the verdict must come from two children."""
