@@ -1,3 +1,4 @@
+# house: t_25a0538e — seat tags in this mapping must equal live reviewer profile names
 # Reviewer role mapping — canonical content (wiring card t_25a0538e; schema v2 on card t_80a878f7).
 #
 # Maps the review-fan-out seats to Hermes profiles and, from schema v2 on, to the
