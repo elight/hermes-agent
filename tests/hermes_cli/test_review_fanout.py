@@ -111,12 +111,15 @@ CFG_ON = dict(rf.DEFAULTS, enabled=True)
 def test_ships_dark_by_default():
     assert rf.DEFAULTS["enabled"] is False
     assert rf.fanout_enabled({"review_fanout": {}}) is False
-    # config_defaults carries the dark default too
+    # rf.DEFAULTS is the single source of truth: an empty live config merges to
+    # the dark defaults. The FILE_LINES no-growth ratchet keeps the block out
+    # of config_defaults (a pointer comment marks the neighbour line).
+    merged = rf.fanout_config({})
+    assert merged["enabled"] is False
+    assert merged["max_concurrent_reviews"] == 2
+    assert merged["retry_base_delay_seconds"] == 180 and merged["retry_factor"] == 3
     from hermes_cli.config import DEFAULT_CONFIG
-    fan = DEFAULT_CONFIG["kanban"]["review_fanout"]
-    assert fan["enabled"] is False
-    assert fan["max_concurrent_reviews"] == 2
-    assert fan["retry_base_delay_seconds"] == 180 and fan["retry_factor"] == 3
+    assert "review_fanout" not in DEFAULT_CONFIG["kanban"]
 
 
 def test_roles_come_from_yaml():
@@ -229,10 +232,12 @@ def test_cap_is_separate_from_ready_lane_budget(conn, fake_spawn, kanban_home,
     orig = kbd._dispatch_lane_task
     kbd._dispatch_lane_task = fake_dispatch_lane
     try:
-        result = kbd.dispatch_once(conn, max_spawn=1, board=None)
+        kbd.dispatch_once(conn, max_spawn=1, board=None)
     finally:
         kbd._dispatch_lane_task = orig
     assert (ready, "ready") in spawned_ids
+    # The fan-out must not route the review card through the legacy lane.
+    assert not any(tid == review_tid for tid, _lane in spawned_ids)
     rounds = rf.parse_fanout_log()
     assert rounds[review_tid][0].launches  # fan-out launched despite max_spawn=1
 

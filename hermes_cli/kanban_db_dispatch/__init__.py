@@ -68,6 +68,8 @@ from hermes_cli.kanban_db_dispatch.worker_exit_evidence import (
 from hermes_cli.kanban_review_staleness import warn_stale_reviews
 # Crash-text grammar lives in its own module (t_d63d98a8; FILE_LINES: dispatch may only shrink).
 from hermes_cli.kanban_worker_error import WORKER_OUTPUT_SEP, error_fingerprint as _error_fingerprint
+# Review lane (t_1f2a243c): fan-out ownership + auditor tick (facade pattern, no cycle).
+from hermes_cli.kanban_db_dispatch import review_lane
 
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import Task
@@ -2146,21 +2148,8 @@ def _dispatch_once_locked(
     ready_rows = _lane_rows(conn, "ready")
     # Enumerated up front: the budget split must see whether review work exists.
     review_rows = _lane_rows(conn, "review") if review_dispatch_enabled() else []
-    # t_1f2a243c: programmatic reviewer fan-out. Ships dark (enabled=False),
-    # so _fanout_cfg stays None and every hook below is a no-op on production
-    # until ops turns it on (card t_49e9364f). Import is per-tick-lazy and
-    # fail-soft: a broken fan-out module must never take the dispatcher down.
-    _fanout_cfg = None
-    _kb_rf = None
-    try:
-        from hermes_cli import review_fanout as _kb_rf
-        if _kb_rf.fanout_enabled():
-            # Resolved even with an empty review lane: the auditor must still
-            # tick to kill seats whose card left review (manual disposition).
-            _fanout_cfg = _kb_rf.fanout_config()
-    except Exception as exc:  # pragma: no cover - defensive
-        _kb_rf = None
-        _kb._log.error("review fan-out disabled this tick: %s", exc)
+    # t_1f2a243c: programmatic reviewer fan-out (ships dark until ops enables it).
+    _kb_rf, _fanout_cfg, _fanout_mode = review_lane.fanout_state()
     # Per-profile cap. Deferred tasks go to skipped_per_profile_capped, not
     # skipped_unassigned — "busy, retry later" differs from "needs routing".
     # Resolved BEFORE the review reservation so the reservation can see which
@@ -2181,11 +2170,8 @@ def _dispatch_once_locked(
     # Review-lane reservation: the ready loop runs first and would otherwise
     # consume the ENTIRE shared budget, starving reviews under a sustained ready
     # backlog. When spawnable review work exists and there is any budget, hold
-    # one slot back. Fan-out mode skips this: the fan-out owns the review lane
-    # with its own concurrency cap (max_concurrent_reviews) and its own
-    # budget — reviews never consume the ready lane's budget and vice versa,
-    # so neither lane can starve the other.
-    _fanout_mode = _fanout_cfg is not None and _kb_rf is not None
+    # one slot back. (Skipped in fan-out mode: the fan-out owns the review lane
+    # with its own cap and budget — neither lane can starve the other.)
     ready_budget = spawn_budget
     if not _fanout_mode and spawn_budget is not None and spawn_budget > 0 and _any_spawnable_review(
         conn, review_rows,
@@ -2211,35 +2197,13 @@ def _dispatch_once_locked(
         if _dispatch_lane_task(conn, row, row_assignee, result, lane="ready", **lane_kwargs):
             spawned += 1
 
-    # A review agent (sdlc-review) approves (→ done) or requests changes
-    # (→ ready/todo). Review spawns share max_spawn with ready tasks. The loop
-    # checks the FULL shared ``spawn_budget`` — the reservation above caps the
-    # ready lane, it grants no extra capacity here.
-    # In fan-out mode the lane is owned by review_fanout instead: one card
-    # launches FOUR seat runs from code (never claimed as a reviewer task run),
-    # under the separate max_concurrent_reviews cap, and the fan-out consumes
-    # none of this loop's spawn budget.
-    for row in review_rows:
-        if _fanout_mode:
-            _kb_rf.consider_review_row(conn, row, board, cfg=_fanout_cfg)
-            continue
-        if spawn_budget is not None and spawned >= spawn_budget:
-            break
-        if not row["assignee"]:
-            result.skipped_unassigned.append(row["id"])
-            continue
-        if _dispatch_lane_task(conn, row, row["assignee"], result, lane="review", **lane_kwargs):
-            spawned += 1
-    # Review auditor (t_1f2a243c): 100% code, no model. Watches the fan-out
-    # launches, retries dead seats at 3/9/27 minutes, gates the decider run on
-    # four counted reports, and escalates after 3 no-go rounds. Fail-soft: a
-    # dead auditor must not stall the ready lane.
-    if _fanout_mode:
-        try:
-            from hermes_cli import review_auditor as _kb_ra
-            _kb_ra.audit_tick(conn, board, cfg=_fanout_cfg)
-        except Exception as exc:
-            _kb._log.error("review auditor tick failed (fail-soft): %s", exc)
+    # Review lane: fan-out owns it when enabled, else the legacy single-
+    # reviewer dispatch, unchanged. Body lives in review_lane.run_review_lane.
+    spawned = review_lane.run_review_lane(
+        conn, review_rows, result, spawned, spawn_budget=spawn_budget,
+        fanout_mode=_fanout_mode, kb_rf=_kb_rf, fanout_cfg=_fanout_cfg,
+        lane_kwargs=lane_kwargs)
+    review_lane.run_auditor_tick(conn, board, _fanout_cfg)
     return result
 
 

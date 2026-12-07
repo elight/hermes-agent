@@ -116,7 +116,7 @@ def _kanban_cfg() -> dict:
         cfg = load_config() or {}
         kanban = cfg.get("kanban")
         return kanban if isinstance(kanban, dict) else {}
-    except Exception:  # config unreadable → built-in defaults (dark)
+    except Exception:  # health: allow BLE001 -- config unreadable must fall back to built-in defaults (dark)
         return {}
 
 
@@ -152,7 +152,7 @@ def load_roles(kanban_cfg: Optional[dict] = None) -> dict[str, dict]:
         # The repo ships no PyYAML (pyproject pins ruamel; hermes_yaml is the
         # safe loader wrapper). Use the shared lazy loader like agent_plugins.
         from agent.skill_utils import yaml_load
-        doc = yaml_load(path.read_text(encoding="utf-8")) or {}
+        doc = yaml_load(path.read_text(encoding="utf-8-sig")) or {}
         roles = doc.get("roles")
     if not isinstance(roles, dict) or not roles:
         raise ValueError("reviewer role mapping is missing or empty")
@@ -265,7 +265,7 @@ def parse_fanout_log(
         return hist[-1]
 
     last_terminal_ts: dict[str, int] = {}
-    with open(log_path, "r", encoding="utf-8") as fh:
+    with open(log_path, "r", encoding="utf-8-sig") as fh:
         for raw in fh:
             line = raw.strip()
             if not line:
@@ -397,7 +397,7 @@ def compose_seat_prompt(
     only generation is a literal string substitution plus a constant footer.
     """
     repo = Path(project_root_str())
-    template = (repo / prompt_relpath).read_text(encoding="utf-8")
+    template = (repo / prompt_relpath).read_text(encoding="utf-8-sig")
     body = template.replace("{task_id}", task_id)
     trailer = _TRAILER.format(
         task_id=task_id, profile=profile,
@@ -574,7 +574,7 @@ def _rollback_launches(board: Optional[str], task_id: str, count: int) -> None:
     log_path = fanout_log_path(board)
     if not log_path.exists():
         return
-    with open(log_path, "r", encoding="utf-8") as fh:
+    with open(log_path, "r", encoding="utf-8-sig") as fh:
         lines = fh.readlines()
     kept: list[str] = []
     removed = 0
@@ -643,7 +643,7 @@ def consider_review_row(
     try:
         launch_review(conn, row, board, cfg=cfg)
         return True
-    except Exception as exc:
+    except Exception as exc:  # health: allow BLE001 -- fail-soft by contract: a launch failure must not take the dispatcher tick down
         # Infrastructure failure (prompt untraceable, scope unavailable,
         # spawn error): the card stays in review untouched and the next tick
         # retries. This is never charged to the card's failure budget.
@@ -652,8 +652,13 @@ def consider_review_row(
 
 
 def pid_alive(pid: int) -> bool:
+    if os.name == "nt":
+        # os.kill(pid, 0) is not a no-op on Windows (sends CTRL_C_EVENT,
+        # bpo-14484); ask psutil instead, lazily like the rest of hermes_cli.
+        import psutil
+        return bool(psutil.pid_exists(pid))
     try:
-        os.kill(pid, 0)
+        os.kill(pid, 0)  # windows-footgun: ok -- POSIX-only branch (nt returns via psutil above)
     except ProcessLookupError:
         return False
     except PermissionError:
@@ -663,7 +668,9 @@ def pid_alive(pid: int) -> bool:
 
 def kill_pid(pid: int) -> None:
     """Best-effort SIGKILL of a seat process (auditor's timeout path)."""
+    # SIGKILL has no Windows spelling; SIGTERM is the closest there.
+    sig = getattr(signal, "SIGKILL", None) or signal.SIGTERM
     try:
-        os.kill(pid, signal.SIGKILL)
+        os.kill(pid, sig)
     except (ProcessLookupError, PermissionError):
         pass

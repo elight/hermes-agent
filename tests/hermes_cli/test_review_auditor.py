@@ -314,7 +314,7 @@ def test_three_no_go_rounds_block_and_page_evan(conn):
     tid = _review_card(conn)
     for i in range(3):
         if i:
-            time.sleep(1.1)  # wall clock must pass the last terminal ts
+            time.sleep(1.1)  # health: allow HX013 -- clock crossing is the behaviour
         base = int(time.time())
         _all_seats_valid(conn, tid, base + 1)
         ra.audit_tick(conn, None, cfg=CFG, now=base + 1)  # decider launches (fake)

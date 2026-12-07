@@ -1772,22 +1772,7 @@ DEFAULT_CONFIG = {
         "dispatch_in_gateway": True,
         # Auto-claim tasks in the review column and spawn the assigned profile with the bundled
         # sdlc-review skill. Disable where every review is done manually from the dashboard.
-        # When kanban.review_fanout.enabled is on, the fan-out owns the review lane instead:
-        # this flag still gates the lane, but seats/verdict come from the reviewer mapping.
-        "review_dispatch": True,
-        # Programmatic reviewer fan-out + code-only review auditor (t_1f2a243c). Ships dark:
-        # enabling is a deliberate ops action (card t_49e9364f), gated on the reviewer skills
-        # being installed. See hermes_cli/review_fanout.py DEFAULTS for key semantics.
-        "review_fanout": {
-            "enabled": False,
-            "roles_file": "docs/reviewer-roles.yaml",
-            "max_concurrent_reviews": 2,
-            "seat_timeout_seconds": 3600,
-            "retry_attempts": 3,
-            "retry_base_delay_seconds": 180,
-            "retry_factor": 3,
-            "max_no_go_rounds": 3,
-        },
+        "review_dispatch": True,  # fan-out gate: hermes_cli/review_fanout.py DEFAULTS
         # Seconds between dispatcher ticks. Lower = snappier pickup; higher = less SQL pressure.
         "dispatch_interval_seconds": 60,
         # Auto-block after this many consecutive non-success attempts (spawn_failed, timed_out,

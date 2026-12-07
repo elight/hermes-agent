@@ -136,7 +136,7 @@ def _post_comment(conn, task_id: str, body: str) -> None:
     try:
         kb.add_comment(conn, task_id, AUDITOR_AUTHOR, body)
     except Exception as exc:  # comment delivery must never kill the tick
-        logger.error("review auditor comment delivery failed for %s: %s", task_id, exc)
+        logger.error("review auditor comment delivery failed for %s: %s", task_id, exc, exc_info=True)
 
 
 def _block_card(conn, task_id: str, reason: str) -> bool:
@@ -166,7 +166,7 @@ def _block_card(conn, task_id: str, reason: str) -> bool:
             return False
         return True
     except Exception as exc:
-        logger.error("review auditor block failed for %s: %s", task_id, exc)
+        logger.error("review auditor block failed for %s: %s", task_id, exc, exc_info=True)
         return False
 
 
@@ -264,7 +264,7 @@ def _relaunch_due(rnd: FanoutRound, conn, board, task_id: str, row,
         except Exception as exc:
             # Infrastructure failure: the relaunch stays due; next tick retries.
             logger.error("review auditor relaunch failed task=%s role=%s: %s",
-                         task_id, role, exc)
+                         task_id, role, exc, exc_info=True)
             return
 
 
@@ -311,7 +311,7 @@ def _abandon_round(rnd: FanoutRound, conn, board, task_id: str, now: int) -> Non
                 proc.kill()
                 proc.wait(timeout=5)
                 code = proc.returncode if proc.returncode is not None else -9
-            except Exception:
+            except Exception:  # health: allow BLE001 -- kill raced process exit: recording the fallback -9 is the design
                 code = -9
         else:
             _rf.kill_pid(launch["pid"])
@@ -398,7 +398,7 @@ def _audit_round(rnd: FanoutRound, rounds: list[FanoutRound], conn, board,
             )
             return "decider_launched"
         except Exception as exc:
-            logger.error("review auditor: decider launch failed task=%s: %s", task_id, exc)
+            logger.error("review auditor: decider launch failed task=%s: %s", task_id, exc, exc_info=True)
             return "waiting"
     if ("decider", d_attempt) in rnd.retries:
         _relaunch_due(rnd, conn, board, task_id, row, roles, cfg, now)
@@ -446,7 +446,7 @@ def audit_tick(conn, board: Optional[str] = None, *, cfg: Optional[dict] = None,
     try:
         roles = _rf.load_roles()
     except Exception as exc:
-        logger.error("review auditor: role mapping unreadable: %s", exc)
+        logger.error("review auditor: role mapping unreadable: %s", exc, exc_info=True)
         return {}
     outcomes: dict[str, str] = {}
     for task_id in sorted(rounds):
