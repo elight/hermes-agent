@@ -16,7 +16,8 @@ Commands (one cron job each; both are safe to run at any time, repeatedly):
     merge-main      fetch fork main, merge it into nmm, push.
     sync-upstream   fast-forward the upstream-main mirror from NousResearch main,
                     then merge it into nmm, pushing each leg.
-    check-ci        if the gate on nmm's tip has failed, file a card.
+    check-ci        if the gate on nmm's tip has failed, file a card; if a
+                    verdict never arrived at all, file the stuck card.
     report-deploy-fail
                     the staging deploy automation's opener: one card per
                     (track, SHA) deploy failure. Reports past the merge lock.
@@ -62,6 +63,7 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from enum import IntEnum
 from pathlib import Path
 from typing import Any
@@ -80,6 +82,16 @@ CARD_TIMEOUT_S = 120
 STATE_DIR_DEFAULT = "~/.hermes/fork-sync/hermes-agent"
 IDENTITY = ("ForkSync automation", "fork-sync@hermes.local")
 
+# Stuck-verdict escalation (t_47075c94). Woodpecker 3.20.1 has no per-step
+# yaml timeout: the server kills a workflow at ``repo.Timeout`` (repos table,
+# today 60 min for every repo), and the budget runs from *pipeline creation*,
+# queue wait included. A Woodpecker status still pending past that + slack
+# can only mean the verdict was never posted. If ops raises the repo timeout,
+# raise HERMES_FORKSYNC_CI_STUCK_MINUTES to (timeout + slack) in the cron
+# wrapper; the default matches today's 60-minute wall.
+CI_STUCK_MINUTES_ENV = "HERMES_FORKSYNC_CI_STUCK_MINUTES"
+CI_STUCK_MINUTES_DEFAULT = 75
+
 
 class Exit(IntEnum):
     """Process exit codes. Cron books these honestly; keep them stable."""
@@ -90,6 +102,7 @@ class Exit(IntEnum):
     NOT_FF = 11
     PUSH_REJECTED = 12
     CI_FAILED = 13
+    CI_STUCK = 14  # gate never produced a verdict (timeout plumbing)
     ERROR = 20
 
 
@@ -502,35 +515,141 @@ def _gh_status(sha: str) -> dict[str, Any]:
     return json.loads(proc.stdout)
 
 
+def _iso_age_minutes(raw: object) -> float | None:
+    """Minutes elapsed since an ISO-8601 stamp; None when unusable."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip().replace("Z", "+00:00")
+    try:
+        when = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=UTC)
+    return max(0.0, (datetime.now(UTC) - when).total_seconds() / 60.0)
+
+
+def _gh_committer_age_minutes(sha: str) -> float | None:
+    """How many minutes ago a commit was committed, per the GitHub API.
+
+    The no-build clock: the state clone learns tips through ``ls-remote``
+    (see fetch_fork_ref), so the commit object itself may not exist locally;
+    GitHub knows either way.
+    """
+    proc = subprocess.run(
+        ["gh", "api", f"repos/elight/hermes-agent/commits/{sha}"],
+        capture_output=True, text=True, timeout=CARD_TIMEOUT_S, check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    try:
+        date = json.loads(proc.stdout)["commit"]["committer"]["date"]
+    except (json.JSONDecodeError, KeyError, TypeError):
+        return None
+    return _iso_age_minutes(date)
+
+
+def _stuck_threshold_minutes() -> int:
+    """Pending-age threshold, env-tunable so it tracks the repo timeout."""
+    raw = os.environ.get(CI_STUCK_MINUTES_ENV, "").strip()
+    if not raw:
+        return CI_STUCK_MINUTES_DEFAULT
+    try:
+        value = int(raw)
+    except ValueError:
+        value = 0
+    if value >= 1:
+        return value
+    log("ci_stuck_threshold_invalid", raw=raw[:40], fallback=CI_STUCK_MINUTES_DEFAULT)
+    return CI_STUCK_MINUTES_DEFAULT
+
+
+def _stuck_verdict(rows: list[dict[str, Any]],
+                   target_sha: str) -> tuple[str, float | None] | None:
+    """(reason, age_minutes) when the Woodpecker statuses are stuck; else None.
+
+    ``pending``: a build whose pending status is older than any kill can
+    produce. ``no-build``: no Woodpecker context posted at all on a tip —
+    the 163-shaped hole where a head was never built. The age may be None
+    when no clock is readable; the caller reports that instead of guessing.
+    """
+    if not rows:
+        return ("no-build", _gh_committer_age_minutes(target_sha))
+    pending = [row for row in rows if row.get("state") == "pending"]
+    if not pending:
+        return None
+    ages = [age for age in (_iso_age_minutes(row.get("updated_at"))
+                            for row in pending) if age is not None]
+    if ages:
+        return ("pending", max(ages))
+    return ("pending", _gh_committer_age_minutes(target_sha))
+
+
 def cmd_check_ci(git: Git, cfg: Config) -> Exit:
     target_sha = fetch_fork_ref(git, cfg.target_branch)
     if target_sha is None:
         raise GitError(f"fork branch {cfg.target_branch} not found")
     status = _gh_status(target_sha)
+    rows = [row for row in status.get("statuses", [])
+            if str(row.get("context", "")).startswith(WOODPECKER_CONTEXT_PREFIX)]
     # GitHub reports a job that never ran (infra killed, timeout, bad config)
     # as state "error", not "failure". Both mean the gate did not pass; a
     # check that cards only on "failure" stays silent exactly when the CI
     # plumbing itself broke.
-    failing = [row for row in status.get("statuses", [])
-               if str(row.get("context", "")).startswith(WOODPECKER_CONTEXT_PREFIX)
-               and row.get("state") in ("failure", "error")]
-    if not failing:
-        log("ci_ok_or_pending", target=target_sha[:10],
-            state=str(status.get("state", "unknown")))
-        return Exit.OK
-    links = ", ".join(str(row.get("target_url", "")) for row in failing) or "unknown"
-    file_card(
-        "ci-fail", target_sha,
-        f"fork-sync: CI failure on {cfg.target_branch} at {target_sha[:10]}",
-        f"Woodpecker gate failed on `{cfg.target_branch}` head {target_sha}.\n\n"
-        f"Failing contexts: {', '.join(str(row.get('context')) for row in failing)}\n"
-        f"CI links: {links}\n\n"
-        f"main SHA: {fetch_fork_ref(git, cfg.source_branch)}\n"
-        f"{cfg.mirror_branch} SHA: {_tip_or_unknown(git, cfg.mirror_branch)}\n"
-        f"{cfg.target_branch} SHA: {target_sha}\n",
-    )
-    log("ci_failed", target=target_sha[:10], contexts=len(failing))
-    return Exit.CI_FAILED
+    failing = [row for row in rows if row.get("state") in ("failure", "error")]
+    if failing:
+        links = ", ".join(str(row.get("target_url", "")) for row in failing) or "unknown"
+        file_card(
+            "ci-fail", target_sha,
+            f"fork-sync: CI failure on {cfg.target_branch} at {target_sha[:10]}",
+            f"Woodpecker gate failed on `{cfg.target_branch}` head {target_sha}.\n\n"
+            f"Failing contexts: {', '.join(str(row.get('context')) for row in failing)}\n"
+            f"CI links: {links}\n\n"
+            f"main SHA: {fetch_fork_ref(git, cfg.source_branch)}\n"
+            f"{cfg.mirror_branch} SHA: {_tip_or_unknown(git, cfg.mirror_branch)}\n"
+            f"{cfg.target_branch} SHA: {target_sha}\n",
+        )
+        log("ci_failed", target=target_sha[:10], contexts=len(failing))
+        return Exit.CI_FAILED
+    # The gate did not fail — but did it decide? For a week the 60-minute
+    # workflow kill left the nmm-suite context pending forever and every
+    # hourly tick booked that silence as ci_ok_or_pending (t_47075c94).
+    threshold = _stuck_threshold_minutes()
+    verdict = _stuck_verdict(rows, target_sha)
+    if verdict is not None:
+        reason, age = verdict
+        if age is None:
+            # An escalation never pages on an invented age; it says so.
+            log("ci_stuck_clock_unavailable", target=target_sha[:10], reason=reason)
+        elif age > threshold:
+            listed = ", ".join(
+                f"{row.get('context')}={row.get('state')}@{row.get('updated_at', 'no-ts')}"
+                for row in rows) or "none posted"
+            links = ", ".join(str(row.get("target_url", "")) for row in rows
+                              if row.get("target_url")) or "unknown"
+            file_card(
+                "ci-stuck", target_sha,
+                f"fork-sync: no CI verdict on {cfg.target_branch} at {target_sha[:10]}",
+                f"The Woodpecker gate on `{cfg.target_branch}` head {target_sha} "
+                f"posted no verdict: reason {reason}, stuck {age:.0f} min "
+                f"(threshold {threshold} min = workflow timeout + slack).\n\n"
+                "Woodpecker posts pending when a build starts and kills the "
+                "workflow at the repo timeout (budget runs from pipeline "
+                "creation, queue wait included). A status still pending past "
+                "that means the verdict was never posted: check the Woodpecker "
+                "server, its agents, and the queue before the tests.\n\n"
+                f"Contexts: {listed}\n"
+                f"CI links: {links}\n\n"
+                f"main SHA: {fetch_fork_ref(git, cfg.source_branch)}\n"
+                f"{cfg.mirror_branch} SHA: {_tip_or_unknown(git, cfg.mirror_branch)}\n"
+                f"{cfg.target_branch} SHA: {target_sha}\n",
+            )
+            log("ci_stuck_pending", target=target_sha[:10], reason=reason,
+                age_min=round(age), threshold_min=threshold)
+            return Exit.CI_STUCK
+    log("ci_ok_or_pending", target=target_sha[:10],
+        state=str(status.get("state", "unknown")))
+    return Exit.OK
 
 
 def _tip_or_unknown(git: Git | None, branch: str) -> str:

@@ -17,6 +17,7 @@ import importlib.util
 import json
 import subprocess
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -417,6 +418,160 @@ def test_check_ci_error_state_cards_like_failure(tmp_path):
     cards = rig.cards(proc)
     assert len(cards) == 1
     assert cards[0]["key"] == f"fork-sync:ci-fail:{target}"
+
+
+# --- CI stuck-pending escalation (t_47075c94) ------------------------------------
+
+
+def _iso(minutes_ago: int) -> str:
+    """UTC ISO-8601 (GitHub's shape) for a moment N minutes ago."""
+    return (datetime.now(UTC) - timedelta(minutes=minutes_ago)
+            ).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _suite_row(state: str, updated_minutes_ago: int | None) -> dict:
+    row = {"context": "ci/woodpecker/manual/nmm-suite", "state": state,
+           "target_url": "http://llmbox:8100/api/repos/4/pipeline/99/1"}
+    if updated_minutes_ago is not None:
+        row["updated_at"] = _iso(updated_minutes_ago)
+    return row
+
+
+def _fake_gh_paths(rig: Rig, status: dict, commit_minutes_ago: int | None = 1,
+                   commit_fail: bool = False) -> None:
+    """Fake ``gh`` answering the two endpoints check-ci reads.
+
+    ``commit_minutes_ago=None`` omits the commit-date clock entirely;
+    ``commit_fail`` makes that endpoint exit non-zero (gh/rate-limit stand-in).
+    """
+    if commit_fail:
+        commit_cmd = "exit 1"
+    elif commit_minutes_ago is None:
+        commit_cmd = f"printf '%s\\n' '{json.dumps({})}'"
+    else:
+        date = json.dumps({"commit": {"committer": {"date": _iso(commit_minutes_ago)}}})
+        commit_cmd = f"printf '%s\\n' '{date}'"
+    rig.fake("gh", "#!/bin/sh\n"
+                  'case "$*" in\n'
+                  f"  *\"/status\"*) printf '%s\\n' '{json.dumps(status)}' ;;\n"
+                  f"  *) {commit_cmd} ;;\n"
+                  "esac\n")
+
+
+def test_check_ci_stuck_pending_escalates(tmp_path):
+    # A pending Woodpecker status older than the workflow timeout + slack can
+    # only mean the verdict was never posted: the server kills every workflow
+    # at repo.timeout (budget from pipeline creation, queue included), so a
+    # still-pending status past that is dead plumbing, not a slow test run.
+    rig = build_rig(tmp_path)
+    rig.run("merge-main")
+    target = rig.remote_sha("nmm")
+    _fake_gh_paths(rig, {"state": "pending",
+                         "statuses": [_suite_row("pending", 95)]})
+
+    proc = rig.run("check-ci")
+    assert proc.returncode == 14, proc.stdout
+    assert "event=ci_stuck_pending" in proc.stdout
+    assert "reason=pending" in proc.stdout
+    cards = rig.cards(proc)
+    assert len(cards) == 1
+    assert cards[0]["kind"] == "ci-stuck"
+    assert cards[0]["key"] == f"fork-sync:ci-stuck:{target}"
+    assert "ci/woodpecker/manual/nmm-suite" in cards[0]["body"]
+
+
+def test_check_ci_recent_pending_stays_quiet(tmp_path):
+    # A build inside its timeout is normal: nmm's suite is long by design.
+    rig = build_rig(tmp_path)
+    rig.run("merge-main")
+    _fake_gh_paths(rig, {"state": "pending",
+                         "statuses": [_suite_row("pending", 3)]})
+
+    proc = rig.run("check-ci")
+    assert proc.returncode == 0, proc.stdout
+    assert "event=ci_ok_or_pending" in proc.stdout
+    assert rig.cards(proc) == []
+
+
+def test_check_ci_no_build_on_old_tip_escalates(tmp_path):
+    # No Woodpecker context at all on a tip older than the threshold: the
+    # poller never triggered a build (or the head predates the pipeline
+    # config). The old 163-shaped hole — silence is not a verdict.
+    rig = build_rig(tmp_path)
+    rig.run("merge-main")
+    target = rig.remote_sha("nmm")
+    _fake_gh_paths(rig, {"state": "pending", "statuses": []},
+                   commit_minutes_ago=240)
+
+    proc = rig.run("check-ci")
+    assert proc.returncode == 14, proc.stdout
+    assert "reason=no-build" in proc.stdout
+    cards = rig.cards(proc)
+    assert len(cards) == 1
+    assert cards[0]["key"] == f"fork-sync:ci-stuck:{target}"
+
+
+def test_check_ci_no_build_on_fresh_tip_is_quiet(tmp_path):
+    # A tip younger than the threshold may simply not have been polled yet.
+    rig = build_rig(tmp_path)
+    rig.run("merge-main")
+    _fake_gh_paths(rig, {"state": "pending", "statuses": []},
+                   commit_minutes_ago=1)
+
+    proc = rig.run("check-ci")
+    assert proc.returncode == 0, proc.stdout
+    assert rig.cards(proc) == []
+
+
+def test_check_ci_stuck_threshold_is_configurable(tmp_path):
+    # The stuck threshold must move with the Woodpecker repo timeout without
+    # a code change: ops raises the timeout, the cron wrapper raises this env.
+    rig = build_rig(tmp_path)
+    rig.run("merge-main")
+    _fake_gh_paths(rig, {"state": "pending",
+                         "statuses": [_suite_row("pending", 95)]})
+
+    proc = rig.run("check-ci", extra_env={"HERMES_FORKSYNC_CI_STUCK_MINUTES": "120"})
+    assert proc.returncode == 0, proc.stdout
+    assert rig.cards(proc) == []
+
+
+def test_check_ci_invalid_stuck_threshold_falls_back_loudly(tmp_path):
+    rig = build_rig(tmp_path)
+    rig.run("merge-main")
+    _fake_gh_paths(rig, {"state": "pending",
+                         "statuses": [_suite_row("pending", 3)]})
+
+    proc = rig.run("check-ci", extra_env={"HERMES_FORKSYNC_CI_STUCK_MINUTES": "banana"})
+    assert proc.returncode == 0, proc.stdout
+    assert "event=ci_stuck_threshold_invalid" in proc.stdout
+    assert rig.cards(proc) == []
+
+
+def test_check_ci_pending_without_timestamp_falls_back_to_commit_clock(tmp_path):
+    # If the status row loses updated_at, age the TIP instead of going blind.
+    rig = build_rig(tmp_path)
+    rig.run("merge-main")
+    _fake_gh_paths(rig, {"state": "pending",
+                         "statuses": [_suite_row("pending", None)]},
+                   commit_minutes_ago=240)
+
+    proc = rig.run("check-ci")
+    assert proc.returncode == 14, proc.stdout
+    assert "reason=pending" in proc.stdout
+
+
+def test_check_ci_unreadable_clock_stays_quiet_but_says_so(tmp_path):
+    # Escalation must never invent an age it cannot read; it reports the
+    # missing clock instead of paging on a guess or hiding silently.
+    rig = build_rig(tmp_path)
+    rig.run("merge-main")
+    _fake_gh_paths(rig, {"state": "pending", "statuses": []}, commit_fail=True)
+
+    proc = rig.run("check-ci")
+    assert proc.returncode == 0, proc.stdout
+    assert "event=ci_stuck_clock_unavailable" in proc.stdout
+    assert rig.cards(proc) == []
 
 
 # --- card CLI contract -----------------------------------------------------------
