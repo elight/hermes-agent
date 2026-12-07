@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# house: t_80a878f7 — mechanical gate on the canonical reviewer comment format
 """Reference checker for the reviewer comment format (spec v1.0).
 
 Canonical spec: REVIEWER_COMMENT_FORMAT.md (kanban card t_a15f7e2f; ships as

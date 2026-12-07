@@ -1,3 +1,4 @@
+# house: t_c5701324 — shared PR-pipeline mechanics; the CI gate and deploy gate must not drift
 """Shared mechanics for the ship-pipeline gates (card t_c5701324).
 
 The pipeline ends ``reviewer go -> ops merges -> ops deploys main -> verify``. Two mechanical

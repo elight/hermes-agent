@@ -1,3 +1,4 @@
+# house: t_08d4ac5f — full suite on every nmm commit: upstream merges prove themselves before main
 # Full test suite on nmm (card t_08d4ac5f requirement 4).
 #
 # `.woodpecker/gate.yaml` is the fast lane: `scripts/check` in ~165 s, and it is
