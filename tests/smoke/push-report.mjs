@@ -19,9 +19,40 @@ if (!url || !token || !track || !sha) {
 }
 const dir = process.env.SMOKE_DIR || process.cwd();
 
-// Flatten the JSON reporter output into direwolf's tests[] shape.
-const results = JSON.parse(fs.readFileSync(path.join(dir, 'results.json'), 'utf8'));
+// Gate results from the runner (see port-owner-gate.sh): the port-ownership
+// checks run outside Playwright and are injected as first-class tests so the
+// verdict flips red when the suite ran against — or now runs against nothing —
+// a page the supervised unit does not own.
+let gateTests = [];
+if (process.env.SMOKE_GATE_TESTS) {
+  try {
+    gateTests = JSON.parse(process.env.SMOKE_GATE_TESTS);
+  } catch (e) {
+    console.error('SMOKE_GATE_TESTS is not valid JSON:', e.message);
+    process.exit(2);
+  }
+  if (!Array.isArray(gateTests)) gateTests = [];
+  gateTests = gateTests.map((t) => ({
+    name: String(t?.name || 'gate'),
+    status: ['passed', 'failed', 'skipped'].includes(t?.status) ? t.status : 'failed',
+    ...(t?.duration_ms ? { duration_ms: Number(t.duration_ms) } : {}),
+    ...(t?.error ? { error: String(t.error).slice(0, 500) } : {}),
+  }));
+}
+// SMOKE_IGNORE_RESULTS=1: the pre-run gate failed and Playwright never ran —
+// results.json on disk would be a stale previous run and must not be trusted.
+const resultsPath = path.join(dir, 'results.json');
 const tests = [];
+if (process.env.SMOKE_IGNORE_RESULTS !== '1' && fs.existsSync(resultsPath)) {
+  const results = JSON.parse(fs.readFileSync(resultsPath, 'utf8'));
+  for (const s of results.suites || []) {
+    walkSuites(s, (s.file || '').replace(/^.*specs\//, ''));
+  }
+} else if (gateTests.length === 0) {
+  console.error('no trustworthy results.json and no gate tests — refusing to push an empty report');
+  process.exit(2);
+}
+tests.push(...gateTests);
 function walkSuites(suite, prefix) {
   for (const spec of suite.specs || []) {
     const res = (spec.tests?.[0]?.results?.[0]) || {};
@@ -35,9 +66,6 @@ function walkSuites(suite, prefix) {
   }
   for (const child of suite.suites || []) walkSuites(child, prefix);
 }
-for (const s of results.suites || []) {
-  walkSuites(s, (s.file || '').replace(/^.*specs\//, ''));
-}
 if (tests.length === 0) {
   console.error('results.json contained no tests — refusing to push an empty report');
   process.exit(2);
@@ -50,7 +78,7 @@ const body = {
   timestamp: new Date().toISOString(),
   client_run_id: `${track}-${sha}-${epoch}`,
   tests,
-  meta: { origin: os.hostname(), runner: 'playwright', llm_in_runner: false },
+  meta: { origin: os.hostname(), runner: 'playwright', llm_in_runner: false, gates: ['port-owner==MainPID'] },
 };
 
 const post = async (pathSuffix, init) => {
@@ -70,21 +98,24 @@ if (ing.status !== 201 && ing.status !== 409) {
 const reportId = ing.status === 201 ? ing.json.id : ing.json.existing_id;
 
 // Bundle the HTML report and upload it (best-effort; a missing artifact must
-// not mask a green/red verdict that is already archived).
-try {
-  const tgz = path.join(dir, 'report.tar.gz');
-  execSync(`tar czf ${tgz} -C ${path.join(dir, 'playwright-report')} .`);
-  const up = await fetch(
-    `${url}/api/v1/reports/${reportId}/artifacts/report.tar.gz`,
-    {
-      method: 'POST',
-      headers: { 'X-Direwolf-Token': token, 'Content-Type': 'application/gzip' },
-      body: fs.readFileSync(tgz),
-    },
-  );
-  console.log(`artifact: HTTP ${up.status}`);
-} catch (e) {
-  console.error('artifact upload skipped:', e.message);
+// not mask a green/red verdict that is already archived). SMOKE_SKIP_ARTIFACT=1
+// when Playwright never ran: any playwright-report dir on disk is stale.
+if (!process.env.SMOKE_SKIP_ARTIFACT) {
+  try {
+    const tgz = path.join(dir, 'report.tar.gz');
+    execSync(`tar czf ${tgz} -C ${path.join(dir, 'playwright-report')} .`);
+    const up = await fetch(
+      `${url}/api/v1/reports/${reportId}/artifacts/report.tar.gz`,
+      {
+        method: 'POST',
+        headers: { 'X-Direwolf-Token': token, 'Content-Type': 'application/gzip' },
+        body: fs.readFileSync(tgz),
+      },
+    );
+    console.log(`artifact: HTTP ${up.status}`);
+  } catch (e) {
+    console.error('artifact upload skipped:', e.message);
+  }
 }
 
 const summary = tests.reduce((a, t) => ((a[t.status] = (a[t.status] || 0) + 1), a), {});

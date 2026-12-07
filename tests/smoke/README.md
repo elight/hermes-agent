@@ -19,8 +19,22 @@ retries — a flake is a finding.
 | `~/.config/direwolf/push.env` | mode 600; `DIREWOLF_URL` + `DIREWOLF_INGEST_TOKEN` only (never the read token, never argv) |
 | `~/TESTING-CREDENTIALS.txt` | mode 600; dashboard test-user line (`... password: ...`) |
 | `~/staging-smoke/` | runner working copy; used automatically when `tests/smoke/node_modules` is absent |
-| `~/bin/run-<track>-smoke.sh` | sets env (`DIREWOLF_TRACK=main\|nmm`, node PATH, chromium libs), runs suite, pushes result |
-| `~/bin/deploy-<track>.sh` | ff-only pull → restart dashboard user unit → poll `/login` → smoke |
+| `~/bin/run-<track>-smoke.sh` | sets env (`DIREWOLF_TRACK=main\|nmm`, node PATH, chromium libs), gates on port ownership, runs suite, pushes result |
+| `~/bin/deploy-<track>.sh` | ff-only pull → restart dashboard user unit → **ownership gate** → health poll → smoke → re-gate |
+
+## Port-ownership gate (`port-owner-gate.sh`)
+
+A `curl 200` does not prove the supervised deploy is healthy. On
+staging-nmm a foreign system-scope unit served a fully green dashboard on
+`:9119` while the monitored user unit crash-looped on
+`BACKEND_PORT_IN_USE` — a browser suite that asserts only on page behavior
+certifies the squatter. So deploys and smoke runs are gated on ownership,
+not HTTP: the user unit's `MainPID` must be the **sole** pid listening on
+the smoke port (`ss -ltnp`), before the suite starts and again after it.
+A failed gate skips Playwright (stale results are never trusted), pushes a
+red report whose `port-ownership` test carries the diagnosis, and flips the
+verdict. The nightly timer runs the same gate: an unattended squatter makes
+the track red instead of silently green.
 
 Once this directory is deployed on a VM (`tests/smoke/` with `npm ci` done),
 the runner scripts prefer it over `~/staging-smoke/`.
