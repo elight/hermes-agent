@@ -277,6 +277,7 @@ def parse_fanout_log(
                 rnd.launches[(launch["role"], int(launch["attempt"]))] = {
                     "pid": int(launch["pid"]), "profile": launch["profile"],
                     "prompt": launch["prompt"], "sha": launch["sha"],
+                    "ts": int(launch["ts"]),
                 }
                 continue
             m = _EXIT_LINE_RE.match(line)
@@ -484,12 +485,14 @@ def _restart_safe_seat_argv(task_id: str, role: str, attempt: int, argv: list[st
 def launch_seat(
     *, task_id: str, role: str, seat: dict, board: Optional[str],
     workspace: str, attempt: int,
-) -> int:
+) -> dict:
     """Launch one seat and log its ``review_launch`` line.
 
-    Returns the child pid. Raises on any failure BEFORE the launch line is
-    written — an unlogged launch never happened, and an untraceable prompt
-    version (``LookupError``) hard-stops the launch per
+    Returns the launch record (``pid``/``profile``/``prompt``/``sha``/``ts``)
+    so in-tick callers — the auditor's retry path (t_1f2a243c MF4) — can
+    register it without a log re-read. Raises on any failure BEFORE the launch
+    line is written — an unlogged launch never happened, and an untraceable
+    prompt version (``LookupError``) hard-stops the launch per
     :mod:`hermes_cli.review_launch_log`.
     """
     profile = seat["profile"]
@@ -522,11 +525,13 @@ def launch_seat(
         raise
     # Intentionally NOT closing seat_log: the child keeps the inherited fd.
     _live_procs[(task_id, role, attempt)] = proc
+    ts = int(time.time())
     append_fanout_line(board, format_launch_line(
         task=task_id, role=role, profile=profile, attempt=attempt,
-        pid=proc.pid, prompt_relpath=prompt_relpath, prompt_sha=sha,
+        pid=proc.pid, prompt_relpath=prompt_relpath, prompt_sha=sha, ts=ts,
     ))
-    return proc.pid
+    return {"pid": proc.pid, "profile": profile, "prompt": prompt_relpath,
+            "sha": sha, "ts": ts}
 
 
 def launch_review(
@@ -545,23 +550,23 @@ def launch_review(
         raise ValueError("role mapping contains no reviewer seats")
     task_id = row["id"]
     workspace = (row["workspace_path"] or "") if "workspace_path" in row.keys() else ""
-    launched_pids: list[int] = []
+    launched: list[dict] = []
     for role, seat in seats:
         try:
-            launched_pids.append(launch_seat(
+            launched.append(launch_seat(
                 task_id=task_id, role=role, seat=seat, board=board,
                 workspace=workspace, attempt=1,
             ))
         except BaseException:
-            for pid in launched_pids:
+            for entry in launched:
                 with contextlib.suppress(Exception):
-                    kill_pid(pid)
+                    kill_pid(entry["pid"])
             for key in [k for k in _live_procs if k[0] == task_id]:
                 _live_procs.pop(key, None)
-            _rollback_launches(board, task_id, len(launched_pids))
+            _rollback_launches(board, task_id, len(launched))
             raise
-    logger.info("review fan-out launched task=%s seats=%d", task_id, len(launched_pids))
-    return len(launched_pids)
+    logger.info("review fan-out launched task=%s seats=%d", task_id, len(launched))
+    return len(launched)
 
 
 def _rollback_launches(board: Optional[str], task_id: str, count: int) -> None:
@@ -569,7 +574,10 @@ def _rollback_launches(board: Optional[str], task_id: str, count: int) -> None:
 
     Only ever called immediately after our own launches within the same tick
     (append-only log, no interleaved writes), so erasing the task's trailing
-    launch lines is exact.
+    launch lines is exact. The rewrite is atomic (tmp + ``os.replace``): this
+    runs from a BaseException handler, and a half-finished ``open("w")`` there
+    would destroy the auditor's durable strike/backoff state while already
+    unwinding (t_1f2a243c review round 1).
     """
     log_path = fanout_log_path(board)
     if not log_path.exists():
@@ -584,14 +592,16 @@ def _rollback_launches(board: Optional[str], task_id: str, count: int) -> None:
             removed += 1
             continue
         kept.append(line)
-    with open(log_path, "w", encoding="utf-8") as fh:
+    tmp = log_path.with_name(log_path.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as fh:
         fh.writelines(reversed(kept))
+    os.replace(tmp, log_path)  # atomic rename: readers never see a partial log
 
 
 def relaunch_seat(
     *, task_id: str, role: str, seat: dict, board: Optional[str],
     workspace: str, attempt: int,
-) -> int:
+) -> dict:
     """Relaunch one seat (auditor's retry path) or the decider (verdict gate)."""
     return launch_seat(
         task_id=task_id, role=role, seat=seat, board=board,
@@ -606,6 +616,7 @@ def relaunch_seat(
 def consider_review_row(
     conn, row, board: Optional[str], *, cfg: Optional[dict] = None,
     rounds: Optional[dict[str, list[FanoutRound]]] = None,
+    dry_run: bool = False,
 ) -> bool:
     """One review-lane card, one tick: launch the fan-out when eligible.
 
@@ -614,7 +625,9 @@ def consider_review_row(
     the ready-lane spawn budget (separate caps by construction). A card that
     previously ESCALATED (its last round ended review_blocked) is not
     re-launched automatically: the operator unblocks it, and the board then
-    reopens a fresh round. Returns True when seats were launched.
+    reopens a fresh round. Returns True when seats were launched (or, under
+    ``dry_run``, when they WOULD be — the legacy ``--dry-run`` contract:
+    report intent, start no process; t_1f2a243c MF3).
     """
     cfg = fanout_config() if cfg is None else cfg
     if not cfg.get("enabled"):
@@ -640,6 +653,9 @@ def consider_review_row(
             task_id, cfg["max_concurrent_reviews"],
         )
         return False
+    if dry_run:  # t_1f2a243c MF3: --dry-run must not spawn reviewer processes
+        logger.info("review fan-out dry-run: would launch task=%s (no processes started)", task_id)
+        return True
     try:
         launch_review(conn, row, board, cfg=cfg)
         return True

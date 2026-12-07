@@ -2068,9 +2068,10 @@ def _tick_spawn_budget(
 def _lane_rows(conn: sqlite3.Connection, status: str) -> list[sqlite3.Row]:
     """Unclaimed rows of one lane in dispatch order. ``priority`` and
     ``created_at`` ride along for the merged cross-lane sort in
-    :func:`_dispatch_once_locked` (t_b670a34c D1)."""
+    :func:`_dispatch_once_locked` (t_b670a34c D1); ``workspace_path`` so
+    attempt-1 fan-out seats review the same checkout as relaunches (t_1f2a243c MF2)."""
     return conn.execute(
-        "SELECT id, assignee, priority, created_at FROM tasks "
+        "SELECT id, assignee, priority, created_at, workspace_path FROM tasks "
         f"WHERE status = '{status}' AND claim_lock IS NULL "
         "ORDER BY priority DESC, created_at ASC"
     ).fetchall()
@@ -2127,14 +2128,14 @@ def _dispatch_once_locked(
     may_spawn, spawn_budget = _tick_spawn_budget(
         conn, result, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board,
     )
-    if not may_spawn:
+    proceed, spawn_budget, _fanout = review_fanout_lane.tick_gate(result, may_spawn, spawn_budget)  # t_1f2a243c MF1: fan-out mode resolved BEFORE the gate — a busy ready lane freezes ready rows only; reviews + auditor ride the fan-out cap; critical memory pressure still freezes the whole tick
+    if not proceed:
         return result
 
     ready_rows = _lane_rows(conn, "ready")
     # Enumerated up front: both lanes feed ONE priority-ordered queue below
     # (t_b670a34c D1); the review lane honours the per-home opt-in.
     review_rows = _lane_rows(conn, "review") if review_dispatch_enabled() else []
-    _fanout = review_fanout_lane.fanout_state()  # t_1f2a243c fan-out (dark until ops enables)
     # Per-profile cap. Deferred tasks go to skipped_per_profile_capped, not
     # skipped_unassigned — "busy, retry later" differs from "needs routing".
     # Resolved before the queue loop so each row can see whether its assignee
@@ -2178,18 +2179,17 @@ def _dispatch_once_locked(
     spawned = 0
     for lane, row in queue:
         if spawn_budget is not None and spawned >= spawn_budget:
-            # t_1f2a243c: fan-out-mode review rows ride their own cap, not this budget.
-            if not (_fanout[2] and lane == "review"):
-                break
+            if not _fanout[2]:
+                break  # dark: a spent budget stops the whole queue, as before (byte-preserved)
+            elif lane == "ready":
+                continue  # MF1: review rows behind this one ride their own cap, not this budget
         row_assignee = row["assignee"]
         if lane == "ready":
             if not row_assignee:
                 row_assignee = _kbda.fill_default_assignee(conn, row["id"], default_assignee, result, dry_run=dry_run)
                 if not row_assignee:
                     continue
-        # Review-row policy (unassigned skip, D2/D3/D4 gates with ping-pong
-        # standing down in fan-out mode, fan-out ownership of the row) lives
-        # in review_fanout_lane (t_1f2a243c FILE_LINES shrink).
+        # Review-row policy (gates, ping-pong stand-down, fan-out) lives in review_fanout_lane.
         elif review_fanout_lane.review_row_action(
             conn, row, result, fanout=_fanout, board=board, dry_run=dry_run,
         ):

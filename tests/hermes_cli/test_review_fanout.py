@@ -19,6 +19,7 @@ board — these tests point HERMES_HOME at a temp dir).
 from __future__ import annotations
 
 import os
+import time
 from pathlib import Path
 
 import pytest
@@ -283,7 +284,8 @@ def test_rounds_split_at_terminal(kanban_home):
     def ln(role, attempt, pid):
         return format_launch_line(task="t9", role=role, profile="p-" + role,
                                   attempt=attempt, pid=pid,
-                                  prompt_relpath="docs/x.md", prompt_sha="b" * 40)
+                                  prompt_relpath="docs/x.md", prompt_sha="b" * 40,
+                                  ts=100 + attempt)
     with open(p, "w") as fh:
         fh.write(ln("correctness", 1, 11) + "\n")
         fh.write("review_verdict task=t9 decision=no-go ts=200\n")

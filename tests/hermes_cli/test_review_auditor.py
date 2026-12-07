@@ -71,8 +71,10 @@ def _relaunch_patched(monkeypatch: pytest.MonkeyPatch):
         rf.append_fanout_line(board, format_launch_line(
             task=task_id, role=role, profile=seat["profile"], attempt=attempt,
             pid=proc.pid, prompt_relpath="docs/x.md", prompt_sha="c" * 40,
+            ts=int(time.time()),
         ))
-        return proc.pid
+        return {"pid": proc.pid, "profile": seat["profile"], "prompt": "docs/x.md",
+                "sha": "c" * 40, "ts": int(time.time())}
 
     monkeypatch.setattr(rf, "relaunch_seat", fake_relaunch)
     return calls
@@ -110,7 +112,7 @@ def _seed_launch(tid, role, profile, attempt=1, pid=None, board=None):
     pid = pid or (40_000 + hash((tid, role, attempt)) % 1000)
     rf.append_fanout_line(board, format_launch_line(
         task=tid, role=role, profile=profile, attempt=attempt, pid=pid,
-        prompt_relpath="docs/x.md", prompt_sha="c" * 40,
+        prompt_relpath="docs/x.md", prompt_sha="c" * 40, ts=int(time.time()),
     ))
     proc = _FakeProc(pid)
     rf._live_procs[(tid, role, attempt)] = proc
@@ -151,7 +153,7 @@ def test_crash_retries_with_warning_log(conn, caplog):
     assert rec and rec[0].levelno == logging.WARNING
 
 
-def test_retry_ladder_3_9_27_then_fail(conn, _relaunch_patched):
+def test_retry_ladder_3_9_27_then_fail(conn, _relaunch_patched, caplog):
     tid = _review_card(conn)
     now = _t0()
     # attempt 1 dies immediately → retry in 180s
@@ -172,14 +174,21 @@ def test_retry_ladder_3_9_27_then_fail(conn, _relaunch_patched):
     ra.audit_tick(conn, None, cfg=CFG, now=now + 3960)
     assert ("correctness", 4) in _relaunch_patched
     rf._live_procs[(tid, "correctness", 4)].returncode = 1
-    ra.audit_tick(conn, None, cfg=CFG, now=now + 3961)
+    # Done-when 5 (MF6): review_failed is logged at ERROR.
+    with caplog.at_level(logging.INFO, logger="hermes_cli.review_fanout"):
+        ra.audit_tick(conn, None, cfg=CFG, now=now + 3961)
     lines = _log_lines()
     # NB: never split these lines on "ts=" — "attempts=" and "delay_s=" carry
     # it too; match the full fixed-format field sequence instead.
     delays = [l for l in lines if f"task={tid} role=correctness" in l and "review_retry" in l]
     assert [l.split("delay_s=")[1].split()[0] for l in delays] == ["180", "540", "1620"]
-    assert any(f"review_failed task={tid} role=correctness attempts=4 "
-               f"last_reason=crash ts=" in l for l in lines)
+    assert all(r.levelno == logging.WARNING for r in caplog.records
+               if "review_retry" in r.getMessage())
+    failed = [l for l in lines if l.startswith(
+        f"review_failed task={tid} role=correctness attempts=4 last_reason=crash")]
+    assert failed
+    rec = [r for r in caplog.records if failed[0] in r.getMessage()]
+    assert rec and rec[0].levelno == logging.ERROR
     row = conn.execute("SELECT status FROM tasks WHERE id = ?", (tid,)).fetchone()
     assert row["status"] == "blocked"
     comments = kb.list_comments(conn, tid)
@@ -190,15 +199,19 @@ def test_retry_ladder_3_9_27_then_fail(conn, _relaunch_patched):
 # Format and author-tag rules
 # ---------------------------------------------------------------------------
 
-def test_bad_format_retries(conn):
+def test_bad_format_retries(conn, caplog):
     tid = _review_card(conn)
     proc = _seed_launch(tid, "correctness", "correctness")
     proc.returncode = 0
     kb.add_comment(conn, tid, "correctness", "looks fine to me, ship it")  # no tag/findings
     now = _t0()
-    ra.audit_tick(conn, None, cfg=CFG, now=now)
-    assert any(f"role=correctness attempt=1 delay_s=180 reason=format ts={now}" in l
-               for l in _log_lines())
+    with caplog.at_level(logging.INFO, logger="hermes_cli.review_fanout"):
+        ra.audit_tick(conn, None, cfg=CFG, now=now)
+    retry = f"review_retry task={tid} role=correctness attempt=1 delay_s=180 reason=format ts={now}"
+    assert any(retry in l for l in _log_lines())
+    # Done-when 5 (MF6): format retries are logged at WARNING.
+    rec = [r for r in caplog.records if retry in r.getMessage()]
+    assert rec and rec[0].levelno == logging.WARNING
 
 
 def test_wrong_author_tag_retries(conn):
@@ -215,14 +228,18 @@ def test_wrong_author_tag_retries(conn):
     assert out[tid] == "retrying"
 
 
-def test_missing_comment_retries(conn):
+def test_missing_comment_retries(conn, caplog):
     tid = _review_card(conn)
     proc = _seed_launch(tid, "test", "test-viewer")
     proc.returncode = 0
     now = _t0()
-    ra.audit_tick(conn, None, cfg=CFG, now=now)
-    assert any(f"role=test attempt=1 delay_s=180 reason=missing ts={now}" in l
-               for l in _log_lines())
+    with caplog.at_level(logging.INFO, logger="hermes_cli.review_fanout"):
+        ra.audit_tick(conn, None, cfg=CFG, now=now)
+    retry = f"review_retry task={tid} role=test attempt=1 delay_s=180 reason=missing ts={now}"
+    assert any(retry in l for l in _log_lines())
+    # Done-when 5 (MF6): missing-comment retries are logged at WARNING.
+    rec = [r for r in caplog.records if retry in r.getMessage()]
+    assert rec and rec[0].levelno == logging.WARNING
 
 
 def test_unattributable_comments_kept_but_not_counted(conn):
@@ -249,7 +266,7 @@ def _all_seats_valid(conn, tid, exit_ts):
     for role, profile in SEATS.items():
         rf.append_fanout_line(None, format_launch_line(
             task=tid, role=role, profile=profile, attempt=1, pid=30_001,
-            prompt_relpath="docs/x.md", prompt_sha="c" * 40,
+            prompt_relpath="docs/x.md", prompt_sha="c" * 40, ts=int(time.time()),
         ))
         kb.add_comment(conn, tid, profile, _valid_report(profile))
     for role in SEATS:
@@ -351,3 +368,99 @@ def test_card_leaving_review_frees_slot(conn):
     rounds = rf.parse_fanout_log()
     assert rf.active_review_count(rounds) == 0  # slot freed
     assert any("last_reason=left_review" in l for l in _log_lines())
+
+
+# ---------------------------------------------------------------------------
+# Review round 1 must-fix regressions (2026-12-07)
+# ---------------------------------------------------------------------------
+
+def test_decider_relaunch_fires_exactly_once_per_tick(conn, _relaunch_patched):
+    """MF4: _relaunch_due used to fire without recording the launch and the
+    dispatcher called it twice per tick — one due decider relaunch became
+    two processes. One due = one launch, across repeated ticks."""
+    tid = _review_card(conn)
+    now = _t0()
+    _all_seats_valid(conn, tid, now + 5)
+    ra.audit_tick(conn, None, cfg=CFG, now=now)               # decider attempt 1
+    rf._live_procs[(tid, "decider", 1)].returncode = 1        # it crashes
+    ra.audit_tick(conn, None, cfg=CFG, now=now + 1)           # death -> retry at +181
+    ra.audit_tick(conn, None, cfg=CFG, now=now + 181)         # due: fire exactly once
+    ra.audit_tick(conn, None, cfg=CFG, now=now + 182)         # not due again
+    assert _relaunch_patched.count(("decider", 2)) == 1
+    launches = [l for l in _log_lines()
+                if l.startswith("review_launch") and f"task={tid} role=decider" in l]
+    assert len(launches) == 2  # attempt 1 + attempt 2; never a third
+
+
+def test_preplanted_comment_outside_attempt_window_not_counted(conn):
+    """MF5: comment windows used to open at ts=0, so a stale comment from
+    an earlier round (or one planted before the launch) satisfied the
+    four-counted gate. Windows now open at the attempt's launch line."""
+    tid = _review_card(conn)
+    proc = _seed_launch(tid, "test", "test-viewer")
+    proc.returncode = 0
+    kb.add_comment(conn, tid, "test-viewer", _valid_report("test-viewer"))
+    aged = int(time.time()) - 60   # predates this attempt's launch
+    conn.execute("UPDATE task_comments SET created_at = ? WHERE task_id = ?",
+                 (aged, tid))
+    conn.commit()
+    now = _t0()
+    out = ra.audit_tick(conn, None, cfg=CFG, now=now)
+    assert any(f"task={tid} role=test attempt=1" in l and "reason=missing" in l
+               for l in _log_lines())
+    assert out[tid] == "retrying"
+    assert not [l for l in _log_lines() if "role=decider" in l]  # gate stayed shut
+    # Still not deleted — uncounted comments stay on the card.
+    assert [c for c in kb.list_comments(conn, tid) if c.author == "test-viewer"]
+
+
+def test_deleted_card_mid_review_ends_round_and_frees_slot(conn):
+    """Should-fix (auditor #3): a deleted card must not make the auditor
+    resurrect it via set_task_status. The round ends with a review_failed
+    line (``last_reason=card_gone``) and the slot frees."""
+    tid = _review_card(conn)
+    proc = _seed_launch(tid, "correctness", "correctness")   # seat still alive
+    conn.execute("DELETE FROM tasks WHERE id = ?", (tid,))
+    conn.commit()
+    out = ra.audit_tick(conn, None, cfg=CFG, now=_t0())
+    assert out[tid] == "gone"
+    assert any("last_reason=card_gone" in l for l in _log_lines())
+    assert rf.active_round(rf.parse_fanout_log()[tid]) is None  # slot freed
+    assert proc.returncode is not None                          # seat not orphaned
+
+
+def test_resume_escalation_rewrites_a_lost_block(conn):
+    """Should-fix (auditor #2): escalation is TWO durable lines
+    (review_verdict then review_blocked). If the dispatcher died between
+    them, the fan-out would open a 4th round and Evan would never be
+    paged. The guard re-derives the block from state alone — and stays
+    idempotent once it is present."""
+    tid = _review_card(conn)
+    base = int(time.time()) - 500
+    for i in range(3):
+        ts = base + i * 10
+        for role, profile in SEATS.items():
+            rf.append_fanout_line(None, format_launch_line(
+                task=tid, role=role, profile=profile, attempt=1, pid=30_001,
+                prompt_relpath="docs/x.md", prompt_sha="c" * 40, ts=ts))
+        rf.append_fanout_line(None, format_launch_line(
+            task=tid, role="decider", profile=DECIDER_PROFILE, attempt=1, pid=30_002,
+            prompt_relpath="docs/x.md", prompt_sha="c" * 40, ts=ts))
+        # Verdict written; the block line is LOST (simulated crash).
+        rf.append_fanout_line(
+            None, f"review_verdict task={tid} decision=no-go ts={ts + 1}")
+    out = ra.audit_tick(conn, None, cfg=CFG, now=base + 100)
+    assert out[tid] == "escalated"
+    row = conn.execute("SELECT status FROM tasks WHERE id = ?", (tid,)).fetchone()
+    assert row["status"] == "blocked"
+    page = [c for c in kb.list_comments(conn, tid) if c.author == ra.AUDITOR_AUTHOR]
+    assert len(page) == 1 and page[0].body.startswith(ra.ESCALATION_MENTION)
+    assert any(l.startswith(f"review_blocked task={tid} no_go_rounds=3")
+               for l in _log_lines())
+    # Idempotent: a later tick must not re-page or double-block.
+    out = ra.audit_tick(conn, None, cfg=CFG, now=base + 200)
+    assert out[tid] == "terminal"
+    page = [c for c in kb.list_comments(conn, tid) if c.author == ra.AUDITOR_AUTHOR]
+    assert len(page) == 1
+    assert len([l for l in _log_lines()
+                if l.startswith(f"review_blocked task={tid}")]) == 1

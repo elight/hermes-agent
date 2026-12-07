@@ -63,6 +63,39 @@ def fanout_state() -> tuple[Optional[Any], Optional[dict], bool]:
         return None, None, False
 
 
+def budget_gate(result, may_spawn: bool, spawn_budget: Optional[int],
+                fanout_mode: bool) -> tuple[bool, Optional[int]]:
+    """(proceed, spawn_budget) once the ready-lane budget is computed (MF1).
+
+    Dark, or critical memory pressure: the whole tick freezes — the legacy
+    early-return shape, byte-preserved. Fan-out mode on a merely BUSY board
+    (host/ready lane saturated): proceed with the ready lane frozen at 0,
+    because the fan-out cap (``max_concurrent_reviews``) is the review-side
+    cap — the spec forbids reviews starving behind implementers, or the
+    reverse, and the auditor tick below must keep reaping dead seats while
+    the ready lane waits.
+    """
+    if may_spawn:
+        return True, spawn_budget
+    if not fanout_mode or getattr(result, "memory_pressure", None) == "critical":
+        return False, spawn_budget
+    return True, 0
+
+
+def tick_gate(result, may_spawn: bool, spawn_budget: Optional[int],
+              ) -> tuple[bool, Optional[int], tuple[Optional[Any], Optional[dict], bool]]:
+    """One facade call: resolve fan-out state AND apply the budget gate.
+
+    The mode is resolved BEFORE the gate (t_1f2a243c MF1): the gate needs it,
+    and the queue loop plus ``run_auditor_tick`` need the state on a tick
+    where the ready-lane budget is spent. Returns
+    ``(proceed, spawn_budget, fanout_state)``.
+    """
+    fanout = fanout_state()
+    proceed, budget = budget_gate(result, may_spawn, spawn_budget, fanout[2])
+    return proceed, budget, fanout
+
+
 def review_row_action(
     conn, row, result, *, fanout: tuple[Optional[Any], Optional[dict], bool],
     board: Optional[str], dry_run: bool,
@@ -100,7 +133,7 @@ def review_row_action(
     if not mode or rf is None:
         return False
     try:
-        rf.consider_review_row(conn, row, board, cfg=cfg)
+        rf.consider_review_row(conn, row, board, cfg=cfg, dry_run=dry_run)
     except Exception as exc:  # health: allow BLE001 -- fail-soft by contract: a row failure must not stall the queue
         _LOG.error(
             "review fan-out row failed task=%s (fail-soft): %s",

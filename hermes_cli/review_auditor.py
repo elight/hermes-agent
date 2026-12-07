@@ -26,10 +26,18 @@ Rules implemented (each maps to a test):
 - when all four seats have counted reports, exactly ONE decider run launches
   (principal-engineer integrates the four reports and posts
   ``[<profile>] VERDICT: go|no-go``; ``approve`` = go and ``request changes``
-  = no-go, matching the deployer gate built on t_c5701324).
+  = no-go, matching the deployer gate built on t_c5701324). A launch fired
+  this tick is recorded on the round immediately, so one due entry can never
+  fire twice inside a tick (MF4).
+- a comment counts only for the (role, attempt) window it was posted in:
+  each window opens at its own launch line's ``ts`` — a pre-planted or stale
+  comment under a seat's author column can satisfy nothing (MF5).
 - 3 consecutive no-go rounds escalate: the card is blocked and Evan is paged
   with a bare first-line mention comment; the next entry into review does not
-  auto-launch.
+  auto-launch. A half-written escalation (verdict recorded, block line lost
+  to a dispatcher crash) is re-derived on tick start, never re-fanned-out.
+- a card deleted mid-review ends its round (``last_reason=card_gone``) and
+  frees the concurrency slot immediately.
 """
 
 from __future__ import annotations
@@ -120,11 +128,18 @@ def _last_verdict(conn, task_id: str, profile: str, window_start: int, until_ts:
 
 
 def _window_start(rnd: FanoutRound, role: str, attempt: int) -> int:
-    """Comment windows open at the previous attempt's death ts or the round's
-    opening boundary, whichever is later — and include that second (see
-    :func:`_comments_window`: second-granularity timestamps make a strict
-    lower bound lose same-second reports)."""
+    """Comment windows open at THIS attempt's own launch-line ts — the only
+    stamp that proves the seat existed — or the round's opening boundary,
+    whichever is later (t_1f2a243c MF5: a lower bound of 0 let a pre-planted
+    or stale comment under the seat's author column satisfy a seat before it
+    did anything — the four-counted-reports gate bypassed by design). The
+    previous attempt's death boundary is kept as an extra floor; the bound is
+    INCLUSIVE (see :func:`_comments_window`: second-granularity timestamps
+    make a strict lower bound lose same-second reports)."""
     start = rnd.round_start_ts
+    launch = rnd.launches.get((role, attempt))
+    if launch is not None:
+        start = max(start, int(launch.get("ts", 0)))
     for (r, a), ex in rnd.exits.items():
         if r == role and a < attempt and ex["ts"] > start:
             start = ex["ts"]
@@ -257,7 +272,7 @@ def _relaunch_due(rnd: FanoutRound, conn, board, task_id: str, row,
             continue
         workspace = (row["workspace_path"] or "") if row is not None else ""
         try:
-            _rf.relaunch_seat(
+            entry = _rf.relaunch_seat(
                 task_id=task_id, role=role, seat=seat, board=board,
                 workspace=workspace, attempt=attempt + 1,
             )
@@ -266,6 +281,13 @@ def _relaunch_due(rnd: FanoutRound, conn, board, task_id: str, row,
             logger.error("review auditor relaunch failed task=%s role=%s: %s",
                          task_id, role, exc, exc_info=True)
             return
+        # t_1f2a243c MF4: record the fired launch immediately and consume the
+        # due entry. rnd was parsed at tick start and _audit_round calls this
+        # function twice on some ticks; unrecorded, the second call sees the
+        # stale due entry and fires the same (role, attempt+1) a second time
+        # — two deciders racing, first child orphaned, last-wins verdicts.
+        rnd.launches[(role, attempt + 1)] = entry
+        rnd.relaunch_due.pop((role, attempt), None)
 
 
 def _seat_state(conn, rnd: FanoutRound, board, task_id: str, row, role: str,
@@ -299,9 +321,12 @@ def _seat_state(conn, rnd: FanoutRound, board, task_id: str, row, role: str,
     return "failed" if role in rnd.failures else "retrying"
 
 
-def _abandon_round(rnd: FanoutRound, conn, board, task_id: str, now: int) -> None:
-    """Card left the review lane while seats ran (manual disposition):
-    kill the seats, end the round, free the slot."""
+def _abandon_round(rnd: FanoutRound, conn, board, task_id: str, now: int,
+                   reason: str = "left_review") -> None:
+    """Card left the review lane while seats ran (manual disposition) or the
+    card was deleted: kill the seats, end the round, free the slot — a card
+    that is gone must never hold a concurrency slot forever (t_1f2a243c
+    review round 1)."""
     for (role, attempt), launch in rnd.launches.items():
         if (role, attempt) in rnd.exits:
             continue
@@ -324,10 +349,10 @@ def _abandon_round(rnd: FanoutRound, conn, board, task_id: str, now: int) -> Non
         rnd.exits[(role, attempt)] = {"code": code, "pid": launch["pid"], "ts": now}
     _rf.append_fanout_line(
         board,
-        f"review_failed task={task_id} role=card attempts=1 last_reason=left_review ts={now}",
+        f"review_failed task={task_id} role=card attempts=1 last_reason={reason} ts={now}",
         level=logging.ERROR,
     )
-    rnd.failures["card"] = {"attempts": 1, "last_reason": "left_review", "ts": now}
+    rnd.failures["card"] = {"attempts": 1, "last_reason": reason, "ts": now}
 
 
 def _escalate(rnd: FanoutRound, rounds: list[FanoutRound], conn, board,
@@ -357,6 +382,7 @@ def _audit_round(rnd: FanoutRound, rounds: list[FanoutRound], conn, board,
     task_id = rnd.task_id
     row = _task_row(conn, task_id)
     if row is None:
+        _abandon_round(rnd, conn, board, task_id, now, reason="card_gone")
         return "gone"
     if row["status"] != "review":
         _abandon_round(rnd, conn, board, task_id, now)
@@ -392,7 +418,7 @@ def _audit_round(rnd: FanoutRound, rounds: list[FanoutRound], conn, board,
     if d_attempt == 0:
         workspace = (row["workspace_path"] or "") if "workspace_path" in row.keys() else ""
         try:
-            _rf.relaunch_seat(
+            rnd.launches[("decider", 1)] = _rf.relaunch_seat(
                 task_id=task_id, role="decider", seat=decider, board=board,
                 workspace=workspace, attempt=1,
             )
@@ -453,7 +479,31 @@ def audit_tick(conn, board: Optional[str] = None, *, cfg: Optional[dict] = None,
         hist = rounds[task_id]
         active = _rf.active_round(hist)
         if active is None:
-            outcomes[task_id] = "terminal"
+            outcomes[task_id] = _resume_escalation(hist, conn, board, task_id, cfg, now)
             continue
         outcomes[task_id] = _audit_round(active, hist, conn, board, cfg, roles, now)
     return outcomes
+
+
+def _resume_escalation(hist: list[FanoutRound], conn, board, task_id: str,
+                       cfg: dict, now: int) -> str:
+    """Re-derive an escalation the dispatcher never finished writing.
+
+    Crash-resumability (t_1f2a243c review round 1): the escalation is two
+    durable lines, ``review_verdict`` then ``review_blocked``. If the
+    dispatcher died between them, the card sits with a no-go verdict, a full
+    no-go tail, and NO block — so on restart the fan-out would launch a 4th
+    round and Evan would never be paged. On tick start we re-derive the block
+    from state alone. When the block line IS present the last round carries
+    ``blocked`` (the verdict line already terminated the round before it, so
+    the blocked line opens a fresh round), and this returns ``terminal``
+    without touching anything — the guard never double-escalates.
+    """
+    last = hist[-1] if hist else None
+    if (last is not None and last.verdict is not None
+            and last.verdict.get("decision") == "no-go"
+            and last.blocked is None
+            and _rf.no_go_tail(hist) >= int(cfg["max_no_go_rounds"])):
+        _escalate(last, hist, conn, board, task_id, cfg, now)
+        return "escalated"
+    return "terminal"
