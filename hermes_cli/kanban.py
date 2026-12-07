@@ -811,7 +811,10 @@ def _cmd_attach(args: argparse.Namespace) -> int:
     """Attach a local file via the shared ``store_attachment_bytes`` path (same 25 MB cap and name
     sanitisation as the dashboard upload and agent tool)."""
     import mimetypes
-    _worker_run_id_for(args.task_id)
+    # Stamp when the shell carries its own run (a worker-launched CLI); a bare
+    # CLI/dashboard writer stays NULL — that NULL is the out-of-band signal
+    # (t_c02edf6e).
+    run_id = _worker_run_id_for(args.task_id)
 
     src = Path(args.path).expanduser()
     if not src.is_file():
@@ -823,7 +826,7 @@ def _cmd_attach(args: argparse.Namespace) -> int:
     try:
         with kbc.connect_closing() as conn:
             att_id = kb.store_attachment_bytes(conn, args.task_id, name, data, content_type=content_type,
-                                               uploaded_by=uploaded_by)
+                                               uploaded_by=uploaded_by, run_id=run_id)
     except kb.AttachmentTooLarge as exc:
         return _err(f"kanban: {exc}")
     print(f"Attached {name} to {args.task_id} (attachment {att_id}, {len(data)} bytes)")
@@ -845,15 +848,43 @@ def _cmd_attachments(args: argparse.Namespace) -> int:
         ct = a.content_type or "-"
         print(f"  [{a.id}] {a.filename}  ({a.size} bytes, {ct}, by {a.uploaded_by or '-'})")
         print(f"        {a.stored_path}")
+        # '-' = row predates content hashing; run `attach-backfill` to fill.
+        print(f"        sha256={a.content_hash or '-'}")
     return 0
 
 
 def _cmd_attach_rm(args: argparse.Namespace) -> int:
     with kbc.connect_closing() as conn:
-        removed = kb.delete_attachment(conn, args.attachment_id)
+        existing = kb.get_attachment(conn, args.attachment_id)
+        if existing is None:
+            return _err(f"no such attachment: {args.attachment_id}")
+        # Stamp only when this shell carries the owning run's env (worker CLI);
+        # an operator shell deleting out-of-band correctly records NULL.
+        removed = kb.delete_attachment(
+            conn, args.attachment_id, run_id=_worker_run_id_for(existing.task_id),
+        )
     if removed is None:
         return _err(f"no such attachment: {args.attachment_id}")
     print(f"Deleted attachment {args.attachment_id} ({removed.filename}) from {removed.task_id}")
+    return 0
+
+
+def _cmd_attach_backfill(args: argparse.Namespace) -> int:
+    """One-time sha256 catch-up for attachment rows that predate content hashing.
+
+    Explicit operator action by design: no implicit connect-time rewrite, and a
+    row whose blob is already gone stays NULL — the unhashable row is the
+    anomaly trail (t_c02edf6e).
+    """
+    dry = bool(getattr(args, "dry_run", False))
+    with kbc.connect_closing() as conn:
+        counts = kb.backfill_attachment_hashes(conn, dry_run=dry)
+    if _json_out(args, counts, ascii=True):
+        return 0
+    print(
+        f"attach-backfill{' (dry run)' if dry else ''}: "
+        f"filled={counts['hashed']} missing={counts['missing']} already={counts['already']}"
+    )
     return 0
 
 
@@ -1392,6 +1423,7 @@ _HANDLERS = {
     "link": _cmd_link, "unlink": _cmd_unlink, "claim": _cmd_claim,
     "comment": _cmd_comment, "attach": _cmd_attach,
     "attachments": _cmd_attachments, "attach-rm": _cmd_attach_rm,
+    "attach-backfill": _cmd_attach_backfill,
     "complete": _cmd_complete, "edit": _cmd_edit, "block": _cmd_block,
     "schedule": _cmd_schedule, "unblock": _cmd_unblock,
     "request-review": _cmd_request_review, "request-changes": _cmd_request_changes,

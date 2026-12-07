@@ -292,6 +292,10 @@ _SPECS = [
     ], help="Attach a local file to a task"),
     _cmd("attachments", [_TASK_ID, _json_flag()], help="List a task's attachments"),
     _cmd("attach-rm", [_arg("attachment_id", type=int)], help="Delete an attachment by id"),
+    _cmd("attach-backfill", [
+        _arg("--dry-run", action="store_true", help="Report what would be hashed without writing"),
+        _json_flag(),
+    ], help="Fill sha256 content hashes on attachment rows that predate content hashing"),
     _cmd("complete", [
         _arg("task_ids", nargs="+", help="One or more task ids (only --result applies to all of them)"),
         _arg("--result", help="Result summary"),
