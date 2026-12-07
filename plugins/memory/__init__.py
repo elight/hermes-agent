@@ -62,6 +62,46 @@ def _get_project_plugins_dir() -> Optional[Path]:
         return None
 
 
+# Verdict cache for user/plugin dirs (#147444). The AST fallback below parses every
+# top-level module of every candidate package; a plugins tree with two large non-provider
+# packages measured ~6.3 s per scan on a real install, and the dashboard schema fetch
+# runs discovery per request. The verdict depends only on the package's top-level
+# ``*.py`` files, so the cached wrapper below keys on their stat tuple: a new package, a
+# new module, or an edited one changes the signature, which keeps the documented
+# "providers added after server start still show up" behaviour. One small tuple per
+# directory ever scanned — bounded by the filesystem, no eviction.
+_DIR_VERDICT_CACHE: dict[str, tuple[tuple, bool]] = {}
+
+
+def _dir_verdict_signature(path: Path) -> Optional[tuple]:
+    """``((name, mtime_ns, size, ctime_ns), ...)`` over the dir's top-level ``*.py``,
+    one stat per file. ``ctime_ns`` catches an in-place rewrite whose writer restores
+    ``mtime_ns``. ``None`` on OSError: an unreadable dir never reads or writes the cache,
+    so a transient permission failure is neither cached nor hidden by a stale verdict."""
+    try:
+        sig = []
+        for module in sorted(path.glob("*.py")):
+            st = module.stat()
+            sig.append((module.name, st.st_mtime_ns, st.st_size, st.st_ctime_ns))
+        return tuple(sig)
+    except OSError:
+        return None
+
+
+def _is_memory_provider_dir_cached(path: Path) -> bool:
+    """Cached :func:`_is_memory_provider_dir` for directories discovered per request."""
+    signature = _dir_verdict_signature(path)
+    if signature is None:
+        return _is_memory_provider_dir(path)
+    key = str(path.resolve())
+    hit = _DIR_VERDICT_CACHE.get(key)
+    if hit is not None and hit[0] == signature:
+        return hit[1]
+    verdict = _is_memory_provider_dir(path)
+    _DIR_VERDICT_CACHE[key] = (signature, verdict)
+    return verdict
+
+
 def _is_memory_provider_dir(path: Path) -> bool:
     """Cheap text heuristic (no import): ``__init__.py`` mentions the memory provider contract.
     A miss in the first 8 KB falls back to parsing, so a long module docstring cannot hide a provider."""
@@ -125,7 +165,7 @@ def _iter_provider_dirs() -> list[tuple[str, Path]]:
                 child.is_dir()
                 and not child.name.startswith(("_", "."))
                 and child.name not in seen
-                and _is_memory_provider_dir(child)
+                and _is_memory_provider_dir_cached(child)
             ):
                 seen.add(child.name)
                 dirs.append((child.name, child))
@@ -155,7 +195,7 @@ def find_provider_dir(name: str) -> Optional[Path]:
             return bundled
         for source_dir in _external_source_dirs():
             candidate = source_dir / name
-            if candidate.is_dir() and _is_memory_provider_dir(candidate):
+            if candidate.is_dir() and _is_memory_provider_dir_cached(candidate):
                 return candidate
     return _entry_point_package_dir(find_provider_entry_point(name))
 
