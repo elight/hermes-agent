@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- pre-existing nmm growth (1999->2009, earlier nmm work) surfaced when the fork-sync merge t_a37aa38f moved the gate's diff base to main's tip; this merge touches nothing under tui_gateway/. The ratchet's package-split remedy is a dedicated refactor card (filed alongside this PR); restructuring a 2000-line RPC-bind module inside a conflict-resolution merge PR is disproportionate and unreviewable.
 """Tools & system / slash / insights / rollback / plugins / cron / skills / MCP JSON-RPC handlers.
 
 Rebound onto server.py's globals at install time (``method_ctx.bind_module``), so
