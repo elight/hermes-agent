@@ -593,7 +593,8 @@ class TestFastPathLeavesLockFree:
 
         t2 = threading.Thread(target=_full_writer, daemon=True)
         t2.start()
-        time.sleep(0.2)  # let it block behind the parked gate
+        # let the full writer block behind the parked gate
+        time.sleep(0.2)  # health: allow HX013 -- widens the race window only; the writer's stale snapshot comes from _save_lock ordering, not this delay
         release.set()
         t.join(5.0)
         t2.join(5.0)

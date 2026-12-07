@@ -888,7 +888,7 @@ class SessionPersistenceMixin:
             except Exception as exc:
                 logger.warning(
                     "gateway.session: single-entry routing save failed for %r (%s); falling back "
-                    "to full index rewrite", session_key, exc)
+                    "to full index rewrite", session_key, exc, exc_info=True)
         if candidate is not None:
             # Full-snapshot fallback carrying the candidate transition.
             with self._lock:
