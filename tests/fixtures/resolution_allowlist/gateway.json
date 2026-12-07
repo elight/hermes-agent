@@ -1,0 +1,47 @@
+[
+  {
+    "path": "gateway/memory_guard.py",
+    "symbol": "start_memory_guard",
+    "kind": "bare_which"
+  },
+  {
+    "path": "gateway/platforms/base.py",
+    "symbol": "transcode_to_ogg_opus",
+    "kind": "bare_which"
+  },
+  {
+    "path": "gateway/run.py",
+    "symbol": "_resolve_hermes_bin",
+    "kind": "bare_which"
+  },
+  {
+    "path": "gateway/run_shutdown.py",
+    "symbol": "GatewayShutdownMixin._launch_detached_restart_command",
+    "kind": "bare_which"
+  },
+  {
+    "path": "gateway/shutdown_forensics.py",
+    "symbol": "spawn_async_diagnostic",
+    "kind": "bare_which"
+  },
+  {
+    "path": "gateway/slash_commands.py",
+    "symbol": "_spawn_detached_update",
+    "kind": "bare_which"
+  },
+  {
+    "path": "gateway/systemd_scope.py",
+    "symbol": "_build_systemd_scope_argv",
+    "kind": "bare_which"
+  },
+  {
+    "path": "gateway/systemd_scope.py",
+    "symbol": "_stop_systemd_unit",
+    "kind": "bare_which"
+  },
+  {
+    "path": "gateway/systemd_scope.py",
+    "symbol": "_systemd_run_user_scope_available",
+    "kind": "bare_which"
+  }
+]
