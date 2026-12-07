@@ -375,10 +375,28 @@ def ensure_python_tool(
 
 def venv_is_current(*, extras: list[str] | None = None, plugins: Members | Candidates | None = None,
                     project_root: Path | None = None) -> bool:
-    """Check through a ready PM, never bootstrap dependencies for a probe."""
-    if is_runtime() and (project_root is None or Path(project_root).resolve() == paths.repo_root().resolve()):
-        from pm.install import venv_is_current as direct
-        return direct(extras=extras, plugins=plugins, project_root=project_root)
+    """Read this repo's checker in-process when this process can; else ask a ready PM.
+
+    A ready runtime always read its own state directly, and boot turns out to be able to
+    as well: ``check_runtime`` already runs the same checker in-process. Spawning a worker
+    for the probe instead cost ~1.2 s of child startup per ask, and one launch asks twice
+    (card t_fa5d1f82, measured 2026-12-07). Only a process that CANNOT run the checker
+    (an unimportable ``pm.install``) falls through to the child, so the corrupt-recorded-
+    state ``ValueError`` keeps failing loudly from wherever it was read — invalid
+    evidence must never be papered over as ``would-sync`` — and a process that needs a
+    ready PM keeps its existing answers, including the ``pm-runtime`` "currency cannot
+    be established" False.
+    """
+    if project_root is None or Path(project_root).resolve() == paths.repo_root().resolve():
+        # The direct read speaks only for this repo's checker; foreign roots keep the child.
+        # ImportError — at the import or mid-check — means this process cannot run the
+        # checker; everything it can raise about the STATE (ValueError, InstallError)
+        # propagates from here exactly as it did from the child.
+        try:
+            from pm.install import venv_is_current as direct
+            return bool(direct(extras=extras, plugins=plugins, project_root=project_root))
+        except ImportError:
+            pass
     try:
         return bool(_request("venv_is_current", {"extras": extras, "plugins": plugin_inputs.encode(plugins)},
                              project_root=project_root))
