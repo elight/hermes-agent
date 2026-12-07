@@ -1328,7 +1328,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
                     )
         if suspended:
             with suppress(Exception):
-                self.session_store._save()
+                self.session_store._save_entries()
         # Clear the file — counters start fresh after suspension
         with suppress(Exception):
             path.unlink(missing_ok=True)

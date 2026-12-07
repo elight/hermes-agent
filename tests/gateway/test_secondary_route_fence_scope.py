@@ -221,11 +221,13 @@ def _mirror(store):
 
 
 def _restart(store):
-    """The next gateway start's routing load: state.db rows, then the sessions.json import."""
+    """The next gateway start's routing load: state.db rows, then the sessions.json import.
+    Goes through the public ``_ensure_loaded``: boot defers its mirror retire/save to after
+    ``_lock`` is released (t_7c5ed02d), and only the wrapper drains it."""
     with store._lock:
         store._entries.clear()
         store._loaded = False
-        store._ensure_loaded_locked()
+    store._ensure_loaded()
 
 
 async def _pruned_alpha_route(served, tmp_path):
