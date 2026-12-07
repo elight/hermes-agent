@@ -69,10 +69,14 @@ from hermes_cli.kanban_db_dispatch.worker_exit_evidence import (
 # runs per review row before claiming — dependency park (D2), unchanged-head
 # dedup (D3), ping-pong escalation (D4).
 from hermes_cli.kanban_db_dispatch.review_lane import run_review_lane_gates
-from hermes_cli.kanban_db_dispatch.run_jobs import (  # re-export: one impl, patched via kbd.*
+from hermes_cli.kanban_db_dispatch.run_jobs import reap_local_run_jobs, reap_run_jobs
+# The terminal-run worker reaper is ONE implementation in ``kanban_terminal_reap``
+# (kill-set fix t_da05cfe4: it signals every pid the run recorded — broker row,
+# tasks row, spawned/worker_bound — not just the broker). ``run_jobs`` re-exports
+# the same object, so ``kbd.reap_terminal_workers is run_jobs.reap_terminal_workers``
+# holds; patching ``kbd.*`` still patches the sweep the reclaim phase calls.
+from hermes_cli.kanban_terminal_reap import (  # re-export: one impl, patched via kbd.*
     TERMINAL_WORKER_REAP_GRACE_SECONDS,
-    reap_local_run_jobs,
-    reap_run_jobs,
     reap_terminal_workers,
 )
 from hermes_cli.kanban_review_staleness import warn_stale_reviews
@@ -93,12 +97,6 @@ DEFAULT_FAILURE_LIMIT = 2
 # and make a terminal board call (kanban_block/kanban_complete/kanban_request_review)
 # before max_runtime_seconds kills it.
 KANBAN_TERMINAL_TIMEOUT_GRACE_SECONDS = 30
-
-# A healthy worker is still alive for a while after kanban_complete /
-# kanban_request_review returns (final assistant turn, session persistence), so
-# a run's retained worker is only reaped once ended_at is at least this old
-# (two default dispatch ticks). The value lives in run_jobs (FILE_LINES cap);
-# it is re-exported above and tests patch through this module path.
 
 # ---------------------------------------------------------------------------
 # Respawn guard constants
