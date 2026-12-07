@@ -216,46 +216,66 @@ class SessionLifecycleMixin:
         """
         return self._update_entry(session_key, lambda e: setattr(e, "suspended", True))
 
-    def _set_turn_marker_locked(self, session_key: str, entry: SessionEntry, token, started_at) -> None:
-        """Persist the active-turn pair BEFORE publishing it in memory, so a failed write can
-        neither leak an unowned token nor drop a live one. Lock held."""
-        candidate = entry.to_dict()
-        candidate["active_turn_token"] = token
-        candidate["active_turn_started_at"] = _iso(started_at)
-        touched = _now() if started_at is not None else None
-        if touched is not None:
-            # Keeps the legacy 120s startup heuristic working for an older binary during a rolling
-            # downgrade/upgrade window.
-            candidate["updated_at"] = touched.isoformat()
-        self._save_entry(session_key, entry_data=candidate, lock_held=True)
-        entry.active_turn_token = token
-        entry.active_turn_started_at = started_at
-        if touched is not None:
-            entry.updated_at = touched
+    _UNCHANGED = object()  # sentinel: "no expected pre-image for the fenced publish"
+
+    def _set_turn_marker(self, session_key: str, token, started_at, expected=_UNCHANGED):
+        """Candidate-before-publish write of the active-turn pair, OFF ``_lock``.
+
+        ``None`` when the key is gone; ``False`` when the CAS expectation failed
+        or a concurrent reset/marker change fenced the publish out. The gate
+        write is durable before the memory publish, but runs after releasing
+        ``_lock`` — the single-row UPSERT queues behind the state.db writer
+        mutex and must not hold the loop's lock (protocol:
+        ``SessionPersistenceMixin._persist_entry_save``, t_29986836).
+        """
+        with self._lock:
+            entry = self._entry_locked(session_key)
+            if entry is None:
+                return None
+            before = entry.active_turn_token
+            if expected is not self._UNCHANGED and before != expected:
+                return False
+            candidate = entry.to_dict()
+            candidate["active_turn_token"] = token
+            candidate["active_turn_started_at"] = _iso(started_at)
+            touched = _now() if started_at is not None else None
+            if touched is not None:
+                # Keeps the legacy 120s startup heuristic working for an older binary during a rolling
+                # downgrade/upgrade window.
+                candidate["updated_at"] = touched.isoformat()
+            staged = self._stage_entry_save_locked(session_key, candidate)
+        self._persist_entry_save(session_key, staged, candidate)
+        revision = staged[1] if staged is not None else -1
+        published = False
+        with self._lock:
+            if (self._entries.get(session_key) is entry
+                    and entry.active_turn_token == before):
+                entry.active_turn_token = token
+                entry.active_turn_started_at = started_at
+                if touched is not None:
+                    entry.updated_at = touched
+                published = True
+        if published and self._routing_generation != revision:
+            # A newer snapshot was allocated inside the window; its data cannot
+            # contain this marker, so converge the DB on the live entry.
+            self._save_entry(session_key)
+        return published
 
     def mark_turn_active(self, session_key: str) -> Optional[str]:
         """Persist exact ownership of the running agent turn; returns the opaque token for
         :meth:`clear_turn_active`. Re-marking replaces the previous token so a stale asynchronous
         unwind cannot clear a newer turn."""
         token = uuid.uuid4().hex
-        with self._lock:
-            entry = self._entry_locked(session_key)
-            if entry is None:
-                return None
-            # Aware UTC, unlike the local wall clock elsewhere: the next process compares it with
-            # epoch transcript timestamps and may run in another zone (DST, container vs unit TZ).
-            self._set_turn_marker_locked(session_key, entry, token, datetime.now(UTC))
+        # Aware UTC, unlike the local wall clock elsewhere: the next process compares it with
+        # epoch transcript timestamps and may run in another zone (DST, container vs unit TZ).
+        if self._set_turn_marker(session_key, token, datetime.now(UTC)) is None:
+            return None
         return token
 
     def clear_turn_active(self, session_key: str, token: str) -> bool:
         """Compare-and-swap clear an active-turn marker; ``False`` when the entry disappeared or a
         newer turn owns it."""
-        with self._lock:
-            entry = self._entry_locked(session_key)
-            if entry is None or entry.active_turn_token != token:
-                return False
-            self._set_turn_marker_locked(session_key, entry, None, None)
-        return True
+        return self._set_turn_marker(session_key, None, None, expected=token) is True
 
     def recover_interrupted_turns(self, max_age_seconds: int = 60 * 60) -> int:
         """Promote crash-left turn markers into ``resume_pending`` (unclean startup only).
