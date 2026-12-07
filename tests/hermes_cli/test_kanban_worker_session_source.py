@@ -22,7 +22,10 @@ def db(tmp_path, monkeypatch):
         yield store
 
 
-def test_worker_spawn_tags_session_source_kanban(monkeypatch, tmp_path):
+# dispatch_baseline_env scrubs the worker-shell leaks: INVOCATION_ID /
+# SYSTEMD_EXEC_PID classify the pytest process as a managed systemd unit, and
+# _default_spawn then demands a current run id the hand-built task cannot have.
+def test_worker_spawn_tags_session_source_kanban(dispatch_baseline_env, monkeypatch, tmp_path):
     """The dispatcher tags the worker's env so its session is a `kanban` row."""
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_dispatch as kbd

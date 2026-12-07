@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# house: t_80a878f7 — mechanical gate on the canonical reviewer comment format
 """Reference checker for the reviewer comment format (spec v1.0).
 
 Canonical spec: REVIEWER_COMMENT_FORMAT.md (kanban card t_a15f7e2f; ships as
@@ -106,14 +107,14 @@ EXAMPLES: list[tuple[str, str, str, list[str]]] = [
         [],
     ),
     (
-        "v4 test",
-        "test",
-        "[test]\n"
+        "v4 test-viewer",
+        "test-viewer",
+        "[test-viewer]\n"
         "FINDING: tests/test_review_auditor.py#L201-L218 no test feeds an author/tag mismatch comment; E_AUTHOR has zero coverage and would regress silently. should-fix\n"
         "FINDING: tests/test_review_auditor.py#L220-L235 test_accept_valid passes the same string on pre- and post-change code (body with no findings predates this change), so it cannot fail on broken code — assert against the old parser's failure too. must-fix",
         [],
     ),
-    ("v5 no-findings", "test", "[test] No findings.", []),
+    ("v5 no-findings", "test-viewer", "[test-viewer] No findings.", []),
     (
         "i1 unbracketed tag",
         "correctness",
@@ -123,45 +124,45 @@ EXAMPLES: list[tuple[str, str, str, list[str]]] = [
     (
         "i2 forged signature",
         "correctness",
-        "[test]\nFINDING: src/a.py#L1-L2 bad must-fix",
+        "[test-viewer]\nFINDING: src/a.py#L1-L2 bad must-fix",
         ["E_AUTHOR"],
     ),
-    ("i3 bare tag", "test", "[test]", ["E_NO_REPORT"]),
+    ("i3 bare tag", "test-viewer", "[test-viewer]", ["E_NO_REPORT"]),
     (
         "i4 missing severity",
-        "test",
-        "[test]\nFINDING: src/a.py#L1-L2 bad",
+        "test-viewer",
+        "[test-viewer]\nFINDING: src/a.py#L1-L2 bad",
         ["E_FINDING"],
     ),
     (
         "i5 no line anchor",
-        "test",
-        "[test]\nFINDING: src/a.py bad, see lines 1-2, must-fix",
+        "test-viewer",
+        "[test-viewer]\nFINDING: src/a.py bad, see lines 1-2, must-fix",
         ["E_FINDING"],
     ),
     (
         "i6 inverted range",
-        "test",
-        "[test]\nFINDING: src/a.py#L2-L1 inverted range, nit",
+        "test-viewer",
+        "[test-viewer]\nFINDING: src/a.py#L2-L1 inverted range, nit",
         ["E_RANGE"],
     ),
     (
         "i7 wrapped finding",
-        "test",
-        "[test]\nFINDING: src/a.py#L5-L5 the cache key ignores the profile name\nso two profiles collide should-fix",
+        "test-viewer",
+        "[test-viewer]\nFINDING: src/a.py#L5-L5 the cache key ignores the profile name\nso two profiles collide should-fix",
         ["E_FINDING"],
     ),
-    ("i8 chatty no-findings", "test", "[test] LGTM. No findings.", ["E_NO_REPORT"]),
+    ("i8 chatty no-findings", "test-viewer", "[test-viewer] LGTM. No findings.", ["E_NO_REPORT"]),
     (
         "i9 uppercase severity",
-        "test",
-        "[test]\nFINDING: src/a.py#L1-L2 wrong MUST-FIX",
+        "test-viewer",
+        "[test-viewer]\nFINDING: src/a.py#L1-L2 wrong MUST-FIX",
         ["E_FINDING"],
     ),
     (
         "i10 absolute path",
-        "test",
-        "[test]\nFINDING: /abs/src/a.py#L1-L2 path from repo root required nit",
+        "test-viewer",
+        "[test-viewer]\nFINDING: /abs/src/a.py#L1-L2 path from repo root required nit",
         ["E_FINDING"],
     ),
 ]

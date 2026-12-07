@@ -149,9 +149,19 @@ def kanban_command(args: argparse.Namespace) -> int:
         return 0
 
     # Fast-fail for UX only; the durable trust boundary is in kanban_db, since children can
-    # import DB mutators directly.
+    # import DB mutators directly. The lineage is deliberately NOT narrowed to
+    # delegate_task children: a dispatcher-spawned Kanban worker's shell inherits the
+    # same scrubbed marker (delegation_context.scrub_kanban_env), because shells are
+    # the agent's own tool surface and must not out-rank the worker session's
+    # run-scoped identity. A worker resolves its card with its OWN kanban_* tools.
     if _is_delegated_child_cli_mutation(args):
-        return _err("kanban: delegate_task child contexts cannot mutate Kanban tasks via the CLI")
+        return _err(
+            "kanban: this context is fenced from Kanban mutations via the CLI "
+            "(delegate_task child or Kanban-worker lineage — the board identity "
+            "is not inherited by shells). Resolve your card with the worker "
+            "session's own kanban_* tools (kanban_complete/kanban_block/"
+            "kanban_request_review); operators mutate the board from an owner shell."
+        )
 
     # `boards …` manages board metadata and the current-board pointer itself, so it must ignore
     # the `--board` routing override (else `--board beta boards show` reports beta).

@@ -319,8 +319,13 @@ class ManagedWorker:
             stopper.cancel()
             arrived.cancel()
 
-    def interrupt(self):
-        self.control({'type': 'stop'})
+    def interrupt(self, message=None, *, tool_reason=None):
+        # interrupt_compat delivers a profile Stop positionally (message, tool_reason=...); the
+        # worker's real interruption path is the control Stop. A queue-backpressure refusal has
+        # already latched ``stop`` (the read loop escalates on the latch alone) and a closed
+        # worker has nothing left to stop, so neither may raise through teardown (t_960da3ad).
+        with suppress(AuthorityRefusal):
+            self.control({'type': 'stop'})
 
     def respond(self, kind, prompt_id, value):
         self.control({'type': kind, 'prompt_id': prompt_id, 'value': value})

@@ -19,7 +19,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
 
@@ -35,6 +35,15 @@ logger = logging.getLogger(__name__)
 # home.
 EXECUTIONS_FILE: Optional[Path] = None
 MAX_TERMINAL_EXECUTIONS = 1000
+# ``unknown`` and ``failed`` rows are evidence, not noise: alert_lint's WEDGED CLAIM and
+# FAILED RUN lanes read exactly these rows from executions.db over a 7-day lookback. On a
+# busy store the row cap churned the whole ledger in hours (ops store: ~13 h of history —
+# a wedge incident's victim list silently shrank between two sweeps, card t_e192d8b5), so
+# terminal rows that are unknown/failed and still inside this window are exempt from the
+# cap. After the window they are ordinary evictable rows again. The window is alert_lint's
+# 7-day lookback plus a day of slack; worst-case size cost is one window of failed/unknown
+# rows, small even in a full-cadence failure storm (~5.7k rows at one tick every 2 min).
+EVIDENCE_WINDOW_SECONDS = 8 * 86400
 HANDOFF_ADOPTION_GRACE_SECONDS = 30.0
 # Floor for the live-owner stale-claim bound (#115692); see _live_owner_stale_after_seconds.
 LIVE_OWNER_STALE_CLAIM_FLOOR_SECONDS = 7200.0
@@ -238,14 +247,27 @@ def touch_execution_progress(execution_id: str) -> bool:
 
 
 def _prune_unlocked(conn: sqlite3.Connection) -> None:
+    """Enforce the terminal-row cap, sparing recent wedge/failure evidence.
+
+    Candidates for eviction are terminal rows outside the evidence window; ``unknown`` and
+    ``failed`` rows whose terminal stamp is still inside it never enter the candidate pool
+    (see EVIDENCE_WINDOW_SECONDS, card t_e192d8b5). The candidate count — not the table
+    size — is what the cap bounds, so the store holds at most ``MAX_TERMINAL_EXECUTIONS``
+    ordinary rows plus one evidence window of unknown/failed rows.
+    """
+    evidence_floor = (_hermes_now() - timedelta(
+        seconds=max(0.0, float(EVIDENCE_WINDOW_SECONDS)))).isoformat()
     conn.execute(
         """DELETE FROM executions WHERE id IN (
              SELECT id FROM executions
              WHERE status IN ('completed','failed','unknown','cancelled','missed')
+               AND NOT (status IN ('unknown','failed')
+                        AND COALESCE(julianday(finished_at), julianday(claimed_at))
+                            >= julianday(?))
              ORDER BY julianday(finished_at) DESC, finished_at DESC,
                       julianday(claimed_at) DESC, claimed_at DESC, id DESC LIMIT -1 OFFSET ?
            )""",
-        (max(0, int(MAX_TERMINAL_EXECUTIONS)),),
+        (evidence_floor, max(0, int(MAX_TERMINAL_EXECUTIONS))),
     )
 
 

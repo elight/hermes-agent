@@ -759,18 +759,7 @@ def _seed_model_config(profile_dir: Path) -> None:
             atomic_config_write(config_path, seed)
 
 
-def _check_gateway_running(profile_dir: Path) -> bool:
-    """Gateway liveness for a profile dir, never mutating HERMES_HOME.
-
-    Primary signal is ``gateway.pid`` verified against the runtime lock (fails closed when
-    the lock isn't held by *this* reader: dashboard as a separate s6 service, launch-service
-    gateways with no live PID file); fallback validates the PID in ``gateway_state.json``
-    against the process table, matching ``/api/status``."""
-    from gateway.status import get_running_pid, resolve_gateway_liveness
-    # cleanup_stale=False: a status probe for ANOTHER profile must never unlink its PID file.
-    return resolve_gateway_liveness(
-        profile_dir=profile_dir, use_cache=False,
-        pid_probe=lambda path: get_running_pid(path, cleanup_stale=False)).running
+from hermes_cli.profiles.liveness import check_gateway_running as _check_gateway_running
 
 
 def _served_by_running_multiplexer(profile_name: str) -> bool:

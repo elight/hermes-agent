@@ -1,3 +1,4 @@
+# house: t_c5701324 — this gate file is divergence-ledger code (see .upstream/divergence.yaml)
 # The merge gate for this fork, run by the house Woodpecker server on llmbox
 # (elight/llmbox ADR-222). There is no webhook: an in-box poller asks GitHub
 # whether branch heads moved and asks Woodpecker to build, so builds arrive as
@@ -17,6 +18,13 @@
 
 when:
   event: [push, pull_request, manual]
+  # Excluded, not missing: on `nmm` the fast lane would run a diff
+  # against `main` that is exactly the upstream merge, and `.woodpecker/
+  # nmm-suite.yaml` already runs `scripts/check` with that same base as a
+  # subset of the full suite. Two verdicts on one commit is two ways to be
+  # ambiguous. Every other branch, and every PR, keeps the fast lane.
+  branch:
+    exclude: [nmm]
 
 labels:
   role: fast
@@ -61,6 +69,47 @@ steps:
       # container is a dangling symlink everywhere else. This env makes that
       # trap an immediate error instead of a green step followed by a 127.
       - UV_PYTHON_PREFERENCE=only-system uv sync --frozen --group dev --group test
+
+  - name: rollback-plan
+    image: python:3.14-bookworm
+    # The repo secret (Woodpecker server, repo 4, events include `manual`) must be
+    # injected EXPLICITLY: Woodpecker hands secrets to `commands` steps only through
+    # `from_secret`, so the secret existing on the server did nothing by itself. Without
+    # this the step called GitHub unauthenticated and the gate was a coin flip on the
+    # shared box IP's 60-requests/hour window (pipelines 273/276/277/280/284/307 died on
+    # HTTP 403; 292/296 passed only because quota happened to be left). The script reads
+    # GH_TOKEN/GITHUB_TOKEN from the environment (hermes_cli/pr_pipeline.GitHub) and still
+    # fails closed when the token is missing or refused — a gate that skips on a failed
+    # lookup gates nothing.
+    environment:
+      GH_TOKEN:
+        from_secret: GH_TOKEN
+    # Evan's ruling, 2026-12-04 (t_c5701324): every PR carries a ## Rollback plan with
+    # concrete steps, and a cheaper model skips a prompt-only rule about a third of the
+    # time — so the rule is mechanical here. Deliberately NOT in scripts/check: a PR body
+    # does not exist at pre-commit time, so the git hook cannot judge it; only CI can.
+    # The body is read from GitHub's API over https. Stdlib-only script: it runs on the
+    # image's own python, no venv needed. A commit with no open PR (push to main, branch
+    # without a PR) has nothing to gate and passes.
+    commands:
+      - python scripts/check_pr_rollback.py
+
+  # house: t_04714e3c — divergence-guard step: upstream must not delete or bypass it
+  # Divergence ledger guard (card t_04714e3c, Evan ruling 2026-12-06). A PR touching a
+  # path in .upstream/divergence.yaml must carry the `upstream-touched` label/annotation
+  # or come from an `upstream-sync/` branch, else it fails printing each at-risk path
+  # WITH its house intent line — the reviewer reads WHAT is at risk before approving.
+  # The drift check (markers vs ledger) runs on every build, main included: the ledger
+  # may not drift from the code silently. Same fail-closed GitHub rules as rollback-plan
+  # (same `from_secret` trap), and stdlib-only: the image's own python, no venv needed.
+  # The second marker below is for t_c5701324: this whole gate file is itself ledger code.
+  - name: divergence-guard
+    image: python:3.14-bookworm
+    environment:
+      GH_TOKEN:
+        from_secret: GH_TOKEN
+    commands:
+      - python scripts/check_upstream_divergence.py --ci
 
   # Every blocking lint check the repo defines: the static guards, the ratchet,
   # pinned ruff. They all judge a DIFF against a base, and a diff judged against

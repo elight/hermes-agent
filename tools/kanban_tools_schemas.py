@@ -176,7 +176,10 @@ KANBAN_BLOCK_SCHEMA = _schema(
         "``reason`` is shown to the human on the board. If a task keeps "
         "getting unblocked and re-blocked for the same reason, it is "
         "auto-escalated to triage. Use for genuine blockers only — don't "
-        "block on things you can resolve yourself."
+        "block on things you can resolve yourself. If YOUR OWN run blocked "
+        "this card and the stored reason has since gone stale, call again "
+        "with the corrected reason (same or no ``kind``): it amends the "
+        "reason in place without re-blocking or re-typing the card."
     ),
     {
         "task_id": _prop("string", _DESC_TASK_ID_DEFAULT),

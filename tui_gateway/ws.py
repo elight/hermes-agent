@@ -17,6 +17,7 @@ import time
 from typing import Any, Callable
 
 from tui_gateway import server
+from agent import loop_stall
 from agent.message_sanitization import _sanitize_surrogates
 from gateway.session_presence import ClientPresence
 from tui_gateway.event_replay import replay_epoch
@@ -117,6 +118,15 @@ _WS_PROFILE_START_WAIT_S = 20.0
 # ``clarify.lock``) settles in memory and never queues: the serial lane may be running the very handler
 # that waits for it (a plugin slash command's ``ctx.ask_choice`` under ``slash.exec``).
 _WS_ANSWER_METHODS = frozenset({"clarify.lock"})
+# Liveness probes answered IN the read loop, before the per-connection serial dispatch lane, so a
+# heartbeat is answered even while a handler blocks the lane (see _WS_DISPATCH_QUEUE_MAX, #108325).
+# Method -> JSON-RPC result payload. ``gateway.ping`` is what the desktop/web clients (apps/shared
+# json-rpc-gateway) send; plain ``ping`` is what Vory sends (3s/5s/20s budgets — queue depth on the
+# lane reads as a dead socket and the app flaps reconnect on a healthy LAN, 2026-12-06 capture: 6.35s
+# ping latency at sub-ms RTT). Keep this table as the ONLY routing list for heartbeats: the next
+# alias is one row here, and a second `if` in the read loop is how the two drift apart. ``ping``'s
+# payload mirrors the registered handler in tui_gateway/methods_voice.py.
+_WS_READER_HEARTBEAT_RESULTS: dict[str, dict] = {"gateway.ping": {"ok": True}, "ping": {"pong": True}}
 
 
 def _answers_open_request(req: Any) -> bool:
@@ -216,6 +226,9 @@ class WSTransport:
             # The loop is stalled (GIL-heavy turn, delegation), NOT the socket dead: the send is already
             # scheduled and flushes once the loop breathes. Latching _closed here permanently silenced
             # live windows after one slow write; _safe_send_many latches on a real error.
+            # The shared stall clock lets reapers/interrupts hold their decisions until the loop
+            # has recovered; this warning line is exactly what iso-certify counts as a stall.
+            loop_stall.note_loop_stall()
             _log.warning("ws write slow (loop stalled >%ss) peer=%s — frame left in flight", _WS_WRITE_TIMEOUT_S, self._peer)
             return not self._closed
         except Exception as exc:
@@ -713,9 +726,10 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
                 await _reply(_error(-32700, "parse error", None), "send_failed_after_parse_error",
                              "ws parse-error reply send failed peer=%s", peer)
                 continue
-            if isinstance(req, dict) and req.get("method") == "gateway.ping":
+            if isinstance(req, dict) and req.get("method") in _WS_READER_HEARTBEAT_RESULTS:
                 req_id = req.get("id")
-                await _reply({"jsonrpc": "2.0", "result": {"ok": True}, "id": req_id}, "send_failed_after_heartbeat",
+                await _reply({"jsonrpc": "2.0", "result": dict(_WS_READER_HEARTBEAT_RESULTS[req["method"]]),
+                              "id": req_id}, "send_failed_after_heartbeat",
                              "ws heartbeat reply send failed peer=%s id=%s", peer, req_id)
                 continue
             await _queue_request(req)
