@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""Format and humanizer lint for a REQUESTS-room request root.
+
+Run on your draft BEFORE posting:
+
+    python3 ~/.hermes/shared-skills/requests-room/scripts/validate_request.py draft.md
+    cat draft.md | python3 .../validate_request.py -
+
+Exit 0 = posting allowed (warnings are advice). Exit 1 = fix and rerun.
+This is a floor, not a style award: it catches missing What/Why structure and
+the mechanical AI tells from the humanizer skill. The humanizer prose pass
+itself (voice, rhythm, plain language) still runs first per
+humanize-outbound-messages; the validator cannot judge style, do not treat a
+PASS as "this prose is human", it means "nothing mechanically wrong".
+
+Checks (outside fenced/inline code and quoted spans):
+  FAIL  line 1 names the authority (@evan:...)
+  FAIL  a What: line, a Why: line, a Cost: line (line-start, any case)
+  FAIL  em/en dashes, curly quotes/apostrophes, emoji
+  FAIL  bullet items shaped like bold inline headers
+  FAIL  AI vocabulary, chatbot artifacts, signposting, persuasion tropes,
+        reassurance kickers, copula avoidance, negative parallelism,
+        sentence-opener tics (word lists from the humanizer skill)
+  warn  no card id (t_xxxx) or PR number anywhere
+  warn  markdown headings in Title Case
+"""
+import re
+import sys
+
+EMOJI = re.compile(
+    "[\U0001F000-\U0001FAFF\U00002600-\U000027BF\U00002B00-\U00002BFF"
+    "\U0001F900-\U0001F9FF\uFE0F\u200D]"
+)
+BULLET_HEADER = re.compile(r"^\s*[-*•]\s+\*\*[^*]+\*\*[\s]*:")
+QUOTED_SPAN = re.compile(r"“[^“”]*”|\"[^\"]*\"")
+
+FAIL_TERMS = [
+    # humanizer pattern 7 (high-frequency AI words) + marketing cliches
+    ("delve", r"\bdelv\w*"),
+    ("pivotal", r"\bpivotal\b"),
+    ("testament", r"\btestament\b"),
+    ("showcase", r"\bshowcas\w*"),
+    ("underscore", r"\bunderscor\w*"),
+    ("vibrant", r"\bvibrant\b"),
+    ("tapestry", r"\btapestry\b"),
+    ("interplay", r"\binterplay\b"),
+    ("garner", r"\bgarner\w*"),
+    ("intricate", r"\bintricac\w*"),
+    ("crucial", r"\bcrucial\w*"),
+    ("foster", r"\bfoster\w*"),
+    ("seamless", r"\bseamless\w*"),
+    ("holistic", r"\bholistic\w*"),
+    ("align with", r"\balign\w* with\b"),
+    ("at the end of the day", r"at the end of the day"),
+    ("in a world where", r"in a world where"),
+    ("moving forward", r"\bmoving forward\b"),
+    ("circle back", r"\bcircle back\b"),
+    ("deep dive", r"\bdeep[- ]div\w*"),
+    ("game-changer", r"\bgame[- ]changer\b"),
+    ("double down", r"\bdouble[- ]down\w*"),
+    ("lean into", r"\blean into\b"),
+    ("make no mistake", r"make no mistake"),
+    ("let me be clear", r"let me be clear"),
+    # pattern 20 (chatbot correspondence artifacts)
+    ("hope this helps", r"hope this helps"),
+    ("let me know", r"let me know"),
+    ("of course!", r"\bof course!"),
+    ("certainly!", r"\bcertainly!"),
+    ("you're absolutely right", r"you.?re absolutely right"),
+    ("would you like", r"would you like"),
+    # pattern 28 (signposting)
+    ("signposting", r"\blet.?s (dive|explore|break (this )?down|look at)\b"),
+    ("signposting", r"here.?s what you need to know"),
+    ("signposting", r"without further ado"),
+    # pattern 27 (persuasion tropes)
+    ("persuasion trope", r"\bat its core\b"),
+    ("persuasion trope", r"the real question is"),
+    ("persuasion trope", r"what really matters"),
+    ("persuasion trope", r"the heart of the matter"),
+    ("persuasion trope", r"\bfundamentally\b"),
+    # pattern 34 (reassurance kickers)
+    ("reassurance kicker", r"and that.?s (okay|fine|perfectly fine)"),
+    ("reassurance kicker", r"\bno shame in\b"),
+    ("reassurance kicker", r"you.?re not alone"),
+    ("reassurance kicker", r"completely normal"),
+    ("reassurance kicker", r"nothing wrong with that"),
+    # pattern 8 (copula avoidance)
+    ("copula avoidance", r"\b(serves|stands|functions|doubles|acts) as\b"),
+    ("copula avoidance", r"\bboasts\b"),
+    # pattern 33 (sentence-opener tics)
+    ("opener tic", r"^\s*(Additionally|Moreover|Furthermore|Interestingly|"
+                    r"Importantly|Notably|Crucially|Essentially|Ultimately)[,\s]"),
+    ("opener tic", r"^\s*(So|Look|Honestly|Frankly),"),
+    # pattern 9 (negative parallelism)
+    ("negative parallelism", r"\bnot (just|merely|only)\b[^.\n]*\bbut\b"),
+    # pattern 22 (sycophancy)
+    ("sycophancy", r"great question"),
+    ("sycophancy", r"excellent point"),
+]
+
+WARN_TERMS = [
+    ("AI vocabulary", r"\blandscape\b"),
+    ("AI vocabulary", r"\bhighlight\w*"),
+    ("AI vocabulary", r"\benduring\b"),
+    ("AI vocabulary", r"\benhanc\w*"),
+    ("AI vocabulary", r"\blembrac\w*"),
+    ("hedge", r"\bit could be argued\b"),
+    ("hedge", r"\bvarious\b"),
+]
+
+
+def strip_code(text: str) -> str:
+    text = re.sub(r"```.*?```", lambda m: "\n" * m.group(0).count("\n"), text, flags=re.S)
+    text = re.sub(r"`[^`\n]+`", "`code`", text)
+    return text
+
+
+def numbered_prose(text: str) -> list[tuple[int, str]]:
+    """(line_no, line) for prose lines: outside fences, code spans and quoted spans."""
+    out, in_fence = [], False
+    for i, line in enumerate(text.splitlines(), 1):
+        if line.lstrip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        line = re.sub(r"`[^`\n]+`", "`code`", line)
+        line = QUOTED_SPAN.sub("''", line)
+        out.append((i, line))
+    return out
+
+
+def main() -> int:
+    if len(sys.argv) != 2:
+        print(__doc__)
+        return 2
+    raw = sys.stdin.read() if sys.argv[1] == "-" else open(sys.argv[1]).read()
+    fails: list[str] = []
+    warns: list[str] = []
+
+    body_lines = raw.splitlines()
+    first = next((l for l in body_lines if l.strip()), "")
+    if not re.search(r"@[\w.-]+:[\w.-]+", first):
+        fails.append("line 1 does not name the authority (@user:host)")
+
+    prose = numbered_prose(raw)
+    joined = "\n".join(l for _, l in prose)
+    for label in ("What", "Why", "Cost"):
+        ok = False
+        for m in re.finditer(rf"^{label}(?:[^:\n]{{0,40}})?:", joined, flags=re.I | re.M):
+            seg = m.group(0).rstrip(":")
+            # "What it costs:" is a Cost line wearing a What hat
+            if label == "What" and re.search(r"\bcosts?\b", seg, flags=re.I):
+                continue
+            ok = True
+            break
+        if not ok:
+            fails.append(f"no '{label}:' line (the anatomy template; the whole "
+                         "point is Evan can spot WHAT and WHY at a glance)")
+
+    for n, line in prose:
+        if m := re.search(r"[—–]", line):
+            fails.append(f"line {n}: em/en dash '{m.group(0)}' (use comma, period, or hyphen)")
+        if m := re.search(r"[“”‘’]", line):
+            fails.append(f"line {n}: curly quote '{m.group(0)}' (straight quotes only)")
+        if m := EMOJI.search(line):
+            fails.append(f"line {n}: emoji '{m.group(0)}' (pattern 18)")
+        if BULLET_HEADER.match(line):
+            fails.append(f"line {n}: bolded inline header bullet (pattern 16)")
+        for name, pat in FAIL_TERMS:
+            if m := re.search(pat, line, flags=re.I | re.M):
+                fails.append(f"line {n}: {name}: '{m.group(0).strip()}'")
+        for name, pat in WARN_TERMS:
+            if m := re.search(pat, line, flags=re.I):
+                warns.append(f"line {n}: {name}: '{m.group(0).strip()}'")
+        if re.match(r"^\s*#{1,6}\s", line):
+            words = re.findall(r"\b\w+", re.sub(r"^#+\s*", "", line))
+            caps = [w for w in words if w[:1].isupper()]
+            if words and len(caps) / len(words) > 0.7:
+                warns.append(f"line {n}: Title Case heading (pattern 17)")
+
+    if not re.search(r"t_[0-9a-f]{6,}|PR\s*#?\d+|#\d{2,}", raw):
+        warns.append("no card id (t_xxxx) or PR number anywhere in the body")
+
+    for w in warns:
+        print("warn:", w)
+    for f in fails:
+        print("FAIL:", f)
+    if fails:
+        print(f"\nNOT POSTABLE: {len(fails)} fail(s), {len(warns)} warn(s). "
+              "Fix, run the humanizer pass on any rewritten prose, rerun.")
+        return 1
+    print(f"PASS ({len(warns)} warning(s))" + (": review them" if warns else ""))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
