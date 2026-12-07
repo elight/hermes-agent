@@ -6,14 +6,25 @@ on a card as a line alone: ``spec_check severity=<pass|minor|moderate|major|crit
 ``major`` and ``critical`` mean the pipeline as a whole failed Evan, so they are
 gathered every Monday morning into the weekly retro (card t_0f322c6f). This
 script is the capture layer: deterministic collection from every board's
-kanban.db (the SQLite file holding that board's cards and comments), no model
-in the loop. It prints one JSON document to stdout — always, even for an empty
-week, because the Monday cron job treats empty script output as "nothing to
-report" and would skip the retro line that proves the job is alive.
+kanban.db (the SQLite file holding that board's cards and comments) plus the
+root board database ``~/.hermes/kanban.db`` (reported as board ``root``), no
+model in the loop. It prints one JSON document to stdout — always, even for an
+empty week, because the Monday cron job treats empty script output as "nothing
+to report" and would skip the retro line that proves the job is alive.
+
+Alarm design (review round 1, card t_0f322c6f): steady state must never page,
+and a benign diagnostic must never silence the payload. A database that opens
+but holds ZERO tables is a legacy stub — a permanent benign condition — so it
+is listed in ``stubs`` and never in ``errors``. Only genuinely damaged
+databases (corrupt bytes, unreadable, partial schema) land in ``errors``, the
+one field the PM prompt treats as a job-health incident.
 
 Stdlib only. Read-only against the databases. Exit codes:
-  0  scan completed (zero failures is a normal result)
-  2  no boards root / not one readable database (the job-dead signal)
+  0  scan completed (zero failures is a normal result; damaged databases are
+     reported in ``errors`` and still exit 0 — the prompt's degraded rule
+     reads that field, the exit code does not have to carry it)
+  2  no boards root / not one board database FILE found (the job-dead signal:
+     there is nothing on disk to scan at all)
 """
 from __future__ import annotations
 
@@ -25,7 +36,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 TIMEZONE = "America/New_York"
 RETRO_SEVERITIES = ("major", "critical")
 SEVERITY_RANK = {"pass": 0, "minor": 1, "moderate": 2, "major": 3, "critical": 4}
@@ -93,11 +104,24 @@ def _parse_comment(body: str) -> dict:
     }
 
 
-def _scan_board(board_dir: Path, since_s: float, until_s: float) -> tuple[list[dict], list[dict], int, int]:
-    db = board_dir / "kanban.db"
-    uri = f"file:{db.as_posix()}?mode=ro"
+class _ZeroTableDatabase(Exception):
+    """The file opens as SQLite but holds no tables at all.
+
+    A legacy stub database (zero-byte or schemaless leftover): permanently
+    benign, never a job-health incident. collect() files these under `stubs`,
+    never under `errors`, so the Monday page keeps meaning "something broke".
+    """
+
+
+def _scan_board(board_name: str, db_path: Path, since_s: float, until_s: float) -> tuple[list[dict], list[dict], int, int]:
+    uri = f"file:{db_path.as_posix()}?mode=ro"
     con = sqlite3.connect(uri, uri=True)
     try:
+        tables = con.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        ).fetchall()
+        if not tables:
+            raise _ZeroTableDatabase(str(db_path))
         rows = con.execute(
             "SELECT tc.id, tc.task_id, t.title, tc.author, tc.created_at, tc.body "
             "FROM task_comments tc LEFT JOIN tasks t ON t.id = tc.task_id"
@@ -128,7 +152,7 @@ def _scan_board(board_dir: Path, since_s: float, until_s: float) -> tuple[list[d
             continue
         when = datetime.fromtimestamp(created_at, ZoneInfo(TIMEZONE))
         entry = {
-            "board": board_dir.name,
+            "board": board_name,
             "card_id": card_id,
             "card_title": card_title,
             "comment_id": comment_id,
@@ -146,8 +170,15 @@ def _scan_board(board_dir: Path, since_s: float, until_s: float) -> tuple[list[d
     return failures, spec_wrong_flags, drills, malformed
 
 
-def collect(boards_root: Path, *, since: datetime, until: datetime) -> dict:
-    """Return the retro payload for [since, until) across every board."""
+def collect(boards_root: Path, *, since: datetime, until: datetime,
+            root_db: Path | None = None) -> dict:
+    """Return the retro payload for [since, until) across every board.
+
+    `root_db` is the root board database kept outside the boards folders
+    (~/.hermes/kanban.db — the SQLite file the default `root` board uses);
+    when the file exists it is scanned as board `root`, when absent it is
+    skipped silently (its absence is normal on any install without one).
+    """
     # Boundaries are compared as POSIX timestamps, never as aware datetimes:
     # this fleet's interpreters (Debian 13 python3.13 and the repo venv 3.14,
     # tzdata 2026f) give inconsistent aware-datetime arithmetic across DST
@@ -160,15 +191,30 @@ def collect(boards_root: Path, *, since: datetime, until: datetime) -> dict:
     scanned = 0
     malformed_total = 0
     errors: list[dict] = []
+    stubs: list[dict] = []
+    db_targets: list[tuple[str, Path]] = []
     for db_path in sorted(boards_root.glob("*/kanban.db")):
         board_dir = db_path.parent
         if board_dir.name.startswith("_"):
             continue
+        db_targets.append((board_dir.name, db_path))
+    if root_db is not None and root_db.is_file():
+        if root_db.resolve() not in {p.resolve() for _, p in db_targets}:
+            db_targets.append(("root", root_db))
+    for board_name, db_path in db_targets:
         scanned += 1
         try:
-            board_failures, board_flags, board_drills, board_malformed = _scan_board(board_dir, since_s, until_s)
+            board_failures, board_flags, board_drills, board_malformed = _scan_board(
+                board_name, db_path, since_s, until_s)
+        except _ZeroTableDatabase:
+            # Legacy zero-table stub: benign forever, so a diagnostic only.
+            # It must never reach `errors` — that field pages Evan via the
+            # PM prompt's degraded rule, and a benign weekly page is worse
+            # than no page (review round 1, card t_0f322c6f).
+            stubs.append({"board": board_name, "path": str(db_path)})
+            continue
         except sqlite3.Error as exc:
-            errors.append({"board": board_dir.name, "path": str(db_path), "error": str(exc)})
+            errors.append({"board": board_name, "path": str(db_path), "error": str(exc)})
             continue
         failures.extend(board_failures)
         spec_wrong_flags.extend(board_flags)
@@ -189,6 +235,7 @@ def collect(boards_root: Path, *, since: datetime, until: datetime) -> dict:
         "spec_wrong_flags": spec_wrong_flags,
         "drills_skipped": drills,
         "malformed_comments": malformed_total,
+        "stubs": stubs,
         "errors": errors,
     }
 
@@ -201,6 +248,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--boards-root", default=str(Path.home() / ".hermes" / "kanban" / "boards"),
                         help="folder holding one subfolder per kanban board (default: ~/.hermes/kanban/boards)")
+    parser.add_argument("--root-db", default=str(Path.home() / ".hermes" / "kanban.db"),
+                        help="root board database kept outside the boards folders, "
+                             "scanned as board 'root' when present "
+                             "(default: ~/.hermes/kanban.db)")
     parser.add_argument("--since", help="window start, ISO datetime; naive = Eastern time")
     parser.add_argument("--until", help="window end (exclusive), ISO datetime; naive = Eastern time")
     parser.add_argument("--now", help="fix 'now' for the default window (testing)")
@@ -219,9 +270,10 @@ def main(argv: list[str] | None = None) -> int:
     if not root.is_dir():
         print(f"boards root not found: {root}", file=sys.stderr)
         return 2
-    payload = collect(root, since=since, until=until)
+    payload = collect(root, since=since, until=until,
+                      root_db=Path(args.root_db).expanduser())
     if payload["boards_scanned"] == 0:
-        print(f"no readable board databases under: {root}", file=sys.stderr)
+        print(f"no board database files found under: {root}", file=sys.stderr)
         return 2
     print(json.dumps(payload, indent=1))
     return 0

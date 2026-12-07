@@ -92,10 +92,11 @@ def test_launch_line_carries_prompt_path_and_sha() -> None:
         task="t_deadbeef", role="correctness", profile="correctness",
         attempt=1, pid=4242,
         prompt_relpath="docs/pipeline-prompts/reviewer-correctness.md",
-        prompt_sha="a" * 40,
+        prompt_sha="a" * 40, ts=1700000000,
     )
     assert line.startswith("review_launch ")
     assert "prompt=docs/pipeline-prompts/reviewer-correctness.md@" + "a" * 40 in line
+    assert line.endswith(" ts=1700000000")  # MF5 anchor: the window opens at this stamp
     parsed = SEAM.parse_launch_line(line)
     assert parsed is not None
     assert parsed["task"] == "t_deadbeef"
@@ -105,7 +106,20 @@ def test_launch_line_carries_prompt_path_and_sha() -> None:
     assert parsed["pid"] == "4242"
     assert parsed["prompt"] == "docs/pipeline-prompts/reviewer-correctness.md"
     assert parsed["sha"] == "a" * 40
+    assert parsed["ts"] == "1700000000"
     assert SEAM.parse_launch_line("some other log line") is None
+    # ts is mandatory grammar (t_1f2a243c MF5): the pre-ts shape must not parse.
+    assert SEAM.parse_launch_line(line.rsplit(" ts=", 1)[0]) is None
+    for bad_ts in (0, -5):
+        try:
+            SEAM.format_launch_line(
+                task="t", role="r", profile="p", attempt=1, pid=1,
+                prompt_relpath="docs/p.md", prompt_sha="a" * 40, ts=bad_ts,
+            )
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"ts={bad_ts} must be refused")
 
 
 def test_every_referenced_prompt_resolves_in_this_repo() -> None:

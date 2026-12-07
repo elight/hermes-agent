@@ -1,0 +1,37 @@
+[
+  {
+    "path": "pm/build_compilers.py",
+    "symbol": "_linux_defaults",
+    "kind": "bare_which"
+  },
+  {
+    "path": "pm/libatomic.py",
+    "symbol": "_command_plan",
+    "kind": "bare_which"
+  },
+  {
+    "path": "pm/libatomic.py",
+    "symbol": "_host_install_command",
+    "kind": "bare_which"
+  },
+  {
+    "path": "pm/native_build.py",
+    "symbol": "prepare_windows_environment",
+    "kind": "bare_which"
+  },
+  {
+    "path": "pm/security_packages.py",
+    "symbol": "IronProxy.verify_provenance",
+    "kind": "bare_which"
+  },
+  {
+    "path": "pm/shell.py",
+    "symbol": "bash",
+    "kind": "bare_which"
+  },
+  {
+    "path": "pm/workspace.py",
+    "symbol": "install_node_sidecar",
+    "kind": "bare_which"
+  }
+]

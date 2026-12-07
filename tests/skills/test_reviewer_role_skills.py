@@ -231,7 +231,14 @@ def test_no_shipped_default_wires_the_reviewer_mapping():
     config.yaml is a principal-engineer action. Until then the key must not
     appear in the shipped default configuration.
     """
-    defaults = (ROOT / "hermes_cli" / "config_defaults.py").read_text(encoding="utf-8")
+    # config_defaults became a package (PR #178, 199d221218): the shipped
+    # defaults are the flat module if present plus every package module.
+    flat = ROOT / "hermes_cli" / "config_defaults.py"
+    pkg = ROOT / "hermes_cli" / "config_defaults"
+    parts = [flat.read_text(encoding="utf-8")] if flat.exists() else []
+    parts += [p.read_text(encoding="utf-8") for p in sorted(pkg.glob("*.py"))]
+    assert parts, "hermes_cli/config_defaults (module or package) must ship"
+    defaults = "\n".join(parts)
     assert "reviewer_roles" not in defaults
 
 
