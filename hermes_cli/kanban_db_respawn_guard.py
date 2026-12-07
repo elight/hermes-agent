@@ -65,6 +65,7 @@ _RESPAWN_STAMP_SUPERSEDED = frozenset({
 })
 
 
+# house: t_fce58510 — owner-wire loss is infrastructure: respawn, never block the card
 def check_respawn_guard(
     conn: sqlite3.Connection, task_id: str, *, lane: str = "ready",
 ) -> Optional[str]:

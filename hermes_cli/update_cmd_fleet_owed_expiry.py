@@ -1,3 +1,4 @@
+# house: t_de6b1691 — owed restart rows whose profile can never run again are voided
 """Expiry for owed gateway rows whose profile can never run a gateway again (card t_de6b1691).
 
 A host obligation's owed set is fail-closed by design — absence cannot prove recovery — so a

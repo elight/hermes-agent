@@ -1,3 +1,4 @@
+# house: t_7dcb7881 — spawns are deferred while the assignee profile is parked
 """Why a dispatcher tick with a non-empty ready queue spawned nothing.
 
 Topic module of ``hermes_cli.kanban_db_dispatch`` (t_69607cbc): home of

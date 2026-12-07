@@ -757,6 +757,7 @@ def _drop_deleted_checkout(path: Path, src: Path, body: dict, root: Path) -> Non
           " restart were attempted", file=sys.stderr)
 
 
+# house: t_45e76d45 — custody whose recorded checkout was deleted is dropped, never resurrected
 def claim(src: Path) -> tuple[Path, dict] | None:
     """Take *src* (an orphaned record or a dead claimer's claim) for this process; ``None`` when a
     concurrent launch won it or holds the mutex. The claim is published with our identity inside,
