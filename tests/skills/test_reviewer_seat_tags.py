@@ -103,3 +103,63 @@ def test_prompt_signed_tags_match_the_seat_profile(seat: str) -> None:
         f"at conventions {wrong}, but seat {seat} routes to profile '{profile}'; "
         "such reports are rejected E_AUTHOR and count as dead reviews"
     )
+
+
+# --- shipped skill bodies (card t_a2990ee2) ---------------------------------
+# The seat PROMPTS were retagged on t_dd916d85; the role SKILL bodies are the
+# second half of what a reviewer seat actually reads, and the live install
+# mapping (t_c9ddff52) routes skill DIRECTORY names to profiles. A skill whose
+# example blocks sign a tag other than the profile loading it teaches reports
+# the auditor will reject E_AUTHOR. Retired reviewer tags (pre-rename architect
+# names, and principal-engineer, which is only ever the decider seat) must not
+# appear as a signed tag in any shipped skill body.
+
+SKILL_BODY_SEATS = {
+    "architect1-review": "architect-a",
+    "architect2-review": "architect-b",
+    "correctness-review": "correctness",
+    "test-review": "test-viewer",
+}
+RETIRED_REVIEWER_TAGS = ("principal-engineer", "architect1", "architect2")
+SKILL_BLOCK_RE = re.compile(r"^```[a-z-]*\n(.*?)^```", re.MULTILINE | re.DOTALL)
+
+
+def _skill_body(skill: str) -> str:
+    return (
+        ROOT / "optional-skills" / "review" / skill / "SKILL.md"
+    ).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("skill", sorted(SKILL_BODY_SEATS))
+def test_skill_body_signed_tags_match_the_loading_profile(skill: str) -> None:
+    profile = SKILL_BODY_SEATS[skill]
+    text = _skill_body(skill)
+    claims: list[tuple[str, str]] = [
+        ("author-arg", m["tag"]) for m in AUTHOR_RE.finditer(text)
+    ]
+    for block in SKILL_BLOCK_RE.findall(text):
+        first_line = block.split("\n", 1)[0]
+        m = EXAMPLE_TAG_RE.match(first_line)
+        if m:
+            claims.append(("example", m["tag"]))
+    assert claims, f"{skill}: body carries no checkable signed-tag convention"
+    wrong = [(c, t) for c, t in claims if t != profile]
+    assert not wrong, (
+        f"{skill}: body signs as {sorted({t for _, t in claims if t != profile})} at "
+        f"{wrong}, but the live install mapping loads it on profile '{profile}'; "
+        "such reports die E_AUTHOR at the auditor"
+    )
+
+
+@pytest.mark.parametrize("skill", sorted(SKILL_BODY_SEATS))
+def test_skill_bodies_never_sign_retired_tags(skill: str) -> None:
+    text = _skill_body(skill)
+    for retired in RETIRED_REVIEWER_TAGS:
+        assert f"[{retired}]" not in text, (
+            f"{skill}: signed tag [{retired}] is retired — principal-engineer is "
+            "the decider seat only and the architect seats live as "
+            "architect-a / architect-b (Evan ruling 2026-12-04)"
+        )
+        assert f"--author {retired}" not in text, (
+            f"{skill}: checker example still passes --author {retired}"
+        )
