@@ -421,6 +421,18 @@ def _disable_nagle(ws: Any) -> None:
         _log.debug("ws TCP_NODELAY skip: %s", exc)
 
 
+def _start_ping_watchdog(transport: WSTransport) -> asyncio.Task | None:
+    """Spawn the heartbeat-idle watchdog unless disabled (``dashboard.ws_ping_idle_s`` = 0)."""
+    if _WS_PING_IDLE_S <= 0:
+        return None
+    return asyncio.create_task(_heartbeat_idle_watchdog(transport))
+
+
+def _cancel_ping_watchdog(watchdog: asyncio.Task | None) -> None:
+    if watchdog is not None:
+        watchdog.cancel()
+
+
 async def _heartbeat_idle_watchdog(transport: WSTransport) -> None:
     """Close a proven-pinging transport whose inbound traffic died (see ``_WS_PING_IDLE_S``).
 
@@ -752,8 +764,7 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
             return
 
         dispatcher = asyncio.create_task(_dispatch_loop())
-        if _WS_PING_IDLE_S > 0:
-            ping_watchdog = asyncio.create_task(_heartbeat_idle_watchdog(transport))
+        ping_watchdog = _start_ping_watchdog(transport)
         while True:
             try:
                 raw = await _unless_dispatch_failed(ws.receive_text())
@@ -792,8 +803,7 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
         pass
     finally:
         _client_left()
-        if ping_watchdog is not None:
-            ping_watchdog.cancel()
+        _cancel_ping_watchdog(ping_watchdog)
         if dispatcher is not None:
             # Finish the in-flight handler and the frames read before the disconnect (as the serial read loop
             # did) before the teardown below parks this transport's sessions. A cancelled connection (server
