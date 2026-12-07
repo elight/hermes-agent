@@ -496,8 +496,10 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "work. Defaults to false (classic single-shot worker)."
         )),
         "completion_contract": _prop("string", (
-            "Declare at creation: local-only (default), OWNER/REPO for PR publication, or an exact GitHub PR URL. "
-            "PR tasks cannot complete until repository-required exact-head CI passes. On publication pass metadata.published_pr."
+            "Declare at creation: local-only (default), pr-merged (ops merges the named PR via the deploy gate; "
+            "completion refuses until GitHub reports mergedAt non-null), OWNER/REPO for PR publication, or an exact "
+            "GitHub PR URL. PR tasks cannot complete until repository-required exact-head CI passes. On publication "
+            "pass metadata.published_pr."
         )),
         "goal_max_turns": _prop("integer", (
                 "Turn budget for goal_mode workers. Caps how many "

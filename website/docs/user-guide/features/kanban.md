@@ -52,6 +52,13 @@ Declare PR work at creation with `--completion-contract OWNER/REPO` (or an exact
 accepts the same `completion_contract`. Use `local-only` for intentionally local
 work; existing and undeclared cards retain that default. Prose URLs are not policy.
 
+`pr-merged` is the deployer-seat contract: ops merges the named PR behind the deploy
+gate, and completion reads GitHub's `mergedAt` — refused with an `unmerged` (or
+`closed`) receipt while that field is null, terminal the moment it is not, persisting
+`merged_at` and the merge commit on the `pr_acceptance` receipt. The seat table that
+routes a verdict to the deployer lives under `kanban.reviewer_roles` in the base-home
+config (ship chain: `docs/ops/deploy-runbook.md`).
+
 After publishing, pass `metadata.published_pr` to completion. The first matching
 URL binds the card permanently; retries cannot substitute a green sibling PR.
 CLI `show --json` and `kanban_show` expose the persisted contract.
