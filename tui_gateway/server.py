@@ -25,6 +25,7 @@ from typing import Any, Callable, NamedTuple, Optional
 # Several of these look unused here but are resolved BARE by split-module bodies rebound onto this
 # namespace (method_ctx.bind_module) — deleting one breaks a handler at call time, not import time.
 from agent.secret_scope import build_profile_secret_scope, reset_secret_scope, set_secret_scope
+from agent import loop_stall  # shared stall clock consulted by the WS-orphan reaper (t_a2028186)
 from hermes_constants import (
     get_hermes_home, get_hermes_home_override, get_process_hermes_home, profile_name_for_home,
     reset_hermes_home_override, set_hermes_home_override)
@@ -122,16 +123,27 @@ _IDEMPOTENCY_KEY_TTL = 300.0  # 5 min: longer than any realistic retry window
 _session_resume_lock = threading.Lock()
 _SLASH_WORKER_TIMEOUT_S = max(5.0, env_float("HERMES_TUI_SLASH_TIMEOUT_S", 45.0))
 
-def _ws_orphan_setting(env_var: str, cfg_key: str, default: float) -> float:
-    """``dashboard.<cfg_key>`` seconds; the env var is an internal override that wins when set."""
-    raw = os.environ.get(env_var)
-    if raw is None or not str(raw).strip():
-        raw = None
-        with contextlib.suppress(Exception):
-            from hermes_cli.config import load_config
-            raw = (load_config().get("dashboard") or {}).get(cfg_key)
+def _ws_dashboard_setting(cfg_key: str, default: float) -> float:
+    """``dashboard.<cfg_key>`` seconds, read from config.yaml only. New non-secret dials get no
+    HERMES_* env override (AGENTS.md: config.yaml is the config surface); comments in
+    hermes_cli/config_defaults/_dashboard.py are the user-facing docs."""
+    raw = None
+    with contextlib.suppress(Exception):
+        from hermes_cli.config import load_config
+        raw = (load_config().get("dashboard") or {}).get(cfg_key)
     with contextlib.suppress(ValueError, TypeError):
         return max(0.0, float(raw) if raw is not None else default)
+    return max(0.0, default)
+
+
+def _ws_orphan_setting(env_var: str, cfg_key: str, default: float) -> float:
+    """``dashboard.<cfg_key>`` seconds; the env var is an internal override that wins when set
+    (grandfathered keys predating the no-env rule; new keys use ``_ws_dashboard_setting``)."""
+    raw = os.environ.get(env_var)
+    if raw is None or not str(raw).strip():
+        return _ws_dashboard_setting(cfg_key, default)
+    with contextlib.suppress(ValueError, TypeError):
+        return max(0.0, float(raw))
     return max(0.0, default)
 
 

@@ -398,6 +398,7 @@ def tool_frame(call_id, name, args, *result):
     return json.loads(json.dumps(frame, default=str))
 
 
+# house: t_fce58510 — exit 79 on owner-wire loss so kanban books infrastructure, not worker failure
 def execute(frame, channel):
     # The owner RPC below imports gateway/config modules (hermes_cli.config, providers,
     # hermes_cli.plugins) transitively; the policy must already be frozen when they load.
@@ -416,10 +417,13 @@ def execute(frame, channel):
     store = RuntimeSessionStore(rpc, scope, outbox_dir(frame['home'], scope['execution_id']), adopted)
     from gateway.session_kanban import bind_worker_context
     bind_worker_context(frame)
-    # Background processes a previous admission of this session started outlive that worker
-    # (F24); adopt them so process_manage in this turn can poll and kill them.
-    from tools.process_registry import process_registry
-    process_registry.recover_from_checkpoint()
+    # Background processes a previous admission of this session started outlive that
+    # worker (F24); process_manage in this turn must be able to poll and kill them. The
+    # import and checkpoint recovery are deferred to the tool's first use (t_3d306600:
+    # ~0.89 s off the pre-ready path; most workers never call process_manage) — the
+    # one-shot gate is in tools.process_registry._handle_process. Adoption semantics do
+    # not depend on boot-time recovery here: a worker process never takes jobs into the
+    # owner-death kill path (ProcessOwnershipMixin._owns_job excludes workers outright).
     # Store construction binds the delegation ledger before tool discovery.
     from gateway.session_policy import restore_policy, policy_scope, register_worker_hooks
     policy = restore_policy(frame['policy'])

@@ -44,6 +44,16 @@ from hermes_cli.kanban_db_dispatch.suppression import (
     format_suppression_block,
     record_cap_override,
 )
+# Facade surface (t_7dcb7881): the spawnability topic module — can this assignee host
+# an owner here (profile existence, per-home allowlist, parked profiles)?
+# _profile_exists_fn/_dispatch_profile_allowlist stay re-exported here: external plugin
+# import targets pin them by name (rows in scripts/ci/catalog_core_imports).
+from hermes_cli.kanban_db_dispatch.spawnability import (
+    _dispatch_profile_allowlist,
+    _profile_exists_fn,
+    defer_parked_assignee,
+    parked_assignee_profile,
+)
 # Facade surface (t_fce58510): the worker-exit-evidence topic module — how a dead worker's exit
 # code is learned (the reaped wait status, the authority's recorded result, or the trailer the
 # worker wrote to its own log) and what each code means. Its surface is re-exported here because
@@ -55,9 +65,21 @@ from hermes_cli.kanban_db_dispatch.worker_exit_evidence import (
     _exit_code_kind,
     _worker_log_exit_code,
 )
+# Facade surface (t_b670a34c): the review-lane gates the merged dispatch queue
+# runs per review row before claiming — dependency park (D2), unchanged-head
+# dedup (D3), ping-pong escalation (D4).
+from hermes_cli.kanban_db_dispatch.review_lane import run_review_lane_gates
+from hermes_cli.kanban_db_dispatch.run_jobs import (  # re-export: one impl, patched via kbd.*
+    TERMINAL_WORKER_REAP_GRACE_SECONDS,
+    reap_local_run_jobs,
+    reap_run_jobs,
+    reap_terminal_workers,
+)
 from hermes_cli.kanban_review_staleness import warn_stale_reviews
 # Crash-text grammar lives in its own module (t_d63d98a8; FILE_LINES: dispatch may only shrink).
 from hermes_cli.kanban_worker_error import WORKER_OUTPUT_SEP, error_fingerprint as _error_fingerprint
+# Review-lane fan-out (t_1f2a243c): mode resolution + auditor tick (facade pattern, no cycle).
+from hermes_cli.kanban_db_dispatch import review_fanout_lane
 
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import Task
@@ -75,8 +97,8 @@ KANBAN_TERMINAL_TIMEOUT_GRACE_SECONDS = 30
 # A healthy worker is still alive for a while after kanban_complete /
 # kanban_request_review returns (final assistant turn, session persistence), so
 # a run's retained worker is only reaped once ended_at is at least this old
-# (two default dispatch ticks).
-TERMINAL_WORKER_REAP_GRACE_SECONDS = 120
+# (two default dispatch ticks). The value lives in run_jobs (FILE_LINES cap);
+# it is re-exported above and tests patch through this module path.
 
 # ---------------------------------------------------------------------------
 # Respawn guard constants
@@ -115,6 +137,9 @@ class DispatchResult:
     reaped_terminal_workers: list[str] = field(default_factory=list)
     """Task ids whose worker outlived its closed run and was terminated by
     :func:`reap_terminal_workers`."""
+    reaped_run_jobs: list[str] = field(default_factory=list)
+    """Task ids whose background jobs (incl. ``persist_on_release``) outlived
+    their run and were killed by :func:`reap_run_jobs` (incident step 3)."""
     spawned: list[tuple[str, str, str]] = field(default_factory=list)
     """``(task_id, assignee, workspace_path)`` triples."""
     skipped_unassigned: list[str] = field(default_factory=list)
@@ -133,6 +158,13 @@ class DispatchResult:
     """``(task_id, assignee, current_running_count)`` deferred because the
     assignee is at ``kanban.max_in_progress_per_profile``. Picked up on a later
     tick; separate bucket so dashboards show "profile busy" vs "stuck"."""
+    skipped_parked_profile: list[tuple[str, str]] = field(default_factory=list)
+    """``(task_id, profile_name)`` deferred because the assignee's profile is
+    parked (``gateway.parked``): the host multiplexer does not serve it, so no
+    owner gateway can admit a worker and any spawn is doomed at admission
+    (2026-12-05 incident: board-wide spawned=N crashed=N churn). NOT a failure —
+    the card stays ``ready`` with its retry budget intact and spawns on the
+    first tick after ``hermes -p <profile> gateway start``."""
     board: Optional[str] = None
     """Board slug this tick dispatched. The gateway's stuck-warning counter is
     host-wide (``bad_ticks`` resets on ANY board's spawn, ``ready_nonempty()``
@@ -170,6 +202,18 @@ class DispatchResult:
     """Memory pressure that restricted this tick: ``"critical"`` (no new
     workers), ``"elevated"`` (at most one), ``None`` (no restriction).
     Reclaim/promotion bookkeeping still ran; deferred tasks stay queued."""
+    parked_review_rows: list[tuple[str, str]] = field(default_factory=list)
+    """``(task_id, reason)`` review rows parked by the merged-queue gates
+    (t_b670a34c): ``"upstream unshipped: <parent>"`` (D2 — the parent task is
+    not terminal, so the code under review can still move) or ``"head
+    unchanged since verdict: <sha>"`` (D3 — the re-review names the same head
+    the last verdict acted on, with no new evidence since). Parked, not
+    dropped: the cards stay in ``review`` and hold no spawn slot."""
+    escalated_review_deadlocks: list[str] = field(default_factory=list)
+    """Task ids escalated out of the review lane this tick (t_b670a34c D4):
+    two ``request_changes`` -> ``review_requested`` round trips without a
+    human touch got one ``review_deadlock`` event and were reassigned to
+    ``evan``; auto-dispatch stops until a human re-arms the card."""
 
 
 # Bounded registry of recently-reaped worker exits, filled by the reap loop in
@@ -457,64 +501,6 @@ def _terminate_reclaimed_worker(
         info["sigkill"] = True
     info["terminated"] = not _worker_alive(pid, started_at)
     return info
-
-
-def reap_terminal_workers(conn: sqlite3.Connection, *, signal_fn=None) -> list[str]:
-    """End host-local workers that outlived their run (issue #111791) — a worker
-    that called ``kanban_complete`` and then hung keeps its ``state.db`` sidecar
-    fds open and no ``running``-only sweep can see it once ``tasks.worker_pid`` is
-    cleared. Keys on the closed ``task_runs`` row's retained pid + spawn
-    fingerprint: a legacy row (NULL fingerprint) or a recycled PID is never
-    signalled; a pid that is simply gone just has its evidence cleared. A run
-    that ended less than ``TERMINAL_WORKER_REAP_GRACE_SECONDS`` ago is left
-    alone so a worker still finalising after its own transition is not killed.
-    One row's failure (signal, /proc probe) is logged and skips only that row.
-    Returns the task ids whose worker was terminated."""
-    rows = conn.execute(
-        "SELECT id, task_id, worker_pid, worker_started_at, claim_lock FROM task_runs "
-        "WHERE ended_at IS NOT NULL AND ended_at <= ? "
-        "AND worker_pid IS NOT NULL AND worker_started_at IS NOT NULL",
-        (int(time.time()) - TERMINAL_WORKER_REAP_GRACE_SECONDS,),
-    ).fetchall()
-    host_prefix = _kb._host_prefix()
-    reaped: list[str] = []
-    for row in rows:
-        try:
-            _reap_terminal_worker_row(conn, row, host_prefix, signal_fn, reaped)
-        except Exception:
-            _kb._log.debug(
-                "kanban dispatch: terminal worker reap failed for run %s (task %s)",
-                row["id"], row["task_id"], exc_info=True,
-            )
-    return reaped
-
-
-def _reap_terminal_worker_row(conn, row, host_prefix: str, signal_fn, reaped: list[str]) -> None:
-    pid, fingerprint = int(row["worker_pid"]), row["worker_started_at"]
-    if pid == os.getpid() or not str(row["claim_lock"] or "").startswith(host_prefix):
-        return
-    if fingerprint == UNVERIFIED_WORKER_FINGERPRINT and _kb._pid_alive(pid):
-        return  # unproven identity: never signalled; its evidence is cleared once the pid is gone
-    alive = _worker_alive(pid, fingerprint)
-    termination = None
-    if alive:
-        termination = _terminate_reclaimed_worker(
-            pid, row["claim_lock"], signal_fn=signal_fn, started_at=fingerprint)
-        if not termination["terminated"]:
-            return  # still alive: try again next tick
-    with _kb.write_txn(conn):
-        conn.execute(
-            "UPDATE task_runs SET worker_pid = NULL, worker_started_at = NULL "
-            "WHERE id = ? AND worker_pid = ? AND worker_started_at = ?",
-            (row["id"], pid, fingerprint),
-        )
-        if alive:
-            _kb._append_event(
-                conn, row["task_id"], "terminal_worker_reaped",
-                {"pid": pid, "worker_started_at": fingerprint, **termination}, run_id=row["id"],
-            )
-    if alive:
-        reaped.append(row["task_id"])
 
 
 def _worker_survived_termination(termination: dict) -> bool:
@@ -1524,83 +1510,6 @@ def _clear_failure_counter(conn: sqlite3.Connection, task_id: str) -> None:
         )
 
 
-def _profile_exists_fn() -> Optional[Callable[[str], bool]]:
-    """``profile_exists_here``; ``None`` when unimportable and no allowlist is set (callers then trust the assignee).
-
-    With ``kanban.dispatch_profiles`` set (#110995) the predicate also requires the
-    assignee to be listed, fail-closed: a ``default`` card is only claimable by homes that
-    opted in, and a set allowlist whose gate cannot be built claims nothing (#147531)."""
-    try:
-        from hermes_cli.profiles import normalize_profile_name
-        from hermes_cli.profiles_run_elsewhere import profile_exists_here as profile_exists
-    except Exception:
-        if _dispatch_profile_allowlist(str) is None:
-            return None
-        _kb._log.warning("kanban: hermes_cli.profiles unimportable — claiming no cards", exc_info=True)
-        return lambda _name: False
-    allowlist = _dispatch_profile_allowlist(normalize_profile_name)
-    if allowlist is None:
-        return profile_exists
-
-    def _gated(name: str) -> bool:
-        try:
-            canon = normalize_profile_name(name)
-        except ValueError:
-            return False
-        return canon in allowlist and bool(profile_exists(name))
-
-    return _gated
-
-
-def _dispatch_profile_allowlist(normalize_profile_name) -> Optional[frozenset]:
-    """Per-home claim allowlist ``kanban.dispatch_profiles`` (#110995).
-
-    On a shared board (one ``kanban.db`` mounted across several Hermes homes),
-    every home's ``profile_exists`` returns True for ``default`` — the root
-    profile every home has — so a card assigned to ``default`` is claimable by
-    every home's dispatcher. A home opts out of foreign claims by declaring
-    which assignees it may claim::
-
-        kanban:
-          dispatch_profiles: ["sage", "researcher"]   # or "sage,researcher"
-
-    Returns ``None`` only when the key is absent from the user config (upstream
-    behavior: any existing profile is claimable). A present value is fail-closed:
-    an empty list, ``null`` or a bare ``dispatch_profiles:`` claims nothing, and
-    so does a non-mapping ``kanban`` section (a bare ``kanban:`` is absent) or an
-    unreadable config (#113620, #147532) — the user layer is read without the
-    ``DEFAULT_CONFIG`` merge, whose ``None`` placeholder fakes the key's presence.
-    """
-    try:
-        from hermes_cli.config_effective import load_user_config_effective
-        kanban = (load_user_config_effective(fail_closed=True) or {}).get("kanban")
-        if kanban is not None and not isinstance(kanban, Mapping):
-            raise TypeError(f"the `kanban` section is {type(kanban).__name__}, not a mapping")
-    except Exception as exc:
-        _kb._log.warning(
-            "kanban: kanban.dispatch_profiles cannot be resolved (%s: %s) — this home claims no cards",
-            type(exc).__name__, exc,
-        )
-        return frozenset()
-    if "dispatch_profiles" not in (kanban or {}):
-        return None
-    raw = kanban["dispatch_profiles"]
-    if raw is None or (isinstance(raw, str) and not raw.strip()):
-        _kb._log.warning(
-            "kanban: kanban.dispatch_profiles is present but empty — this home "
-            "claims no cards; omit the key to allow any existing profile"
-        )
-        return frozenset()
-    names = [str(n) for n in raw] if isinstance(raw, (list, tuple)) else str(raw).split(",")
-    allowed = set()
-    for n in names:
-        try:
-            allowed.add(normalize_profile_name(n))
-        except ValueError:
-            continue
-    return frozenset(allowed)
-
-
 def dispatch_profile_allowlist_summary() -> str:
     """What this home may claim, for ``hermes kanban diagnostics`` (#113620): ``any``
     (key absent; also when profiles cannot import, as the gate then stays open too),
@@ -1632,7 +1541,10 @@ def _has_spawnable(conn: sqlite3.Connection, status: str) -> bool:
     if profile_exists is None:
         # Can't introspect — assume spawnable, preserve legacy behavior.
         return True
-    return any(profile_exists(row["assignee"]) for row in rows)
+    # Parked profiles are correctly-idle too: work queued behind a park must
+    # not keep the gateway wake-up loop hot or read as "stuck".
+    return any(profile_exists(row["assignee"]) and parked_assignee_profile(row["assignee"]) is None
+               for row in rows)
 
 
 def has_spawnable_ready(conn: sqlite3.Connection) -> bool:
@@ -1823,6 +1735,8 @@ def dispatch_once(
     default_assignee: Optional[str] = None,
     max_in_progress_per_profile: Optional[int] = None,
     reconcile_orphans: bool = True,
+    reap_homes: Optional[list] = None,
+    kill_fn=None,
 ) -> DispatchResult:
     """Run one dispatcher tick under the board's single-writer lock.
 
@@ -1846,6 +1760,8 @@ def dispatch_once(
             default_assignee=default_assignee,
             max_in_progress_per_profile=max_in_progress_per_profile,
             reconcile_orphans=reconcile_orphans,
+            reap_homes=reap_homes,
+            kill_fn=kill_fn,
         )
 
     try:
@@ -1922,6 +1838,14 @@ def _dispatch_lane_task(
                 if (last is None or last["kind"] != "skipped_nonspawnable"
                         or last["payload"] != _kb._json_or_null({"assignee": assignee})):
                     _kb._append_event(conn, task_id, "skipped_nonspawnable", {"assignee": assignee})
+        return False
+    # Parked assignee profile (gateway.parked): claiming now only produces a
+    # doomed worker that dies ~300s later at admission and burns the crash
+    # budget (2026-12-05 incident). Defer for free — the row stays ``ready``, no
+    # failure is recorded, and the first tick after the profile is served again
+    # spawns it (see spawnability.defer_parked_assignee).
+    if defer_parked_assignee(conn, task_id, assignee,
+                             result.skipped_parked_profile, dry_run=dry_run):
         return False
     # Per-profile cap: one profile's local model / API quota / browser pool
     # must not be overwhelmed by a fan-out even with global headroom.
@@ -2019,10 +1943,15 @@ def _run_reclaim_phase(
     failure_limit: int,
     reconcile_orphans: bool,
     board: Optional[str] = None,
+    reap_homes: Optional[list] = None,
+    kill_fn=None,
 ) -> None:
     """Reclaim stale/orphaned/crashed/timed-out running tasks, then promote."""
     reap_worker_zombies()
     result.reaped_terminal_workers = reap_terminal_workers(conn)
+    # Incident step 3: jobs of runs that ended (complete/block/crash/reclaim/
+    # timeout) die here; the worker's own finally usually beat us to it.
+    result.reaped_run_jobs = reap_run_jobs(conn, board=board, homes=reap_homes, kill_fn=kill_fn)
     result.reclaimed = _kb.release_stale_claims(conn, failure_limit=failure_limit)
     if reconcile_orphans:
         result.reconciled_orphans = reconcile_orphaned_running(conn)
@@ -2098,44 +2027,14 @@ def _tick_spawn_budget(
 
 
 def _lane_rows(conn: sqlite3.Connection, status: str) -> list[sqlite3.Row]:
-    """Unclaimed rows of one lane in dispatch order."""
+    """Unclaimed rows of one lane in dispatch order. ``priority`` and
+    ``created_at`` ride along for the merged cross-lane sort in
+    :func:`_dispatch_once_locked` (t_b670a34c D1) plus ``workspace_path`` (t_1f2a243c MF2: attempt-1 seats must review the same checkout as relaunches)."""
     return conn.execute(
-        "SELECT id, assignee FROM tasks "
+        "SELECT id, assignee, priority, created_at, workspace_path FROM tasks "
         f"WHERE status = '{status}' AND claim_lock IS NULL "
         "ORDER BY priority DESC, created_at ASC"
     ).fetchall()
-
-
-def _any_spawnable_review(
-    conn: sqlite3.Connection,
-    review_rows: list[sqlite3.Row],
-    *,
-    per_profile_cap: Optional[int] = None,
-    per_profile_running: Optional[dict[str, int]] = None,
-) -> bool:
-    """Mirror review dispatch gates before reserving ready-lane capacity.
-
-    Unimportable profiles fail open only when no allowlist is set. A
-    review row that :func:`_dispatch_lane_task` would refuse this tick — its
-    assignee already at the per-profile cap, or respawn-guarded — cannot
-    consume the reservation, so it must not withhold capacity from an
-    otherwise ready task (one such row would pin ``ready_budget`` to 0).
-    """
-    if not review_rows:
-        return False
-    profile_exists = _profile_exists_fn()
-    running = per_profile_running or {}
-    for row in review_rows:
-        assignee = row["assignee"]
-        if not assignee:
-            continue
-        if profile_exists is not None and not profile_exists(assignee):
-            continue
-        if per_profile_cap is not None and running.get(assignee, 0) >= per_profile_cap:
-            continue
-        if check_respawn_guard(conn, row["id"], lane="review") is None:
-            return True
-    return False
 
 
 def _resolve_default_assignee(default_assignee: Optional[str]) -> Optional[str]:
@@ -2170,6 +2069,8 @@ def _dispatch_once_locked(
     default_assignee: Optional[str] = None,
     max_in_progress_per_profile: Optional[int] = None,
     reconcile_orphans: bool = True,
+    reap_homes: Optional[list] = None,
+    kill_fn=None,
 ) -> DispatchResult:
     """One dispatcher tick: reclaim stale/crashed running tasks, promote
     todo -> ready, then atomically claim each spawnable ready/review row and
@@ -2180,6 +2081,7 @@ def _dispatch_once_locked(
     _run_reclaim_phase(
         conn, result, stale_timeout_seconds=stale_timeout_seconds,
         failure_limit=failure_limit, reconcile_orphans=reconcile_orphans, board=board,
+        reap_homes=reap_homes, kill_fn=kill_fn,
     )
     # Timeliness is half the deliverable gate: warn (Loki token review_stale) about review cards waiting past threshold with no reviewer activity.
     warn_stale_reviews(conn)
@@ -2189,16 +2091,18 @@ def _dispatch_once_locked(
     may_spawn, spawn_budget = _tick_spawn_budget(
         conn, result, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board,
     )
-    if not may_spawn:
+    proceed, spawn_budget, _fanout = review_fanout_lane.tick_gate(result, may_spawn, spawn_budget)  # t_1f2a243c MF1: fan-out mode resolved BEFORE the gate — a busy ready lane freezes ready rows only; reviews + auditor ride the fan-out cap; critical memory pressure still freezes the whole tick
+    if not proceed:
         return result
 
     ready_rows = _lane_rows(conn, "ready")
-    # Enumerated up front: the budget split must see whether review work exists.
+    # Enumerated up front: both lanes feed ONE priority-ordered queue below
+    # (t_b670a34c D1); the review lane honours the per-home opt-in.
     review_rows = _lane_rows(conn, "review") if review_dispatch_enabled() else []
     # Per-profile cap. Deferred tasks go to skipped_per_profile_capped, not
     # skipped_unassigned — "busy, retry later" differs from "needs routing".
-    # Resolved BEFORE the review reservation so the reservation can see which
-    # review rows the lane loop would refuse this tick.
+    # Resolved before the queue loop so each row can see whether its assignee
+    # already holds a full set of workers this tick.
     per_profile_cap = max_in_progress_per_profile if (
         # Per-profile concurrency cap (#21582): count each assignee's in-flight workers and refuse spawns past the cap — fan-out must not melt one profile's model/API quota/browser pool while other profiles idle.
         isinstance(max_in_progress_per_profile, int)
@@ -2212,16 +2116,6 @@ def _dispatch_once_locked(
             "GROUP BY assignee"
         ):
             per_profile_running[prow["assignee"]] = int(prow["n"])
-    # Review-lane reservation: the ready loop runs first and would otherwise
-    # consume the ENTIRE shared budget, starving reviews under a sustained ready
-    # backlog. When spawnable review work exists and there is any budget, hold
-    # one slot back.
-    ready_budget = spawn_budget
-    if spawn_budget is not None and spawn_budget > 0 and _any_spawnable_review(
-        conn, review_rows,
-        per_profile_cap=per_profile_cap, per_profile_running=per_profile_running,
-    ):
-        ready_budget = max(spawn_budget - 1, 0)
     lane_kwargs: dict[str, Any] = dict(
         dry_run=dry_run, ttl_seconds=ttl_seconds, board=board,
         failure_limit=failure_limit, spawn_fn=spawn_fn,
@@ -2229,30 +2123,43 @@ def _dispatch_once_locked(
         configured_cap=max_in_progress_per_profile if per_profile_cap is not None else None,
     )
     default_assignee = _resolve_default_assignee(default_assignee)
+    # One priority-ordered queue across BOTH lanes (t_b670a34c D1). Each lane
+    # already sorted by (priority DESC, created_at ASC), but the sort never
+    # crossed the lane boundary: the ready loop ran first and spent the whole
+    # shared budget, leaving the review lane the old one-slot reservation — so
+    # a p8000 review queued behind a p0 ready backlog starved anyway. The
+    # merged queue ranks every row globally: lane fairness IS the priority
+    # field, and the ``ready_budget`` reservation it replaces is gone.
+    # ``spawn_budget`` (max_spawn / host max_in_progress / memory pressure)
+    # stays the single cap (OOF-30); refusals — nonspawnable assignees, caps,
+    # the respawn guard, the review-lane parks below — consume no slot, the
+    # loop just continues to the next queue row.
+    queue = [("ready", row) for row in ready_rows] + [("review", row) for row in review_rows]
+    # Stable sort: an exact (priority, created_at) tie keeps ready rows first —
+    # the least-surprise tie-break inherited from the old loop order (a random
+    # id order would make same-second dispatch order a coin flip).
+    queue.sort(key=lambda item: (-(item[1]["priority"] or 0), item[1]["created_at"]))
     spawned = 0
-    for row in ready_rows:
-        if ready_budget is not None and spawned >= ready_budget:
-            break
-        row_assignee = row["assignee"]
-        if not row_assignee:
-            row_assignee = _kbda.fill_default_assignee(conn, row["id"], default_assignee, result, dry_run=dry_run)
-            if not row_assignee:
-                continue
-        if _dispatch_lane_task(conn, row, row_assignee, result, lane="ready", **lane_kwargs):
-            spawned += 1
-
-    # A review agent (sdlc-review) approves (→ done) or requests changes
-    # (→ ready/todo). Review spawns share max_spawn with ready tasks. The loop
-    # checks the FULL shared ``spawn_budget`` — the reservation above caps the
-    # ready lane, it grants no extra capacity here.
-    for row in review_rows:
+    for lane, row in queue:
         if spawn_budget is not None and spawned >= spawn_budget:
-            break
-        if not row["assignee"]:
-            result.skipped_unassigned.append(row["id"])
+            if not _fanout[2]:
+                break  # dark: a spent budget stops the whole queue, as before (byte-preserved)
+            elif lane == "ready":
+                continue  # MF1: review rows behind this one ride their own cap, not this budget
+        row_assignee = row["assignee"]
+        if lane == "ready":
+            if not row_assignee:
+                row_assignee = _kbda.fill_default_assignee(conn, row["id"], default_assignee, result, dry_run=dry_run)
+                if not row_assignee:
+                    continue
+        # Review-row policy (gates, ping-pong stand-down, fan-out) lives in review_fanout_lane.
+        elif review_fanout_lane.review_row_action(
+            conn, row, result, fanout=_fanout, board=board, dry_run=dry_run,
+        ):
             continue
-        if _dispatch_lane_task(conn, row, row["assignee"], result, lane="review", **lane_kwargs):
+        if _dispatch_lane_task(conn, row, row_assignee, result, lane=lane, **lane_kwargs):
             spawned += 1
+    review_fanout_lane.run_auditor_tick(conn, board, _fanout[1])
     return result
 
 

@@ -67,6 +67,75 @@ def test_kanban_submission_enters_single_query_approval_context(tmp_path, monkey
     assert finite_turn_required() is None
 
 
+def test_saved_claim_lookup_and_policy_build_run_off_the_owner_loop(tmp_path, monkeypatch):
+    """Defect 3 (t_3d306600): the saved-claim store read and build_kanban_policy (kanban sqlite
+    + profile realpath + policy assembly) measured 6.6% of active MainThread samples. They must
+    run via asyncio.to_thread — never on the owner loop. Atomicity is unaffected: the durable
+    claim marker is written by admit_claim under tracked_write, and a duplicate attempt re-derives
+    the same deterministic session id (bindings.reserve arbitrates the loser)."""
+    import threading
+    from contextlib import closing
+    from gateway.session_contract import AdmissionReceipt, SessionActor, SessionRef
+    from gateway.session_kanban import run_task
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect
+    from persistence_assembly import profile_scope
+
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    monkeypatch.setenv('HERMES_KANBAN_HOME', str(tmp_path))
+    for name in ('HERMES_KANBAN_DB', 'HERMES_DELEGATED_CHILD', 'HERMES_SINGLE_QUERY_SESSION'):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr('hermes_cli.profiles.resolve_profile_env', lambda name: str(tmp_path))
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+    kb.create_board('owned')
+    with closing(connect(board='owned')) as conn:
+        task_id = kb.create_task(conn, title='Headless work', assignee='default',
+                                 workspace_kind='dir', workspace_path=str(workspace))
+        kb.recompute_ready(conn)
+        task = kb.claim_task(conn, task_id)
+    config = {'model': {'default': 'loop-model', 'provider': 'custom'},
+              'platform_toolsets': {'cli': ['terminal']}}
+    monkeypatch.setattr('gateway.run._load_gateway_config', lambda: config)
+    ref = SessionRef(str(tmp_path), 'owner-session')
+
+    monkeypatch.setattr('gateway.session_local.create_local_session',
+                        lambda authority, actor, params, *, trusted_policy, trusted_secrets: ref)
+
+    async def submit(actor, submission, **kwargs):
+        return AdmissionReceipt('admission', ref, 1, 'queued', None, 1, None)
+
+    async def resume(ref, params):
+        pass
+
+    main = threading.main_thread()
+    on_main = []
+
+    def get_session(sid):
+        on_main.append(threading.current_thread() is main)
+
+    authority = SimpleNamespace(profile_id=str(tmp_path), submit=submit,
+                                persistence=SimpleNamespace(scope=profile_scope(home=tmp_path),
+                                                            sessions=SimpleNamespace(get=get_session)))
+    actor = SessionActor('owner', str(tmp_path), frozenset({'session:create'}), 'transport')
+    connection = SimpleNamespace(authority=authority, actor=actor, native_owner=True, resume=resume)
+
+    from gateway import session_kanban
+    real_build = session_kanban.build_kanban_policy
+
+    def build(connection, params, config):
+        on_main.append(threading.current_thread() is main)
+        return real_build(connection, params, config)
+
+    monkeypatch.setattr(session_kanban, 'build_kanban_policy', build)
+
+    params = dict(board='owned', task_id=task.id, run_id=task.current_run_id, claim_lock=task.claim_lock)
+    result = asyncio.run(run_task(connection, params))
+    assert result['session_id'] == ref.session_id
+    assert len(on_main) == 2, 'both the saved-claim read and the policy build must be attempted'
+    assert not any(on_main), 'neither segment may run on the main thread while the loop is blocked'
+
+
 @pytest.fixture
 def kanban_owner(tmp_path, monkeypatch):
     """A real owner authority and a claimed card on its board; call it with the profile config."""

@@ -425,6 +425,33 @@ def _relaunch_target(root: Path, python: Path, *, same: bool) -> Path | None:
     return python
 
 
+def _memory_pressure_deferral(*, current: bool) -> str | None:
+    """A stderr line when memory says a minutes-long repair must wait; None to proceed.
+
+    The Dec 6 incident receipts — a PM worker's ``BrokenPipeError`` at 17:22-17:24 and the
+    ``an update is still running`` lock refusal at 17:24:56 — were that repair doing page
+    reclaim inside an over-committed cgroup, not a real update. When this cgroup is already
+    above its throttle point (leftovers) or the host sits in the critical tier, boot on the
+    dependencies we have; the pending marker keeps the tail owed to the next launch. Stale
+    dependencies still sync: ``None`` makes that branch boot on an install built for another
+    interpreter, and a uv sync is seconds against the tail's minutes. Fail-open: probes that
+    cannot read say nothing and the repair runs as today."""
+    try:
+        from hermes_cli.memory_pressure import heavy_build_deferral_reason
+
+        reason = heavy_build_deferral_reason()
+    except Exception:  # health: allow BLE001 -- the probe runs pre-site-packages over procfs;
+                       # any probe blowup must degrade to "proceed as today", never block a launch
+        return None
+    if reason is None or (not current and not _supervised_child()):
+        return None
+    if not current:
+        return ("hermes: deferring the dependency sync to the next launch "
+                f"({reason}); booting on the previous dependencies")
+    return ("hermes: deferring the update tail to the next launch "
+            f"({reason}); booting on the previous dependencies")
+
+
 def prepare_launch(project_root: Path, argv: list[str]) -> Path | None:
     """Finish a self-managed source update before importing app dependencies.
 
@@ -492,6 +519,26 @@ def prepare_launch(project_root: Path, argv: list[str]) -> Path | None:
             # dependency generation, as a launch whose sync failed does.
             return None
     elif not owed_to_cli and (not current or pending.is_file()):
+        # Incident t_5c732c6d: the previous generation's leftovers can still be pinning the
+        # unit's cgroup above memory.high when a restarted gateway launches. Reap them before
+        # ANY heavy work here (imports, sync, the multi-minute build) — otherwise the boot
+        # throttles on page reclaim inside the same cgroup, which is how Dec 6 lost four
+        # restarts in a row. Runs before the deferral check on purpose: deferral is exactly
+        # the pressured case that needs containment first. Never raises; a minimal runtime
+        # without the gateway package simply skips the hygiene.
+        try:
+            from gateway.cgroup_cleanup import maybe_contain_own_cgroup
+
+            maybe_contain_own_cgroup()
+        except ImportError:
+            pass
+        deferred = _memory_pressure_deferral(current=current)
+        if deferred is not None:
+            # Check BEFORE the lock: the incident's receipt was precisely this branch's
+            # "an update is still running" refusal, raised while a wedged updater held
+            # the lock and the gateway could not boot at all.
+            print(deferred, file=sys.stderr, flush=True)
+            return None
         # The marker alone first (a process the live update spawned runs under its claim and
         # inherits no checkout lock); install_root still names the checkout whose held lock
         # keeps a dead update's marker (R6: refused as held, never reclaimed).
