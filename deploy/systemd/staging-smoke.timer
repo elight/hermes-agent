@@ -1,0 +1,11 @@
+# 03:17 UTC nightly — off the round hour on purpose (the fleet has enough
+# on-the-hour jobs). Persistent=true catches up a missed run after downtime.
+[Unit]
+Description=Nightly Hermes staging smoke baseline
+
+[Timer]
+OnCalendar=*-*-* 03:17:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target

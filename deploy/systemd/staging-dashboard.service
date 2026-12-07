@@ -1,0 +1,15 @@
+# Hermes dashboard on a staging VM (:9119) — the listener the smoke track
+# exercises. User-scoped: staging VMs have no root. Installed/enabled by
+# deploy/staging/staging-deploy.sh (and staging-setup.sh on bootstrap).
+[Unit]
+Description=Hermes dashboard (staging VM, smoke target)
+After=network-online.target
+
+[Service]
+ExecStart=%h/.local/bin/hermes dashboard --host 0.0.0.0 --port 9119 --skip-build
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
