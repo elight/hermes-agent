@@ -34,7 +34,9 @@ log() { printf 'staging-smoke[%s]: %s\n' "$TRIGGER" "$*"; }
 # shellcheck disable=SC1090
 . "$CONF"   # SMOKE_TRACK, DASHBOARD_URL, SMOKE_CRED_FILE, DIREWOLF_ENV
 export SMOKE_TRACK DASHBOARD_URL SMOKE_CRED_FILE 2>/dev/null || true
-[ -f "${DIREWOLF_ENV:-}" ] && . "$DIREWOLF_ENV"
+if [ -f "${DIREWOLF_ENV:-}" ]; then
+  set -a; . "$DIREWOLF_ENV"; set +a   # export so direwolf_push.py inherits them
+fi
 
 # Resident-copy doctrine (same as deploy-test.sh): ~/.hermes/bin survives ref
 # resets and is not a pm store root, so the newest script that has ever been
@@ -83,6 +85,7 @@ log "track=${SMOKE_TRACK:-?} ref=$REF sha=$(git rev-parse --short HEAD) out=$OUT
 
 SMOKE_RUN=1 SMOKE_RUN_ID="$RUN_ID" \
   "$VENV/bin/python" -m pytest "$REPO_DIR/tests/smoke" \
+    --confcutdir "$REPO_DIR/tests/smoke" \
     --base-url "${DASHBOARD_URL:-http://127.0.0.1:9119}" \
     --junitxml="$OUT/junit.xml" \
     --output="$OUT/pw-results" \
