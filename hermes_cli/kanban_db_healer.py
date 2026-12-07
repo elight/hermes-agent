@@ -79,8 +79,14 @@ Hard invariants:
   status sentence "warning still rate-limited at 300 s" refused its crash
   ladder 38/38 passes).
 * A card whose parent is archived is never released (Evan's rule: it strands
-  the child). Logged as ``heal_archived_parent`` and left alone; the WARNING
-  fires once per state and unchanged repeats log at DEBUG (t_4e83d94a).
+  the child). Logged as ``heal_archived_parent`` and left alone; every line
+  carries the algorithmically derived ``cause=`` (the class the card would
+  be without the parent rule) plus the kernel's own block kind/reason. A
+  legitimate block — deliberate or quota, the classes the healer leaves
+  blocked with a LIVE parent too — announces at INFO only; WARNING is
+  reserved for what the parent rule actively strands (crash, owner_fault,
+  budget). Each state announces once; unchanged repeats log at DEBUG
+  (t_4e83d94a; cause-carrying severity from the Dec 7 gateway-log review).
 * Retry state lives in the board database (``healer_task_state`` /
   ``healer_groups``), never in memory: a gateway restart loses nothing.
 * ``dry_run=True`` writes NOTHING and changes no status; it only reports.
@@ -90,10 +96,12 @@ Log lines are machine-parseable by design, one fixed format per event:
 plus ``heal_failed``, ``heal_group``, ``heal_group_rearm_refused``,
 ``heal_release``, ``heal_deliberate``,
 ``heal_quota``, ``heal_budget``, ``heal_archived_parent`` on logger
-``hermes.kanban.healer``. ``heal_archived_parent`` WARNINGs fire once per
-(board, task, action) state — the state cannot self-heal, so unchanged
-repeats are noise, not news, and log at DEBUG (t_4e83d94a: 885 identical
-WARNINGs a day per stuck card ate the log shipper's budget).
+``hermes.kanban.healer``. ``heal_archived_parent`` lines fire once per
+(board, task, action, cause) state, at the level the cause deserves
+(``_ARCHIVED_PARENT_INFO_CAUSES`` separates news from noise) — the state
+cannot self-heal, so unchanged repeats are noise, not news, and log at
+DEBUG (t_4e83d94a: 885 identical WARNINGs a day per stuck card ate the
+log shipper's budget).
 """
 
 from __future__ import annotations
@@ -517,7 +525,10 @@ def _quota_diagnosis(error_text: str) -> str:
     return (wrapper or error_text or "")[:500]
 
 
-def classify_blocked(conn: sqlite3.Connection, task: dict) -> tuple[str, Optional[str], Optional[str]]:
+def classify_blocked(
+    conn: sqlite3.Connection, task: dict,
+    *, ignore_archived_parent: bool = False,
+) -> tuple[str, Optional[str], Optional[str]]:
     """Sort one ``blocked`` row into (group, fingerprint, latest_event_kind).
 
     ``group`` is one of ``archived_parent | deliberate | quota | budget |
@@ -526,10 +537,16 @@ def classify_blocked(conn: sqlite3.Connection, task: dict) -> tuple[str, Optiona
     an explicit ``blocked`` event newer than any breaker park makes the card
     deliberate even when a crash error is still stamped on it (the measured
     85-card pattern: breaker parks, the worker classifies ``needs_input``).
+
+    ``ignore_archived_parent`` answers the counterfactual the archived-parent
+    LOG needs: which class this card is once the parent rule stops
+    pre-empting, so the line can say WHY the card is blocked. Only the
+    logger passes it; no decision path may — Evan's rule must never be
+    bypassed by the answer it changes.
     """
     error = (task.get("last_failure_error") or "").strip()
     latest = _latest_block_event_kind(conn, task["id"])
-    if _has_archived_parent(conn, task["id"]):
+    if not ignore_archived_parent and _has_archived_parent(conn, task["id"]):
         return "archived_parent", None, latest
     if not error:
         return "deliberate", None, latest
@@ -739,8 +756,9 @@ def _release_member(conn: sqlite3.Connection, task_id: str) -> bool:
 # ---------------------------------------------------------------------------
 
 class _WarnOnceGate:
-    """Log-only memory of which ``(board, task, action)`` states have already
-    been announced at WARNING. It lives in process memory on purpose: the
+    """Log-only memory of which state keys (e.g. ``(board, task, action,
+    cause)``) have already been announced. It lives in process memory on
+    purpose: the
     healer's real state machine (``healer_task_state``) must not learn
     logging concerns, and a gateway restart re-announcing each stuck card
     once is acceptable news. The defect this exists for (t_4e83d94a): a card
@@ -753,17 +771,18 @@ class _WarnOnceGate:
     A *pass* is one :func:`heal_board` call. Keys observed during the pass
     are collected; when the pass ends, any key the same board observed on the
     PREVIOUS pass but not this one is forgotten — that state just changed
-    (parent unarchived, card released, action differs) — so its next
-    appearance is news again and warns. No lock: the dispatcher heals one
+    (parent unarchived, card released, action or cause differs) — so its
+    next appearance is news again and announces. No lock: the dispatcher
+    heals one
     board per tick under its single-writer lock; a mid-pass exception leaves
     a stale collect bucket that the next ``begin_pass`` overwrites, and one
     extra full pass evicts it. Self-healing, log-only.
     """
 
     def __init__(self) -> None:
-        self._warned: set[tuple[str, str, str]] = set()
-        self._seen_by_board: dict[str, set[tuple[str, str, str]]] = {}
-        self._collect: dict[str, set[tuple[str, str, str]]] = {}
+        self._warned: set[tuple[str, ...]] = set()
+        self._seen_by_board: dict[str, set[tuple[str, ...]]] = {}
+        self._collect: dict[str, set[tuple[str, ...]]] = {}
 
     def begin_pass(self, board: str) -> None:
         self._collect[board] = set()
@@ -774,7 +793,7 @@ class _WarnOnceGate:
             self._warned.discard(gone)
         self._seen_by_board[board] = active
 
-    def should_announce(self, key: tuple[str, str, str]) -> bool:
+    def should_announce(self, key: tuple[str, ...]) -> bool:
         self._collect.setdefault(key[0], set()).add(key)
         if key in self._warned:
             return False
@@ -791,23 +810,114 @@ class _WarnOnceGate:
 
 #: The only gated line today. Both heal_archived_parent sites (the
 #: archived_parent handler and the group-release sweep) go through it, so
-#: one (board, task, action) state yields exactly one WARNING per change.
+#: one (board, task, action, cause) state yields exactly one announcement
+#: per change.
 _ARCHIVED_PARENT_GATE = _WarnOnceGate()
 
+#: Causes for which the healer leaves a card blocked even with a LIVE
+#: parent (``heal_deliberate``/``heal_quota`` log at INFO themselves): the
+#: healer was never going to touch this card, so an archived parent is not
+#: what strands it, and the announcement is news, not an alarm — INFO.
+#: Every other cause (crash, owner_fault, budget) is active handling the
+#: parent rule IS blocking: a genuinely stranded child — WARNING. (Evan,
+#: Dec 7 gateway-log review: "skipping a card because it is blocked for a
+#: legitimate reason does not warrant a warning".)
+_ARCHIVED_PARENT_INFO_CAUSES = frozenset({"deliberate", "quota"})
 
-def _log_archived_parent(board: Optional[str], task_id: str,
-                         action: str = "left_blocked") -> None:
-    """WARNING once per unchanged (board, task, action); DEBUG on repeats.
+#: Cap on free text embedded in a log line (a block reason, a crash error).
+#: Long enough for a verdict sentence, short enough that one line cannot
+#: eat the shipper budget t_4e83d94a exists to protect.
+_NOTE_MAX_CHARS = 120
+
+
+def _note_fragment(value: Optional[str]) -> str:
+    """Collapse free text into one line-safe, quote-safe fragment; '' when
+    there is nothing to say. Newlines/whitespace runs become single
+    spaces, double quotes become singles: the fragment rides inside a
+    ``key=\"…\"`` pair that DEBUG triage parses."""
+    if not value:
+        return ""
+    text = " ".join(str(value).split()).replace('"', "'")
+    if len(text) > _NOTE_MAX_CHARS:
+        text = text[:_NOTE_MAX_CHARS - 3].rstrip() + "..."
+    return text
+
+
+def _archived_parent_state(
+    conn: sqlite3.Connection, task: dict,
+    *, action: str = "left_blocked",
+) -> dict:
+    """Derive WHY this card sits blocked behind an archived parent, from
+    the board's own data alone (Evan: this is gateway behaviour; the answer
+    must be algorithmic, never hand-written prose).
+
+    ``cause`` is the class :func:`classify_blocked` would give the card if
+    the archived-parent rule did not pre-empt — the same classifier that
+    drives the healer's decisions, so the log line and the policy can
+    never drift apart. ``block_kind`` comes from ``tasks.block_kind`` and
+    ``reason`` from the newest ``blocked`` event payload (the kernel's own
+    bookkeeping); a breaker park has neither, and for crash/owner_fault the
+    ``error`` fragment carries the why instead.
+    """
+    tid = task["id"]
+    cause, _fp, _latest = classify_blocked(
+        conn, task, ignore_archived_parent=True)
+    row = conn.execute(
+        "SELECT block_kind FROM tasks WHERE id = ?", (tid,),
+    ).fetchone()
+    block_kind = row["block_kind"] if row is not None else None
+    reason = ""
+    if block_kind is not None:
+        erow = conn.execute(
+            "SELECT payload FROM task_events WHERE task_id = ?"
+            " AND kind = 'blocked' ORDER BY id DESC LIMIT 1",
+            (tid,),
+        ).fetchone()
+        if erow is not None:
+            try:
+                payload = json.loads(erow["payload"] or "{}")
+            except (TypeError, ValueError):
+                payload = {}
+            if isinstance(payload, dict):
+                reason = str(payload.get("reason") or "")
+    return {
+        "task_id": tid,
+        "action": action,
+        "cause": cause,
+        "block_kind": block_kind,
+        "reason": _note_fragment(reason),
+        "error": (_note_fragment(task.get("last_failure_error"))
+                  if cause in ("crash", "owner_fault") else ""),
+    }
+
+
+def _log_archived_parent(board: Optional[str], state: dict) -> None:
+    """Announce a derived state once, at the level its ``cause`` deserves;
+    unchanged repeats are DEBUG.
 
     The parseable prefix ``heal_archived_parent board=… task=… action=…``
-    is unchanged; suppressed repeats carry a trailing ``repeat=suppressed``
-    so DEBUG-level triage can still count them."""
-    key = (board or "default", task_id, action)
+    is unchanged; every line carries the derived ``cause=`` plus whichever
+    of ``block_kind=`` / ``reason="…"`` / ``error="…"`` explains the block,
+    so a reader never has to open the card to know why it is parked.
+    Suppressed repeats carry a trailing ``repeat=suppressed`` so DEBUG-
+    level triage can still count them."""
+    key = (board or "default", state["task_id"], state["action"],
+           state["cause"])
+    line = (f"heal_archived_parent board={key[0]} task={key[1]}"
+            f" action={key[2]} cause={key[3]}")
+    if state.get("block_kind"):
+        line += f" block_kind={state['block_kind']}"
+    if state.get("reason"):
+        line += f" reason=\"{state['reason']}\""
+    if state.get("error"):
+        line += f" error=\"{state['error']}\""
     if _ARCHIVED_PARENT_GATE.should_announce(key):
-        logger.warning("heal_archived_parent board=%s task=%s action=%s", *key)
+        logger.log(
+            (logging.INFO if state["cause"] in _ARCHIVED_PARENT_INFO_CAUSES
+             else logging.WARNING),
+            "%s", line)
     else:
-        logger.debug("heal_archived_parent board=%s task=%s action=%s"
-                     " repeat=suppressed", *key)
+        logger.debug("%s", line + " repeat=suppressed")
 
 
 def heal_board(
@@ -1244,10 +1354,11 @@ def _heal_one(
 # it needs (``**_ignored`` swallows the rest); a group the healer must not
 # touch is a two-line handler, not a branch someone must not delete later.
 
-def _on_archived_parent(_conn: sqlite3.Connection, **kw: Any) -> None:
-    result, board, tid = kw["result"], kw["board"], kw["tid"]
-    result.archived_parent.append({"task_id": tid})
-    _log_archived_parent(board, tid)
+def _on_archived_parent(conn: sqlite3.Connection, **kw: Any) -> None:
+    result, board = kw["result"], kw["board"]
+    state = _archived_parent_state(conn, kw["task"])
+    result.archived_parent.append(state)
+    _log_archived_parent(board, state)
 
 
 def _on_deliberate(_conn: sqlite3.Connection, **kw: Any) -> None:
@@ -1557,14 +1668,18 @@ def _release_group(
     not_released: list[str] = []
     for mid in json.loads(grp["members"] or "[]"):
         mrow = conn.execute(
-            "SELECT status, last_failure_error FROM tasks WHERE id = ?",
+            "SELECT status, last_failure_error, assignee FROM tasks WHERE id = ?",
             (mid,),
         ).fetchone()
         if mrow is None or mrow["status"] != "blocked":
             continue  # human already moved it
         if _has_archived_parent(conn, mid):
             not_released.append(mid)
-            _log_archived_parent(board, mid)
+            _log_archived_parent(board, _archived_parent_state(conn, {
+                "id": mid,
+                "last_failure_error": mrow["last_failure_error"],
+                "assignee": mrow["assignee"],
+            }))
             continue
         # Deliberate-block guard (re-check at RELEASE time, not merely at
         # open time: an agent may have re-typed the card while the incident

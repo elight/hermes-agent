@@ -1522,6 +1522,96 @@ def test_archived_parent_state_change_warns_again(conn, caplog) -> None:
     assert child_row is not None and child_row.status == "blocked"  # never touched
 
 
+def test_archived_parent_legitimate_block_is_info_with_cause(conn, caplog) -> None:
+    """Evan, Dec 7 gateway-log review (the-daily-messenger t_7e977c34):
+    ``heal_archived_parent ... action=left_blocked`` fired WARNING for a card
+    an agent had blocked ON PURPOSE (needs_input) while a human verdict was
+    pending. This class is left blocked with a LIVE parent too
+    (``heal_deliberate``, INFO): the legitimate block, not the archived
+    parent, is what parks the card — so it announces ONCE at INFO, and the
+    line derives why it is blocked from the board's own data: cause=,
+    block_kind=, reason=."""
+    parent = new_task(conn, title="parent")
+    child = new_task(conn, title="child", parents=[parent])
+    kb.add_comment(conn, parent, "ops", "test fixture parent\n\ndeliverable: none")
+    kb.complete_task(conn, parent, summary="done")
+    assert kb.archive_task(conn, parent)
+    assert kb.block_task(conn, child, reason="Evan picks one: close as accepted",
+                         kind="needs_input")
+
+    with caplog.at_level(logging.DEBUG, logger="hermes.kanban.healer"):
+        for i in range(3):
+            res = heal.heal_board(conn, board=_BOARD, now=10 ** 12 + i)
+            assert [a["task_id"] for a in res.archived_parent] == [child]
+        infos = _gated_lines(caplog, logging.INFO)
+        warns = _gated_lines(caplog, logging.WARNING)
+        debugs = _gated_lines(caplog, logging.DEBUG)
+
+    assert warns == [], f"legitimate block warned: {warns}"
+    assert len(infos) == 1, f"announced {len(infos)}x, want exactly 1"
+    assert "cause=deliberate" in infos[0]
+    assert "block_kind=needs_input" in infos[0]
+    assert 'reason="Evan picks one: close as accepted"' in infos[0]
+    assert len(debugs) == 2
+    assert all("repeat=suppressed" in ln for ln in debugs)
+    assert kb.get_task(conn, child).status == "blocked"  # decision unchanged
+
+
+def test_archived_parent_crash_park_warns_with_derived_cause(conn, caplog) -> None:
+    """The WARNING that stays WARNING: a breaker park behind an archived
+    parent is a child the ladder WOULD be climbing if Evan's rule allowed —
+    genuinely stranded. The line now names the class and the park's error,
+    derived not hand-written: ``cause=crash error="…"``. Pre-fix the line
+    said only action=left_blocked: why the card was parked was invisible
+    without opening the card."""
+    parent = new_task(conn, title="parent")
+    child = new_task(conn, title="child", parents=[parent])
+    kb.add_comment(conn, parent, "ops", "test fixture parent\n\ndeliverable: none")
+    kb.complete_task(conn, parent, summary="done")
+    assert kb.archive_task(conn, parent)
+    crash_park(conn, child, ERR_WORKER_LOST)
+
+    with caplog.at_level(logging.WARNING, logger="hermes.kanban.healer"):
+        res = heal.heal_board(conn, board=_BOARD, now=10 ** 12)
+
+    assert [a["task_id"] for a in res.archived_parent] == [child]
+    warns = _gated_lines(caplog, logging.WARNING)
+    assert len(warns) == 1
+    assert "cause=crash" in warns[0]
+    assert f'error="{heal._note_fragment(ERR_WORKER_LOST)}"' in warns[0]
+
+
+def test_archived_parent_retype_reannounces_at_new_level(conn, caplog) -> None:
+    """The production sequence of t_7e977c34 as a cause flip: the breaker
+    parks the child (WARNING, cause=crash — real news), then an agent
+    classifies the park as needs_input while a verdict is pending. The
+    derived class changed, and it deserves the lower level: one fresh
+    announcement at INFO carrying the reason, and never a second WARNING."""
+    parent = new_task(conn, title="parent")
+    child = new_task(conn, title="child", parents=[parent])
+    kb.add_comment(conn, parent, "ops", "test fixture parent\n\ndeliverable: none")
+    kb.complete_task(conn, parent, summary="done")
+    assert kb.archive_task(conn, parent)
+    crash_park(conn, child, ERR_WORKER_LOST)
+
+    with caplog.at_level(logging.INFO, logger="hermes.kanban.healer"):
+        heal.heal_board(conn, board=_BOARD, now=10 ** 12)
+        assert len(_gated_lines(caplog, logging.WARNING)) == 1
+
+        # The card's own blocker classifies the breaker park in place
+        # (the kernel admits this call on an untyped parked card).
+        assert kb.block_task(conn, child, reason="waiting on owner verdict",
+                             kind="needs_input")
+        res = heal.heal_board(conn, board=_BOARD, now=10 ** 12 + 1)
+
+    infos = _gated_lines(caplog, logging.INFO)
+    assert len(infos) == 1 and "cause=deliberate" in infos[0]
+    assert 'reason="waiting on owner verdict"' in infos[0]
+    assert len(_gated_lines(caplog, logging.WARNING)) == 1  # no second warning
+    assert [a["task_id"] for a in res.archived_parent] == [child]
+    assert kb.get_task(conn, child).status == "blocked"
+
+
 # ---------------------------------------------------------------------------
 # Dry run: reports intent, writes nothing
 # ---------------------------------------------------------------------------

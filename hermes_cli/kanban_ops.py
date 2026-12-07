@@ -265,7 +265,13 @@ def _cmd_heal(args: argparse.Namespace) -> int:
                 print(f"  quota    {r['task_id']} — quota/auth/cooldown wall,"
                       f" not retried")
             for r in res.archived_parent:
-                print(f"  hold     {r['task_id']} — parent archived, never released")
+                why = f"  cause={r.get('cause')}" if r.get("cause") else ""
+                if r.get("reason"):
+                    why += f"  reason=\"{r['reason']}\""
+                elif r.get("error"):
+                    why += f"  error=\"{r['error']}\""
+                print(f"  hold     {r['task_id']} — parent archived, never"
+                      f" released{why}")
             print(f"  deliberate: {len(res.deliberate)} card(s) left untouched")
     if args.json:
         _print_json(rows)
