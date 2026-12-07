@@ -118,6 +118,37 @@ def test_client_that_never_pings_is_never_idle_closed(monkeypatch):
     assert 1011 not in [code for code, _ in ws.close_calls]
 
 
+def test_non_heartbeat_frames_never_arm_the_watchdog(monkeypatch):
+    """Arm-condition mutation guard (t_1b49b67b): any inbound frame refreshes ``last_inbound``, but
+    ONLY a ``_WS_READER_HEARTBEAT_RESULTS`` method may set ``ping_seen``. The never-pings test sends
+    zero frames, so it cannot see a mutant that arms on *any* frame; this one drives an ordinary
+    (non-heartbeat) request through the full reader->dispatcher->reply lane, then goes silent far
+    past the deadline. A watchdog armed by ordinary frames would 1011 this leg like a zombie."""
+    _idle(monkeypatch, idle_s=1.0, check_s=0.02)
+    clock = _FakeClock()
+    monkeypatch.setattr(ws_mod, "time", clock)
+    inbound: asyncio.Queue = asyncio.Queue()
+    ws = _ScriptedWS(inbound)
+
+    async def main():
+        task = asyncio.create_task(ws_mod.handle_ws(ws))
+        inbound.put_nowait(json.dumps(
+            {"jsonrpc": "2.0", "id": "nh-1", "method": "ping.not.really", "params": {}}))
+        # Match the reply by request id (gateway.ready also lands in ws.sent): proof the frame ran
+        # the whole lane — activity-stamped, replied -32601 — and still did not arm the reaper.
+        await async_wait_until(lambda: any(m.get("id") == "nh-1" for m in ws.sent),
+                               what="non-heartbeat reply nh-1")
+        clock.advance(5.0)  # 5x the fake-time deadline of silence after an ordinary frame
+        await asyncio.sleep(0.1)  # ~5 watchdog wakes at the 0.02s real check interval
+        assert 1011 not in [code for code, _ in ws.close_calls], \
+            "ordinary frames must never arm the heartbeat-silence reaper"
+        inbound.put_nowait(None)  # client leaves on its own
+        await asyncio.wait_for(task, timeout=3.0)
+
+    asyncio.run(main())
+    assert 1011 not in [code for code, _ in ws.close_calls]
+
+
 class _FakeClock:
     """Monkeypatched over ws_mod.time: ws.py touches only ``time.monotonic()`` (init, note_inbound,
     the watchdog, and the throttled dashboard touch), so a stepped clock makes idle-deadline behavior
