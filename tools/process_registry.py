@@ -29,7 +29,7 @@ from hermes_cli.config import get_hermes_home
 
 from gateway.systemd_scope import (
     _IS_LINUX, _build_systemd_scope_argv, _is_supervised_gateway_process, _stop_systemd_unit,
-    _systemd_run_user_scope_available, systemd_user_bus_env)
+    _systemd_run_user_scope_available, _warn_scope_degraded_once, systemd_user_bus_env)
 
 from agent.completion_notices.rendering import (
     format_process_notification, heartbeat_output_tail, is_child_process_notification, should_surface_notification)
@@ -41,7 +41,13 @@ from tools.process_registry_termination import ProcessTerminationMixin
 from tools.process_registry_results import load_completed_results, save_completed_result
 from tools.process_registry_env_log import fallback_exit_code, log_delta_command, parse_log_delta_reply
 from tools.process_registry_wsl import _is_wsl_launcher_command
-from tools.process_registry_wait import max_wait_timeout
+from tools.process_registry_cgroup import (
+    ProcessScopeOomMixin,
+    _worker_memory_max_bytes,
+    runs_under_supervised_gateway as _runs_under_supervised_gateway,
+)
+from tools.process_registry_wait import max_wait_timeout, process_deadline_floor
+from tools.process_registry_redaction import _redact_process_result  # moved for the file cap; re-export keeps old bindings/patch targets live
 
 logger = logging.getLogger(__name__)
 
@@ -195,6 +201,11 @@ class ProcessSession:
     # The last stop of ``systemd_unit`` failed, so its descendants may still be alive; bulk
     # cleanup retries the stop even after the session finished.
     _scope_stop_pending: bool = field(default=False, repr=False)
+    # The job's systemd scope recorded a kernel OOM kill (latched; the transient scope
+    # directory is collected shortly after the job dies). See ProcessScopeOomMixin.
+    _oom_seen: bool = field(default=False, repr=False)
+    # MemoryMax (bytes) applied to the scope at spawn, for the OOM note's number.
+    _scope_memory_max: int = field(default=0, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _reader_thread: Optional[threading.Thread] = field(default=None, repr=False)
     _reader_finish_requested: threading.Event = field(default_factory=threading.Event, repr=False)
@@ -263,7 +274,7 @@ _WSL_CHAIN_NOTE = (
 )
 
 
-class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOutputLogMixin, ProcessOwnershipMixin, ProcessEnvScopeMixin):
+class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOutputLogMixin, ProcessOwnershipMixin, ProcessEnvScopeMixin, ProcessScopeOomMixin):
     """In-memory registry of running and finished background processes.
     Thread-safe: accessed from executor threads (terminal_tool, process handlers),
     the gateway asyncio loop (watchers, reset checks) and the cleanup thread."""
@@ -702,21 +713,25 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
 
     def _scope_argv(self, session: ProcessSession, safe_command: str, unit_suffix: str, label: str) -> list[str]:
         """Login-shell argv for *safe_command* (parity with LocalEnvironment: rc files
-        sourced, user tools on PATH), wrapped in a transient systemd scope when we are
-        the supervised gateway (own cgroup: an OOM kills only the worker, not the
-        gateway and its messaging control plane)."""
+        sourced, user tools on PATH), wrapped in a transient systemd scope when this
+        process runs inside the supervised gateway's cgroup — the gateway itself or a
+        descendant such as a managed worker (own cgroup: an OOM kills only the worker,
+        not the gateway and its messaging control plane)."""
         argv = [_find_shell(), "-lic", f"set +m; {safe_command}"]
-        # This applies to both pipe mode and the PTY path above. See #70716.
-        in_supervised_gateway = _IS_LINUX and _is_supervised_gateway_process()
+        # This applies to both pipe mode and the PTY path above. See #70716, t_0deb97a1.
+        in_supervised_gateway = _IS_LINUX and _runs_under_supervised_gateway()
         if in_supervised_gateway and _systemd_run_user_scope_available():
             session.systemd_unit = f"hermes-worker-{unit_suffix}.scope"
+            session._scope_memory_max = _worker_memory_max_bytes()
             return _build_systemd_scope_argv(argv, unit_suffix=unit_suffix)
         if in_supervised_gateway:
-            # Under a supervisor but no private cgroup: a worker OOM can still take
-            # the whole gateway down.
-            logger.debug(
-                "%s background executor not isolated in a systemd scope "
-                "(systemd-run --user unavailable); worker shares the gateway cgroup.", label)
+            # Loud once per process: silently sharing the gateway cgroup is how one
+            # runaway test sweep throttled the gateway for four hours (t_0deb97a1).
+            _warn_scope_degraded_once(
+                f"{label} background job is not isolated in a systemd scope "
+                "(systemd-run --user --scope unavailable)",
+                consequence="the job shares the gateway cgroup: a runaway job throttles "
+                "the gateway and every other job with it (see loginctl enable-linger)")
         return argv
 
     @staticmethod
@@ -1002,7 +1017,9 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                 logger.warning("%s wait failed; leaving process tracked: %s", label, e)
                 return
             logger.warning("%s wait failed; recording known exit status: %s", label, e)
-        self._finish_exited(session, exit_code())
+        # Translate a scope memory-cap death into a named verdict before the
+        # completion publishes (t_0deb97a1: a silent -1 hid the OOM kill).
+        self._finish_exited(session, *self._scope_oom_verdict(session, exit_code()))
 
 
     def _env_poller_loop(self, session: ProcessSession, env: Any, log_path: str, pid_path: str, exit_path: str):
@@ -2162,29 +2179,3 @@ def transform_process_output(output: str, *, command: str, returncode: Optional[
     ``env_type`` is not recorded per process, so it is passed empty."""
     from tools.terminal_tool_result import _apply_output_transform_hook
     return _apply_output_transform_hook(command, output, returncode, task_id or "", "")
-
-
-def _redact_process_result(result: dict) -> dict:
-    """Transform, then redact secrets from background-process output before it reaches the
-    model, session.db and CLI, mirroring the foreground ``terminal`` pipeline (hook first,
-    redaction after) so the two surfaces can't diverge. Respects ``security.redact_secrets``;
-    ``redact_terminal_output`` picks ``code_file`` from the recorded command.
-
-    The command string itself is also redacted in case it carried an inline credential. See #43025.
-    """
-    if not isinstance(result, dict):
-        return result
-    from agent.redact import redact_sensitive_text, redact_terminal_output
-
-    command = result.get("command") or ""
-    # The hook's task_id is the process OWNER's (poll/log/wait results carry only session_id).
-    task_id = str(result.get("task_id") or "")
-    if not task_id and (session := process_registry.get(str(result.get("session_id") or ""))) is not None:
-        task_id = str(getattr(session, "task_id", "") or "")
-    for key in ("output", "output_preview"):
-        if isinstance(value := result.get(key), str) and value:
-            value = transform_process_output(value, command=command, returncode=result.get("exit_code"), task_id=task_id)
-            result[key] = redact_terminal_output(value, command)
-    if isinstance(command, str) and command:
-        result["command"] = redact_sensitive_text(command, code_file=True)
-    return result

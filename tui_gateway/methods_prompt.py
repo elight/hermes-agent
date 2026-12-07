@@ -1346,9 +1346,17 @@ def _(rid, params: dict) -> dict:
     return _ok(rid, {"status": "expired"})
 
 
+# Approval RPCs resolve with _sess_building, never _sess: the bodies read only
+# session["session_key"] and hand it to tools/approval.py (a lock-guarded table),
+# none touches the agent — and they run inline on the socket's serial lane, so a
+# 30 s wait there starves every frame queued behind, heartbeat included (the
+# reconnect loop of t_37db4569). An approval cannot pre-exist its agent, so the
+# honest cold-session answer is the empty table; and a session RE-building after
+# a resume may hold real pending approvals, which must stay answerable during
+# the rebuild. Same rule _sess_building documents for the attach RPCs.
 @method("approval.pending")
 def _(rid, params: dict) -> dict:
-    session, err = _sess(params, rid)
+    session, err = _sess_building(params, rid)
     if err:
         return err
     return _approval_reply(
@@ -1357,7 +1365,7 @@ def _(rid, params: dict) -> dict:
 
 @method("approval.received")
 def _(rid, params: dict) -> dict:
-    session, err = _sess(params, rid)
+    session, err = _sess_building(params, rid)
     if err:
         return err
     if not isinstance(request_id := params.get("request_id"), str) or not request_id:
@@ -1368,7 +1376,10 @@ def _(rid, params: dict) -> dict:
 
 @method("approval.respond")
 def _(rid, params: dict) -> dict:
-    session, err = _sess(params, rid)
+    # Nothing to resolve while the agent is still building: the table answers
+    # resolved=0 (the same not-found shape a stale request_id gets), which lets
+    # the client settle its card instead of timing the socket to death.
+    session, err = _sess_building(params, rid)
     if err:
         # Session-not-found (4001) only: resolve by durable identity before failing.
         if (err.get("error") or {}).get("code") != 4001:

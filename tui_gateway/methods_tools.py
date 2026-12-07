@@ -284,9 +284,18 @@ _rpc("process.list", 5010, live_session=True)(
     lambda rid, params, session: _ok(rid, {"processes": _session_processes(session)}))
 
 
-@_rpc("process.kill", live_session=True, fail_code=5010)
-def _(rid, params: dict, session) -> dict:
-    """Kill ONE background process, scoped to the caller's session (unlike process.stop's kill_all)."""
+@_rpc("process.kill", fail_code=5010)
+def _(rid, params: dict) -> dict:
+    """Kill ONE background process, scoped to the caller's session (unlike process.stop's kill_all).
+
+    Resolves with ``_sess_building``, not ``_sess``: the body reads only
+    ``session_key`` and the process-global registry, and background processes
+    outlive the agent that started them — a kill must land while the agent is
+    (re-)building. Waiting here would stall the socket's serial lane behind a
+    cold build (the approval-RPC reconnect loop class, t_37db4569)."""
+    session, err = _sess_building(params, rid)
+    if err:
+        return err
     proc_id = str(params.get("process_id") or "")
     if not proc_id:
         return _err(rid, 4012, "process_id required")
@@ -1674,46 +1683,6 @@ def _(rid, params: dict) -> dict:
 
 
 # ─── Plugins ─────────────────────────────────────────────────────────────────
-def _plugin_rows() -> list[dict]:
-    pc = _tools_mod("hermes_cli.plugins_cmd")
-    cat = _tools_mod("hermes_cli.plugins_cmd_catalog")
-    enabled, disabled = pc._get_enabled_set(), pc._get_disabled_set()
-    # pins power the desktop's "Update to <pin>" affordance; titles are the server-sentence display
-    # names. One live-catalog resolution for the whole listing (see ``catalog_rows_maps``).
-    pins, versions, titles = cat.catalog_rows_maps()
-    ref_pins = pc._read_install_metadata()  # ``--ref`` installs: pinned_sha so the desktop can show the pin
-    # git installs the last update check found behind (the gateway's daily check or `check-updates`); no
-    # network here — the listing must stay fast.
-    git_updates = _tools_mod("hermes_cli.plugins_cadence").cached_git_updates(ref_pins)
-    out = []
-    active = pc._category_active_names()
-    owned_tools = _plugin_tool_ownership()
-    for name, version, desc, source, _dir, key in sorted(pc._discover_all_plugins()):
-        # Bundled backends/platforms/providers and the live memory provider run without an explicit
-        # enable: _plugin_status reports the truthful default instead of "not enabled" (reads as OFF).
-        status = pc._plugin_status(name, enabled, disabled, key=key, source=source, dir_path=_dir, active=active)
-        # key = canonical registry key (names collide across category dirs); portable = Agent Plugins v1.
-        # ``has_desktop_half``: the package also ships a Desktop UI half (``desktop_source``: a root or
-        # ``desktop/`` plugin.js). The app pairs its app-level copy of that half with this ONE row.
-        _dir_path = Path(str(_dir)) if _dir else None
-        portable = pc._is_portable_plugin_dir(_dir)
-        out.append({
-            "name": name, "key": key, "version": str(version or ""), "description": desc or "",
-            "source": source, "status": status, "portable": portable,
-            "install_dir": str(_dir_path) if _dir_path else "",
-            "has_desktop_half": bool(_dir_path and _tools_mod("hermes_cli.desktop_plugin_halves").desktop_source(_dir_path)),
-            # Manifest ``config_schema`` + current values: the Plugins hub renders these as a form.
-            "settings_schema": _tools_mod("hermes_cli.plugins_settings").plugin_settings_fields(key, _dir_path),
-            "servers": _plugin_server_rows(_dir_path, key, portable=portable, catalog_titles=titles),
-            # Tools this package's own code registered: Desktop's tool-media renderer ownership check.
-            "tools": owned_tools.get(key, []),
-            **cat.catalog_row_fields(_dir, pins, versions),
-            **({"update_available": True, "update_target": target}
-               if _dir_path and (target := git_updates.get(_dir_path.name)) else {}),
-            **({"pinned_sha": sha} if (sha := pc.pinned_revision(name, ref_pins)) else {})})
-    return out
-
-
 # Latest ``on_plugin_loaded`` summaries by plugin name — the TUI server's own subscription, so an
 # install/toggle/update result reports what the load actually activated (#87770). One listener per manager.
 _plugin_activations: dict = {}

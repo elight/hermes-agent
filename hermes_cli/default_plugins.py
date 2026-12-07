@@ -717,6 +717,23 @@ def install_and_record(*, say: Callable[[str], None] = print, wait: float = 900.
         return outcome
 
 
+def _refresh_settled_sig(root: Path) -> None:
+    """Re-stamp the settled marker's live-cache signature after a verified settled pass.
+
+    The slow verification path runs exactly when the pinned signature no longer matches the live cache;
+    once it has verified settled again, not recording the current signature leaves every later start on
+    the slow path forever (only a real install pass rewrites the marker). Only a marker already valid
+    for this revision is refreshed; concurrent writers rename atomically and converge on the same value.
+    """
+    path = _state(root, "settled")
+    rec = _read_settled_record(path)
+    sig = _live_cache_signature()
+    if sig is None or sig == rec["live_cache_sig"] or rec["defaults_hash"] is None or rec["identity"] != _identity():
+        return
+    _write_settled(path, rec["identity"], rec["defaults_hash"],
+                   default_names=rec["defaults"], live_cache_sig=sig)
+
+
 def step_install_default_plugins() -> dict:
     """Boot-bootstrap step, never blocking startup on the network: owed until a pass reports every default
     settled for this revision AND recorded in every allowed home for the cached catalog's default set;
@@ -745,6 +762,7 @@ def step_install_default_plugins() -> dict:
                     and saved_hash == _defaults_hash(cached_entries)
                     and _all_recorded(allowed_homes, cached_entries)
                 ):
+                    _refresh_settled_sig(root)
                     return {"ok": True}
         return {"ok": True, "spawned": spawn_install(), "owed": True}
     except (OSError, ValueError) as exc:  # unreadable profiles dir, failed spawn: still owed, retried next boot

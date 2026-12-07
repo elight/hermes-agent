@@ -208,7 +208,7 @@
     "kind": "bare_which"
   },
   {
-    "path": "hermes_cli/kanban_db_dispatch.py",
+    "path": "hermes_cli/kanban_db_dispatch/__init__.py",
     "symbol": "_resolve_hermes_argv",
     "kind": "bare_which"
   },
@@ -293,7 +293,7 @@
     "kind": "bare_which"
   },
   {
-    "path": "hermes_cli/profiles.py",
+    "path": "hermes_cli/profiles/__init__.py",
     "symbol": "create_wrapper_script",
     "kind": "bare_which"
   },
@@ -502,6 +502,11 @@
   {
     "path": "gateway/systemd_scope.py",
     "symbol": "_systemd_run_user_scope_available",
+    "kind": "bare_which"
+  },
+  {
+    "path": "tools/process_registry_cgroup.py",
+    "symbol": "scope_oom_killed_journal",
     "kind": "bare_which"
   },
   {

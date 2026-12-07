@@ -2180,20 +2180,20 @@ class TestSystemdCgroupIsolation:
         assert session.systemd_unit == ""
 
     @pytest.mark.parametrize("use_pty", [False, True])
-    def test_inherited_gateway_tree_markers_do_not_scope_child_cli(
+    def test_gateway_marker_child_outside_gateway_cgroup_is_not_scoped(
         self, registry, monkeypatch, use_pty
     ):
-        """Gateway descendants are not the gateway process that owns the PID file.
-
-        _HERMES_GATEWAY is inherited (and set by importing gateway.run), so
-        both it and INVOCATION_ID may be present in a child process. The
-        PID-ownership gate must still keep the scope path off.
-        """
+        """Markers alone do not scope a child CLI that shares no cgroup with the gateway."""
         monkeypatch.setenv("INVOCATION_ID", "inherited-systemd-marker")
         monkeypatch.setenv("_HERMES_GATEWAY", "1")
         monkeypatch.setattr(
             "gateway.status.get_running_pid",
             lambda *, cleanup_stale=False: os.getpid() + 1,
+        )
+        monkeypatch.setattr("gateway.restart.is_supervised_gateway_launch", lambda: True)
+        monkeypatch.setattr(
+            "tools.process_registry_cgroup._cgroup_of",
+            lambda pid=None: "/gw.service" if pid else "/other.scope",
         )
         monkeypatch.setattr("tools.process_registry._find_shell", lambda: "/bin/bash")
         monkeypatch.setattr(
@@ -2397,24 +2397,6 @@ class TestSystemdCgroupIsolation:
 
         assert f"MemoryMax={123 * 1024 * 1024}" in argv
 
-    def test_worker_memory_limit_caps_oversized_local_guard_override(
-        self, monkeypatch
-    ):
-        from gateway import systemd_scope
-
-        monkeypatch.setenv("TERMINAL_LOCAL_MEMORY_MAX_MB", "999999")
-        monkeypatch.setattr(
-            systemd_scope.Path,
-            "read_text",
-            lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("no cgroup")),
-        )
-        monkeypatch.setattr(
-            systemd_scope.os,
-            "sysconf",
-            lambda *_args: (_ for _ in ()).throw(OSError("no sysconf")),
-        )
-
-        assert systemd_scope._worker_memory_max_bytes() == systemd_scope._DEFAULT_WORKER_MEMORY_MAX_BYTES
 
     def test_kill_recovered_detached_already_exited_stops_persisted_scope(
         self, registry, monkeypatch

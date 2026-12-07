@@ -960,7 +960,7 @@ class GatewaySessionCommandsMixin:
                     session_entry.session_id, new_session_id, compressed):
                 raise RuntimeError(f"failed to persist compressed transcript for session {new_session_id}")
             session_entry.session_id = new_session_id
-            await self.async_session_store._save()
+            await self.async_session_store._save_entries()  # off-lock persist (t_7c5ed02d)
             await asyncio.to_thread(self._sync_telegram_topic_binding, source, session_entry,
                                     reason="compress-command")
         elif not getattr(tmp_agent, "_last_compaction_in_place", False):
