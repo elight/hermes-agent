@@ -566,6 +566,18 @@ const sidebars: SidebarsConfig = {
                 },
                 {
                   type: 'category',
+                  label: 'review',
+                  key: 'skills-optional-review',
+                  collapsed: true,
+                  items: [
+                    'user-guide/skills/optional/review/review-architect1-review',
+                    'user-guide/skills/optional/review/review-architect2-review',
+                    'user-guide/skills/optional/review/review-correctness-review',
+                    'user-guide/skills/optional/review/review-test-review',
+                  ],
+                },
+                {
+                  type: 'category',
                   label: 'security',
                   key: 'skills-optional-security',
                   collapsed: true,
