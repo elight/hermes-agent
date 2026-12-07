@@ -34,7 +34,7 @@ def test_kanban_page_renders(logged_in_page):
     """Seed: the Kanban plugin page opens without crashing the app."""
     from playwright.sync_api import expect
 
-    logged_in_page.get_by_role("link", name="Kanban").click()
+    logged_in_page.get_by_role("link", name="Kanban", exact=True).click()
     logged_in_page.wait_for_url("**/kanban**", wait_until="networkidle")
     expect(logged_in_page.get_by_role("navigation", name="Navigation")).to_be_visible()
 
@@ -43,6 +43,8 @@ def test_sessions_page_renders(logged_in_page):
     """Seed: the Sessions page opens and lists (possibly zero) sessions."""
     from playwright.sync_api import expect
 
-    logged_in_page.get_by_role("link", name="Sessions").click()
+    # exact=True: the sidebar "Sessions" link vs the "Gateway Status: ...
+    # Active Sessions: 0" status link both substring-match (live aria tree).
+    logged_in_page.get_by_role("link", name="Sessions", exact=True).click()
     logged_in_page.wait_for_url("**/sessions**", wait_until="networkidle")
     expect(logged_in_page.get_by_role("navigation", name="Navigation")).to_be_visible()
