@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- +74 lines of test-isolation fixtures for gateway-cgroup hermeticity (t_f96e9788); the additions cannot live elsewhere (they pin spawn-path probes and the cgroup-gate axes exercised only by this file's tests), the folder-split remedy is a dedicated refactor disproportionate for a test-isolation rider, and this file is an active fork-sync conflict hotspot where a split would fan out the collision surface.
 """Tests for tools/process_registry.py — ProcessRegistry query methods, pruning, checkpoint."""
 
 import json
@@ -41,6 +42,43 @@ def _reset_systemd_scope_cache():
     _pr._SYSTEMD_SCOPE_AVAILABLE = False
     yield
     _pr._SYSTEMD_SCOPE_AVAILABLE = original
+
+
+@pytest.fixture(autouse=True)
+def _hermetic_payload_probe(tmp_path, monkeypatch):
+    """Keep the spawn-path payload probe out of the real Hermes home (t_f96e9788).
+
+    Every ``spawn_local`` sanitizes the child env, and the PATH step asks pm
+    for the sealed-payload manifest sitting BESIDE the project root
+    (``<root>/../manifest.json``, tools/environments/local.py
+    ``_resolve_hermes_bin_dir``). When pytest runs from a checkout inside
+    ``~/.hermes`` — kanban dispatcher worktrees, any gateway-hosted session,
+    none of which CI reproduces — that sibling lives inside the guarded home,
+    and tests/home_io_guard.py turns the probe's tolerated OSError miss into a
+    fatal AssertionError on every spawn. Resolve the project root from a
+    tempdir instead: the probe misses exactly as it does from a neutral
+    checkout and falls through to the same ``which hermes`` fallback. The
+    module cache is pinned to unset per test so an ambient resolution can
+    never leak in or out. ``pm``'s own resolver is ``__file__``-based (an
+    editable install puts it inside the checkout) and cannot be redirected
+    that way: ``HERMES_RUNTIME_DIR`` pins ``pm.environments.store_root``
+    through its documented override, and ``pm.paths.store_root`` is patched
+    too because some tests spawn under ``patch.dict(os.environ, ...,
+    clear=True)`` where only the attribute patch survives. Both point at
+    tempdirs — the same miss a neutral checkout gets, without ever statting
+    the guarded tree.
+    """
+    import pm.paths as _pm_paths
+    import tools.environments.local as _local_env
+
+    fake_root = tmp_path / "payload-probe-root"
+    fake_root.mkdir()
+    fake_runtime = tmp_path / "runtime-store"
+    monkeypatch.setenv("HERMES_RUNTIME_DIR", str(fake_runtime))
+    monkeypatch.setattr(_pm_paths, "store_root", lambda: fake_runtime)
+    monkeypatch.setattr(_local_env, "project_root_str", lambda: str(fake_root))
+    monkeypatch.setattr(_local_env, "_HERMES_BIN_DIR", _local_env._SENTINEL)
+    monkeypatch.setattr(_local_env, "_HERMES_BIN_DIR_IS_PAYLOAD", False)
 
 
 def _make_session(
@@ -1986,10 +2024,40 @@ class TestSystemdCgroupIsolation:
     ENTIRE gateway cgroup, taking down the messaging control plane.
     """
 
+    @pytest.fixture(autouse=True)
+    def _neutral_ambient_gateway(self, monkeypatch):
+        """Neutralize the ambient supervised-gateway identity (t_f96e9788).
+
+        ``runs_under_supervised_gateway`` consults the real process env and
+        ``/proc/self/cgroup``, not just the PID axis the older tests mock.
+        When pytest itself runs inside the supervised gateway's cgroup
+        (kanban / gateway-hosted sessions — CI containers never do), the real
+        answer is True and leaks past any single-axis mock, silently flipping
+        the wrap/no-wrap decision these tests exist to pin. Pin EVERY input of
+        the gate to "not the gateway" here: marker env, supervised-launch,
+        gateway PID, and the cgroup comparison. Tests that mean to BE the
+        gateway re-arm the axes they care about via their own monkeypatch
+        (applied after this fixture).
+        """
+        for marker in ("_HERMES_GATEWAY", "HERMES_SUPERVISED_CHILD", "INVOCATION_ID"):
+            monkeypatch.delenv(marker, raising=False)
+        monkeypatch.setattr(
+            "gateway.restart.is_supervised_gateway_launch", lambda *a, **k: False)
+        monkeypatch.setattr(
+            "gateway.status.get_running_pid", lambda *, cleanup_stale=False: None)
+        monkeypatch.setattr(
+            "tools.process_registry_cgroup._cgroup_of", lambda pid=None: "")
+
     @pytest.fixture()
     def _gateway_identity(self, monkeypatch):
-        """Opt-in: mark this test as running AS the live gateway process."""
+        """Opt-in: mark this test as running AS the live gateway process.
+
+        Arms every axis ``runs_under_supervised_gateway`` consults (marker
+        env, supervised-launch, gateway PID == us) on top of the class's
+        ambient neutralization (t_f96e9788)."""
         monkeypatch.setenv("_HERMES_GATEWAY", "1")
+        monkeypatch.setattr(
+            "gateway.restart.is_supervised_gateway_launch", lambda *a, **k: True)
         monkeypatch.setattr(
             "gateway.status.get_running_pid",
             lambda *, cleanup_stale=False: os.getpid(),
@@ -2121,6 +2189,13 @@ class TestSystemdCgroupIsolation:
             "gateway.restart.is_gateway_supervisor_process",
             lambda environ=None: False,
         )
+        # The gate grew past the strict-PID check: pin the cgroup-gate axes
+        # too, or the ambient answer leaks through in gateway-cgroup test
+        # sessions (t_f96e9788 — this test mocked only the pre-#176 axis).
+        monkeypatch.setattr(
+            "gateway.restart.is_supervised_gateway_launch", lambda *a, **k: False)
+        monkeypatch.setattr(
+            "tools.process_registry_cgroup._cgroup_of", lambda pid=None: "")
 
         with (
             patch("subprocess.Popen", side_effect=fake_popen),

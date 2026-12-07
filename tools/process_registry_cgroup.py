@@ -24,7 +24,6 @@ logger = logging.getLogger(__name__)
 
 _MIN_WORKER_MEMORY_MAX_BYTES = 64 * 1024 * 1024
 _DEFAULT_WORKER_MEMORY_MAX_BYTES = 1024 * 1024 * 1024
-_WORKER_MEMORY_MAX_CAP_BYTES = 4 * 1024 * 1024 * 1024
 # config.yaml ``terminal.local_memory_max_mb`` default: what the old hard cap allowed.
 # Raising it is a written operator decision, never an incident reflex: during t_0deb97a1
 # raising the gateway cgroup from 20 GiB to 40 GiB made the stall strictly worse.
@@ -195,7 +194,11 @@ def scope_oom_killed_journal(unit: str) -> bool:
         return False
     try:
         result = subprocess.run(
-            ["journalctl", "--user", "-u", unit, "-n", "20", "--no-pager", "--output=cat"],
+            # -n 200, not -n 20: a scope that logs a burst AFTER its OOM line
+            # (shell traps, runtime flushes) would push the evidence past a
+            # small tail window (t_f96e9788 review nit). ``--output=cat`` keeps
+            # 200 lines cheap, and this runs only after a death-shaped exit code.
+            ["journalctl", "--user", "-u", unit, "-n", "200", "--no-pager", "--output=cat"],
             capture_output=True, text=True, timeout=5, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return False
