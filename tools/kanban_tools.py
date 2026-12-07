@@ -800,6 +800,15 @@ def _handle_complete(args: dict, **kw) -> str:
                 f"kanban_complete blocked: {empty_err}. Your task is still in-flight (no state "
                 f"change). Retry kanban_complete with a non-empty summary or result describing "
                 f"what was done.")
+        except kb.DeployerSeatVerdictError as seat_err:
+            # Ship-chain seat refusal (#t_3c111494): the decider's complete is a
+            # hand-off on boards with kanban.reviewer_roles, and it needs the
+            # contract verdict line (go) or must become request_changes (no-go).
+            return tool_error(
+                f"kanban_complete refused: {seat_err}. Nothing changed and your review run "
+                f"is still open. If you approve: retry kanban_complete with the contract "
+                f"line quoted above as the summary's FIRST line, followed by your review "
+                f"evidence. If you do not approve: kanban_request_changes.")
         task = kb.get_task(conn, tid)
         if not ok:
             # complete_task reports every refusal as bare False; a reopened or
@@ -832,6 +841,16 @@ def _handle_complete(args: dict, **kw) -> str:
             _check(False, (task.last_failure_error if task else None) or
                    f"could not complete {tid} (unknown id, stale run, or already terminal)")
         run = kb.latest_run(conn, tid)
+        if task is not None and task.status != "done":
+            # Decider-seat hand-off (#t_3c111494): the verdict comment landed and
+            # the card was reassigned to the deployer seat; the kernel returning
+            # True means the hand-off persisted, NOT that the card is done.
+            # Report the real state or the decider believes it shipped.
+            return _ok(task_id=tid, handoff=True, status=task.status, assignee=task.assignee,
+                       note=(f"Verdict recorded as a board comment by @{run.profile if run else 'reviewer'}. "
+                             f"The card is NOT done: @{task.assignee} now runs the deploy gate, "
+                             "merges, and completes it once GitHub reports the PR's mergedAt. "
+                             "Do not complete again — your review run is closed."))
         # Artifact staging is atomic with the completion write, so a worker that
         # read `kanban_attachments` before completing saw an empty list and has
         # no way to observe what its completion just registered (#117360).
@@ -953,7 +972,23 @@ def _handle_request_review(args: dict, **kw) -> str:
                 f"kanban_request_review with the same handoff.")
         _check(ok, f"could not request review for {tid}: "
                    f"{fail_reason or 'unknown id or not in running/ready'}")
-        return _ok_landed(kb, conn, tid, "review")
+        extra: dict = {}
+        try:
+            from hermes_cli import reviewer_roles
+
+            decider, deployer = reviewer_roles.seat_profiles()
+        except Exception:  # health: allow BLE001 -- advisory text only; a seat-table fault must never fail a review request
+            logger.warning("kanban_request_review: deployer-seat context unavailable", exc_info=True)
+            decider = deployer = ""
+        if decider and deployer:
+            # Advisory only — the kernel enforces the chain at the decider's
+            # complete. Telling the author up front beats a surprised reviewer.
+            extra["ship_chain"] = (
+                f"This board runs the ship chain: the reviewer's approval summary must "
+                f"start with `[{decider}] VERDICT: go`, which hands the card to @{deployer} "
+                f"(deploy gate → merge → completion gated on the PR's mergedAt); a no-go "
+                f"goes back via kanban_request_changes. docs/ops/deploy-runbook.md.")
+        return _ok_landed(kb, conn, tid, "review", **extra)
 
 
 @_kanban_handler("kanban_request_changes")

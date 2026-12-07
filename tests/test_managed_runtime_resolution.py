@@ -37,7 +37,7 @@ from hermes_agent.compat.paths import original_path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MODULE_MARKER = "<module>"
-_RESOLUTION_ALLOWLIST_PATH = REPO_ROOT / "tests/fixtures/resolution_allowlist.json"
+_RESOLUTION_ALLOWLIST_DIR = REPO_ROOT / "tests/fixtures/resolution_allowlist"
 _KNOWN_PATH_FRAGMENTS = (
     ".local/bin",
     ".cargo/bin",
@@ -125,7 +125,9 @@ def _iter_which_calls(tree: ast.AST):
         name = (
             func.attr
             if isinstance(func, ast.Attribute)
-            else func.id if isinstance(func, ast.Name) else None
+            else func.id
+            if isinstance(func, ast.Name)
+            else None
         )
         if name != "which":
             continue
@@ -186,7 +188,9 @@ class _ResolutionSiteVisitor(ast.NodeVisitor):
             and isinstance(func.value, ast.Name)
             and func.value.id in self._shutil_aliases
         )
-        is_imported_which = isinstance(func, ast.Name) and func.id in self._which_aliases
+        is_imported_which = (
+            isinstance(func, ast.Name) and func.id in self._which_aliases
+        )
         if is_shutil_which or is_imported_which:
             self.sites.add((self._symbol, "bare_which"))
         self.generic_visit(node)
@@ -202,11 +206,14 @@ class _ResolutionSiteVisitor(ast.NodeVisitor):
     def _visit_path_table(self, node: ast.List | ast.Tuple) -> None:
         # Re-join fragments split across path-construction arguments before matching.
         strings = [
-            child.value for child in ast.walk(node)
+            child.value
+            for child in ast.walk(node)
             if isinstance(child, ast.Constant) and isinstance(child.value, str)
         ]
         joined = "/".join(strings)
-        fragments = {fragment for fragment in _KNOWN_PATH_FRAGMENTS if fragment in joined}
+        fragments = {
+            fragment for fragment in _KNOWN_PATH_FRAGMENTS if fragment in joined
+        }
         if len(fragments) >= 2:
             self.sites.add((self._symbol, "known_path_table"))
 
@@ -224,14 +231,20 @@ def _source_files() -> list[Path]:
         rel_dir = Path(dirpath).relative_to(REPO_ROOT)
         if rel_dir == Path("."):
             dirnames[:] = [
-                d for d in dirnames
+                d
+                for d in dirnames
                 if d not in _EXEMPT_DIRS and not _is_packaging_copy(d)
             ]
         for fname in filenames:
             if fname.endswith(".py"):
                 files.append(Path(dirpath) / fname)
     # A moved exempt tree (plugins/) is exempt where it lives now.
-    return [f for f in files if original_path(f.relative_to(REPO_ROOT).as_posix()).split("/", 1)[0] not in _EXEMPT_DIRS]
+    return [
+        f
+        for f in files
+        if original_path(f.relative_to(REPO_ROOT).as_posix()).split("/", 1)[0]
+        not in _EXEMPT_DIRS
+    ]
 
 
 @functools.cache
@@ -286,7 +299,16 @@ def _resolution_sites() -> set[tuple[str, str, str]]:
 
 
 def _resolution_allowlist() -> set[tuple[str, str, str]]:
-    rows = json.loads(_RESOLUTION_ALLOWLIST_PATH.read_text(encoding="utf-8"))
+    # Per-package fixture files (one JSON array per top-level package) so
+    # concurrent module moves touch disjoint files instead of rewriting the
+    # same hunks of one monolith on every fork (t_296f381d).
+    if not _RESOLUTION_ALLOWLIST_DIR.is_dir():
+        raise FileNotFoundError(
+            f"resolution allowlist directory missing: {_RESOLUTION_ALLOWLIST_DIR}"
+        )
+    rows: list[dict] = []
+    for fixture in sorted(_RESOLUTION_ALLOWLIST_DIR.glob("*.json")):
+        rows.extend(json.loads(fixture.read_text(encoding="utf-8")))
     return {(row["path"], row["symbol"], row["kind"]) for row in rows}
 
 
@@ -327,7 +349,9 @@ def test_no_unreviewed_bare_managed_runtime_lookups():
 
     assert not unexpected, (
         "Bare PATH lookup for a Hermes-managed runtime.\n\n"
-        + "\n".join(f"  {rel}:{lineno}  which({cmd!r})" for rel, cmd, lineno in unexpected)
+        + "\n".join(
+            f"  {rel}:{lineno}  which({cmd!r})" for rel, cmd, lineno in unexpected
+        )
         + "\n\n$HERMES_HOME/bin (uv) and $HERMES_HOME/node are not on an "
         "arbitrary process's PATH, so this resolves a system copy — or nothing "
         "— on an install that has a managed one.\n"
