@@ -113,31 +113,6 @@ def _mcp_rpc(name: str, required=_NAME):
     return _scoped_rpc(f"mcp.servers.{name}", required=required, catch_resolve=False)
 
 
-def _mcp_server_rows():
-    config_servers = _tools_mod("hermes_cli.mcp_config")._get_mcp_servers()
-    return _tools_mod("tui_gateway.mcp_rpc_helpers").server_configs_with_sources(config_servers)
-
-
-def _mcp_named_server(rid, params):
-    """(name, servers, None) for a configured server, else (name, servers, 4064 error)."""
-    name, servers = _str_arg(params, "name"), _mcp_server_rows()[0]
-    return name, servers, None if name in servers else _err(rid, 4064, f"server '{name}' not found")
-
-
-def _mcp_plugin_write_error(rid, name: str, plugins: dict):
-    plugin = plugins.get(name)
-    if plugin is not None:
-        return _err(rid, 4090, f"server '{name}' is provided by plugin '{plugin}' and cannot be modified")
-    return None
-
-
-def _mcp_config_server_or_error(rid, params):
-    name, servers, err = _mcp_named_server(rid, params)
-    if err:
-        return name, servers, err
-    return name, servers, _mcp_plugin_write_error(rid, name, _mcp_server_rows()[1])
-
-
 def _busy_error(rid, session, cmd: str):
     if session.get("running"):
         return _err(rid, 4009, busy_message(cmd, bool(session.get("_manual_compress_active"))))
@@ -304,59 +279,6 @@ def _(rid, params: dict) -> dict:
     if proc is None or str(getattr(proc, "session_key", "") or "") != str(session.get("session_key") or ""):
         return _err(rid, 4044, f"no such process: {proc_id}")
     return _ok(rid, registry.kill_process(proc_id))
-
-
-def _mcp_reload_confirm_required() -> bool:
-    """``approvals.mcp_reload_confirm`` from disk config; True (safe) on any failure."""
-    try:
-        cfg = _tools_mod("hermes_cli.config").load_config()
-        approvals = cfg.get("approvals") if isinstance(cfg, dict) else None
-        return bool(approvals.get("mcp_reload_confirm", True)) if isinstance(approvals, dict) else True
-    except Exception:
-        return True
-
-
-def _refresh_live_sessions(home=None, *, preserve_prefix: bool = False,
-                           plugin_note: tuple[str, str] | None = None) -> None:
-    """Rebuild live sessions' cached tool snapshots from the registry and push session.info (agents
-    never re-read the registry). The MCP pool is process-global, so refreshing only the requester
-    would leave sibling sessions on stale tools until /new — and a request without a resolvable
-    session_id (desktop passes ``activeSessionId ?? undefined``) would refresh nothing while still
-    answering "reloaded". ``enabled_override`` re-resolves toolsets so a server enabled this session
-    (config or a just-installed plugin) is in the session's ``tool_call`` scope.
-
-    ``home``: only sessions of that profile home (a session with no ``profile_home`` belongs to the
-    launch home). ``preserve_prefix``: append-only rebuild inside a live conversation. ``plugin_note``:
-    ``(plugin_key, text)`` queued once per session for its next tool result or turn
-    (``agent/plugin_live_notes.py``)."""
-    from agent.onboarding_session import carry_onboarding_toolset
-    from hermes_constants import hermes_home_key
-    want = hermes_home_key(home) if home is not None else None
-    with _sessions_lock:
-        live = [(sid, sess) for sid, sess in _sessions.items() if sess.get("agent") is not None and (
-            want is None or hermes_home_key(sess.get("profile_home") or get_process_hermes_home()) == want)]
-    refresh = _tools_mod("tools.mcp_tool_agent").refresh_agent_mcp_tools
-    for sid, sess in live:
-        agent = sess["agent"]
-        try:
-            with _session_profile_runtime_scope(sess):
-                enabled = carry_onboarding_toolset(_load_enabled_toolsets(getattr(agent, "platform", None)), agent)
-                disabled = _load_disabled_toolsets()
-                refresh(agent, enabled_override=enabled, disabled_override=disabled,
-                        quiet_mode=True, preserve_prefix=preserve_prefix)
-        except Exception as _exc:
-            logger.warning("Failed to refresh cached agent tools (session %s): %s", sid, _exc)
-        if plugin_note:
-            _tools_mod("agent.plugin_live_notes").queue_plugin_notice(agent, *plugin_note)
-        _emit("session.info", sid, _session_info(agent, sess))
-
-
-def refresh_plugin_sessions(home, plugin_key: str, note: str) -> None:
-    """A plugin just went live in ``home``: append its MCP tools to that profile's open chats (deferred
-    behind tool_search, so the model-facing tool array is unchanged) and queue ``note``, replacing an
-    older one for ``plugin_key``, for their next tool result or turn. Called by
-    ``hermes_cli.plugins_activation.load_and_go_live``."""
-    _refresh_live_sessions(home, preserve_prefix=True, plugin_note=(plugin_key, note) if note else None)
 
 
 @_rpc("reload.mcp", 5015)
@@ -2004,6 +1926,7 @@ def _(rid, params: dict) -> dict:
 def register(server) -> None:
     """Rebind this module's helpers + handlers onto ``server`` and register the handlers."""
     bind_module(globals(), server, skip=("_",))
-    from . import methods_tools_plugin_commands  # the plugin-command stage's helpers, same namespace
+    from . import methods_tools_mcp_servers, methods_tools_plugin_commands  # same-namespace helper stages
 
+    methods_tools_mcp_servers.register(server)  # mcp.servers.* lookup + /reload mcp refresh
     methods_tools_plugin_commands.register(server)
