@@ -37,7 +37,7 @@ from hermes_cli.kanban_skill_guard import (
 )
 from hermes_cli.kanban_db.task_skills import KNOWN_TOOLSET_NAMES, _normalize_task_skills
 from hermes_cli.kanban_db.microhelpers import (  # facade surface: callers use kb._row_get etc.
-    _env_int, _git_out, _json_dict, _json_or, _lossy_text, _row_get,
+    _env_int, _git_out, _head_sha_pair, _json_dict, _json_or, _lossy_text, _row_get,
 )
 from hermes_cli.kanban_db.self_closed import (
     CLOSE_CAS_CLAUSE, amend_blocked_reason, owns_self_closed_block,
@@ -183,7 +183,7 @@ _TICK_ACTIVITY_FIELDS = (
     "spawned", "reclaimed", "promoted", "reconciled_orphans", "reaped_terminal_workers", "crashed", "stale",
     "timed_out", "auto_blocked", "rate_limited", "auto_assigned_default",
     "respawn_guarded", "skipped_per_profile_capped", "skipped_unassigned",
-    "skipped_nonspawnable", "skipped_parked_profile",
+    "skipped_nonspawnable", "skipped_parked_profile", "parked_review_rows", "escalated_review_deadlocks",
 )
 
 
@@ -3231,7 +3231,7 @@ def request_review(
                              "implementer": implementer, "reviewer": reviewer}
             if staged := _cleaned_artifact_paths(metadata):
                 payload["artifacts"] = staged
-            _append_event(conn, task_id, "review_requested", payload, run_id=run_id)
+            _append_event(conn, task_id, "review_requested", {**payload, **_head_sha_pair(metadata)}, run_id=run_id)
     except Exception:
         if staged_copies:
             _discard_staged_copies(staged_copies, staged_copies[0].parent)

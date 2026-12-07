@@ -17,6 +17,7 @@ import time
 from typing import Any, Callable
 
 from tui_gateway import server
+from agent import loop_stall
 from agent.message_sanitization import _sanitize_surrogates
 from gateway.session_presence import ClientPresence
 from tui_gateway.event_replay import replay_epoch
@@ -225,6 +226,9 @@ class WSTransport:
             # The loop is stalled (GIL-heavy turn, delegation), NOT the socket dead: the send is already
             # scheduled and flushes once the loop breathes. Latching _closed here permanently silenced
             # live windows after one slow write; _safe_send_many latches on a real error.
+            # The shared stall clock lets reapers/interrupts hold their decisions until the loop
+            # has recovered; this warning line is exactly what iso-certify counts as a stall.
+            loop_stall.note_loop_stall()
             _log.warning("ws write slow (loop stalled >%ss) peer=%s — frame left in flight", _WS_WRITE_TIMEOUT_S, self._peer)
             return not self._closed
         except Exception as exc:

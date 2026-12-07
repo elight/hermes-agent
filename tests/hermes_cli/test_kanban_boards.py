@@ -281,7 +281,11 @@ class TestWorkerSpawnEnv:
     actually spawning anything.
     """
 
-    def test_default_spawn_sets_env_vars(self, fresh_home, monkeypatch):
+    # dispatch_baseline_env leads the signature: it scrubs the worker-shell
+    # leaks (INVOCATION_ID/SYSTEMD_EXEC_PID push _default_spawn down the
+    # managed-systemd scope branch and it raises for a task with no current
+    # run id) before fresh_home layers its own HERMES_HOME on top.
+    def test_default_spawn_sets_env_vars(self, dispatch_baseline_env, fresh_home, monkeypatch):
         captured = {}
 
         class FakeProc:

@@ -1,3 +1,4 @@
+# house: t_6e91f690 — owner-fault crash-loop recognition; route incidents to ops, auto-release on clear
 """The kanban healer: self-heal cards that the crash breaker parked (card t_4765f873).
 
 Evan's directive (2026-12-01): "I can't have agents crying to me because a
@@ -53,6 +54,19 @@ of four groups:
 4. **Out of budget** — ``Iteration budget exhausted``: no retry can help a
    card too big for one run. Comment once, route it back to its creator to
    split. Never retried.
+5. **Owner fault** (card t_6e91f690) — the assignee PROFILE cannot serve
+   workers: it is parked (``gateway.parked``) or the fleet is drained by a
+   live ``hermes update`` pause, and the worker died ``Kanban owner silent
+   …: Gateway starting/draining``. The text only counts with LIVE evidence
+   on disk (hermes_cli.kanban_owner_fault — same prose-poison doctrine as
+   the quota guards), and then no ladder rung is burned: no retry can
+   succeed against a profile that will not be served. Shared-failure
+   incidents for this family are assigned to ``ops`` (never to a profile
+   the incident names — the Dec 5 incidents were auto-assigned to the
+   parked profile itself), and auto-release closes them once the cause
+   clears: member profiles unserved no more, no recurrence of the family
+   within ``owner_recovery_window_seconds``, with a ``heal_release
+   … cause=`` line and no human step.
 
 Hard invariants:
 
@@ -93,6 +107,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Optional
 
 from hermes_cli import kanban_db as _kb
+from hermes_cli import kanban_owner_fault as _ofault
 from hermes_cli.kanban_worker_error import split_worker_error
 
 logger = logging.getLogger("hermes.kanban.healer")
@@ -142,6 +157,14 @@ class HealerConfig:
     # threshold (t_d63d98a8: the first live sweep minted one 16-member
     # incident from parks spanning 4 prior days — none a live fault).
     shared_failure_window_hours: float = 24.0
+    # Owner faults (parked/drained): after the evidence clears, the healer
+    # waits this long with no recurrence of the family before it closes the
+    # incident and releases the members. Default 300s = one full doomed
+    # worker attach budget (the silent-owner wait is ~184-375s on live
+    # boards): release earlier and the in-flight workers that were spawned
+    # before the un-park re-park the members seconds later (self-correcting
+    # via the re-arm gate, but noisy).
+    owner_recovery_window_seconds: float = 300.0
 
     def ladder_delays(self) -> list[float]:
         """Backoff delays in seconds: 180, 540, 1620 at the defaults."""
@@ -179,6 +202,8 @@ def healer_config() -> HealerConfig:
         shared_failure_threshold=max(2, _num("shared_failure_threshold", int)),
         shared_failure_window_hours=max(
             0.0, _num("shared_failure_window_hours", float)),
+        owner_recovery_window_seconds=max(
+            0.0, _num("owner_recovery_window_seconds", float)),
     )
 
 
@@ -221,13 +246,20 @@ _HEALER_SCHEMA = (
     -- problem card that pauses its members. released_at NULL means open:
     -- members join the incident instead of climbing the per-card ladder.
     -- members is the JSON roster (every member id, blast radius included).
+    -- owner_cause records what the OPENING pass could PROVE (t_6e91f690):
+    -- a cause name means an evidence-gated owner fault (the incident routes
+    -- to ops and may auto-release); 'none' means the opening pass verified
+    -- this is NOT an owner fault, so auto-release must never touch it;
+    -- NULL only ever sits on rows written before the column existed, which
+    -- keep the legacy fingerprint-text fallback.
     CREATE TABLE IF NOT EXISTS healer_groups (
         fingerprint     TEXT PRIMARY KEY,
         board           TEXT,
         problem_task_id TEXT NOT NULL,
         opened_at       REAL NOT NULL,
         released_at     REAL,
-        members         TEXT NOT NULL
+        members         TEXT NOT NULL,
+        owner_cause     TEXT
     )""",
 )
 
@@ -261,6 +293,13 @@ def _repair_legacy_state_table_locked(conn: sqlite3.Connection) -> None:
     if cols and "last_event_id" not in cols:
         conn.execute("ALTER TABLE healer_task_state"
                      " ADD COLUMN last_event_id INTEGER")
+    # Same guarded upgrade for the owner-fault column (t_6e91f690): existing
+    # fleet boards carry open incident rows the opening pass never labelled;
+    # those get NULL and keep the legacy text-fallback semantics.
+    gcols = {r[1] for r in conn.execute(
+        "PRAGMA table_info(healer_groups)")}
+    if gcols and "owner_cause" not in gcols:
+        conn.execute("ALTER TABLE healer_groups ADD COLUMN owner_cause TEXT")
 
 
 def _repair_legacy_state_table(conn: sqlite3.Connection) -> None:
@@ -482,7 +521,8 @@ def classify_blocked(conn: sqlite3.Connection, task: dict) -> tuple[str, Optiona
     """Sort one ``blocked`` row into (group, fingerprint, latest_event_kind).
 
     ``group`` is one of ``archived_parent | deliberate | quota | budget |
-    crash``. Order matters: Evan's archived-parent rule is checked FIRST, and
+    crash | owner_fault``. Order matters: Evan's archived-parent rule is
+    checked FIRST, and
     an explicit ``blocked`` event newer than any breaker park makes the card
     deliberate even when a crash error is still stamped on it (the measured
     85-card pattern: breaker parks, the worker classifies ``needs_input``).
@@ -506,6 +546,14 @@ def classify_blocked(conn: sqlite3.Connection, task: dict) -> tuple[str, Optiona
             or _respawn_blocker_match(diagnosis)):
         return "quota", _error_fingerprint(error), latest
     if latest == "gave_up":
+        # Owner fault (t_6e91f690): the fingerprint only counts when the
+        # cause is LIVE on disk right now — the phrase legitimately appears
+        # in quoted worker tails as prose about other things (t_69607cbc
+        # doctrine), and evidence probes fail open to a plain crash.
+        cause = _ofault.owner_fault_cause(error)
+        if (cause is not None
+                and _ofault.owner_blocked_evidence(cause, task.get("assignee"))):
+            return "owner_fault", _error_fingerprint(error), latest
         return "crash", _error_fingerprint(error), latest
     # Explicit 'blocked' (agent spoke after any crash) or a legacy row with no
     # events: the healer cannot tell intent from accident — never touch it.
@@ -535,6 +583,9 @@ class HealResult:
     budget_routed: list[dict] = field(default_factory=list)
     quota: list[dict] = field(default_factory=list)
     archived_parent: list[dict] = field(default_factory=list)
+    #: Owner-fault cards held out of the ladder (parked/drained profile);
+    #: they change no card row, only the healer's own state (t_6e91f690).
+    owner_hold: list[dict] = field(default_factory=list)
     dry_run: bool = False
 
     @property
@@ -559,6 +610,7 @@ class HealResult:
         ids += [r["task_id"] for r in self.budget_routed]
         ids += [r["task_id"] for r in self.quota]
         ids += [r["task_id"] for r in self.archived_parent]
+        ids += [r["task_id"] for r in self.owner_hold]
         for grp in self.groups_opened + self.groups_released:
             ids += list(grp["members"])
         return sorted(set(ids))
@@ -597,7 +649,7 @@ def _iso(ts: float) -> str:
 
 def _problem_card_body(board: Optional[str], fingerprint: str, members: list[dict],
                        sample_error: str, opened_at: float, threshold: int,
-                       window_hours: float) -> str:
+                       window_hours: float, fault: Optional[str] = None) -> str:
     """One incident card in the eight-field ``incident-report`` format, with
     the plain-English rule honoured (every named thing gets a what/why)."""
     listing = "\n".join(
@@ -606,6 +658,16 @@ def _problem_card_body(board: Optional[str], fingerprint: str, members: list[dic
         for m in members
     )
     board_name = board or "the default board"
+    routing = ""
+    if fault is not None:
+        routing = f"""
+**Routing**: this incident is the owner-fault family (`{fault}` — the
+assignee profiles cannot serve workers right now). It is assigned to
+`ops` (the fleet operations profile) on purpose: an incident card must
+never be assigned to a profile the incident itself names, and when the
+cause clears the healer closes this card and releases the members on its
+own — no one needs to work it, only to know it happened.
+"""
     return f"""## Incident: shared kanban failure on board `{board_name}`
 
 **Problem**: {len(members)} kanban cards are blocked at once with the same
@@ -633,6 +695,7 @@ is open.
 counts their crashes) on whatever host runs board `{board_name}`.
 
 **Time of event**: healer first saw the cluster at {_iso(opened_at)}.
+{routing}
 
 **Blast radius**: every card below, plus any new card crashing with this
 fingerprint until this card is closed.
@@ -651,13 +714,17 @@ deliverable: none
 def _open_problem_card(
     conn: sqlite3.Connection, *, board: Optional[str], fingerprint: str,
     members: list[dict], sample_error: str, opened_at: float, threshold: int,
-    window_hours: float,
+    window_hours: float, fault: Optional[str] = None,
 ) -> str:
+    # Owner faults route to `ops` explicitly (t_6e91f690): an UNASSIGNED
+    # incident gets the board's `kanban.default_assignee` on the next
+    # dispatch tick — that is how all four Dec 5 incidents landed on the
+    # parked profile they were about.
     return _kb.create_task(
         conn,
         title=f"Healer incident: shared kanban failure on board {board or 'default'} — {fingerprint[:60]}",
-        body=_problem_card_body(board, fingerprint, members, sample_error, opened_at, threshold, window_hours),
-        assignee=None,
+        body=_problem_card_body(board, fingerprint, members, sample_error, opened_at, threshold, window_hours, fault=fault),
+        assignee=_ofault.OWNER_FAULT_ROUTE if fault is not None else None,
         created_by=HEALER_AUTHOR,
     )
 
@@ -808,6 +875,9 @@ def heal_board(
                   dry_run=dry_run, result=result, board=board, held=held)
     # -- shared-failure groups: release -------------------------------------
     _release_groups(conn, board=board, now=now, dry_run=dry_run, result=result)
+    # -- owner-fault incidents: evidence-driven auto-release (t_6e91f690) ---
+    _auto_release_owner_faults(conn, board=board, cfg=cfg, now=now,
+                               dry_run=dry_run, result=result)
     _ARCHIVED_PARENT_GATE.end_pass(board_key)
     return result
 
@@ -1021,7 +1091,15 @@ def _classify_and_open_groups(
         if fp and group not in ("quota", "budget"):
             cluster.setdefault(fp, []).append({
                 "task_id": tid, "title": task.get("title") or tid,
-                "crash_eligible": group == "crash",
+                # The classifier's verdict for THIS card this pass — the
+                # incident-label gate below reads it so an incident is only
+                # branded an owner fault when at least one member carries
+                # the live-evidence verdict, not merely the phrase.
+                "group": group,
+                # owner_fault members are crash-eligible: the shared group
+                # (and its auto-release) owns them, so the per-card hold
+                # must not strand them outside the release roster.
+                "crash_eligible": group in ("crash", "owner_fault"),
                 "parked_at": _latest_park_ts(conn, tid),
                 "error_text": task.get("last_failure_error") or "",
             })
@@ -1087,20 +1165,39 @@ def _classify_and_open_groups(
             if row is not None and row["last_failure_error"]:
                 sample = row["last_failure_error"]
                 break
+        # Incident-label gate (t_6e91f690, t_69607cbc doctrine): a
+        # fingerprint that merely QUOTES the family phrase (dead workers
+        # quoting another card's death) must not brand a crash cluster as
+        # an owner fault. Only a member the classifier itself held as
+        # owner_fault this pass — phrase + LIVE evidence — names the
+        # cause. Text alone never routes, and text alone never makes an
+        # incident auto-releasable: the stored verdict is what the
+        # auto-release pass reads, because by release time the evidence
+        # is gone by definition and cannot be re-proven.
+        fault = None
+        for m in members:
+            if m["group"] == "owner_fault":
+                fault = _ofault.owner_fault_cause(m["error_text"])
+                break
         if not dry_run:
             problem_id = _open_problem_card(
                 conn, board=board, fingerprint=fp, members=members,
                 sample_error=sample, opened_at=now, threshold=cfg.shared_failure_threshold,
-                window_hours=cfg.shared_failure_window_hours,
+                window_hours=cfg.shared_failure_window_hours, fault=fault,
             )
             conn.execute(
                 "INSERT INTO healer_groups (fingerprint, board, problem_task_id,"
-                " opened_at, members) VALUES (?,?,?,?,?)"
+                " opened_at, members, owner_cause) VALUES (?,?,?,?,?,?)"
                 " ON CONFLICT(fingerprint) DO UPDATE SET board=excluded.board,"
                 " problem_task_id=excluded.problem_task_id, opened_at=excluded.opened_at,"
-                " members=excluded.members, released_at=NULL",
+                " members=excluded.members, owner_cause=excluded.owner_cause,"
+                " released_at=NULL",
                 (fp, board, problem_id, now,
-                 json.dumps([m["task_id"] for m in members])),
+                 json.dumps([m["task_id"] for m in members]),
+                 # 'none' is an explicit VERDICT, not an absence: it tells
+                 # the auto-release pass "checked, not an owner fault".
+                 # NULL is reserved for rows predating the column.
+                 fault if fault is not None else "none"),
             )
         else:
             problem_id = None
@@ -1231,6 +1328,37 @@ def _on_crash(conn: sqlite3.Connection, **kw: Any) -> None:
         _advance_waiting(conn, board=board, tid=tid, fp=fp, state=state,
                          cfg=cfg, delays=delays, now=now, dry_run=dry_run,
                          result=result)
+
+
+def _on_owner_fault(conn: sqlite3.Connection, **kw: Any) -> None:
+    """Owner fault (t_6e91f690): the assignee's profile cannot serve
+    workers right now, so NO ladder rung may be burned — every retry dies
+    the same ~300s silent-owner death. The card is held (phase
+    ``owner_hold``, no ``next_retry_at``) or paused into its open shared
+    group like any crash member; both are released by the evidence-driven
+    passes: the marker disappearing re-classifies the card as a plain
+    crash (``_on_crash`` starts a fresh ladder), and the auto-release pass
+    frees group members when the incident's cause clears."""
+    board, tid, fp, state = kw["board"], kw["tid"], kw["fp"], kw["state"]
+    now, dry_run, result, held = kw["now"], kw["dry_run"], kw["result"], kw["held"]
+    result.owner_hold.append({"task_id": tid})
+    cause = _ofault.owner_fault_cause((kw["task"] or {}).get("last_failure_error") or "")
+    group_fp = fp if fp in held else None
+    if group_fp is not None:
+        if state is None or state["phase"] != "paused":
+            if not dry_run:
+                _upsert_state(conn, tid, fingerprint=group_fp, phase="paused",
+                              attempts=0, delay_s=0.0, next_retry_at=None,
+                              last_action_at=now, now=now)
+        return
+    if state is not None and state["phase"] in ("failed", "owner_hold"):
+        return  # terminal until a human unblocks, or already announced
+    if not dry_run:
+        _upsert_state(conn, tid, fingerprint=fp or "", phase="owner_hold",
+                      attempts=0, delay_s=0.0, next_retry_at=None,
+                      last_action_at=now, now=now)
+    logger.info("heal_owner_hold board=%s task=%s cause=%s action=ladder_not_started",
+                board or "default", tid, cause or "unknown")
 
 
 def _start_ladder(
@@ -1400,7 +1528,230 @@ _GROUP_HANDLERS = {
     "quota": _on_quota,
     "budget": _on_budget,
     "crash": _on_crash,
+    "owner_fault": _on_owner_fault,
 }
+
+
+def _release_group(
+    conn: sqlite3.Connection, grp: dict, board: Optional[str], now: float,
+    dry_run: bool, result: HealResult, *, cause: Optional[str] = None,
+) -> None:
+    """Release one group's crash-eligible members and stamp ``released_at``.
+    Shared by the human-closed path (``cause=None``) and the owner-fault
+    auto-release (``cause=<family>`` — the release line then names it).
+
+    Roster-driven, crash-eligibility-gated: completing the problem card
+    is the human judgement that the shared cause is fixed (or the healer's
+    own cleared-evidence verdict), so every member the group CLAIMED with
+    crash evidence releases together. Members an agent re-blocked
+    deliberately (latest block event ``blocked``, e.g. typed
+    ``needs_input`` after the host refused) are blast radius only — the
+    card's own rule says deliberate blocks are never touched, and their
+    incident-card listing tells the human to unblock them once the cause
+    is fixed. Guards: still blocked, no archived parent (Evan's rule beats
+    the release), deliberate block spared, and still carrying the group's
+    fingerprint — a card that has since crashed with a different error has
+    its own story now and belongs to the per-card ladder.
+    """
+    released: list[str] = []
+    not_released: list[str] = []
+    for mid in json.loads(grp["members"] or "[]"):
+        mrow = conn.execute(
+            "SELECT status, last_failure_error FROM tasks WHERE id = ?",
+            (mid,),
+        ).fetchone()
+        if mrow is None or mrow["status"] != "blocked":
+            continue  # human already moved it
+        if _has_archived_parent(conn, mid):
+            not_released.append(mid)
+            _log_archived_parent(board, mid)
+            continue
+        # Deliberate-block guard (re-check at RELEASE time, not merely at
+        # open time: an agent may have re-typed the card while the incident
+        # was open). Only breaker parks (``gave_up``) release; an explicit
+        # ``blocked`` event or a legacy board without events stays for its
+        # own human unblock.
+        if _latest_block_event_kind(conn, mid) != "gave_up":
+            not_released.append(mid)
+            logger.info("heal_deliberate board=%s task=%s action=group_release_skipped",
+                        board or "default", mid)
+            continue
+        # Either-era key match (review round-4): the group's stored
+        # fingerprint is the LEGACY rule on every pre-deploy row and the
+        # new rule on every post-deploy row; a member still carrying
+        # either era's key for this group releases.
+        if not mrow["last_failure_error"] or not _member_error_carries_key(
+            mrow["last_failure_error"], grp["fingerprint"]
+        ):
+            not_released.append(mid)
+            continue
+        if not dry_run:
+            _release_member(conn, mid)
+            _delete_state(conn, mid)
+        released.append(mid)
+    if not dry_run:
+        with _kb.write_txn(conn):
+            conn.execute(
+                "UPDATE healer_groups SET released_at = ? WHERE fingerprint = ?",
+                (now, grp["fingerprint"]),
+            )
+    result.groups_released.append({"fingerprint": grp["fingerprint"],
+                                   "members": sorted(released),
+                                   "held": sorted(not_released),
+                                   "problem_task_id": grp["problem_task_id"]})
+    suffix = ""
+    if cause is not None:
+        suffix = f" cause={cause} auto=1"
+    logger.info(
+        "heal_release board=%s fingerprint=%s problem_task=%s members=%s"
+        + suffix,
+        board or "default", grp["fingerprint"], grp["problem_task_id"],
+        ",".join(sorted(released)) or "none")
+
+
+def _fault_recurrence(
+    conn: sqlite3.Connection, cause: str, cutoff: float, member_ids: list[str],
+) -> Optional[str]:
+    """Task id of a member whose runs re-fired the *cause* family after the
+    cutoff — auto-release evidence that the fault is NOT over yet.
+
+    Stricter in time than :func:`_fresh_rearm_evidence` (which asks "is
+    there NEW crash evidence to justify re-opening?"); this asks "has the
+    family stayed quiet since the cause cleared?" and matches the whole
+    family, not one exact key: parks drift their silent-owner seconds
+    between deaths (300s/301s/184s on the live Dec 5 cluster), and one
+    drifted stamp inside the window is a recurrence.
+    """
+    placeholders = ",".join("?" * len(_REARM_EVIDENCE_OUTCOMES))
+    for tid in member_ids:
+        for row in conn.execute(
+            "SELECT error FROM task_runs"
+            " WHERE task_id = ? AND ended_at IS NOT NULL AND ended_at > ?"
+            f" AND outcome IN ({placeholders})"
+            " ORDER BY id DESC LIMIT ?",
+            (tid, cutoff, *_REARM_EVIDENCE_OUTCOMES, _REARM_RUN_SCAN_LIMIT),
+        ).fetchall():
+            if _ofault.owner_fault_cause(row["error"] or "") == cause:
+                return tid
+    return None
+
+
+_AUTO_RELEASE_COMMENT = (
+    "Auto-released by the kanban healer (card t_6e91f690): the shared "
+    "cause `{cause}` ({cause_expl}) has cleared — every member assignee "
+    "profile is served again (no `gateway.parked` marker, no live update-"
+    "pause record) and the fingerprint has not recurred for "
+    "{window:g}s. This card is closed and the crash-parked members were "
+    "released on the same pass; no human action is needed. The "
+    "`heal_release ... cause={cause} auto=1` line on logger "
+    "`hermes.kanban.healer` is the audit trail."
+)
+
+_CAUSE_EXPL = {
+    _ofault.CAUSE_PARKED: "assignee profile parked off the gateway",
+    _ofault.CAUSE_UPDATE_PAUSED: "hermes update-pause drain of the gateway",
+}
+
+
+def _auto_release_owner_faults(
+    conn: sqlite3.Connection, *, board: Optional[str], cfg: HealerConfig,
+    now: float, dry_run: bool, result: HealResult,
+) -> None:
+    """Phase 3b (t_6e91f690): an OPEN owner-fault incident whose cause has
+    verifiably cleared closes itself and releases its members — no human
+    watch-step. The Dec 5/6 live shape: the parked marker was gone by
+    ~03:08Z and the paused members sat blocked for hours because only a
+    human completing the incident card could free them.
+
+    Conditions, all required, in the cheap order: the OPENING pass proved
+    an owner-fault cause from live evidence and stored it in
+    ``owner_cause`` (a stored ``'none'`` means "checked, not an owner
+    fault" — quoting prose in the fingerprint never makes an incident
+    auto-releasable; NULL predates the column and keeps the legacy
+    member-stamp fallback); the incident card is not owned by a live
+    responder (only ready/blocked are auto-completable — a claimed card is
+    someone's work in progress); NO member profile is parked and NO fleet
+    pause is live; and no member run inside
+    ``owner_recovery_window_seconds`` re-fired the family. The window is
+    why release is never the same tick as the last death: the parks that
+    OPENED the incident are themselves recurrence evidence.
+    """
+    for grp in _read_optional(
+        conn, "SELECT * FROM healer_groups WHERE released_at IS NULL"
+    ):
+        grp = dict(grp)
+        member_ids = json.loads(grp["members"] or "[]")
+        stored = grp.get("owner_cause")
+        if stored == "none":
+            # Opening-pass verdict: this cluster carries the family phrase
+            # only as quoted prose. Auto-release must never close it —
+            # the wrong-cause release this file refuses everywhere.
+            continue
+        cause = stored
+        if cause is None:
+            # Legacy deploy-transition rows were opened before the column
+            # existed, so no opening verdict was recorded. A member stamp
+            # may still name the family — but only a stamp that BELONGS to
+            # this group (fingerprints to its key under either era) may
+            # vouch for the cause. A drifted member quoting owner-silence
+            # prose in an unrelated cluster must not convert that cluster
+            # into an auto-release candidate
+            # (test_group_member_fingerprint_drift_stays_paused doctrine:
+            # wrong-cause releases are worse than no release).
+            for mid in member_ids:
+                row = conn.execute(
+                    "SELECT last_failure_error FROM tasks WHERE id = ?", (mid,),
+                ).fetchone()
+                stamp = (row["last_failure_error"] or "") if row is not None else ""
+                stamp_cause = _ofault.owner_fault_cause(stamp)
+                if (stamp_cause is not None
+                        and _member_error_carries_key(stamp, grp["fingerprint"])):
+                    cause = stamp_cause
+                    break
+        if cause is None:
+            continue
+        problem = _kb.get_task(conn, grp["problem_task_id"])
+        if problem is None or problem.status in ("done", "archived"):
+            continue  # the phase-3 pass owns a closed incident
+        if problem.status not in ("ready", "blocked"):
+            continue  # a responder claimed it; their judgement outranks ours
+        assignees = [
+            r["assignee"] for r in conn.execute(
+                f"SELECT assignee FROM tasks WHERE id IN"
+                f" ({','.join('?' * len(member_ids))})", tuple(member_ids),
+            )
+        ] if member_ids else []
+        if _ofault.fault_still_holding(assignees) is not None:
+            continue
+        if _fault_recurrence(conn, cause,
+                             now - cfg.owner_recovery_window_seconds,
+                             member_ids) is not None:
+            continue
+        logger.info(
+            "heal_owner_cleared board=%s fingerprint=%s problem_task=%s"
+            " cause=%s action=auto_releasing",
+            board or "default", grp["fingerprint"], grp["problem_task_id"], cause)
+        if not dry_run:
+            _kb.add_comment(
+                conn, grp["problem_task_id"], HEALER_AUTHOR,
+                _AUTO_RELEASE_COMMENT.format(
+                    cause=cause,
+                    cause_expl=_CAUSE_EXPL.get(cause, cause),
+                    window=cfg.owner_recovery_window_seconds))
+            closed = _kb.complete_task(
+                conn, grp["problem_task_id"],
+                summary=(f"auto-released by the kanban healer: owner fault "
+                         f"`{cause}` cleared, no recurrence for "
+                         f"{cfg.owner_recovery_window_seconds:g}s. Members "
+                         f"released on the same pass. deliverable: none"),
+                force=True,
+            )
+            if not closed:
+                logger.warning(
+                    "heal_owner_cleared board=%s problem_task=%s action="
+                    "complete_refused", board or "default", grp["problem_task_id"])
+                continue
+        _release_group(conn, grp, board, now, dry_run, result, cause=cause)
 
 
 def _release_groups(
@@ -1415,67 +1766,7 @@ def _release_groups(
         problem = _kb.get_task(conn, grp["problem_task_id"])
         if problem is None or problem.status not in ("done", "archived"):
             continue
-        released: list[str] = []
-        not_released: list[str] = []
-        # Roster-driven, crash-eligibility-gated: completing the problem card
-        # is the human judgement that the shared cause is fixed, so every
-        # member the group CLAIMED with crash evidence releases together.
-        # Members an agent re-blocked deliberately (latest block event
-        # ``blocked``, e.g. typed ``needs_input`` after the host refused) are
-        # blast radius only — the card's own rule says deliberate blocks are
-        # never touched, and their incident-card listing tells the human to
-        # unblock them once the cause is fixed. Guards: still blocked, no
-        # archived parent (Evan's rule beats the release), deliberate block
-        # spared, and still carrying the group's fingerprint — a card that
-        # has since crashed with a different error has its own story now and
-        # belongs to the per-card ladder.
-        for mid in json.loads(grp["members"] or "[]"):
-            mrow = conn.execute(
-                "SELECT status, last_failure_error FROM tasks WHERE id = ?",
-                (mid,),
-            ).fetchone()
-            if mrow is None or mrow["status"] != "blocked":
-                continue  # human already moved it
-            if _has_archived_parent(conn, mid):
-                not_released.append(mid)
-                _log_archived_parent(board, mid)
-                continue
-            # Deliberate-block guard (re-check at RELEASE time, not merely at
-            # open time: an agent may have re-typed the card while the
-            # incident was open). Only breaker parks (``gave_up``) release;
-            # an explicit ``blocked`` event or a legacy board without events
-            # stays for its own human unblock.
-            if _latest_block_event_kind(conn, mid) != "gave_up":
-                not_released.append(mid)
-                logger.info("heal_deliberate board=%s task=%s action=group_release_skipped",
-                            board or "default", mid)
-                continue
-            # Either-era key match (review round-4): the group's stored
-            # fingerprint is the LEGACY rule on every pre-deploy row and the
-            # new rule on every post-deploy row; a member still carrying
-            # either era's key for this group releases.
-            if not mrow["last_failure_error"] or not _member_error_carries_key(
-                mrow["last_failure_error"], grp["fingerprint"]
-            ):
-                not_released.append(mid)
-                continue
-            if not dry_run:
-                _release_member(conn, mid)
-                _delete_state(conn, mid)
-            released.append(mid)
-        if not dry_run:
-            with _kb.write_txn(conn):
-                conn.execute(
-                    "UPDATE healer_groups SET released_at = ? WHERE fingerprint = ?",
-                    (now, grp["fingerprint"]),
-                )
-        result.groups_released.append({"fingerprint": grp["fingerprint"],
-                                       "members": sorted(released),
-                                       "held": sorted(not_released),
-                                       "problem_task_id": grp["problem_task_id"]})
-        logger.info("heal_release board=%s fingerprint=%s problem_task=%s members=%s",
-                    board or "default", grp["fingerprint"], grp["problem_task_id"],
-                    ",".join(sorted(released)) or "none")
+        _release_group(conn, grp, board, now, dry_run, result)
 
 
 __all__ = [

@@ -162,14 +162,20 @@ class SessionLifecycleMixin:
         return "suspended" if entry.suspended else None
 
     def _update_entry(self, session_key: str, mutate) -> bool:
-        """Apply ``mutate(entry)`` under ``_lock`` and full-save; False when the entry is missing
-        or *mutate* returned False (nothing to persist)."""
+        """Apply *mutate(entry)* under ``_lock``; full-save AFTER releasing the lock.
+        False = entry gone or *mutate* returned False (nothing to persist).
+
+        t_7c5ed02d: the save used to run inside the lock. A turn thread sitting in
+        the whole-index SQLite rewrite then held ``_lock`` for the duration, the
+        owner loop blocked taking it in ``publish_local_session``, and the liveness
+        watchdog restarted the gateway."""
         with self._lock:
             entry = self._entry_locked(session_key)
             if entry is None or mutate(entry) is False:
                 return False
-            self._save()
-            return True
+            data, generation = self._snapshot_routing_locked()
+        self._persist_routing_data(data, generation)
+        return True
 
     def _update_entry_metadata(self, session_key: str, mutate) -> bool:
         """``_update_entry`` that saves only the key's current row after releasing ``_lock``, as
@@ -186,7 +192,9 @@ class SessionLifecycleMixin:
 
     def _update_all_entries_locked(self, mutate) -> int:
         """Apply ``mutate(entry) -> bool`` to every entry under ``_lock``; save once if any
-        returned True. Returns the count that did."""
+        returned True. Returns the count that did. The save runs after ``_lock`` is
+        released (t_7c5ed02d — no disk I/O under the routing lock)."""
+        payload = generation = None
         with self._lock:
             self._ensure_loaded_locked()
             changed = sum(1 for entry in self._entries.values() if mutate(entry))
@@ -196,7 +204,9 @@ class SessionLifecycleMixin:
                 if updated is not None:
                     held[key], changed = updated, changed + 1
             if changed:
-                self._save()
+                payload, generation = self._snapshot_routing_locked()
+        if payload is not None:
+            self._persist_routing_data(payload, generation)
         return changed
 
     def suspend_session(self, session_key: str) -> bool:
@@ -323,6 +333,7 @@ class SessionLifecycleMixin:
             return (not entry.suspended and entry.updated_at < cutoff
                     and not self._has_active_processes_safe(key, context="prune"))
 
+        payload = generation = None
         with self._lock:
             self._ensure_loaded_locked()
             held = getattr(self, "_unparsed_routes", None) or {}
@@ -332,8 +343,9 @@ class SessionLifecycleMixin:
                              if key not in self._entries and _idle(key, _held_row_entry(data))]
             self._drop_routes_locked(removed_keys)
             if removed_keys:
-                self._save()
-        if removed_keys:
+                payload, generation = self._snapshot_routing_locked()
+        if payload is not None:
+            self._persist_routing_data(payload, generation)  # off the lock (t_7c5ed02d)
             logger.info("SessionStore pruned %d entries older than %d days",
                         len(removed_keys), max_age_days)
         return len(removed_keys)
