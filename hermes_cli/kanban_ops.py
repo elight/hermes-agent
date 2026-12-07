@@ -57,6 +57,17 @@ def _cmd_tail(args: argparse.Namespace) -> int:
     return _poll_loop(args.interval, tick)
 
 
+def _print_reaped(res) -> None:
+    """Reaper outcome lines. One loop over (label, list) keeps _cmd_dispatch
+    under its CC cap while both sweeps stay visible in `dispatch` output."""
+    for label, items in (
+        ("Reaped workers of finished tasks", res.reaped_terminal_workers),
+        ("Reaped run-owned jobs of finished runs", res.reaped_run_jobs),
+    ):
+        if items:
+            print(f"{label}: {', '.join(items)}")
+
+
 def _cmd_dispatch(args: argparse.Namespace) -> int:
     # Honour kanban.default_assignee, kanban.max_in_progress,
     # kanban.max_in_progress_per_profile and kanban.max_spawn with the same
@@ -95,7 +106,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         _print_json({
             **{k: getattr(res, k)
                for k in ("reclaimed", "crashed", "timed_out", "stale", "auto_blocked", "promoted",
-                         "reaped_terminal_workers")},
+                         "reaped_terminal_workers", "reaped_run_jobs")},
             "spawned": [
                 {"task_id": tid, "assignee": who, "workspace": ws} for (tid, who, ws) in res.spawned
             ],
@@ -128,8 +139,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         }, ascii=True)
         return 0
     print(f"Reclaimed:    {res.reclaimed}")
-    if res.reaped_terminal_workers:
-        print(f"Reaped workers of finished tasks: {', '.join(res.reaped_terminal_workers)}")
+    _print_reaped(res)
     for label, items in (
         ("Crashed:     ", res.crashed),
         ("Timed out:   ", res.timed_out),
