@@ -80,6 +80,11 @@
     "kind": "bare_which"
   },
   {
+    "path": "gateway/memory_guard.py",
+    "symbol": "start_memory_guard",
+    "kind": "bare_which"
+  },
+  {
     "path": "gateway/platforms/base.py",
     "symbol": "transcode_to_ogg_opus",
     "kind": "bare_which"
@@ -496,6 +501,11 @@
   },
   {
     "path": "gateway/systemd_scope.py",
+    "symbol": "_stop_systemd_unit",
+    "kind": "bare_which"
+  },
+  {
+    "path": "tools/process_registry_cgroup.py",
     "symbol": "_stop_systemd_unit",
     "kind": "bare_which"
   },
