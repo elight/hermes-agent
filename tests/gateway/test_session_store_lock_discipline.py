@@ -466,7 +466,8 @@ class TestFastPathLeavesLockFree:
         assert token
         with store._lock:
             assert store._entries[key].active_turn_token == token
-        row = store._routing_persistence.routing.load_routing_entries()[0][key]
+        row = store._routing_persistence.routing.load_routing_entries(
+            routing_scope=store._routing_scope())[key]
         assert json.loads(row)["active_turn_token"] == token
 
     def test_set_prompt_pin_upsert_leaves_the_store_lock_free(self, tmp_path, monkeypatch):
@@ -505,7 +506,8 @@ class TestFastPathLeavesLockFree:
         assert published["ok"] is True
         with store._lock:
             assert store._entries[key].prompt_pin["context_key"] == "ctx"
-        row = store._routing_persistence.routing.load_routing_entries()[0][key]
+        row = store._routing_persistence.routing.load_routing_entries(
+            routing_scope=store._routing_scope())[key]
         assert json.loads(row)["prompt_pin"]["context_prompt"] == "durable prompt"
 
     def test_local_reset_binding_write_leaves_the_store_lock_free(self, tmp_path, monkeypatch):
@@ -600,5 +602,6 @@ class TestFastPathLeavesLockFree:
         assert not t.is_alive() and failures == []
         token = published["token"]
         assert token
-        row = store._routing_persistence.routing.load_routing_entries()[0][key]
+        row = store._routing_persistence.routing.load_routing_entries(
+            routing_scope=store._routing_scope())[key]
         assert json.loads(row)["active_turn_token"] == token

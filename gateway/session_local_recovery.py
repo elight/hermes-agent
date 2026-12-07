@@ -488,6 +488,15 @@ def reopen_local_session(authority, ref):
 
 
 def reset_local_session(store, old_entry, session_id, now, display_name):
+    """Local reset: authority transaction OFF ``_lock``, then a fenced route publish.
+
+    ``reset_target`` is a state.db transaction (it queues behind the writer
+    mutex), so ``reset_session`` releases ``_lock`` before calling this (t_29986836).
+    The publish lands only while the route still points at the parent this reset
+    replaced: the committed transaction moved the authority's target to the child,
+    so the route must follow — unless a concurrent heal already moved it, in which
+    case that value wins and this call does not graft a stale route back over it.
+    """
     entry = SessionEntry(old_entry.session_key, session_id, now, now,
         origin=old_entry.origin, platform=old_entry.platform, chat_type=old_entry.chat_type,
         display_name=display_name if display_name is not None else old_entry.display_name,
@@ -497,7 +506,10 @@ def reset_local_session(store, old_entry, session_id, now, display_name):
     epoch = (epochs.get(handle.scope.hermes_home_key, store._local_authority_epoch) if handle is not None
              else store._local_authority_epoch)
     handle.bindings.reset_target(epoch=epoch, parent_session_id=old_entry.session_id, entry=entry.to_dict())
-    store._entries[old_entry.session_key] = entry
+    with store._lock:
+        current = store._entries.get(old_entry.session_key)
+        if current is old_entry or (current is not None and current.session_id == old_entry.session_id):
+            store._entries[old_entry.session_key] = entry
     return entry
 
 
