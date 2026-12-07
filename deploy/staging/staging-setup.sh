@@ -88,6 +88,7 @@ EOF
 # --- 4. resident scripts + user units + linger -------------------------------
 mkdir -p "$HOME_DIR/.hermes/bin" "$HOME_DIR/.config/systemd/user"
 cp "$REPO_DIR/deploy/staging/staging-smoke.sh" "$REPO_DIR/deploy/staging/direwolf_push.py" "$HOME_DIR/.hermes/bin/"
+chmod +x "$HOME_DIR/.hermes/bin/staging-smoke.sh" "$REPO_DIR/deploy/staging/"*.sh
 install -m 0644 "$REPO_DIR/deploy/systemd/staging-dashboard.service" "$HOME_DIR/.config/systemd/user/"
 install -m 0644 "$REPO_DIR/deploy/systemd/staging-smoke.service" "$HOME_DIR/.config/systemd/user/"
 install -m 0644 "$REPO_DIR/deploy/systemd/staging-smoke.timer" "$HOME_DIR/.config/systemd/user/"

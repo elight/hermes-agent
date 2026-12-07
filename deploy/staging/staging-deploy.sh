@@ -57,6 +57,7 @@ for side in staging-smoke.sh direwolf_push.py; do
   [ -f "$(dirname "$SELF")/$side" ] \
     && cp "$(dirname "$SELF")/$side" "$BIN_DIR/$side"
 done
+chmod +x "$BIN_DIR/staging-deploy.sh" "$BIN_DIR/staging-smoke.sh" 2>/dev/null || true
 
 cd "$REPO_DIR" || fail "cd $REPO_DIR failed"
 

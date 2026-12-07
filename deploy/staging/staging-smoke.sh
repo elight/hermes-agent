@@ -43,6 +43,7 @@ fi
 # deployed is what cron/timers will run.
 SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
 [ "$SELF" = "$BIN_DIR/staging-smoke.sh" ] || cp "$SELF" "$BIN_DIR/staging-smoke.sh"
+chmod +x "$BIN_DIR/staging-smoke.sh" 2>/dev/null || true
 
 mkdir -p "$(dirname "$LOCK")"
 exec 9>"$LOCK"
