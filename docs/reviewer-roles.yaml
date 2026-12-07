@@ -7,6 +7,12 @@
 # `review_launch ... prompt=<file>@<git sha>` so every verdict traces to the exact
 # prompt revision that produced it (seam: hermes_cli/review_launch_log.py).
 #
+# Durable-state warning (t_1f2a243c): the fan-out writes review_fanout.log next
+# to each board DB. It IS the retry ladder's state (strikes, backoff schedule,
+# verdicts, escalations) — do NOT rotate, truncate, or logrotate it: wiping it
+# silently restarts every 3/9/27-minute ladder and the 3-strikes counter from
+# zero. It stays small (fixed one-line records per seat event).
+#
 # Schema v2 rules (card t_80a878f7; vocabulary re-set by rework card t_c8119c41):
 #   - no `prompt:` key may appear anywhere in this file; prompts live in files;
 #   - every `prompt_file` path must exist and carry frontmatter `name`/`version`;
