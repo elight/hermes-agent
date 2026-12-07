@@ -30,14 +30,14 @@ def test_poll_cadence_hits_upstream_at_the_configured_interval(
     interval = 0.05
     daemon = daemon_factory({"gpud": mock_upstream.base_url}, poll_interval=interval)
     daemon.await_ready("gpud")
-    # The mock never 304s our content etag (it keys off its own tag), so
-    # every poll is a 200 hit; counting mock.hits measures the cadence
-    # directly.
-    start = mock_upstream.hits
+    # Cadence = polls SENT, not bodies fetched: with the honest mock the
+    # steady-state poll is a 304 that carries no body, so hits would sit at
+    # zero while the loop keeps its interval perfectly.
+    start = mock_upstream.requests
     t0 = time.monotonic()
     time.sleep(interval * 8)  # health: allow HX013 -- the cadence IS the behaviour
     elapsed = time.monotonic() - t0
-    taken = mock_upstream.hits - start
+    taken = mock_upstream.requests - start
     # Generous scheduling slack: roughly elapsed/interval ticks, bounded.
     expected = elapsed / interval
     assert taken >= 2, f"only {taken} polls in {elapsed:.2f}s"

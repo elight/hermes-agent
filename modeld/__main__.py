@@ -121,14 +121,20 @@ def main(argv=None):
     daemon = ModeldDaemon(
         upstreams,
         host=host,
-        port=port,
+        # --once is the runbook smoke: it must work WHILE a real unit owns
+        # the configured port, so it binds ephemeral and never EADDRINUSEs
+        # (review M4).
+        port=0 if args.once else port,
         poll_interval=poll_interval,
         max_backoff=max_backoff,
         fetch_timeout=timeout,
     )
 
     if args.once:
-        failures = daemon.run_once()
+        try:
+            failures = daemon.run_once()
+        finally:
+            daemon.close()
         for slug in daemon.store.slugs():
             row = daemon.store.get(slug).snapshot()
             print(

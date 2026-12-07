@@ -1,9 +1,15 @@
 """In-RAM warm-list store. One entry per upstream slug.
 
-The daemon owns exactly ONE etag per upstream: a strong ETag computed as the
-md5 content hash of the served bytes (gpud leg-1 parity — the same algorithm
-ADR-289 uses upstream). RFC 9110 treats etags as opaque, so this same value
-rides upstream as ``If-None-Match`` and back down to clients.
+Two validators live side by side, each doing its own job (RFC 9110):
+
+- ``etag`` — the tag this daemon SERVES downstream: a strong ETag computed
+  as the md5 content hash of the served bytes (gpud leg-1 parity). Frozen
+  contract; it does not move.
+- ``upstream_etag`` — the validator the UPSTREAM last issued for those
+  bytes (its ``ETag`` response header), echoed verbatim. Conditional polls
+  carry THIS value: a tag you invent for yourself is one the upstream can
+  never match, and every poll becomes a full refetch (round-1 review B1,
+  measured against live gpud).
 """
 
 import hashlib
@@ -48,6 +54,7 @@ class UpstreamRow:
         "last_contact",
         "last_updated",
         "slug",
+        "upstream_etag",
         "upstream_ok",
     )
 
@@ -55,7 +62,8 @@ class UpstreamRow:
         self.slug = slug
         self.base_url = base_url
         self.body = None
-        self.etag = None
+        self.etag = None  # downstream tag: content hash (frozen contract)
+        self.upstream_etag = None  # upstream's own issued tag, echoed on polls
         self.last_updated = None  # content stamp: bumped only when the list changes
         self.last_contact = None  # freshness stamp: bumped on every healthy poll
         self.upstream_ok = None  # None until the first poll completes
@@ -68,6 +76,7 @@ class UpstreamRow:
             "base_url": self.base_url,
             "body": self.body,
             "etag": self.etag,
+            "upstream_etag": self.upstream_etag,
             "last_updated": self.last_updated,
             "last_contact": self.last_contact,
             "upstream_ok": self.upstream_ok,
@@ -94,17 +103,22 @@ class UpstreamStore:
         with self._lock:
             return self._rows.get(slug)
 
-    def apply_result(self, slug, *, changed, body):
+    def apply_result(self, slug, *, changed, body, upstream_etag=None):
         """Fold one successful poll into the warm state; returns the new etag.
 
         ``changed`` True with a body swaps the list, recomputes the content
         etag, and bumps ``last_updated``. A 304 (``changed`` False, no body)
-        leaves everything byte-stable. Either way ``upstream_ok`` flips True.
+        leaves everything byte-stable. ``upstream_etag`` refreshes the echo
+        tag only when the response actually carried one — a 304 without an
+        ETag header must not wipe the stored validator. Either way
+        ``upstream_ok`` flips True.
         """
         stamp = iso_now()
         with self._lock:
             row = self._rows[slug]
             row.last_contact = stamp
+            if upstream_etag is not None:
+                row.upstream_etag = upstream_etag
             if changed and body is not None:
                 row.body = body
                 row.etag = content_etag(body)

@@ -57,6 +57,12 @@ class ModeldRequestHandler(BaseHTTPRequestHandler):
     """GET /health and GET /providers/<slug>/models. Everything else 4xx."""
 
     protocol_version = "HTTP/1.1"  # keep-alive: leg-3 clients reuse connections
+    # Idle keep-alive sockets are dropped after this long: socketserver
+    # applies the timeout to the socket in setup(), and
+    # BaseHTTPRequestHandler closes the connection cleanly when the
+    # request-line read times out. Without it, one idle/half-dead
+    # keep-alive client pins a handler thread forever (review M3).
+    timeout = 15.0
 
     # -- plumbing ---------------------------------------------------------
     def log_message(self, format, *args):
@@ -101,12 +107,11 @@ class ModeldRequestHandler(BaseHTTPRequestHandler):
         return self._send(404, json.dumps({"error": "not_found"}).encode("utf-8"))
 
     def _health(self):
-        store = self.store
         now = time.time()
         serves = []
-        for slug in store.slugs():
-            row = store.get(slug)
-            snap = row.snapshot()
+        # One locked snapshot for the whole payload: every row's fields are
+        # a consistent pair, never torn across a poller swap (review M2).
+        for slug, snap in self.store.snapshot().items():
             contact = parse_iso(snap["last_contact"])
             age_s = (now - contact.timestamp()) if contact else None
             serves.append(
@@ -122,21 +127,27 @@ class ModeldRequestHandler(BaseHTTPRequestHandler):
         return self._send(200, json.dumps({"serves": serves}).encode("utf-8"))
 
     def _models(self, slug):
-        row = self.store.get(slug)
-        if row is None:
+        snap_map = self.store.snapshot(slug)
+        if not snap_map:
             return self._send(
                 404, json.dumps({"error": "unknown slug"}).encode("utf-8")
             )
-        if row.body is None:
+        # One locked snapshot: the body served and the etag beside it are
+        # guaranteed to belong to each other, never torn by a poller swap
+        # (review M2).
+        snap = snap_map[slug]
+        body = snap["body"]
+        if body is None:
             # Known upstream with no warm list yet (cold, or down since boot):
             # a 503 tells leg-3 "go direct" — never an empty 200 masquerade.
             return self._send(
                 503, json.dumps({"error": "no warm list yet"}).encode("utf-8")
             )
         inm = self.headers.get("If-None-Match")
-        last_updated = _iso_utc(row.last_updated) or ""
-        identity = (("ETag", row.etag), ("X-Model-List-Last-Updated", last_updated))
-        if row.etag and etag_matches(inm, row.etag):
+        etag = snap["etag"]
+        last_updated = _iso_utc(snap["last_updated"]) or ""
+        identity = (("ETag", etag), ("X-Model-List-Last-Updated", last_updated))
+        if etag and etag_matches(inm, etag):
             # 304 carries the identity headers and nothing else.
             self.send_response_only(304)
             for name, value in identity:
@@ -145,9 +156,7 @@ class ModeldRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        self._send(
-            200, row.body, extra_headers=identity + (("Cache-Control", "no-cache"),)
-        )
+        self._send(200, body, extra_headers=identity + (("Cache-Control", "no-cache"),))
 
     def do_POST(self):
         self._method_not_allowed()
@@ -158,8 +167,37 @@ class ModeldRequestHandler(BaseHTTPRequestHandler):
     def do_DELETE(self):
         self._method_not_allowed()
 
+    _MAX_DRAIN = 8 << 20  # 8 MiB; a bigger "request body" is trolling, not talking
+
     def _method_not_allowed(self):
+        # Drain (and discard) any request body BEFORE answering: leftover
+        # bytes would be parsed as the next request on a keep-alive socket
+        # (review M3).
+        self._drain_body()
         self._send(405, json.dumps({"error": "method not allowed"}).encode("utf-8"))
+
+    def _drain_body(self):
+        """Read-and-discard the request body, or give up and close the conn."""
+        if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
+            self.close_connection = True  # cheap chunk framing is not worth it
+            return
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None:
+            return  # nothing is framed as a body
+        try:
+            remaining = int(raw_len)
+        except ValueError:
+            self.close_connection = True  # cannot trust the framing at all
+            return
+        if remaining > self._MAX_DRAIN:
+            self.close_connection = True
+            return
+        while remaining > 0:
+            chunk = self.rfile.read(min(remaining, 1 << 16))
+            if not chunk:
+                self.close_connection = True  # client stopped mid-body
+                return
+            remaining -= len(chunk)
 
 
 class _Server(ThreadingHTTPServer):
@@ -255,6 +293,10 @@ class ModeldDaemon:
         self._server.shutdown()
         self._server.server_close()
 
+    def close(self):
+        """Release the listening socket without the serve/stop dance (--once)."""
+        self._server.server_close()
+
     def install_signal_handlers(self):
         """SIGTERM/SIGINT stop the daemon (main thread only)."""
         for sig in (signal.SIGTERM, signal.SIGINT):
@@ -297,13 +339,22 @@ class ModeldDaemon:
         adapter = self._adapters[slug]
         was_ok = row.upstream_ok
         try:
-            changed, body = adapter.conditional_refresh(row)
+            changed, body, upstream_etag = adapter.conditional_refresh(row)
         except (FetchError, OSError) as exc:
             self.store.record_error(slug)
             if was_ok is not False:
                 log.warning("upstream %s unhealthy: %s", slug, exc)
             return False
-        self.store.apply_result(slug, changed=changed, body=body)
+        self.store.apply_result(
+            slug, changed=changed, body=body, upstream_etag=upstream_etag
+        )
+        log.debug(
+            "upstream %s poll: %s",
+            slug,
+            "304 not-modified"
+            if body is None
+            else ("200 list updated" if changed else "200 bytes unchanged"),
+        )
         if was_ok is False:
             log.info("upstream %s healthy again", slug)
         elif changed:
