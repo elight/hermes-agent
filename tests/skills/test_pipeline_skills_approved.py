@@ -176,3 +176,19 @@ def test_checker_fails_on_missing_profile(tmp_path, data):
     shutil.rmtree(tmp_path / "test-viewer")
     checker = _load_checker()
     assert checker.main(["--profiles-root", str(tmp_path), "--data", str(DATA_PATH)]) == 1
+
+
+def test_checker_survives_bom_prefixed_inputs(tmp_path, data):
+    """House footgun rule: Windows tooling BOMs files it touches.
+
+    CI's footguns guard caught the checker reading utf-8; both readers now use
+    utf-8-sig. This pins the fix: a BOM on the data file or on a SKILL.md is
+    read like a BOM-less one, not a drift report.
+    """
+    _compliant_tree(tmp_path, data)
+    skill_md = next((tmp_path / "architect-a" / "skills").glob("*/SKILL.md"))
+    skill_md.write_bytes(b"\xef\xbb\xbf" + skill_md.read_bytes())
+    bom_data = tmp_path / "approved_bom.json"
+    bom_data.write_bytes(b"\xef\xbb\xbf" + DATA_PATH.read_bytes())
+    checker = _load_checker()
+    assert checker.main(["--profiles-root", str(tmp_path), "--data", str(bom_data)]) == 0

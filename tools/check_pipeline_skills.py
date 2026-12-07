@@ -33,7 +33,7 @@ _NAME_RE = re.compile(r"^name:\s*(\S+)\s*$", re.MULTILINE)
 
 
 def load_data(path: Path) -> dict:
-    data = json.loads(path.read_text(encoding="utf-8"))
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
     if data.get("version") != 1:
         raise ValueError(f"unsupported data version: {data.get('version')!r}")
     return data
@@ -60,7 +60,7 @@ def live_skills(skills_root: Path) -> set[str]:
 
 
 def frontmatter_name(skill_md: Path) -> str | None:
-    parts = skill_md.read_text(encoding="utf-8", errors="replace").split("---", 2)
+    parts = skill_md.read_text(encoding="utf-8-sig", errors="replace").split("---", 2)
     if len(parts) < 3:
         return None
     match = _NAME_RE.search(parts[1])
@@ -110,7 +110,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--profiles-root",
         type=Path,
-        default=Path.home() / ".hermes" / "profiles",
+        default=Path.home() / ".hermes" / "profiles",  # health: allow HX001 -- profiles root, deliberately under the user's home, not any profile's home
         help="root holding <profile>/skills directories (default: ~/.hermes/profiles)",
     )
     parser.add_argument(
