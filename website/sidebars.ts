@@ -239,6 +239,7 @@ const sidebars: SidebarsConfig = {
                   collapsed: true,
                   items: [
                     'user-guide/skills/bundled/note-taking/note-taking-obsidian',
+                    'user-guide/skills/bundled/note-taking/note-taking-wiki-curator',
                   ],
                 },
                 {
