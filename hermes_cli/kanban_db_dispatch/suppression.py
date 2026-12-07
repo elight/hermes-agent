@@ -1,3 +1,4 @@
+# house: t_7dcb7881 — spawns are deferred while the assignee profile is parked
 """Why a dispatcher tick with a non-empty ready queue spawned nothing.
 
 Topic module of ``hermes_cli.kanban_db_dispatch`` (t_69607cbc): home of
@@ -83,7 +84,9 @@ def describe_suppression(results: Iterable) -> str:
     (``skipped_per_profile_capped`` — deferred, NOT stuck, picked up when the
     assignee frees up; t_69607cbc: before this it was reported nowhere, so a
     cap-bound queue printed the misleading "check profile health" line),
-    non-spawnable control-plane assignees, and in-tick cap overrides by
+    non-spawnable control-plane assignees, parked assignee profiles
+    (``skipped_parked_profile`` — the unpark verb rides along so the operator
+    sees the fix without opening the board), and in-tick cap overrides by
     external patches (plugins). When nothing was held back, returns ``""``.
     """
     results = list(results)
@@ -92,8 +95,11 @@ def describe_suppression(results: Iterable) -> str:
     guard_boards: set[str] = set()
     pressure: Optional[str] = None
     capped = nonspawnable = 0
+    parked = 0
     capped_by: dict[str, int] = {}
     capped_boards: set[str] = set()
+    parked_by: dict[str, int] = {}
+    parked_boards: set[str] = set()
     cap_overrides: set[tuple[str, Optional[int], int]] = set()
     for res in results:
         if res is None:
@@ -116,6 +122,11 @@ def describe_suppression(results: Iterable) -> str:
             if getattr(res, "board", None):
                 capped_boards.add(res.board)
         nonspawnable += len(res.skipped_nonspawnable or [])
+        for task_id, who in getattr(res, "skipped_parked_profile", None) or []:
+            parked += 1
+            parked_by[who or "(unknown)"] = parked_by.get(who or "(unknown)", 0) + 1
+            if getattr(res, "board", None):
+                parked_boards.add(res.board)
         for assignee, configured, effective in getattr(res, "cap_overrides", None) or []:
             cap_overrides.add((assignee, configured, effective))
     parts = [f"{k}={v}" + (f"[{','.join(ids[k])}]" if k in ids else "") for k, v in sorted(counts.items())]
@@ -132,6 +143,10 @@ def describe_suppression(results: Iterable) -> str:
         parts.append(f"per_profile_capped={capped} ({named}{where})")
     if nonspawnable:
         parts.append(f"nonspawnable={nonspawnable}")
+    if parked:
+        named = ", ".join(f"{name}={n}" for name, n in sorted(parked_by.items(), key=lambda kv: (-kv[1], kv[0])))
+        where = f" on {'+'.join(sorted(parked_boards))}" if parked_boards else ""
+        parts.append(f"parked={parked} ({named}{where}; unpark: hermes -p <profile> gateway start)")
     if cap_overrides:
         # ``configured`` None = home config set no cap at all ("unset").
         ov = ", ".join(

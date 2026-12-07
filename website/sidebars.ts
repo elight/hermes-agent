@@ -623,6 +623,7 @@ const sidebars: SidebarsConfig = {
                     'user-guide/skills/optional/software-development/software-development-pr-lens',
                     'user-guide/skills/optional/software-development/software-development-python-debugpy',
                     'user-guide/skills/optional/software-development/software-development-rest-graphql-debug',
+                    'user-guide/skills/optional/software-development/software-development-smoke-test-authoring',
                     'user-guide/skills/optional/software-development/software-development-subagent-driven-development',
                   ],
                 },

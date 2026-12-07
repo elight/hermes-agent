@@ -46,8 +46,8 @@ MAPPING = ROOT / "docs" / "reviewer-roles.yaml"
 # role -> expected signing profile, or None for the non-reviewing seats whose
 # prompts must not carry reviewer comment examples at all.
 PROMPT_FILES = {
-    "reviewer-architect-a.md": "principal-engineer",
-    "reviewer-architect-b.md": "architect2",
+    "reviewer-architect-a.md": "architect-a",
+    "reviewer-architect-b.md": "architect-b",
     "reviewer-correctness.md": "correctness",
     "reviewer-test.md": "test-viewer",
     "decider.md": None,
@@ -57,7 +57,12 @@ PROMPT_FILES = {
 # but are NOT review seats: they never post reviewer-format reports, so they
 # are outside the reviewer-roles.yaml fan-out mapping and carry no
 # ```review-comment examples.
-PM_PROMPT_FILES = {"pm-spec.md": "pm", "pm-check.md": "pm"}
+PM_PROMPT_FILES = {"pm-spec.md": "pm", "pm-check.md": "pm",
+                   "pm-weekly-retro-cron.md": "pm"}
+# Cron-launched PM seats have no per-card launcher: cron injects the Script
+# Output data block instead of composing a task id, so the {task_id} guard
+# does not apply to them (every other prompt rule does). Card t_0f322c6f.
+CRON_LAUNCHED_PROMPT_FILES = {"pm-weekly-retro-cron.md"}
 ALL_PROMPT_FILES = {**PROMPT_FILES, **PM_PROMPT_FILES}
 REVIEWER_FILES = {f: p for f, p in PROMPT_FILES.items() if p}
 READ_ONLY_FILES = [*REVIEWER_FILES, "decider.md", *sorted(PM_PROMPT_FILES)]
@@ -289,7 +294,7 @@ def test_headless_rule(name: str) -> None:
         assert banned not in text.lower(), f"{name} tells the reader to {banned!r}"
 
 
-@pytest.mark.parametrize("name", sorted(ALL_PROMPT_FILES))
+@pytest.mark.parametrize("name", sorted(set(ALL_PROMPT_FILES) - CRON_LAUNCHED_PROMPT_FILES))
 def test_task_id_placeholder(name: str) -> None:
     """Prompts are static text; the launcher composes them with the task id."""
     text = (PROMPT_DIR / name).read_text(encoding="utf-8")

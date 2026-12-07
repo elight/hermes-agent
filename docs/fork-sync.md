@@ -35,6 +35,7 @@ python3 scripts/fork_sync_merge.py <command>
 | `merge-main` | fork `main` → merge into `nmm` → push | 0 ok/no-op, 10 conflict, 12 target moved under us |
 | `sync-upstream` | fast-forward `upstream-main` from NousResearch `main`, then merge it into `nmm` | 0, 10, 11 mirror not fast-forwardable, 12 |
 | `check-ci` | if the Woodpecker gate on `nmm`'s tip failed, file a card | 0, 13 CI failed |
+| `report-deploy-fail` | the staging deploy automation's opener: one card per (track, SHA) deploy failure | 0 card accepted, 1 opener failed, 2 usage |
 | `plan` | read-only JSON forecast: gap sizes, and whether merging upstream into fork `main` conflicts | 0 |
 
 Global flags: `--dry-run` (log what would be pushed, write nothing),
@@ -315,13 +316,55 @@ pinned by `test_remote_moved_during_merge_refuses_push`, which races a rival
 push against the automation using a `pre-push` hook in the automation's own
 clone.
 
+## Failure cards: one break, one card
+
+Every way this automation can break opens exactly one card on board
+`hermes-agent` (assignee `code-monkey`, priority 100), deduplicated by the
+kanban idempotency key. One break gives one card, not one per cron retry:
+while the card is open, repeats log `event=card_filed` against the *same*
+kernel-held task; after a human closes it, a fresh failure of the same
+signature opens a fresh card (a relapse deserves its own card).
+
+| Break | Idempotency key | Title says |
+|---|---|---|
+| merge conflict (`main` → `nmm`) | `fork-sync:main->nmm:<main sha>` | `merge conflict` + both SHAs |
+| merge conflict (`upstream-main` → `nmm`) | `fork-sync:upstream->nmm:<upstream sha>` | same |
+| mirror cannot fast-forward | `fork-sync:mirror-not-ff:<upstream tip>` | the SHA it tried to adopt |
+| target moved under us mid-merge | `fork-sync:<lane>:<target sha>` | the refused SHA |
+| Woodpecker failed on `nmm` | `fork-sync:ci-fail:<nmm tip>` | CI failure + SHA |
+| staging deploy failed | `fork-sync:deploy-fail:<track>:<sha>` | `Deploy failure [main\|nmm]: <stage> at <sha>` |
+
+Card bodies carry the evidence a resolver needs without opening a second
+tool: conflicted files or failing test contexts, the CI link, and the `main`
+and `upstream-main` SHAs involved.
+
+Two honesty rules in `file_card()`:
+
+- The kanban CLI's exit code is the receipt. Exit 0 logs
+  `event=card_filed task=<id>` (the kernel holds the card — new or deduped);
+  non-zero logs `event=card_cli_failed rc=…` and the command exits 1. A
+  card we never opened is never booked as opened.
+- Smoke-test failures are **not** this lane. They arrive through the Direwolf
+  poller on production (card t_abdcc422) as
+  `Smoke failure [track]: <test> at <sha>`. This automation covers merge
+  conflicts, CI failures on `nmm`, and deploy failures.
+
+Deploy failures are reported by the deploy script through
+`deploy/fork-sync/deploy_report_failure.sh <track> <sha> <branch> <stage>
+<ci-link|''> <log-file|''>`. The report path never waits for the merge lock
+(a wedged merge must not silence the cards) and files even when the private
+clone is broken (the body then says `unknown (clone unavailable)` rather
+than not existing). `FORKSYNC_KANBAN_BOARD` overrides the target board so
+live proofs run the real CLI path against a scratch board; production never
+sets it.
+
 ## Testing
 
 ```bash
 python3 scripts/run_tests.sh tests/scripts/test_fork_sync_merge.py
 ```
 
-Thirteen tests build a complete throwaway fork pair from local bare repos in
+Twenty tests build a complete throwaway fork pair from local bare repos in
 `pytest`'s `tmp_path`, with fake `gh`/`hermes` on `PATH` and
 `FORKSYNC_CARD_MODE=print` so the card the automation *would* file is printed
 as JSON and asserted on. Nothing in the suite can reach github.com, which is
