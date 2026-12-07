@@ -505,6 +505,11 @@
     "kind": "bare_which"
   },
   {
+    "path": "tools/process_registry_cgroup.py",
+    "symbol": "scope_oom_killed_journal",
+    "kind": "bare_which"
+  },
+  {
     "path": "tools/read_extract.py",
     "symbol": "_pdf_page_texts",
     "kind": "bare_which"
