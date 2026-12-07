@@ -139,6 +139,7 @@ def test_non_heartbeat_frames_never_arm_the_watchdog(monkeypatch):
         await async_wait_until(lambda: any(m.get("id") == "nh-1" for m in ws.sent),
                                what="non-heartbeat reply nh-1")
         clock.advance(5.0)  # 5x the fake-time deadline of silence after an ordinary frame
+        # health: allow HX013 -- the silence window past the deadline IS the behaviour under test
         await asyncio.sleep(0.1)  # ~5 watchdog wakes at the 0.02s real check interval
         assert 1011 not in [code for code, _ in ws.close_calls], \
             "ordinary frames must never arm the heartbeat-silence reaper"
