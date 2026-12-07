@@ -221,6 +221,96 @@ class TestLoopLockDeadline:
             pass
         store.close_all_db_handles()
 
+    def test_warm_reclaim_refuses_with_retryable_runtime_busy(self, tmp_path, monkeypatch):
+        """The warm re-claim branch of ``publish_local_session`` is on the owner loop.
+
+        A ``cron.submit`` claim for a session that is already live, whose route the
+        loaded store cannot see, takes this branch. A worker thread parks holding
+        ``_lock`` across state.db-writer-queued I/O (the disclosed
+        ``_save_entry(lock_held=True)`` fast path): the loop must answer retryable
+        ``runtime_busy``, not block. Red on the bare ``with store._lock`` warm
+        branch — the loop thread is still parked when the join bound expires.
+        """
+        from gateway.session_authority import LiveSession
+        from persistence.core.errors import AuthorityRefusal
+
+        import gateway.session_local_recovery as lrec
+        monkeypatch.setattr(lrec, "_LOOP_STORE_LOCK_TIMEOUT_S", 0.2)
+
+        store = _make_store(tmp_path, monkeypatch)
+        entry = store.get_or_create_session(_source("user-a"))
+        route, sid = entry.session_key, entry.session_id
+
+        class _Runner:  # only .session_store, .session_authorities and .adapters are reached here
+            session_authorities = None
+
+        class _Authority:  # publish_local_session's surface: runner, sessions, profile_id
+            profile_id = "test"
+
+        runner = _Runner()
+        runner.session_store = store
+        runner.adapters = {}
+        authority = _Authority()
+        authority.runner = runner
+        source = _source("user-a")
+        authority.sessions = {sid: LiveSession(source, route)}
+        adapter = lrec.local_adapter(authority)
+        adapter.register_source(source)
+        policy = {"yolo": False}  # stored policy as restored; the branch compares by value
+        adapter.policies[source.chat_id] = policy
+        # A route the loaded store cannot see: the warm re-claim's rebuild path, the
+        # one shape of this branch that writes and therefore must take the lock.
+        del store._entries[route]
+        prepared = ({"session_id": sid, "lineage": [sid]}, source, route, entry, policy)
+
+        parked = threading.Event()
+        release = threading.Event()
+
+        def fast_path_holder():
+            store._lock.acquire()
+            try:
+                parked.set()
+                assert release.wait(timeout=15), "test released the parked holder too late"
+            finally:
+                store._lock.release()
+
+        holder = threading.Thread(target=fast_path_holder, name="fastpath-holder")
+        holder.start()
+        assert parked.wait(timeout=10), "holder thread never took the store lock"
+
+        outcome = {}
+
+        def owner_loop():  # stands in for the owner loop the 17:53 stall froze
+            try:
+                outcome["ref"] = lrec.publish_local_session(authority, sid, prepared)
+            except AuthorityRefusal as exc:
+                outcome["refusal"] = exc
+
+        loop_thread = threading.Thread(target=owner_loop, name="owner-loop")
+        loop_thread.start()
+        try:
+            # 3 s bound vs the 0.2 s deadline: the refusal lands in ms; a bare
+            # ``store._lock`` acquire is still parked here (the holder is held until
+            # ``release``, which only the finally performs).
+            loop_thread.join(timeout=3.0)
+            assert not loop_thread.is_alive(), (
+                "warm re-claim stalled the owner loop on store._lock (no deadline)")
+        finally:
+            release.set()
+            holder.join(timeout=15)
+            loop_thread.join(timeout=15)
+
+        refusal = outcome.get("refusal")
+        assert refusal is not None, f"expected a runtime_busy refusal, got {outcome!r}"
+        assert refusal.reason == "runtime_busy"
+        assert route not in store._entries, "a refused publish must not mutate the store"
+
+        # Over-refusal guard: with the lock free the same claim publishes normally.
+        ref = lrec.publish_local_session(authority, sid, prepared)
+        assert ref.session_id == sid
+        assert store._entries[route].session_id == sid
+        store.close_all_db_handles()
+
 
 class TestWatchdogNamesTheStall:
     def test_loop_stack_frames_name_the_innermost_frames(self):
