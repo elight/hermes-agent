@@ -1,13 +1,53 @@
-"""Tests for the systemd ExecStopPost cgroup reaper (issue #37454)."""
+"""Tests for the systemd ExecStopPost cgroup reaper (issue #37454, incident t_5c732c6d).
+
+Beyond the original contract (never signal a live gateway), the incident added the
+ordering doctrine: the kill sweep must be stdlib-only and run BEFORE anything can
+stall. A test that cannot prove "no project import happened on the kill path"
+would not pin the defect at all — so the bomb tests assert the adjudicator is
+never even entered, and the adjudicator's budget expiry must hold, never kill.
+"""
 
 from __future__ import annotations
 
 import os
+import sys
+import threading
+import types
 from pathlib import Path
 
 import pytest
 
 from gateway import cgroup_cleanup
+
+GATEWAY_CMDLINE = "/opt/hermes/venv/bin/python -m hermes_cli.main gateway run"
+PROFILE_CMDLINE = "/opt/hermes/venv/bin/python -m hermes_cli.main gateway --profile ops restart"
+BOMB_CMDLINE = "python3 -c x=bytearray(2**31)"
+PYTEST_CMDLINE = "/opt/hermes/venv/bin/python -m pytest tests/gateway/test_run_watchdog.py -x"
+ORPHAN_CMDLINE = "bash -c adb forward tcp:8888 tcp:8889"
+
+
+def _install_fake_matcher(monkeypatch, verdicts: dict[str, str | None]) -> list[str]:
+    """Fake gateway.status_inline_source: phase 2's canonical entry point, no real chain."""
+    module = types.ModuleType("gateway.status_inline_source")
+    seen: list[str] = []
+
+    def _gateway_command_subcommand(command: str) -> str | None:
+        seen.append(command)
+        return verdicts.get(command)
+
+    module._gateway_command_subcommand = _gateway_command_subcommand
+    monkeypatch.setitem(sys.modules, "gateway.status_inline_source", module)
+    return seen
+
+
+def _wire_cgroup(monkeypatch, cmdlines: dict[int, str | None]) -> list[tuple[int, int]]:
+    """Fake procs file + /proc cmdlines; record every os.kill as (pid, signal)."""
+    me = os.getpid()
+    monkeypatch.setattr(cgroup_cleanup, "_read_cgroup_pids", lambda _p: [*cmdlines, me])
+    monkeypatch.setattr(cgroup_cleanup, "_read_cmdline", lambda pid: cmdlines.get(pid))
+    killed: list[tuple[int, int]] = []
+    monkeypatch.setattr(cgroup_cleanup.os, "kill", lambda pid, sig: killed.append((pid, sig)))
+    return killed
 
 
 class TestOwnCgroupPath:
@@ -23,7 +63,9 @@ class TestOwnCgroupPath:
         assert cgroup_cleanup._own_cgroup_path() == "/user.slice/user-1000.slice/hermes-gateway.service"
 
 
-class TestReapCgroup:
+class TestCheapKillFirst:
+    """The incident doctrine: SIGKILLs happen from the stdlib, before any import."""
+
     def test_noop_when_procs_file_missing(self, tmp_path, monkeypatch):
         cgroup_path = "/missing.slice/hermes-gateway.service"
         monkeypatch.setattr(
@@ -36,7 +78,127 @@ class TestReapCgroup:
             pytest.fail("os.kill must not be called when cgroup.procs is unreadable")
 
         monkeypatch.setattr(cgroup_cleanup.os, "kill", _explode)
-        assert cgroup_cleanup.reap_cgroup(cgroup_path) == 0
+        assert cgroup_cleanup.reap_cgroup(cgroup_path) == (0, False)
+
+    def test_bombs_are_killed_without_entering_adjudication(self, monkeypatch):
+        # The Dec 6 receipts: a memory bomb and an adb orphan sat in the cgroup
+        # while the old guard burned the stop budget importing gateway.status.
+        # Neither shape may reach the project import at all — not even the
+        # light one — so the adjudicator is pinned as never-called.
+        monkeypatch.setattr(
+            cgroup_cleanup, "_adjudicate_held",
+            lambda *_a, **_k: pytest.fail("phase 2 must not run when nothing is held"),
+        )
+        killed = _wire_cgroup(monkeypatch, {777: ORPHAN_CMDLINE, 888: BOMB_CMDLINE})
+
+        assert cgroup_cleanup.reap_cgroup("/x.slice/g.service") == (2, False)
+        assert killed == [(777, cgroup_cleanup.signal.SIGKILL), (888, cgroup_cleanup.signal.SIGKILL)]
+
+    @pytest.mark.parametrize("cmdline, suspect", [
+        (GATEWAY_CMDLINE, True),
+        (PROFILE_CMDLINE, True),  # `--profile` sits between `gateway` and the verb
+        ("/usr/bin/python -m gateway.run", True),
+        ("/opt/hermes/bin/hermes-gateway", True),
+        ("C:\\hermes\\hermes-gateway.exe run", True),
+        ("/usr/bin/osascript -e tell application Finder to launch", True),  # JXA wrapper
+        (ORPHAN_CMDLINE, False),
+        (BOMB_CMDLINE, False),
+        (PYTEST_CMDLINE, False),  # `tests/gateway/` is a path component, never a bare token
+        ("/usr/bin/python -m pytest gateway/test_cache.py", False),
+        ("node dist/tui-gateway.js", False),  # tui-gateway is not the gateway runtime
+    ])
+    def test_suspect_predicate_over_holds_runtimes_only(self, cmdline, suspect):
+        assert cgroup_cleanup._maybe_gateway_runtime(cmdline) is suspect
+
+    def test_unreadable_cmdline_is_killed(self, monkeypatch):
+        # Already-exited/zombie PIDs: exactly what the reaper clears (old contract).
+        killed = _wire_cgroup(monkeypatch, {777: None})
+        assert cgroup_cleanup.reap_cgroup("/x.slice/g.service") == (1, False)
+        assert killed == [(777, cgroup_cleanup.signal.SIGKILL)]
+
+    def test_dead_pid_between_read_and_signal_is_swallowed(self, monkeypatch):
+        monkeypatch.setattr(cgroup_cleanup, "_read_cgroup_pids", lambda _p: [777])
+        monkeypatch.setattr(cgroup_cleanup, "_read_cmdline", lambda _pid: BOMB_CMDLINE)
+
+        def _gone(_pid, _sig):
+            raise ProcessLookupError
+
+        monkeypatch.setattr(cgroup_cleanup.os, "kill", _gone)
+        assert cgroup_cleanup.reap_cgroup("/x.slice/g.service") == (0, False)
+
+
+class TestLiveGatewayGuard:
+    @pytest.mark.parametrize("cmdline, verb", [(GATEWAY_CMDLINE, "run"), (PROFILE_CMDLINE, "restart")])
+    def test_reap_holds_live_gateway_and_main_reports(self, monkeypatch, cmdline, verb):
+        # Regression (#37454): a live gateway PID still in cgroup.procs must
+        # never be signalled — even under a systemd parent — and main() must
+        # report the refusal with a non-zero exit.
+        _install_fake_matcher(monkeypatch, {cmdline: verb})
+        killed = _wire_cgroup(monkeypatch, {777: cmdline})
+
+        assert cgroup_cleanup.reap_cgroup("/some.slice/some-gateway.service") == (0, True)
+        assert killed == []
+        monkeypatch.setattr(cgroup_cleanup, "_parent_is_systemd", lambda: True)
+        monkeypatch.setattr(cgroup_cleanup, "_own_cgroup_path", lambda: "/some.slice/some-gateway.service")
+        assert cgroup_cleanup.main() == 1
+
+    def test_live_gateway_does_not_shield_other_leftovers(self, monkeypatch):
+        # Incident amendment: the gateway protects itself, not the memory bombs.
+        # Under pressure the other leftovers are what must die (KillMode=mixed
+        # would SIGKILL them at TimeoutStopSec anyway).
+        _install_fake_matcher(monkeypatch, {GATEWAY_CMDLINE: "run"})
+        killed = _wire_cgroup(monkeypatch, {777: GATEWAY_CMDLINE, 888: BOMB_CMDLINE})
+
+        assert cgroup_cleanup.reap_cgroup("/x.slice/g.service") == (1, True)
+        assert killed == [(888, cgroup_cleanup.signal.SIGKILL)]
+
+    def test_held_non_gateway_is_killed_after_adjudication(self, monkeypatch):
+        # The guard must not destroy the feature it secures: an osascript the
+        # canonical matcher proves is no gateway gets reaped in phase 2.
+        held = "/usr/bin/osascript -e tell application Finder to launch"
+        seen = _install_fake_matcher(monkeypatch, {held: None})
+        killed = _wire_cgroup(monkeypatch, {777: held})
+
+        assert cgroup_cleanup.reap_cgroup("/x.slice/g.service") == (1, False)
+        assert killed == [(777, cgroup_cleanup.signal.SIGKILL)]
+        assert seen == [held]
+
+
+class TestAdjudicationBudget:
+    def test_stalled_import_holds_instead_of_killing(self, monkeypatch, capsys):
+        # The incident inside phase 2: importing the matcher inside a reclaimed
+        # cgroup can block forever. The budget must expire toward HOLD (safe:
+        # only runtime-shaped command lines were ever held), never toward kill.
+        stalled = types.ModuleType("gateway.status_inline_source")
+        block = threading.Event()
+
+        def _stalled_attr(_name):
+            block.wait()
+            raise AttributeError(_name)
+
+        stalled.__getattr__ = _stalled_attr
+        monkeypatch.setitem(sys.modules, "gateway.status_inline_source", stalled)
+        killed = _wire_cgroup(monkeypatch, {777: GATEWAY_CMDLINE})
+
+        assert cgroup_cleanup.reap_cgroup("/x.slice/g.service", adjudication_budget_s=0.2) == (0, True)
+        assert killed == []
+        assert "adjudication unavailable" in capsys.readouterr().err
+        block.set()  # release the daemon thread before the test process dies
+
+    def test_failed_import_holds(self, monkeypatch):
+        monkeypatch.setitem(sys.modules, "gateway.status_inline_source", None)  # import raises
+        killed = _wire_cgroup(monkeypatch, {777: GATEWAY_CMDLINE})
+
+        assert cgroup_cleanup.reap_cgroup("/x.slice/g.service", adjudication_budget_s=1.0) == (0, True)
+        assert killed == []
+
+    @pytest.mark.parametrize("raw, expected", [(None, 20.0), ("", 20.0), ("5", 5.0), ("junk", 20.0), ("0", 20.0)])
+    def test_budget_env_override(self, monkeypatch, raw, expected):
+        if raw is None:
+            monkeypatch.delenv("HERMES_CGROUP_CLEANUP_BUDGET_S", raising=False)
+        else:
+            monkeypatch.setenv("HERMES_CGROUP_CLEANUP_BUDGET_S", raw)
+        assert cgroup_cleanup._adjudication_budget_s() == expected
 
 
 class TestMain:
@@ -59,55 +221,76 @@ class TestMain:
         monkeypatch.setattr(cgroup_cleanup.os, "kill", _explode)
         assert cgroup_cleanup.main() == 1
 
+    def test_main_logs_reaped_count_and_exits_zero(self, monkeypatch, capsys):
+        monkeypatch.setattr(cgroup_cleanup, "_parent_is_systemd", lambda: True)
+        monkeypatch.setattr(cgroup_cleanup, "_own_cgroup_path", lambda: "/x.slice/g.service")
+        _wire_cgroup(monkeypatch, {777: ORPHAN_CMDLINE})
 
-class TestLiveGatewayGuard:
-    @pytest.mark.parametrize("verb", ["run", "restart"])
-    def test_reap_refuses_when_live_gateway_in_cgroup(self, monkeypatch, verb):
-        # Regression: a live gateway PID still in cgroup.procs (gateway is PID 1
-        # in a plain container, a targeted reap of a running service, or an
-        # in-process `gateway restart` on a host without a service manager)
-        # must abort the reap before any signal — even under a systemd parent —
-        # and main() must report the refusal with a non-zero exit.
-        import gateway.status
+        assert cgroup_cleanup.main() == 0
+        assert "reaped 1 leftover process(es)" in capsys.readouterr().err
 
-        cgroup_path = "/some.slice/some-gateway.service"
-        gateway_cmdline = f"/opt/hermes/venv/bin/python -m hermes_cli.main gateway {verb}"
-        monkeypatch.setattr(
-            cgroup_cleanup, "_read_cgroup_pids", lambda _p: [777, os.getpid()]
-        )
-        monkeypatch.setattr(
-            gateway.status,
-            "_read_process_cmdline",
-            lambda pid: gateway_cmdline if pid == 777 else None,
-        )
 
-        def _explode(*_a, **_kw):
-            pytest.fail("os.kill must not signal a cgroup holding a live gateway")
+class TestMaybeContainOwnCgroup:
+    """Pre-boot containment: a restarted boot must not enter a cgroup full of leftovers."""
+
+    @pytest.fixture(autouse=True)
+    def _supervised(self, monkeypatch):
+        monkeypatch.setenv("HERMES_SUPERVISED_CHILD", "1")
+        monkeypatch.delenv("HERMES_S6_SUPERVISED_CHILD", raising=False)
+
+    def _fake_pressure(self, monkeypatch, value):
+        from hermes_cli import memory_pressure
+
+        monkeypatch.setattr(memory_pressure, "own_cgroup_over_memory_high", lambda **_kw: value)
+
+    def test_skips_when_not_supervised(self, monkeypatch):
+        monkeypatch.delenv("HERMES_SUPERVISED_CHILD")
+
+        def _explode(*_a, **_k):
+            pytest.fail("a user's shell shares no unit cgroup with a previous generation")
 
         monkeypatch.setattr(cgroup_cleanup.os, "kill", _explode)
-        assert cgroup_cleanup.reap_cgroup(cgroup_path) is None
-        monkeypatch.setattr(cgroup_cleanup, "_parent_is_systemd", lambda: True)
-        monkeypatch.setattr(cgroup_cleanup, "_own_cgroup_path", lambda: cgroup_path)
-        assert cgroup_cleanup.main() == 1
+        monkeypatch.setattr(cgroup_cleanup, "_read_cgroup_pids", _explode)
+        assert cgroup_cleanup.maybe_contain_own_cgroup() == 0
 
-        # Allow-path: once the gateway is gone, a non-gateway orphan in the
-        # same cgroup must still be reaped — the guard must not destroy the
-        # feature it secures.
-        monkeypatch.setattr(
-            gateway.status,
-            "_read_process_cmdline",
-            lambda pid: "bash -c adb forward tcp:8888 tcp:8889" if pid == 777 else None,
-        )
-        killed: list[int] = []
-        monkeypatch.setattr(cgroup_cleanup.os, "kill", lambda pid, sig: killed.append(pid))
-        assert cgroup_cleanup.reap_cgroup(cgroup_path) == 1
-        assert killed == [777]
+    def test_skips_when_within_high_or_no_boundary(self, monkeypatch):
+        self._fake_pressure(monkeypatch, None)
+        monkeypatch.setattr(cgroup_cleanup, "_read_cgroup_pids", lambda _p: pytest.fail("no probe, no reads"))
+        assert cgroup_cleanup.maybe_contain_own_cgroup() == 0
 
-        # The kill set comes from a fresh cgroup.procs read taken after the
-        # (slow) guard: a PID that exited meanwhile is not signalled (it may be
-        # reused outside the cgroup) and an orphan spawned meanwhile is reaped.
-        reads = iter([[777, os.getpid()], [888, os.getpid()]])
-        monkeypatch.setattr(cgroup_cleanup, "_read_cgroup_pids", lambda _p: next(reads))
-        killed.clear()
-        assert cgroup_cleanup.reap_cgroup(cgroup_path) == 1
-        assert killed == [888]
+    def test_skips_when_only_we_are_in_the_cgroup(self, monkeypatch):
+        # Over memory.high on our own fresh demand is not a containment case.
+        self._fake_pressure(monkeypatch, (4000 << 20, 3000 << 20))
+        monkeypatch.setattr(cgroup_cleanup, "_own_cgroup_path", lambda: "/x.slice/g.service")
+        monkeypatch.setattr(cgroup_cleanup, "_read_cgroup_pids", lambda _p: [os.getpid()])
+        assert cgroup_cleanup.maybe_contain_own_cgroup() == 0
+
+    def test_reaps_leftovers_before_boot(self, monkeypatch, capsys):
+        self._fake_pressure(monkeypatch, (4000 << 20, 3000 << 20))
+        monkeypatch.setattr(cgroup_cleanup, "_own_cgroup_path", lambda: "/x.slice/g.service")
+        killed = _wire_cgroup(monkeypatch, {777: ORPHAN_CMDLINE, 888: BOMB_CMDLINE})
+
+        assert cgroup_cleanup.maybe_contain_own_cgroup() == 2
+        assert [pid for pid, _ in killed] == [777, 888]
+        err = capsys.readouterr().err
+        assert "above memory.high" in err and "pre-boot containment reaped 2" in err
+
+    def test_live_gateway_is_left_but_bombs_die(self, monkeypatch, capsys):
+        self._fake_pressure(monkeypatch, (4000 << 20, 3000 << 20))
+        _install_fake_matcher(monkeypatch, {GATEWAY_CMDLINE: "run"})
+        monkeypatch.setattr(cgroup_cleanup, "_own_cgroup_path", lambda: "/x.slice/g.service")
+        killed = _wire_cgroup(monkeypatch, {777: GATEWAY_CMDLINE, 888: BOMB_CMDLINE})
+
+        assert cgroup_cleanup.maybe_contain_own_cgroup() == 1
+        assert [pid for pid, _ in killed] == [888]
+        assert "live gateway runtime remains" in capsys.readouterr().err
+
+    def test_never_raises(self, monkeypatch, capsys):
+        from hermes_cli import memory_pressure
+
+        def _broken(**_kw):
+            raise RuntimeError("probe exploded")
+
+        monkeypatch.setattr(memory_pressure, "own_cgroup_over_memory_high", _broken)
+        assert cgroup_cleanup.maybe_contain_own_cgroup() == 0
+        assert "containment skipped" in capsys.readouterr().err
