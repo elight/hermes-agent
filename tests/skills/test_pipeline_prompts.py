@@ -46,8 +46,8 @@ MAPPING = ROOT / "docs" / "reviewer-roles.yaml"
 # role -> expected signing profile, or None for the non-reviewing seats whose
 # prompts must not carry reviewer comment examples at all.
 PROMPT_FILES = {
-    "reviewer-architect-a.md": "principal-engineer",
-    "reviewer-architect-b.md": "architect2",
+    "reviewer-architect-a.md": "architect-a",
+    "reviewer-architect-b.md": "architect-b",
     "reviewer-correctness.md": "correctness",
     "reviewer-test.md": "test-viewer",
     "decider.md": None,
