@@ -90,6 +90,19 @@ def test_seat_profiles_round_trip(seat):
     assert ctx["profile"] == "ops"
 
 
+def test_seat_prompt_text_lands_under_the_documented_key(seat):
+    """Producer half of the seat-prompt contract: the prompt file's text is
+    stored beside ``prompt_file`` under exactly ``prompt_text`` (the key the
+    docstring promises). ``kanban_db_context`` reads that key; when the two
+    drift the seat prompt silently never reaches any worker, which round-1's
+    ``deployer_prompt`` lookup did (Levi, PR #183 review round 2)."""
+    ctx = rr.deployer_seat_context()
+    assert ctx.get("prompt_text"), (
+        "deployer_seat_context must store the prompt_file body under "
+        "'prompt_text'; a renamed key is a silent drop at the consumer")
+    assert "prompt_file" in ctx
+
+
 def test_equal_seats_deactivate(tmp_path, monkeypatch):
     path = tmp_path / "same.yaml"
     path.write_text(
@@ -312,3 +325,29 @@ def test_deployer_context_absent_without_seat_table(conn, no_seat):
     tid = kb.create_task(conn, title="Deploy the reviewed PR", assignee="ops")
     ctx = kb.build_worker_context(conn, tid)
     assert "Deployer seat" not in ctx
+
+
+def test_deployer_seat_prompt_file_reaches_worker_context(conn, tmp_path, monkeypatch):
+    """End-to-end half of the contract (Levi's round-2 ask): give the seat a
+    real ``prompt_file`` and a line from it must appear verbatim in the
+    worker context, not just the section header. The header-only assertion
+    this replaces passed while the whole prompt was being dropped by a
+    producer/consumer key mismatch, so the discriminator is the body."""
+    prompt = tmp_path / "deployer.md"
+    marker = "EXTERMINATE-THE-SILENT-KEY-MISMATCH-42"
+    prompt.write_text(
+        f"# Deployer seat\n\n{marker}: always paste the [gate] evidence lines.\n",
+        encoding="utf-8")
+    cfg = tmp_path / "seat-config.yaml"
+    cfg.write_text(
+        "kanban:\n  reviewer_roles:\n    roles:\n"
+        "      decider: {profile: principal-engineer}\n"
+        f"      deployer: {{profile: ops, prompt_file: {prompt}}}\n",
+        encoding="utf-8")
+    monkeypatch.setattr(rr, "base_home_config_path", lambda: cfg)
+    tid = kb.create_task(conn, title="Deploy the reviewed PR", assignee="ops")
+    ctx = kb.build_worker_context(conn, tid)
+    assert "Deployer seat" in ctx
+    assert marker in ctx, (
+        "the prompt_file body must ride into the worker context under the "
+        "key kanban_db_context reads; a header-only render is the defect")

@@ -261,7 +261,12 @@ def _ctx_deployer_seat(lines: list[str], conn: sqlite3.Connection, task) -> None
         "- Never deploy unreviewed code, invent or repair deploy steps, or touch "
         "production data beyond the card's literal steps (docs/ops/deploy-runbook.md)."
     )
-    prompt = reviewer_roles.deployer_seat_context().get("deployer_prompt")
+    # Producer is reviewer_roles.deployer_seat_context(), which stores the
+    # prompt_file body under 'prompt_text' (pinned by
+    # test_seat_prompt_text_lands_under_the_documented_key). The old
+    # 'deployer_prompt' lookup here read None for every board: header only,
+    # prompt silently dropped (Levi, PR #183 round 2).
+    prompt = reviewer_roles.deployer_seat_context().get("prompt_text")
     if prompt:
         lines.append("")
         lines.append("### Deployer seat instructions")
