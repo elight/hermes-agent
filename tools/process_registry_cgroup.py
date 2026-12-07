@@ -271,10 +271,10 @@ def _stop_systemd_unit(unit_name: str) -> bool:
     See #70716. Lives here (the scope/cgroup module) because ``tools/process_registry.py``
     is at its FILE_LINES cap; re-exported from there for existing importers.
     """
-    import shutil
-    import subprocess
+    import shutil  # health: allow PLC0415 -- unit-stop-only; keeps this module's import surface minimal
+    import subprocess  # health: allow PLC0415 -- unit-stop-only; keeps this module's import surface minimal
 
-    from tools.process_registry import systemd_user_bus_env
+    from tools.process_registry import systemd_user_bus_env  # health: allow PLC0415 -- top-level is a cycle: process_registry imports this module
 
     binary = shutil.which("systemctl")
     if binary is None:
@@ -295,6 +295,6 @@ def _stop_systemd_unit(unit_name: str) -> bool:
             logger.debug("systemctl --user stop %s exited %d: %s", unit_name, result.returncode, stderr)
             return False
         return True
-    except Exception as exc:
+    except Exception as exc:  # health: allow BLE001 -- best-effort reap on shutdown paths; any failure answers False, never crashes the caller
         logger.debug("systemctl --user stop %s failed: %s", unit_name, exc)
         return False

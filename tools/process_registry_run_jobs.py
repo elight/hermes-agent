@@ -98,7 +98,7 @@ def kanban_job_max_age_seconds(task_max_runtime_seconds: Optional[int]) -> int:
 
 def _knob_max_age() -> int:
     try:
-        from hermes_cli.config import DEFAULT_CONFIG, cfg_get, read_raw_config
+        from hermes_cli.config import DEFAULT_CONFIG, cfg_get, read_raw_config  # health: allow PLC0415 -- config stack is gateway-heavy; the registry module stays import-light
 
         raw = read_raw_config()
         value = cfg_get(raw, "terminal", _KNOB)
@@ -113,9 +113,9 @@ def _knob_max_age() -> int:
 
 def _unit_is_active(unit: str) -> bool:
     """Whether a transient user scope still exists (its kill counts)."""
-    import subprocess
+    import subprocess  # health: allow PLC0415 -- probe-only; keeps the mixin module's import surface minimal
 
-    from tools.process_registry import systemd_user_bus_env
+    from tools.process_registry import systemd_user_bus_env  # health: allow PLC0415 -- top-level is a cycle: process_registry composes this mixin
 
     try:
         result = subprocess.run(
@@ -140,7 +140,7 @@ def kill_run_job_record(entry: dict, *, kill_fn: Optional[Callable[[dict], Any]]
     if kill_fn is not None:
         kill_fn(entry)
         return True
-    from tools.process_registry import ProcessRegistry, _stop_systemd_unit, process_registry
+    from tools.process_registry import ProcessRegistry, _stop_systemd_unit, process_registry  # health: allow PLC0415 -- cycle: ProcessRegistry composes this mixin at its top
 
     killed = False
     pid = entry.get("pid")

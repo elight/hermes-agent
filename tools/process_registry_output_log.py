@@ -171,7 +171,7 @@ def _redact_process_result(result: dict) -> dict:
     if not isinstance(result, dict):
         return result
     from agent.redact import redact_sensitive_text, redact_terminal_output
-    from tools.process_registry import process_registry
+    from tools.process_registry import process_registry  # health: allow PLC0415 -- cycle: process_registry imports this module at the top; singleton resolves at call time
 
     command = result.get("command") or ""
     # The hook's task_id is the process OWNER's (poll/log/wait results carry only session_id).
