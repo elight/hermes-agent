@@ -62,7 +62,12 @@ def read_board_metadata(board: Optional[str] = None) -> dict:
                 meta.update(raw)
     except (OSError, json.JSONDecodeError):
         pass
-    meta["db_path"] = str(_kb.kanban_db_path(slug))
+    # Registry fact: where this board's DB lives on disk. Resolved canonically
+    # so a fenced worker shell (HERMES_KANBAN_DB + task markers) still sees one
+    # distinct path per slug instead of the pinned DB aliased onto every row
+    # (t_c83bbe1e); the pin-first machine view is preserved inside
+    # kanban_db.canonical_kanban_db_path.
+    meta["db_path"] = str(_kb.canonical_kanban_db_path(slug))
     return meta
 
 
@@ -96,7 +101,7 @@ def write_board_metadata(
     path.write_text(
         json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8",
     )
-    meta["db_path"] = str(_kb.kanban_db_path(slug))
+    meta["db_path"] = str(_kb.canonical_kanban_db_path(slug))
     return meta
 
 

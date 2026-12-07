@@ -398,13 +398,15 @@ def get_current_board() -> str:
         if f.exists():
             # utf-8-sig read fix (ours): tolerate BOM-persisted current-board files.
             val = f.read_text(encoding="utf-8-sig").strip()
-            if val:
-                try:
-                    normed = _normalize_board_slug(val)
-                    if normed and board_exists(normed):
-                        return normed
-                except ValueError:
-                    pass
+            # Same policy as the env candidates above, via _existing: a
+            # tombstoned (archived) slug must fall through to default, not
+            # become current. `boards switch <archived>` passes the cheap
+            # board_exists check (the tombstone keeps the directory present),
+            # and a pointer to such a slug made every `boards list` row
+            # report is_current=false (t_c83bbe1e).
+            found = _existing(val)
+            if found:
+                return found
     except OSError:
         pass
     return DEFAULT_BOARD
@@ -510,6 +512,30 @@ def kanban_db_path(board: Optional[str] = None) -> Path:
     """``kanban.db`` path: ``HERMES_KANBAN_DB`` pins it (injected into workers);
     ``default`` -> ``<root>/kanban.db`` (back-compat), else the board dir."""
     return _board_path("HERMES_KANBAN_DB", board, ("kanban.db",), "kanban.db")
+
+
+def canonical_kanban_db_path(board: Optional[str] = None) -> Path:
+    """Filesystem-conventional ``kanban.db`` location for ``board``, ignoring the
+    process-local ``HERMES_KANBAN_DB`` pin.
+
+    Board *registry* reads (``hermes kanban boards list``, the dashboard board
+    list, per-board task counts) describe where each board's DB lives — an
+    on-disk fact, not a property of the calling process. A dispatched worker /
+    delegated child carries the pin plus fence markers, and ``kanban_db_path``
+    lets the pin outrank every enumerated slug there, so ALL rows used to
+    report the pinned DB's path and contents (t_c83bbe1e).
+
+    Exception: inside :func:`pin_first_board_resolution` the pin IS the
+    requested view — machine flows that enumerate slugs as iteration variables
+    and dedupe on the resolved path (gateway notifier tick) opt into it
+    explicitly; keep them resolving pin-first.
+    """
+    if _PIN_FIRST_BOARD_RESOLUTION.get():
+        return kanban_db_path(board=board)
+    slug = _slug_or_default(board)
+    if slug == DEFAULT_BOARD:
+        return kanban_home() / "kanban.db"
+    return board_dir(slug) / "kanban.db"
 
 
 def workspaces_root(board: Optional[str] = None) -> Path:
