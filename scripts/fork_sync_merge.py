@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# house: t_08d4ac5f — three-branch fork-sync mechanics (nmm); honest logs, one card per break
 """Fork-sync automation for elight/hermes-agent (card t_08d4ac5f).
 
 The branch model this automates (Evan's ruling, 2026-12-05):

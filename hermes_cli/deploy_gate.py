@@ -1,3 +1,4 @@
+# house: t_c5701324 — pre-merge deploy gate: no go verdict / no green CI at head = no merge
 """Pre-merge gate for the deployer seat (card t_c5701324, docs/ops/deploy-runbook.md).
 
 The board hand-off (reviewer posts ``[<profile>] VERDICT: go`` then reassigns the card to

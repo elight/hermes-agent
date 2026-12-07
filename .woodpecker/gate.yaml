@@ -1,3 +1,4 @@
+# house: t_c5701324 — this gate file is divergence-ledger code (see .upstream/divergence.yaml)
 # The merge gate for this fork, run by the house Woodpecker server on llmbox
 # (elight/llmbox ADR-222). There is no webhook: an in-box poller asks GitHub
 # whether branch heads moved and asks Woodpecker to build, so builds arrive as
@@ -92,6 +93,23 @@ steps:
     # without a PR) has nothing to gate and passes.
     commands:
       - python scripts/check_pr_rollback.py
+
+  # house: t_04714e3c — divergence-guard step: upstream must not delete or bypass it
+  # Divergence ledger guard (card t_04714e3c, Evan ruling 2026-12-06). A PR touching a
+  # path in .upstream/divergence.yaml must carry the `upstream-touched` label/annotation
+  # or come from an `upstream-sync/` branch, else it fails printing each at-risk path
+  # WITH its house intent line — the reviewer reads WHAT is at risk before approving.
+  # The drift check (markers vs ledger) runs on every build, main included: the ledger
+  # may not drift from the code silently. Same fail-closed GitHub rules as rollback-plan
+  # (same `from_secret` trap), and stdlib-only: the image's own python, no venv needed.
+  # The second marker below is for t_c5701324: this whole gate file is itself ledger code.
+  - name: divergence-guard
+    image: python:3.14-bookworm
+    environment:
+      GH_TOKEN:
+        from_secret: GH_TOKEN
+    commands:
+      - python scripts/check_upstream_divergence.py --ci
 
   # Every blocking lint check the repo defines: the static guards, the ratchet,
   # pinned ruff. They all judge a DIFF against a base, and a diff judged against

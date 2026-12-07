@@ -1,3 +1,4 @@
+# house: t_fce58510 — the exit-79 path: an owner-wire loss is booked as infrastructure loss
 """Dispatcher subprocess: submit one claim to its profile owner; never run an agent."""
 # Spawned as a bare ``sys.executable -m``: in a PM install that interpreter carries no dependencies
 # until hermes_bootstrap selects the committed environment, so it must be the first import.
