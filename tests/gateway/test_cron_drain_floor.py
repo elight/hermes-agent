@@ -1,7 +1,7 @@
 """Regression tests for #82161.
 
-``restart_drain_timeout`` defaults to ``0``, and the drain applied that single
-budget to every class of in-flight work. That default is deliberate for chat
+``restart_drain_timeout`` used to default to ``0``, and the drain applied that single
+budget to every class of in-flight work. That default was deliberate for chat
 turns — the user is told the gateway is restarting and the session is
 pre-marked resume_pending, so interrupting one is cheap and recoverable — but
 a cron run has neither property: it is written to jobs.json as a permanent

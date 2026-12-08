@@ -348,7 +348,7 @@ def resolve_systemd_timeout_stop_sec(
     ``cron_drain_timeout`` + ``cleanup_reserve_s`` for cron and api_server work, so sizing from the chat drain
     alone lets systemd SIGKILL an in-budget drain.  A zero cron timeout is an opt-out.
 
-    ``restart_drain_timeout`` is only the chat-turn interrupt budget (default 0). See #94759.
+    ``restart_drain_timeout`` is only the chat-turn interrupt budget (default 20 s). See #94759.
     """
     drain = _seconds(drain_timeout)
     cron = _seconds(cron_drain_timeout)
