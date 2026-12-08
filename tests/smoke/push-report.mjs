@@ -108,10 +108,25 @@ const reportId = ing.status === 201 ? ing.json.id : ing.json.existing_id;
 // Bundle the HTML report and upload it (best-effort; a missing artifact must
 // not mask a green/red verdict that is already archived). SMOKE_SKIP_ARTIFACT=1
 // when Playwright never ran: any playwright-report dir on disk is stale.
+// Amendment 2 also demands the staging server log for the run's window:
+// run-journeys.sh writes server-logs/ next to the report, and it rides in the
+// same tarball under server-logs/ so an agent gets both halves from one
+// artifact. Staged in a throwaway bundle dir so the tarball root keeps the
+// historical Playwright-report layout.
 if (!process.env.SMOKE_SKIP_ARTIFACT) {
   try {
     const tgz = path.join(dir, 'report.tar.gz');
-    execSync(`tar czf ${tgz} -C ${path.join(dir, 'playwright-report')} .`);
+    const bundle = path.join(dir, '.report-bundle');
+    fs.rmSync(bundle, { recursive: true, force: true });
+    fs.cpSync(path.join(dir, 'playwright-report'), bundle, { recursive: true });
+    const srv = path.join(dir, 'server-logs');
+    if (fs.existsSync(srv)) {
+      fs.cpSync(srv, path.join(bundle, 'server-logs'), { recursive: true });
+    } else {
+      console.error('warning: no server-logs/ in suite dir — report tarball without the server-side window log');
+    }
+    execSync(`tar czf ${tgz} -C ${bundle} .`);
+    fs.rmSync(bundle, { recursive: true, force: true });
     const up = await fetch(
       `${url}/api/v1/reports/${reportId}/artifacts/report.tar.gz`,
       {
