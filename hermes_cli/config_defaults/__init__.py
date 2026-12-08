@@ -95,11 +95,9 @@ DEFAULT_CONFIG = {
             "protect_recent": 8,
         },
         # Force-interrupt budget (seconds) once gateway stop()/drain has begun (SIGTERM, and the
-        # final phase of in-band restart). 0 = interrupt immediately; the default gives in-flight
-        # turns a short grace so a quick finish lands instead of dying at once (t_d73cf27e: a 0
-        # default killed every running turn on any stop). Keep under systemd TimeoutStopSec or risk
-        # SIGKILL mid-cleanup; for /restart prefer restart_after_turn_timeout so turns finish
-        # BEFORE stop().
+        # final phase of in-band restart). 0 = interrupt immediately; the default (20 s, t_d73cf27e)
+        # gives in-flight turns a short grace. Keep under systemd TimeoutStopSec or risk SIGKILL
+        # mid-cleanup; for /restart prefer restart_after_turn_timeout so turns finish BEFORE stop().
         "restart_drain_timeout": 20.0,
         # Floor under the stop()/drain wait (seconds) for cron jobs and api_server runs. Interrupted
         # chat turns resume on the next message, but an interrupted cron run is recorded as a

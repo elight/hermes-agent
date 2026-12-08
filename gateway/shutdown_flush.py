@@ -147,7 +147,7 @@ def spool_inbound_message_dropped(session_key: str, event: Any) -> Optional[Path
             "ts": int(time.time()), "seq": next(_TRANSCRIPT_SPOOL_SEQ), "data": serialised,
         })
     except Exception as exc:
-        logger.debug("Failed to spool inbound dropped during teardown for %s: %s", session_key, exc)
+        logger.debug("Failed to spool inbound dropped during teardown for %s: %s", session_key, exc, exc_info=True)
         return None
 
 

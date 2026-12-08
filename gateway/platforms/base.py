@@ -3866,61 +3866,15 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         from gateway.platforms.base_session_command import dispatch_active_session_command
         await dispatch_active_session_command(self, event, session_key, cmd)
 
-    # Reply-class text (never a warning, so warning suppression cannot hide it — t_d73cf27e).
-    INBOUND_TEARDOWN_ACK = (
-        "⚠️ Hermes is stopping/restarting and can't start a turn right now. "
-        "This message was saved into the session; if it still needs an answer, re-send it "
-        "once Hermes is back."
-    )
-
-    async def _handle_inbound_during_teardown(self, event: MessageEvent) -> bool:
-        """Handle an inbound that arrives after teardown withdrew the message handler; True if handled.
-
-        ``drain_gateway_runtime`` withdraws the ingress callback on purpose (fetching stopped first;
-        admitting fresh turns mid-teardown was never the deal). But sync-based platforms keep
-        delivering already-fetched events for a tick — the 2026-12-07 stop silently lost an @-mention
-        ~63 s into shutdown this way. During a drain that is not a wiring defect: spool the message
-        (the boot recovery pass writes it back into the session transcript), acknowledge it visibly
-        in chat, and WARN so the operator sees it. Anything else (never wired, boot misconfig) stays
-        with the caller's once-per-adapter ERROR (#102260).
-        """
-        runner = getattr(self, "gateway_runner", None)
-        if runner is None or not getattr(runner, "_draining", False):
-            return False
-        session_key = ""
-        try:
-            session_key = self._event_session_key(event)
-        except Exception:
-            logger.debug("[%s] Teardown-drop spool: session key derivation failed", self.name, exc_info=True)
-        spooled = False
-        if session_key:
-            from gateway.shutdown_flush import spool_inbound_message_dropped
-            spooled = spool_inbound_message_dropped(session_key, event) is not None
-        logger.warning("[%s] Inbound during teardown (message handler withdrawn): %s; acknowledging in chat.",
-                       self.name, "spooled for boot replay" if spooled else "NOT spooled (no session key)")
-        try:
-            await self.send(event.source.chat_id, self.INBOUND_TEARDOWN_ACK, metadata=event.metadata or None)
-        except Exception:
-            logger.debug("[%s] Teardown-drop ack send failed", self.name, exc_info=True)
-        return True
-
     async def handle_message(self, event: MessageEvent) -> None:
         """Process an incoming message; returns quickly by spawning a background
         task so new messages (and interrupts) can arrive while an agent runs."""
         event._gateway_accepted = False
         if not self._message_handler:
-            # Withdrawn mid-stop (t_d73cf27e): the 2026-12-07 incident lost mentions silently for
-            # ~a minute of teardown (sync tick keeps delivering after withdrawal). Never silent:
-            # spool for boot replay into the transcript, acknowledge in-chat, and warn per event.
-            if await self._handle_inbound_during_teardown(event):
-                return
-            # No handler = every inbound silently discarded on an adapter that still polls and sends;
-            # say so once per adapter (#102260).
-            if not getattr(self, "_no_message_handler_logged", False):
-                self._no_message_handler_logged = True
-                logger.error("[%s] Dropping inbound message: no gateway message handler is installed on this "
-                             "adapter. The adapter is connected and can send, but every inbound message is "
-                             "discarded.", self.name)
+            # No handler installed: a drain-window withdrawal spools the event and acknowledges it
+            # (never silent — t_d73cf27e); an adapter that was never wired says so once (#102260).
+            from gateway.platforms.base_inbound_no_handler import handle_inbound_without_handler
+            await handle_inbound_without_handler(self, event)
             return
 
         if event.allow_gateway_control:
