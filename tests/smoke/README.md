@@ -1,16 +1,58 @@
 # Staging smoke track
 
 Automated browser smoke tests for Hermes staging VMs. The runner is pure
-Playwright — **no LLM is ever called while testing**. These tests check that a
-deployed dashboard renders and enforces its auth wall; the judgement-based
-cases (does a reply make sense) stay in the human plan
-(`docs/smoke-test-plan.md`).
+Playwright — **no real LLM is ever called while testing**: chat journeys run
+against `fake-model/`, a loopback scripted model endpoint, so replies are
+deterministic and assertions cover UI, PTY, tools, and provider plumbing,
+never model quality. The judgement-based cases (does a reply make sense)
+stay in the human plan (`docs/smoke-test-plan.md`).
 
 ## What runs
 
-Nine specs in `specs/`: login page + auth-wall enforcement (4), sidebar
-navigation and uncaught page-error watch (2), core page renders (3). Zero
-retries — a flake is a finding.
+Nine base specs in `specs/`: login page + auth-wall enforcement (4), sidebar
+navigation and uncaught page-error watch (2), core page renders (3). Seven
+journey tests on top (the user-level cases from the plan):
+
+| Spec | Plan case | Covers (fork group / plugin) |
+| --- | --- | --- |
+| `40-chat-journey` | 1 | chat: type a message, scripted reply lands in the embedded TUI; providers |
+| `50-tool-call` | 2 | chat: fake model issues a real `terminal date -u` tool call; output round-trips into the reply |
+| `60-dashboard-kanban` | 3,4 | system page (gateway status, sessions); kanban board columns exactly as labeled (`In Progress`, not `Running` — plan-review defect); models page lists the active model (providers); cron page renders (cron) |
+| `70-sessions-resume` | 5 | sessions: resume in chat replays the transcript (SKIPs with a recorded reason when the deployed web bundle predates the control — measured stale dist on staging-main 2026-12-08) |
+| `90-stop-reconnect` | 9 | chat: Ctrl+C stops a streaming turn; a dropped PTY socket produces the ended banner and one click recovers |
+| `95-gateway-death` | gateway group | SIGKILL the chat gateway: banner appears ("Connection to Hermes lost — reconnecting and reopening your chat…"), app reopens the chat, prompt takes input again |
+
+Zero retries — a flake is a finding.
+
+## Fake model (`fake-model/`)
+
+`server.mjs` speaks OpenAI chat-completions (SSE + plain) on loopback with a
+small rule table keyed on the message (`smoke 1` → `ready <nonce>`,
+`smoke 2` → terminal `date -u` tool call, `smoke slow` → paced stream), logs
+every request to a JSONL file, and reports its `SCRIPT_VERSION`
+(`v3`) for run metadata. Every journey reply carries a per-run **nonce** that
+the fake echoes back — assertions match the nonce, so generic UI wording or
+stale text can never produce a false green (a plain `ready` assertion once
+passed against a dead provider; that is why the nonce exists).
+
+`fake-model/install-on-vm.sh` wires a staging profile to it: starts the
+server, inserts a named `providers.smoke-fake` entry (bare `custom:fake`
+without a named entry fails at first turn — measured), repoints the `model:`
+block, and leaves a restore line (`cp config.yaml.fake-model-bak`).
+`setup-pw-libs.sh` installs chromium's system libraries user-scope
+(`apt-get download` + `dpkg-deb -x`, t64-name tolerant).
+`run-journeys.sh` exports PATH/LD_LIBRARY_PATH/FONTCONFIG, records the run
+environment (`env.json`: fake-model script version, playwright version,
+target — merged into direwolf report meta), and runs the suite.
+
+## Agent-readable failure logs (Amendment 2)
+
+Every journey test writes `events/<test>.json` (also attached to the
+Playwright report as bytes): one ordered timeline per test — navigation,
+actions with the full typed text (password fields `[redacted]`), console
+output, page errors, every network request (body for failures), plus the
+recorded PTY frames and session-stream tail. The direwolf report tarball
+carries the Playwright HTML report; failure cards should link the event log.
 
 ## Layout contract (both staging VMs)
 

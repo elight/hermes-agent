@@ -14,19 +14,27 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 
-export const SCRIPT_VERSION = 'v2';
+const SCRIPT_VERSION = 'v3';
 
 // Rules are matched in order against the last user message text.
 // kind: 'text' replies with content; 'tool_call' asks the agent to run a
 // terminal command (which really executes on the VM — that is the plumbing
 // under test) and then echoes its output back in the follow-up turn;
 // 'slow' streams a long reply in paced chunks so a test can stop it mid-way.
+//
+// `nonce()` echoes the test's per-run nonce back into the reply. Specs assert
+// on "ready <nonce>", so generic UI wording ("Ready", status lines) or a
+// leftover real-model answer can never produce a false green — a plain
+// 'ready' assertion passed against a dead provider during development, which
+// is exactly why the nonce exists.
+const nonce = (text) => (text.match(/\bnonce[:=]([A-Za-z0-9]+)/) || [, ''])[1];
+
 const RULES = [
   {
     name: 'smoke-1-ready',
     match: (t) => t.includes('smoke 1'),
     kind: 'text',
-    text: 'ready',
+    text: (t) => `ready ${nonce(t)}`.trim(),
   },
   {
     name: 'smoke-2-tool-date',
@@ -34,8 +42,8 @@ const RULES = [
     kind: 'tool_call',
     tool: 'terminal',
     args: { command: 'date -u' },
-    followUp: (toolOutput) =>
-      `The UTC date and time from the terminal output is: ${String(toolOutput).trim()}`,
+    followUp: (toolOutput, userText) =>
+      `The UTC date and time from the terminal output is: ${String(toolOutput).trim()} ${nonce(userText)}`.trim(),
   },
   {
     name: 'smoke-slow-stream',
@@ -89,7 +97,10 @@ function pick(messages) {
   for (const rule of RULES) {
     if (!rule.match(text)) continue;
     if (rule.kind === 'tool_call' && hasToolResult) {
-      return { rule, kind: 'text', text: rule.followUp(toolOutputOf(messages)) };
+      return { rule, kind: 'text', text: rule.followUp(toolOutputOf(messages), text) };
+    }
+    if (rule.kind === 'text') {
+      return { rule, kind: 'text', text: typeof rule.text === 'function' ? rule.text(text) : rule.text };
     }
     return { rule, kind: rule.kind };
   }

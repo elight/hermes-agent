@@ -3,21 +3,48 @@
 // (real keystrokes) and observe it by recording the PTY byte stream from a
 // wrapped WebSocket installed before any app script runs. No LLM involved:
 // the answers come from tests/smoke/fake-model.
+//
+// Counter/text state lives in sessionStorage as well as window, because the
+// gateway-death path reloads the page ("Connection to Hermes lost —
+// reconnecting and reopening your chat…") and a bare window counter resets,
+// which previously made recovery polls hang (measured 2026-12-08).
 const { expect } = require('@playwright/test');
 
-// Install in an addInitScript (runs before app JS). Records every frame of
-// every /api/pty WebSocket into window.__smokePty {text, frames[]}, keeps a
-// ring buffer for assertions, and exposes closeAllPty() so a test can force
-// a disconnect and exercise the "Reconnect chat" path.
+const SS_TEXT = 'smoke_pty_text';
+const SS_OPENED = 'smoke_pty_opened';
+const SS_CLOSED = 'smoke_pty_closed';
+const TEXT_CAP = 240000;
+const TEXT_TRIM = 180000;
+
+// Install in an addInitScript (runs before app JS). Everything this closure
+// needs must be defined INSIDE the function: addInitScript serialises the
+// function alone, module-level constants do not reach the browser (learned
+// the hard way: ReferenceError: SS_OPENED is not defined).
 function installPtyRecorder() {
   const w = window;
   if (w.__smokePtyInstalled) return;
   w.__smokePtyInstalled = true;
+  const SS_TEXT = 'smoke_pty_text';
+  const SS_OPENED = 'smoke_pty_opened';
+  const SS_CLOSED = 'smoke_pty_closed';
+  const TEXT_CAP = 240000;
+  const TEXT_TRIM = 180000;
   const state = { text: '', frames: [], opened: 0, closed: 0 };
   w.__smokePty = state;
   const MAX = 400000;
   const sockets = new Set();
   const Orig = w.WebSocket;
+  const ssAdd = (k, n) => {
+    try { sessionStorage.setItem(k, String((Number(sessionStorage.getItem(k)) || 0) + n)); } catch (e) { /* private mode */ }
+  };
+  const ssAppend = (s) => {
+    try {
+      let cur = sessionStorage.getItem(SS_TEXT) || '';
+      cur += s;
+      if (cur.length > TEXT_CAP) cur = cur.slice(-TEXT_TRIM);
+      sessionStorage.setItem(SS_TEXT, cur);
+    } catch (e) { /* best effort */ }
+  };
   function decode(data) {
     try {
       if (typeof data === 'string') return data;
@@ -35,16 +62,19 @@ function installPtyRecorder() {
       if (!isPty) return;
       sockets.add(this);
       state.opened += 1;
+      ssAdd(SS_OPENED, 1);
       this.addEventListener('message', (ev) => {
         const t = decode(ev.data);
         state.frames.push({ t: Date.now(), dir: 'in', text: t.slice(0, 4000) });
         if (state.frames.length > 2000) state.frames.splice(0, 500);
         state.text += t;
         if (state.text.length > MAX) state.text = state.text.slice(-MAX / 2);
+        ssAppend(t);
       });
       this.addEventListener('close', () => {
         sockets.delete(this);
         state.closed += 1;
+        ssAdd(SS_CLOSED, 1);
       });
       const send = Orig.prototype.send.bind(this);
       this.send = (data) => {
@@ -74,6 +104,33 @@ function stripAnsi(s) {
 async function ptyText(page) {
   const raw = await page.evaluate(() => (window.__smokePty ? window.__smokePty.text : ''));
   return stripAnsi(raw);
+}
+
+// Cumulative totals across page reloads (sessionStorage-backed).
+async function ptyTotals(page) {
+  return page.evaluate(
+    ([o, c]) => ({
+      opened: Number(sessionStorage.getItem(o)) || 0,
+      closed: Number(sessionStorage.getItem(c)) || 0,
+    }),
+    [SS_OPENED, SS_CLOSED],
+  );
+}
+
+// Assert `needle` appears in the PTY stream accumulated since this call
+// point, tolerant of a page reload in between (sessionStorage keeps history;
+// nonces make stale matches impossible).
+async function expectPtyTextTotal(page, needle, { timeout = 60000 } = {}) {
+  await expect
+    .poll(
+      async () => {
+        const raw = await page.evaluate((k) => sessionStorage.getItem(k) || '', SS_TEXT);
+        const text = stripAnsi(raw);
+        return typeof needle === 'string' ? text.includes(needle) : needle.test(text);
+      },
+      { timeout, message: `PTY stream never showed (session-wide): ${String(needle)}` },
+    )
+    .toBe(true);
 }
 
 // Assert the TUI stream contains `needle` (string or RegExp) within timeout.
@@ -125,7 +182,8 @@ async function closeAllPty(page) {
 
 // Baseline the inbound-frame count so an assertion only matches text that
 // arrived AFTER this point (kills false positives from startup chrome that
-// happens to contain the same word).
+// happens to contain the same word). Only valid while the document lives;
+// after a reload use expectPtyTextTotal with a nonce.
 async function ptyFrameCount(page) {
   return page.evaluate(() =>
     (window.__smokePty ? window.__smokePty.frames.filter((f) => f.dir === 'in').length : 0),
@@ -158,6 +216,8 @@ module.exports = {
   installPtyRecorder,
   stripAnsi,
   ptyText,
+  ptyTotals,
+  expectPtyTextTotal,
   typeInChat,
   waitForPtyReady,
   closeAllPty,

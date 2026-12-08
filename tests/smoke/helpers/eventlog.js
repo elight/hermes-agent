@@ -78,9 +78,17 @@ async function startEventLog(testInfo, page) {
     },
     async flush() {
       try {
-        const pty = await page
-          .evaluate(() => (window.__smokePty ? window.__smokePty.frames : []))
-          .catch(() => []);
+        const collected = await page
+          .evaluate(
+            ([s, o, c]) => ({
+              frames: window.__smokePty ? window.__smokePty.frames : [],
+              session_text: (sessionStorage.getItem(s) || '').slice(-120000),
+              session_opened: Number(sessionStorage.getItem(o)) || 0,
+              session_closed: Number(sessionStorage.getItem(c)) || 0,
+            }),
+            ['smoke_pty_text', 'smoke_pty_opened', 'smoke_pty_closed'],
+          )
+          .catch(() => ({ frames: [], session_text: '', session_opened: 0, session_closed: 0 }));
         const env = await page.evaluate(() => ({ ua: navigator.userAgent })).catch(() => ({}));
         const doc = {
           test: testInfo.title,
@@ -89,12 +97,21 @@ async function startEventLog(testInfo, page) {
           started_unix_ms: t0,
           browser: env.ua,
           events,
-          pty_frames: pty,
+          pty_totals: { opened: collected.session_opened, closed: collected.session_closed },
+          pty_frames: collected.frames,
+          pty_session_text_tail: collected.session_text,
         };
-        fs.mkdirSync(EVENTS_DIR, { recursive: true });
-        const out = path.join(EVENTS_DIR, `${safeName(`${testInfo.title}`)}.json`);
-        fs.writeFileSync(out, JSON.stringify(doc));
-        await testInfo.attach('event-log.json', { path: out, contentType: 'application/json' });
+        // Attach BYTES (a path attach has raced Playwright's trace teardown
+        // into ENOENT flakes on staging runs, 2026-12-08). Also keep a file
+        // copy next to the report for agents reading the artifacts dir.
+        const bytes = Buffer.from(JSON.stringify(doc));
+        try {
+          fs.mkdirSync(EVENTS_DIR, { recursive: true });
+          fs.writeFileSync(path.join(EVENTS_DIR, `${safeName(testInfo.title)}.json`), bytes);
+        } catch (e) {
+          console.error('event-log file copy failed:', e.message);
+        }
+        await testInfo.attach('event-log.json', { body: bytes, contentType: 'application/json' });
       } catch (e) {
         console.error('event-log flush failed:', e.message);
       }

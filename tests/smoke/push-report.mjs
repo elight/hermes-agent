@@ -72,13 +72,21 @@ if (tests.length === 0) {
 }
 
 const epoch = Math.floor(Date.now() / 1000);
+// env.json (written by the runner) carries the run environment Amendment 2
+// asks for: fake-model script version, playwright/browser version, target.
+let envMeta = {};
+try {
+  envMeta = JSON.parse(fs.readFileSync(path.join(dir, 'env.json'), 'utf8'));
+} catch {
+  /* runner without env.json still reports */
+}
 const body = {
   track,
   sha,
   timestamp: new Date().toISOString(),
   client_run_id: `${track}-${sha}-${epoch}`,
   tests,
-  meta: { origin: os.hostname(), runner: 'playwright', llm_in_runner: false, gates: ['port-owner==MainPID'] },
+  meta: { origin: os.hostname(), runner: 'playwright', llm_in_runner: false, gates: ['port-owner==MainPID'], ...envMeta },
 };
 
 const post = async (pathSuffix, init) => {
