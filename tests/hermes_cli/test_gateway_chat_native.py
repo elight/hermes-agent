@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -23,8 +24,11 @@ from hermes_cli.observability.shared_metrics_consent import OFFER_VERSION
 from tests.gateway.test_normal_runtime_boot import control
 from tests.fixtures.child_env import hermes_child_env
 
+requires_tmux = pytest.mark.skipif(shutil.which("tmux") is None, reason="tmux required")
+
 
 @pytest.mark.platforms("linux")
+@requires_tmux
 def test_native_classic_fresh_resume_and_oneshot(tmp_path, model_peer, request):
     home = tmp_path / "state"
     home.mkdir(mode=0o700)

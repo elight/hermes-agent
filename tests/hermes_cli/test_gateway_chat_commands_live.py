@@ -11,6 +11,7 @@ from http.server import ThreadingHTTPServer
 import os
 from pathlib import Path
 import shlex
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -25,6 +26,8 @@ from hermes_cli.observability.shared_metrics_consent import OFFER_VERSION
 from tests.gateway.fixtures.local_recovery_probe import Model
 from tests.gateway.test_normal_runtime_boot import control
 from tests.fixtures.child_env import hermes_child_env
+
+requires_tmux = pytest.mark.skipif(shutil.which("tmux") is None, reason="tmux required")
 
 
 @contextlib.contextmanager
@@ -130,6 +133,7 @@ def classic_session(tmp_path):
 
 
 @pytest.mark.platforms("linux")
+@requires_tmux
 def test_classic_view_title_and_usage_match_main(tmp_path):
     with classic_session(tmp_path) as (send, screen, db, session_id):
         send("first question", "RECOVERY_ACK_first question")
@@ -144,6 +148,7 @@ def test_classic_view_title_and_usage_match_main(tmp_path):
 
 
 @pytest.mark.platforms("linux")
+@requires_tmux
 def test_classic_view_retry_undo_new_match_main(tmp_path):
     with classic_session(tmp_path) as (send, screen, db, session_id):
         send("first question", "RECOVERY_ACK_first question")
@@ -164,6 +169,7 @@ def test_classic_view_retry_undo_new_match_main(tmp_path):
 
 
 @pytest.mark.platforms("linux")
+@requires_tmux
 def test_classic_view_plan_and_goal_run_on_the_gateway(tmp_path):
     """/plan queues main's plan-mode turn; /goal sets the session's goal and kicks it off. Both reach
     the model as normal turns of this session (the loopback model echoes the user text)."""
