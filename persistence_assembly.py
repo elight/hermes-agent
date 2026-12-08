@@ -412,7 +412,8 @@ def _browse_acquire(scope: ProfileScope, key: str, store_path: Path,
 
 
 @contextmanager
-def open_browse_reader(target: str | Path, *, patience_s: Optional[float] = None) -> Iterator[Persistence]:
+def open_browse_reader(target: str | Path, *, patience_s: Optional[float] = None,
+                       check_drift: bool = True) -> Iterator[Persistence]:
     """A read-only handle over one store, drawn from this module's browse pool.
 
     Same targets and same typed open errors as ``open_persistence_reader(..., check_drift=True)``,
@@ -424,13 +425,22 @@ def open_browse_reader(target: str | Path, *, patience_s: Optional[float] = None
     closes on idle TTL, replacement, schema change, pool overflow or process teardown. A borrow
     that outlives its entry's eviction keeps reading: an in-use entry is retired but never yanked,
     and closes when the last borrow returns. Use this for read-only browse surfaces that re-open
-    the same store at request rate; anything that writes or administers keeps its own door."""
+    the same store at request rate; anything that writes or administers keeps its own door.
+
+    ``check_drift=False`` (for a caller that has already classified the store's drift) bypasses
+    the pool entirely and returns a plain uncached ``open_persistence_reader`` borrow: a pooled
+    handle is keyed to a schema-verified open and must never be shared with a drift-skipped
+    read."""
     path = target if isinstance(target, Path) and (target.name == "state.db" or target.is_file()) else None
     if isinstance(target, Path):
         scope = profile_scope(home=path.parent if path is not None else target)
     else:
         scope = profile_scope(target)
     store_path = path.expanduser().resolve(strict=False) if path is not None else _state_db(scope)
+    if not check_drift:
+        with open_persistence_reader(store_path, patience_s=patience_s, check_drift=False) as handle:
+            yield handle
+        return
     key = scope.hermes_home_key
     _register_browse_evacuation()  # before any pooled connection can exist (outside the pool lock)
     entry = _browse_acquire(scope, key, store_path, patience_s)
