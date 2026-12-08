@@ -19,6 +19,7 @@ from typing import NoReturn
 
 # Old updaters load _no_prompt_git_kwargs from here after the checkout swap (frozen surface).
 from hermes_cli._subprocess_compat import no_prompt_git_kwargs as _no_prompt_git_kwargs
+from hermes_cli.backup_staging import BackupStagingUnavailable
 from hermes_cli.config import get_hermes_home
 from hermes_cli import update_handoff as _update_handoff
 from hermes_cli.update_cmd_common import _best_effort, _record_stop
@@ -1763,6 +1764,18 @@ def _pause_gateways_for_update(opts):
         raise
 
 
+def _pre_update_backup_or_abort(args):
+    """Pre-update backup step. An unusable configured updates.backup_staging_dir aborts the
+    update (exit 1): this step runs before any git/file mutation, so there is nothing to
+    roll back, and running without the promised recovery point is not an option."""
+    try:
+        return _m()._run_pre_update_backup(args)
+    except BackupStagingUnavailable:
+        # _run_full_backup already printed the reason and the remedy.
+        _record_stop("backup_staging_unavailable")
+        sys.exit(1)
+
+
 def _update_run_channel(args) -> str:
     """``_source_update_channel`` for this run, naming the exit when the configured channel is invalid."""
     try:
@@ -1815,7 +1828,7 @@ def _cmd_update_impl(args, gateway_mode: bool):
     # Backup before any git/file mutation; the snapshot id (None if disabled/failed) feeds
     # the post-update cron-jobs safety net. A deliberate opt-out is recorded as a skip with its
     # reason, not as a failed step (see _record_pre_update_backup_outcome).
-    pre_update_snapshot_id = _m()._run_pre_update_backup(args)
+    pre_update_snapshot_id = _pre_update_backup_or_abort(args)
     _record_pre_update_backup_outcome(args, pre_update_snapshot_id)
     _record_snapshot_stage(args, pre_update_snapshot_id)
     from hermes_cli.update_stage import publish_stage

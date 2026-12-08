@@ -271,6 +271,9 @@ def run_boot_bootstrap(project_root: Path) -> dict:
         outcome = _retry_owed_migration(record, identity, known)
         if outcome == "skipped":
             _recheck_default_plugins(post_update)
+        else:
+            from hermes_cli import venv_sync
+            venv_sync.clear_healthy_venv_verdict()  # migration work can change membership
         return {"home": outcome}
     if _home_runs_elsewhere():
         return {"home": "runs-elsewhere"}
@@ -282,6 +285,8 @@ def run_boot_bootstrap(project_root: Path) -> dict:
         if read_last_known(record).get("identity") == identity:
             return {"home": "done-by-other"}
         logger.info("home maintenance: code changed to %s, running steps", identity[:12])
+        from hermes_cli import venv_sync
+        venv_sync.clear_healthy_venv_verdict()  # steps may install plugins or sync dependencies
         results = post_update.run_steps(post_update.BOOT_HOME_STEPS)
         _write_record(record, identity, results)
         return {"home": results}
