@@ -67,11 +67,27 @@ new = new.replace("base_url: http://192.168.1.17:8080/v1",
 new = new.replace("default: flashnext", "default: smoke-fake")
 # already-repointed form
 new = new.replace("provider: custom:fake", "provider: custom:smoke-fake")
-if new != block or "smoke-fake:\n" in src:
+# Fail CLOSED, never open: this installer exists so no smoke run can ever
+# reach a real model. If the model block is not on custom:smoke-fake after
+# the rewrite (config drifted off the known shapes above), abort non-zero
+# and show what is actually there. A silent rc-0 here previously left a real
+# provider wired in while printing success (PR #248 round 1, measured).
+if "provider: custom:smoke-fake" not in new:
+    print("FAIL: model block is not on provider: custom:smoke-fake "
+          "(config drift — refusing to report success with a real model wired in).")
+    print("actual model block:")
+    print(block, end="")
+    sys.exit(1)
+# Same rule for the endpoint: whatever base_url survived must be loopback.
+if "base_url:" in new and "http://127.0.0.1:" not in new:
+    print("FAIL: model block keeps a non-loopback base_url after rewrite "
+          "(config drift — refusing to report success).")
+    print("actual model block:")
+    print(block, end="")
+    sys.exit(1)
+if new != block:
     src = src[: m.start(2)] + new + src[m.end(2):]
-    open(cfg_path, "w").write(src)
-    print("model block + providers.smoke-fake in place")
-else:
-    print("unexpected config shape; left alone")
+open(cfg_path, "w").write(src)
+print("model block on provider: custom:smoke-fake; providers.smoke-fake entry in place")
 PYEOF
 echo "restore with: cp $BAK $CFG   (then start a new chat session)"
