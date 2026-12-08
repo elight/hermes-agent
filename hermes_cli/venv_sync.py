@@ -48,6 +48,31 @@ def _is_sealed(project_root: Path) -> bool:
     return True
 
 
+_healthy_venv_launch_root: Path | None = None
+
+
+def _remember_healthy_venv(project_root: Path) -> None:
+    """Record that prepare_launch proved this checkout's venv current with no repair run.
+
+    Only a CLEAN verdict is recorded. ``check_runtime`` then re-asks the store packages
+    (PATH activation included) but not the ~1.2 s dependency stamp the launch probe had
+    just computed for the same tree (t_fa5d1f82)."""
+    global _healthy_venv_launch_root
+    _healthy_venv_launch_root = Path(project_root).resolve()
+
+
+def clear_healthy_venv_verdict() -> None:
+    """Void the reuse record. Anything that may have changed membership between
+    prepare_launch and check_runtime (update-debt recovery, boot maintenance) calls this."""
+    global _healthy_venv_launch_root
+    _healthy_venv_launch_root = None
+
+
+def _venv_verdict_is_healthy(project_root: Path) -> bool:
+    return (_healthy_venv_launch_root is not None
+            and _healthy_venv_launch_root == Path(project_root).resolve())
+
+
 def check_runtime(project_root: Path) -> str | None:
     """One passive startup verdict; callers only choose stderr or logging."""
     import pm
@@ -56,7 +81,9 @@ def check_runtime(project_root: Path) -> str | None:
     if (Path(project_root) / ".git").exists() and read_install_stamp(project_root).get("updateMechanism") != "self":
         return None  # A developer's checkout does not owe managed products.
 
-    problems = pm.activate()
+    # A clean launch probe already vouched for the venv half on this very boot;
+    # allow_incomplete re-asks only the store packages, and still activates PATH.
+    problems = pm.activate(allow_incomplete=True) if _venv_verdict_is_healthy(project_root) else pm.activate()
     if not problems:
         return None
     steward = sealed_steward(Path(project_root))
@@ -452,6 +479,32 @@ def _memory_pressure_deferral(*, current: bool) -> str | None:
             f"({reason}); booting on the previous dependencies")
 
 
+def _record_borrowed_launch_verdict(root: Path, outcome: Path | None, *, current: bool) -> None:
+    """Bank a borrowed launch's clean verdict so check_runtime need not re-stamp (t_fa5d1f82).
+
+    ``outcome`` is None when the launch proceeds in this process (no relaunch); together
+    with a current venv that is exactly the CLEAN verdict prepare_launch banks on its own
+    path. A relaunch target means the next child boots the install, not this process.
+    """
+    if outcome is None and current:
+        _remember_healthy_venv(root)
+
+
+def _note_owed_tail_or_remember_verdict(root: Path, *, owed_to_cli: bool) -> None:
+    """End a launch that boots here: name the owed tail, or bank the clean verdict."""
+    import sys
+
+    if owed_to_cli:
+        # Left owed, not dropped: say so (once, in the process that boots) where an
+        # operator of the unit will read it.
+        print("hermes: a source update is unfinished; run `hermes update` from a shell to finish it",
+              file=sys.stderr, flush=True)
+    else:
+        # current and no repair ran in this process: the launch probe's clean verdict is
+        # good for check_runtime's venv half on this same boot (t_fa5d1f82).
+        _remember_healthy_venv(root)
+
+
 def prepare_launch(project_root: Path, argv: list[str]) -> Path | None:
     """Finish a self-managed source update before importing app dependencies.
 
@@ -509,7 +562,9 @@ def prepare_launch(project_root: Path, argv: list[str]) -> Path | None:
 
     owner = owning_home_root(root)
     if owner is not None:
-        return _prepare_borrowed_launch(root, owner, current=current)
+        outcome = _prepare_borrowed_launch(root, owner, current=current)
+        _record_borrowed_launch_verdict(root, outcome, current=current)
+        return outcome
     pending = completion_pending_path(root)
     owed_to_cli = current and pending.is_file() and _supervised_child()
     if not _may_retry_completion(root, command, current=current):
@@ -579,11 +634,7 @@ def prepare_launch(project_root: Path, argv: list[str]) -> Path | None:
     if not current or not same:
         publish_launchers(root)
         return _relaunch_target(root, python, same=same)
-    if owed_to_cli:
-        # Left owed, not dropped: say so (once, in the process that boots) where an
-        # operator of the unit will read it.
-        print("hermes: a source update is unfinished; run `hermes update` from a shell to finish it",
-              file=sys.stderr, flush=True)
+    _note_owed_tail_or_remember_verdict(root, owed_to_cli=owed_to_cli)
     return None
 
 
