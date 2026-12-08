@@ -3074,7 +3074,12 @@ def _normalize_empty_agent_response(
         # isn't lost in silence. (#31884)
         if api_calls == 0:
             return t("gateway.errors.interrupted_before_start")
-        return response
+        # A turn its own gateway's stop/restart killed is not a user Stop: pure silence reads as a
+        # lost message (t_d73cf27e — the 2026-12-07 incident left only a 💭 edit). Deliver the same
+        # named notice the canonical settlement commits, as the reply text itself, so warning
+        # suppression can never hide an answer-replacement.
+        from gateway.session_settlement_recovery import owner_stop_notice
+        return owner_stop_notice({'result': agent_result}, 'interrupted') or response
     if api_calls > 0:
         # Hidden-reasoning-only retry exhaustion: the loop's sentinel text ("Codex response remained
         # incomplete after 3 continuation attempts") doubles as final_response, so it would be delivered
