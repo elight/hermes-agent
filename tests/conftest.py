@@ -457,6 +457,19 @@ def _reset_foreground_exit_fence():
 
 
 @pytest.fixture(autouse=True)
+def _drain_browse_readers():
+    """The serve browse pool is process-wide with an idle TTL: drain it after every test so a
+    pooled read handle on one test's tmp store cannot cross the boundary into the next."""
+    yield
+    try:
+        import persistence_assembly
+
+        persistence_assembly.close_browse_readers()
+    except Exception:
+        pass
+
+
+@pytest.fixture(autouse=True)
 def _reset_profile_list_cache():
     """The roster walk cache is process-wide with a TTL: drop it around every test so
     profile.yaml writes and fake list walks cannot leak across test boundaries."""
