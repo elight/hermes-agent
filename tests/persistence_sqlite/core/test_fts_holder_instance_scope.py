@@ -364,3 +364,32 @@ class TestForeignUidScope:
         finally:
             db_path.unlink(missing_ok=True)
             open_root.rmdir()
+
+    def test_candidate_owning_the_dac_protected_store_is_never_dismissed(
+        self, tmp_path, monkeypatch
+    ):
+        """A 0700 directory blocks everyone EXCEPT its owner - the owner stays.
+
+        Review defect 1 (PR #238 round 1): the DAC proof counted a 0700
+        ancestor / 0600 file as blocking a candidate that IS the owner, so a
+        root scanner (sudo hermes sessions ... in a container without
+        CAP_SYS_PTRACE, where the owner's /proc/<pid>/fd is unreadable)
+        dismissed the store owner's own live gateway and let maintenance run
+        under a live writer. Both proof legs must be judged against the
+        candidate's effective uid: ownership voids the proof.
+        Red at 38a45449a8; green once the legs compare st_uid.
+        """
+        db_path = tmp_path / "state.db"
+        db_path.touch()
+        os.chmod(tmp_path, 0o700)
+        os.chmod(db_path, 0o600)
+        owner_euid = os.stat(tmp_path).st_uid  # candidate == store owner
+        monkeypatch.setattr(state_holders.os, "geteuid", lambda: 0)  # root scanner
+        _install_fake_proc(
+            monkeypatch, tmp_path, unreadable_pids=(222,), euids={222: owner_euid}
+        )
+        _install_fake_argv(monkeypatch, {222: self.FOREIGN_GATEWAY_ARGV})
+
+        holders = state_holders.foreign_state_db_holders(db_path)
+        assert [pid for pid, _ in holders] == [222]
+        assert holders[0][1].startswith("uninspectable holder:")

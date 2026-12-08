@@ -343,19 +343,25 @@ def _read_proc_euid(pid: int) -> Optional[int]:
         return None
 
 
-def _store_dac_protected(db_path: Path, watched: set[str]) -> bool:
-    """True when DAC makes it impossible for a foreign-uid process to hold this store.
+def _store_dac_protected(db_path: Path, watched: set[str], candidate_euid: int) -> bool:
+    """True when DAC makes it impossible for the CANDIDATE uid to hold this store.
 
-    Two independent proofs; either one licenses the exclusion:
+    Two independent proofs; either one licenses the exclusion. Both are judged
+    against the candidate's effective uid, because DAC binds non-owners: a
+    mode that looks locked still fully admits its owner, so an ancestor or a
+    watched file OWNED by the candidate voids that proof. (Review defect: a
+    root scanner counting the store owner's own 0700 dir / 0600 file as
+    blocking THAT owner dismissed the owner's live gateway from the scan.)
 
     * traversal — some directory on the store's parent chain grants group AND
-      other no execute bit (``& 0o011 == 0``), so a process whose effective uid
-      is not the owner cannot reach the file at all. ``/tmp`` (1777) does not
-      block, but the 0700 pytest/scratch directories below it do; production
-      stores sit behind the 0700 home the same way.
+      other no execute bit (``& 0o011 == 0``) AND is not owned by the
+      candidate, so the candidate cannot reach the file at all. ``/tmp``
+      (1777) does not block, but the 0700 pytest/scratch directories below it
+      do; production stores sit behind the 0700 home the same way.
     * file bits — every existing watched file is 0600-shaped (no group/other
-      bits), so ``open()`` by a foreign uid is refused even on a traversable
-      path.
+      bits) AND not owned by the candidate, so ``open()`` by that uid is
+      refused even on a traversable path; the owner opens through its user
+      bits no matter how empty the group/other mask is.
 
     Anything unreadable counts as NOT protected: the caller stays fail-closed.
     Accepted assumptions (documented for review): the caller never excludes
@@ -372,15 +378,18 @@ def _store_dac_protected(db_path: Path, watched: set[str]) -> bool:
                 break  # filesystem root: its own mode never gates traversal into itself
             chain.append(parent)
             directory = parent
-        if any(os.stat(path).st_mode & 0o011 == 0 for path in chain):
+        if any(
+            (st := os.stat(path)).st_mode & 0o011 == 0 and st.st_uid != candidate_euid
+            for path in chain
+        ):
             return True
         seen_file = False
         for candidate in watched:
             try:
-                mode = os.stat(candidate).st_mode
+                st = os.stat(candidate)
             except FileNotFoundError:
                 continue
-            if mode & 0o077:
+            if st.st_mode & 0o077 or st.st_uid == candidate_euid:
                 return False
             seen_file = True
         return seen_file
@@ -393,12 +402,14 @@ def _cross_uid_holder_is_excluded(pid: int, db_path: Path, watched: set[str]) ->
 
     A foreign effective uid alone proves nothing if the store is DAC-open; an
     unresolvable uid proves nothing at all; root proves nothing because
-    CAP_DAC_OVERRIDE ignores DAC entirely. All three keep the suspicion.
+    CAP_DAC_OVERRIDE ignores DAC entirely. All three keep the suspicion. The
+    DAC proof is judged against this candidate's own uid: the store owner is
+    never dismissed by modes that bind only non-owners.
     """
     euid = _read_proc_euid(pid)
     if euid is None or euid == os.geteuid() or euid == 0:
         return False
-    return _store_dac_protected(db_path, watched)
+    return _store_dac_protected(db_path, watched, euid)
 
 
 def _uninspectable_holder_suspicion(
