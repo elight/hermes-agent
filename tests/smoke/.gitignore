@@ -3,3 +3,7 @@ results.json
 playwright-report/
 test-results/
 report.tar.gz
+events/
+auth-state.json
+server-logs/
+.report-bundle/

@@ -72,13 +72,21 @@ if (tests.length === 0) {
 }
 
 const epoch = Math.floor(Date.now() / 1000);
+// env.json (written by the runner) carries the run environment Amendment 2
+// asks for: fake-model script version, playwright/browser version, target.
+let envMeta = {};
+try {
+  envMeta = JSON.parse(fs.readFileSync(path.join(dir, 'env.json'), 'utf8'));
+} catch {
+  /* runner without env.json still reports */
+}
 const body = {
   track,
   sha,
   timestamp: new Date().toISOString(),
   client_run_id: `${track}-${sha}-${epoch}`,
   tests,
-  meta: { origin: os.hostname(), runner: 'playwright', llm_in_runner: false, gates: ['port-owner==MainPID'] },
+  meta: { origin: os.hostname(), runner: 'playwright', llm_in_runner: false, gates: ['port-owner==MainPID'], ...envMeta },
 };
 
 const post = async (pathSuffix, init) => {
@@ -100,10 +108,39 @@ const reportId = ing.status === 201 ? ing.json.id : ing.json.existing_id;
 // Bundle the HTML report and upload it (best-effort; a missing artifact must
 // not mask a green/red verdict that is already archived). SMOKE_SKIP_ARTIFACT=1
 // when Playwright never ran: any playwright-report dir on disk is stale.
+// Amendment 2 also demands the staging server log for the run's window:
+// run-journeys.sh writes server-logs/ next to the report, and it rides in the
+// same tarball under server-logs/ so an agent gets both halves from one
+// artifact. Staged in a throwaway bundle dir so the tarball root keeps the
+// historical Playwright-report layout.
 if (!process.env.SMOKE_SKIP_ARTIFACT) {
   try {
     const tgz = path.join(dir, 'report.tar.gz');
-    execSync(`tar czf ${tgz} -C ${path.join(dir, 'playwright-report')} .`);
+    const bundle = path.join(dir, '.report-bundle');
+    fs.rmSync(bundle, { recursive: true, force: true });
+    fs.cpSync(path.join(dir, 'playwright-report'), bundle, { recursive: true });
+    const srv = path.join(dir, 'server-logs');
+    if (fs.existsSync(srv)) {
+      fs.cpSync(srv, path.join(bundle, 'server-logs'), { recursive: true });
+    } else {
+      console.error('warning: no server-logs/ in suite dir — report tarball without the server-side window log');
+    }
+    // Amendment 2's UI half: events/ holds one ordered agent-readable
+    // timeline per test (helpers/eventlog.js); test-results/ holds the same
+    // logs as per-test attachments plus the trace and screenshot of FAILED
+    // tests only (retain-on-failure deletes passing tests' artifacts, so
+    // size stays bounded). Without them the timeline dies with the VM's
+    // working dir and a failure card has no evidence to read.
+    for (const extra of ['events', 'test-results']) {
+      const src = path.join(dir, extra);
+      if (fs.existsSync(src)) {
+        fs.cpSync(src, path.join(bundle, extra), { recursive: true });
+      } else {
+        console.error(`warning: no ${extra}/ in suite dir — report tarball without it`);
+      }
+    }
+    execSync(`tar czf ${tgz} -C ${bundle} .`);
+    fs.rmSync(bundle, { recursive: true, force: true });
     const up = await fetch(
       `${url}/api/v1/reports/${reportId}/artifacts/report.tar.gz`,
       {
