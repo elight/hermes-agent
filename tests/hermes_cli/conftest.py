@@ -149,6 +149,22 @@ def _no_detached_commit_graph_writer(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_owning_install_reexec(monkeypatch):
+    """Never let a test process re-exec its own argv as ``hermes update`` (t_2ffaf1ac).
+
+    The update family patches ``PROJECT_ROOT`` to a fake install while pytest runs on a real venv
+    elsewhere — exactly the shape ``owning_install_root`` reads as a redirected install — and the
+    retarget re-exec replayed the whole pytest argv as a real update mid-suite. The product guard
+    now requires the update CLI dispatch (``cli_command="update"``) to fire; this fence is the
+    test-side belt so no in-process caller reaches the re-exec at all. Tests that exercise the
+    retarget itself import the function directly and are unaffected by the patched attribute.
+    """
+    from hermes_cli import update_owning_install
+
+    monkeypatch.setattr(update_owning_install, "retarget_to_owning_install", lambda *_a, **_k: None)
+
+
+@pytest.fixture(autouse=True)
 def _discharge_host_update_obligation():
     """Start and end every ``hermes_cli`` test with NO host update-restart obligation.
 
