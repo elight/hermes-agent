@@ -31,6 +31,10 @@ logger = logging.getLogger(__name__)
 # operation. Payloads carry the full transcript message dict for verbatim replay.
 # See #78182.
 TRANSCRIPT_CAP_DROP_REASON = "transcript_cap_drop"
+# Reason tag for inbound events that arrived after the gateway withdrew its message handler during
+# teardown (t_d73cf27e). Written in the generic pending shape so the boot recovery pass replays the
+# message into state.db; the adapter acknowledges the save in-chat so the drop is never silent.
+INBOUND_TEARDOWN_DROP_REASON = "inbound_during_teardown"
 # Reason tag for agent-history snapshots: kept for manual operator recovery, never replayed.
 AGENT_HISTORY_REASON = "shutdown-with-unpersisted-agent-history"
 # Suffix for a spool file whose row the database rejected; no replay glob matches it.
@@ -123,6 +127,28 @@ def flush_overflow_to_file(overflow_by_session: dict[str, Any], *, reason: str =
         logger.info("Flushed %d queued overflow message(s) to %s (reason=%s)", flushed, flush_dir,
                     reason)
     return flushed
+
+
+def spool_inbound_message_dropped(session_key: str, event: Any) -> Optional[Path]:
+    """Spool an inbound event accepted after the message handler was withdrawn during teardown.
+
+    Written in the generic pending-payload shape (``session_key`` + serialised value, as
+    :func:`flush_pending_to_file`), so the boot recovery pass (:func:`recover_pending_to_db`)
+    replays the message into state.db with no new recovery code; the adapter's in-chat ack tells
+    the user it was saved (t_d73cf27e — the drop window between handler withdrawal and process
+    exit used to swallow inbounds silently). ``None`` on failure; the caller degrades to ack+log.
+    """
+    try:
+        serialised = _serialise_value(event)
+        if serialised is None:
+            return None
+        return _write_payload(_get_flush_dir(), {
+            "session_key": session_key, "reason": INBOUND_TEARDOWN_DROP_REASON,
+            "ts": int(time.time()), "seq": next(_TRANSCRIPT_SPOOL_SEQ), "data": serialised,
+        })
+    except Exception as exc:
+        logger.debug("Failed to spool inbound dropped during teardown for %s: %s", session_key, exc)
+        return None
 
 
 def spool_dropped_transcript_message(session_id: str, message: dict[str, Any]) -> Optional[Path]:
