@@ -66,27 +66,40 @@ tombstones live (default: `<hermes_home>/forget`). Machine truth is
 `tombstones.jsonl` (append-only); `tombstones.md` next to it is the human
 rendering — never parse the Markdown, the gate parses the JSONL.
 
-| exit | verdict | what the curator does |
-|------|---------|------------------------|
-| 0 | allowed | promote (merge, update the page, update the index) |
-| 1 | denied | skip this candidate entirely; it stays a clip, it never becomes a page |
+Classify every invocation by the exit code AND the stdout JSON together —
+the exit code alone is not a verdict:
 
-Exit non-zero means DENIED. There is no override flag, no exception for
-"this one is clearly fine", and no appeal: a denied candidate is simply not
-promoted tonight, tomorrow, or ever — tombstones are append-only and
-un-forgetting is a new decision by the owner, never a curator edit.
+| exit | stdout | verdict | what the curator does |
+|------|--------|---------|------------------------|
+| 0 | JSON with `"allowed": true` | allowed | promote (merge, update the page, update the index) |
+| 1 | JSON with `"allowed": false` | denied | skip this candidate entirely; it stays a clip, it never becomes a page |
+| anything else (other rc, empty stdout, no parseable JSON, timeout) | — | gate error | deny this candidate AND count one gate error, per the alerting rule below |
+
+A real allow and a real denial always print their JSON verdict. Anything that
+does not match rows 1–2 exactly is a gate error: it is still never promoted
+(fail closed holds), but it must be counted and alerted, not swallowed as a
+denial. There is no override flag, no exception for "this one is clearly
+fine", and no appeal: a denied candidate is simply not promoted tonight,
+tomorrow, or ever — tombstones are append-only and un-forgetting is a new
+decision by the owner, never a curator edit.
 
 ## Fail closed, always
 
-- Unreadable candidate (missing file, bad encoding path) → exit 1 → denied.
-  A promotion we cannot check is a promotion that does not happen.
-- Corrupt or unparseable `tombstones.jsonl` line → the gate exits non-zero →
-  treated as denied for every candidate that night. Fix the store (or page
-  the owner) before promoting anything.
+- Unreadable candidate (missing file, bad encoding path) → the gate prints a
+  JSON verdict with `"allowed": false` and exits 1 → denied. A promotion we
+  cannot check is a promotion that does not happen.
+- Corrupt or unparseable `tombstones.jsonl` line → the gate exits non-zero
+  with NO JSON verdict on stdout (a traceback lands on stderr instead). By
+  the table above that is a gate error, not a denial: every candidate that
+  night is still unpromotable (fail closed), but the run must alert, because
+  a broken store silently denies everything and looks identical to a quiet
+  night unless the gate error is counted. Fix the store (or page the owner)
+  before promoting anything.
 - Missing or empty `tombstones.jsonl` → everything allowed: nothing has been
   forgotten, so there is nothing to protect.
-- Any gate invocation that errors (timeout, module missing) counts as a
-  denial, not as a pass. Never promote on a gate you did not see exit 0.
+- Any gate invocation that errors (timeout, module missing) produces no
+  JSON verdict → gate error, counted as a denial for that candidate. Never
+  promote on a gate you did not see exit 0 with `"allowed": true`.
 
 ## What happens to a denied candidate
 
@@ -108,14 +121,19 @@ un-forgetting is a new decision by the owner, never a curator edit.
    the default `<hermes_home>/forget` is the right store on this box before
    promoting anything.
 2. Enumerate promotion candidates from the clips/staging directory.
-3. For each candidate: run `curator-check`. Exit 0 → candidate may be
-   promoted. Exit 1 → count one denial, move on. Error → count one denial and
-   one gate error.
+3. For each candidate: run `curator-check` and classify by exit code PLUS
+   the stdout JSON (the table above). Exit 0 with `"allowed": true` →
+   candidate may be promoted. Exit 1 with `"allowed": false` → count one
+   denial, move on. Anything else (other rc, empty or unparseable stdout,
+   timeout) → count one denial AND one gate error.
 4. Promote only the allowed candidates (merge into topic pages, refresh the
    index, cull one-off clips per the deployment's culling policy).
 5. Report counts only: promoted / denied / gate errors. If gate errors is
    nonzero, alert — the store or the install is broken, and tonight's run
-   promoted less than it should have.
+   promoted less than it should have. This alert is exactly why step 3
+   separates gate errors from denials: a broken store denies every
+   candidate, and without the separate count it would look like a quiet
+   night instead of a broken gate.
 
 ## Verify a deployment's gate once, dry-run style
 
@@ -128,5 +146,9 @@ python -m forget_sweep curator-check --candidate <synthetic-clip>.md --config "$
 ```
 
 Expected: JSON with `"allowed": false`, exit 1. A clean synthetic clip must
-exit 0. If the tombstoned one exits 0, the gate is misconfigured — stop and
+exit 0. Then append one garbage line to the synthetic `tombstones.jsonl` and
+re-run the clean clip: expect non-zero exit with NO JSON on stdout — that is
+a gate error, and it must be tellable apart from the denial above at a glance
+(the denial printed a verdict; this printed nothing). Remove the garbage line
+when done. If the tombstoned one exits 0, the gate is misconfigured — stop and
 fix it; promoting without a working gate re-materializes forgotten material.
