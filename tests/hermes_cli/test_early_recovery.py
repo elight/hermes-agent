@@ -343,3 +343,84 @@ def test_the_foreign_lock_record_is_fsynced_under_a_per_writer_temp(tmp_path, mo
     assert [(dst, count > 0) for _src, dst, count in replaced] == [(marker, True)]
     assert replaced[0][0].name != marker.name + ".tmp"
     assert marker.read_text(encoding="utf-8").endswith(f"foreign_lock={er._lock_identity(lock)}\n")
+
+
+def test_a_repair_that_leaves_the_recorded_environment_missing_is_not_success(tmp_path, monkeypatch,
+                                                                              capsys):
+    """A wiped ``environments/<uuid>/`` left ``pm repair`` claiming "dependency environment
+    repaired" and exit 0 with the environment still absent — the fleet ran 24h on that
+    disagreement between the CLI and bootstrap. Success is now owed a postcondition: the
+    recorded environment must actually be there, or the marker is kept and the exit is 1."""
+    from pm import receipt
+    from pm.environments import install_state_dir, runtime_facts_path
+    from pm.lock import Facts
+
+    root = _project(tmp_path)
+    state = install_state_dir(root)
+    Facts(runtime_facts_path(root)).record_state(
+        "venv", "old", [], environment=state / "environments" / "gone" / "venv")
+    marker = state / ".repair-incomplete"
+    marker.write_text('{"attempts": 0}', encoding="utf-8")
+    monkeypatch.setattr(recovery, "repair_dependencies", lambda project: None)
+
+    assert er.recover_if_needed(root, argv=[], explicit=True) is False
+
+    assert marker.exists(), "a repair that rebuilt nothing must keep its retry marker"
+    assert str(marker) in capsys.readouterr().err
+    assert receipt.latest() is None or receipt.latest()["refusal"] is not None
+
+
+def test_a_failed_repair_attempt_files_an_alert_receipt(tmp_path, monkeypatch):
+    """The launch-time stderr line dies with the crashed worker, so a parked repair fleet-wide
+    showed no durable trace for 24h. Every failed attempt now files a PM receipt
+    (readable by ``hermes pm status`` and the desktop) naming the refusal."""
+    from pm import receipt
+
+    root = _project(tmp_path)
+    (root / ".update-incomplete").write_text('{"attempts": 0}', encoding="utf-8")
+
+    def fail(project):
+        raise RuntimeError("dependency build failed")
+
+    monkeypatch.setattr(recovery, "repair_dependencies", fail)
+    assert er.recover_if_needed(root, argv=[]) is False
+
+    data = receipt.latest()
+    assert data is not None and data["outcome"] == "failed"
+    assert data["refusal"]["code"] == "dependency-repair-failed"
+
+
+def test_the_retry_limit_files_an_alert_receipt_and_names_the_remedy(tmp_path, monkeypatch, capsys):
+    """Parking at the retry limit forever printed one stderr line per launch. The parked
+    launch now also files the durable receipt and its message names the kept marker plus
+    the operator remedy (``hermes pm install`` from the checkout), not only `pm repair`."""
+    from pm import receipt
+
+    root = _project(tmp_path)
+    marker = root / ".update-incomplete"
+    marker.write_text(f'{{"attempts": {er._EARLY_CORE_INSTALL_MAX_ATTEMPTS}}}', encoding="utf-8")
+    calls = []
+    monkeypatch.setattr(recovery, "repair_dependencies", calls.append)
+
+    assert er.recover_if_needed(root, argv=[]) is False
+    assert calls == []
+
+    data = receipt.latest()
+    assert data is not None and data["refusal"]["code"] == "dependency-repair-retry-limit"
+    err = capsys.readouterr().err
+    assert "automatic dependency repair retry limit reached" in err
+    assert str(marker) in err
+    assert "hermes pm install" in err
+
+
+def test_a_successful_repair_files_no_failure_receipt(tmp_path, monkeypatch):
+    """The escalation is for failures: a repair that restores the environment must not
+    leave a failed receipt that ``hermes pm status`` would report."""
+    from pm import receipt
+
+    root = _project(tmp_path)
+    (root / ".update-incomplete").write_text("interrupted", encoding="utf-8")
+    monkeypatch.setattr(recovery, "repair_dependencies", lambda project: None)
+
+    assert er.recover_if_needed(root, argv=[]) is True
+    assert receipt.latest() is None

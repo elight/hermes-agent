@@ -1387,6 +1387,60 @@ def _count_failed_attempt(marker: Path) -> None:
         marker.write_text(body, encoding="utf-8")
 
 
+def _record_repair_receipt(code: str, detail: str) -> None:
+    """File a repair failure in PM's receipt ledger (``hermes pm status``, desktop readers).
+
+    A launch's stderr line dies with the crashed process, so a repair that stopped retrying
+    fleet-wide left no durable trace for a day of dead workers. The ledger keeps the event
+    readable after the process is gone. Best-effort: an unwritable ledger must never itself
+    end a launch that this function exists to save.
+    """
+    try:
+        from pm import receipt
+
+        token = receipt.begin("repair")
+        receipt.record_step("dependency-repair", False, detail)
+        receipt.record_refusal(code, detail)
+        receipt.finalize("failed", 1, token=token)
+    except (ImportError, OSError, ValueError):
+        pass
+
+
+def _confirm_repaired(root: Path) -> None:
+    """Make a claimed-successful repair prove it: a still-absent environment is a failed
+    attempt, not a repaired environment.
+
+    A wiped generation once produced "dependency environment repaired" and exit 0 from a
+    rebuild that had touched nothing; bootstrap's marker said otherwise, and that
+    disagreement cost a day of fleet workers. Success is measured by the postcondition,
+    never by the rebuild's own report.
+    """
+    if _missing_environment(root):
+        raise RuntimeError(
+            "the rebuild reported success but this checkout's dependency environment is still "
+            "missing; quarantine the retry marker and facts.json under the install state and "
+            "run `hermes pm install` from the checkout"
+        )
+
+
+def _park_at_retry_limit(markers: list[Path]) -> None:
+    """Report a repair that has stopped retrying: file the durable event, name the kept
+    markers, and point at the remedy the retry ladder itself cannot perform.
+
+    Once the recorded lock is gone no automatic repair can rebuild the environment (its
+    contract is replay, not re-resolve), so parking at the limit needs the operator: a
+    source install from the checkout after quarantining the stale records.
+    """
+    kept = ", ".join(str(marker) for marker in markers)
+    detail = (f"automatic dependency repair retry limit reached (retry markers kept: {kept}); "
+              "run `hermes pm repair`, or quarantine the marker and facts.json and run "
+              "`hermes pm install` from the checkout")
+    _record_repair_receipt("dependency-repair-retry-limit", detail)
+    print(f"hermes: automatic dependency repair retry limit reached; retry markers kept: {kept}; "
+          "run `hermes pm repair`, or `hermes pm install` from the checkout to rebuild from source",
+          file=sys.stderr)
+
+
 def recover_if_needed(project_root: Path | None = None, argv: list[str] | None = None, *, explicit: bool = False) -> bool:
     """Ask PM to restore dependencies before activation; leave failed requests retryable."""
     global _UPDATE_RETRY_RECOVERED
@@ -1427,12 +1481,13 @@ def recover_if_needed(project_root: Path | None = None, argv: list[str] | None =
         if any(_marker_owner_is_live(marker) for marker in markers):
             return False
         if not explicit and any(_read_marker_attempts(marker) >= _EARLY_CORE_INSTALL_MAX_ATTEMPTS for marker in markers):
-            print("hermes: automatic dependency repair retry limit reached; run `hermes pm repair`", file=sys.stderr)
+            _park_at_retry_limit(markers)
             return False
         from pm.recovery import repair_dependencies
 
         print("hermes: repairing the recorded dependency environment...", file=sys.stderr)
         repair_dependencies(root)
+        _confirm_repaired(root)
         for marker in markers:
             marker.unlink(missing_ok=True)
         _UPDATE_RETRY_RECOVERED = args[:1] == ["update"]
@@ -1445,7 +1500,10 @@ def recover_if_needed(project_root: Path | None = None, argv: list[str] | None =
             raise  # The bootstrap or PM CLI reports the access error once.
         for marker in markers:
             _count_failed_attempt(marker)
-        print(f"hermes: dependency repair failed: {exc}; run `hermes pm repair`", file=sys.stderr)
+        kept = ", ".join(str(marker) for marker in markers)
+        _record_repair_receipt("dependency-repair-failed", f"{exc} (retry markers kept: {kept})")
+        print(f"hermes: dependency repair failed: {exc}; retry markers kept: {kept}; "
+              "run `hermes pm repair`", file=sys.stderr)
         return False
     finally:
         os.close(lock)

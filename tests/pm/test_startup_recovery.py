@@ -167,7 +167,14 @@ def test_bootstrap_repairs_before_dependency_activation(tmp_path, monkeypatch, m
         assert "retry limit reached" in refused.stderr
         assert selected_venv(core) == old
         assert marker.exists()
-        assert set(receipts.glob("pm_*.json")) == before_receipts
+        # The parked launch rebuilds nothing, but it no longer leaves no trace: it files
+        # exactly one escalation receipt (a crashed worker's stderr dies with it).
+        parked = sorted(set(receipts.glob("pm_*.json")) - before_receipts)
+        assert len(parked) == 1
+        parked_receipt = json.loads(parked[0].read_text(encoding="utf-8"))
+        assert parked_receipt["kind"] == "repair" and parked_receipt["outcome"] == "failed"
+        assert parked_receipt["refusal"]["code"] == "dependency-repair-retry-limit"
+        before_receipts = set(receipts.glob("pm_*.json"))  # the explicit repair's receipt is next
         repaired = subprocess.run([sys.executable, "-S", "-m", "pm.cli", "repair"], cwd=tmp_path,
                                   env=env, capture_output=True, text=True, timeout=90, check=False)
         assert repaired.returncode == 0, repaired.stdout + repaired.stderr
