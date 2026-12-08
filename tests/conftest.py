@@ -1022,9 +1022,34 @@ def _ensure_current_event_loop(request):
     finally:
         if created and loop is not None:
             try:
+                try:
+                    # Release to_thread workers and asyncgens before close:
+                    # loop.close() never reaps the default executor, and an
+                    # abandoned executor parks its asyncio_* threads (plus the
+                    # object graphs they hold) for the whole process (t_dd537189).
+                    loop.run_until_complete(loop.shutdown_asyncgens())
+                    loop.run_until_complete(loop.shutdown_default_executor())
+                except Exception:  # health: allow BLE001 -- teardown: whatever the wedged loop raises, close() below must still run
+                    pass
                 loop.close()
             finally:
                 asyncio.set_event_loop(None)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _asyncio_thread_tripwire(request):
+    """Fail the test file that leaks ``asyncio_*`` executor workers (t_b990c583).
+
+    Module-boundary check lives in ``tests.asyncio_thread_guard`` (mechanism and
+    env tunables there); late import like the other guards so a collection
+    failure cannot mask it.
+    """
+    yield
+    from tests.asyncio_thread_guard import check
+
+    failure = check(request.node.name)
+    if failure:
+        pytest.fail(failure)
 
 
 _REQUIRES_WAL_MARK = "requires_wal"
