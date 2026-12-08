@@ -276,8 +276,9 @@ The lines that matter:
 | `ci_ok_or_pending` | no failing Woodpecker context | none (pending stays silent) |
 | `card_cli_missing` | `hermes` not on PATH, the card was **not** filed | fix PATH |
 
-Every card uses the idempotency key `fork-sync:<kind>:<sha>`, so one break
-gives one card no matter how many ticks hit it.
+Every card uses an idempotency key (`fork-sync:<kind>:<sha>`, or
+`<kind>:<target sha>:<conflicted-paths hash>` for merge conflicts), so one
+break gives one card no matter how many ticks hit it.
 
 ## Recovery runbook
 
@@ -327,12 +328,23 @@ signature opens a fresh card (a relapse deserves its own card).
 
 | Break | Idempotency key | Title says |
 |---|---|---|
-| merge conflict (`main` → `nmm`) | `fork-sync:main->nmm:<main sha>` | `merge conflict` + both SHAs |
-| merge conflict (`upstream-main` → `nmm`) | `fork-sync:upstream->nmm:<upstream sha>` | same |
+| merge conflict (`main` → `nmm`) | `fork-sync:main->nmm:<nmm tip>:<conflicted-paths hash>` | `merge conflict` + both SHAs |
+| merge conflict (`upstream-main` → `nmm`) | `fork-sync:upstream-main->nmm:<nmm tip>:<conflicted-paths hash>` | same |
 | mirror cannot fast-forward | `fork-sync:mirror-not-ff:<upstream tip>` | the SHA it tried to adopt |
 | target moved under us mid-merge | `fork-sync:<lane>:<target sha>` | the refused SHA |
 | Woodpecker failed on `nmm` | `fork-sync:ci-fail:<nmm tip>` | CI failure + SHA |
 | staging deploy failed | `fork-sync:deploy-fail:<track>:<sha>` | `Deploy failure [main\|nmm]: <stage> at <sha>` |
+
+Merge-conflict keys are the one place the key is *not* the source SHA. One
+standing conflict outlives many cron ticks while `main` keeps landing PRs, so
+its key is the target state: the `nmm` tip plus a hash of the sorted
+conflicted paths (`conflict_key_suffix()` in the script). Ticks during one
+standing conflict fold into the open card; a moved `nmm` tip (the previous
+conflict was resolved, or other work landed) or a changed conflicted-file set
+(a genuinely new conflict) files fresh. The card body names the blocked
+source and target tips of the tick that opened it, and every later tick books
+its own `event=conflict source=… target=…` line, so the ledger still shows
+which tips stood blocked.
 
 Card bodies carry the evidence a resolver needs without opening a second
 tool: conflicted files or failing test contexts, the CI link, and the `main`
