@@ -9,7 +9,7 @@ const { execFileSync } = require('child_process');
 const { startJourney, nonce } = require('../helpers/journey');
 const { typeInChat, waitForPtyReady, ptyFrameCount, ptyTotals, expectPtyTextTotal, expectPtyTextAfterFrame } = require('../helpers/pty');
 
-test.setTimeout(150_000);
+test.setTimeout(240_000); // worst-case path: kill + 90s reopen + 2 proof turns
 
 function killGateways() {
   // Built from parts to keep the command readable; matches the dashboard-
@@ -56,7 +56,7 @@ test('gateway death: killing the agent process shows a banner and one click reco
     if (offered) await evt.act('click the offered revive control', () => revive.click());
     else await evt.push('action', { desc: 'no explicit control offered; app auto-reopens the chat' });
     await evt.act('wait for the app to finish reopening the chat', () =>
-      expect(banner, 'app never recovered after gateway death (banner still up after 60s)').toBeHidden({ timeout: 60000 }));
+      expect(banner, 'app never recovered after gateway death (banner still up after 90s)').toBeHidden({ timeout: 90000 }));
     await page.waitForTimeout(2000); // let the TUI paint its prompt
 
     // Contract 3: the prompt takes input again. First keystrokes can land

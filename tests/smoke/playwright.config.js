@@ -6,7 +6,8 @@ const path = require('path');
 
 module.exports = defineConfig({
   testDir: './specs',
-  timeout: 30_000,
+  timeout: 60_000, // login alone can take ~25s on a loaded staging VM; a
+                   // 30s test cap manufactured beforeEach flakes (2026-12-08)
   expect: { timeout: 10_000 },
   retries: 0,
   workers: 1,
