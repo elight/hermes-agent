@@ -96,10 +96,14 @@ class GatewayOwner:
         alive for the whole process; and ``loop.close()`` alone never reaps the default
         executor's workers. Drain first, but never let a failing drain skip the stop/close.
         """
-        try:
-            self._run(self._drain())
-        except Exception:
-            pass  # wedged or already dead: the stop/close below still runs
+        if self.thread.is_alive():
+            # Skipped when the loop thread already died: a coroutine cannot be
+            # scheduled onto a dead loop, so attempting the drain would only
+            # burn the full 30 s _run timeout before the stop/close below.
+            try:
+                self._run(self._drain())
+            except Exception:
+                pass  # wedged: the stop/close below still runs
         try:
             if self.thread.is_alive():
                 self.loop.call_soon_threadsafe(self.loop.stop)
