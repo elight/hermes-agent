@@ -33,6 +33,7 @@ __all__ = [
     "close_browse_readers_for",
     "close_browse_readers_under",
     "close_stores_under",
+    "declared_schema_drift_gaps",
     "live_stores",
     "open_browse_reader",
     "open_persistence",
@@ -584,6 +585,18 @@ def storage_health(scope: ProfileScope) -> StorageHealth:
 def store_exists(scope: ProfileScope) -> bool:
     """Whether ``scope`` has a store yet, answered by its readiness probe without opening, creating or migrating it."""
     return storage_health(scope).probe().detail != "not initialized"
+
+
+def declared_schema_drift_gaps(target: str | Path) -> Optional[frozenset[str]]:
+    """Every declared table the read probe says is missing from the store file at ``target``, or
+    ``None`` when the store is current or the probe cannot classify it (a store with a real fault
+    reports no gaps, so callers keep treating it as plain drift). A classification only: it opens
+    its own read-only connection, takes no lock, writes nothing and initializes nothing, so a
+    caller that must not repair a store can decide which drift it may serve. Reaches the probe
+    through this door so callers never name the backend."""
+    from persistence.sqlite._schema import declared_schema_drift_gaps as _probe
+
+    return _probe(Path(target).expanduser().resolve(strict=False))
 
 
 @contextmanager

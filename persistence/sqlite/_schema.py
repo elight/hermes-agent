@@ -286,8 +286,11 @@ def declared_schema_drift_gaps(db_path: Path) -> Optional[frozenset[str]]:
                         logger.debug("drift-gap probe on %s: unclassified probe error %s", db_path, exc)
                         return None
                     gaps.add(name)
-    except Exception as exc:
-        logger.debug("drift-gap probe on %s failed outright: %r", db_path, exc)
+    except (sqlite3.Error, OSError) as exc:
+        # Only the probe's own failure modes: the read-only connect/execute can raise a sqlite
+        # error (locked, malformed, unreadable schema) and an OSError (the file vanished, EIO).
+        # Anything else is a bug and must surface rather than be swallowed as 'no gaps'.
+        logger.debug("drift-gap probe on %s failed outright: %r", db_path, exc, exc_info=True)
         return None
     return frozenset(gaps) if gaps else None
 

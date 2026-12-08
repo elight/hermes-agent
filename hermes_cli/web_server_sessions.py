@@ -331,7 +331,7 @@ _BROWSE_TOLERABLE_DRIFT_TABLES = frozenset({"session_model_usage"})
 
 def _browse_tolerable_drift_gap(db_path: Path, drift_text: str) -> Optional[str]:
     """The tolerable missing table when the store's entire probe drift is that table; else None."""
-    from persistence.sqlite._schema import declared_schema_drift_gaps
+    from persistence_assembly import declared_schema_drift_gaps
 
     if not any(table in drift_text for table in _BROWSE_TOLERABLE_DRIFT_TABLES):
         return None
