@@ -11,7 +11,12 @@ stay in the human plan (`docs/smoke-test-plan.md`).
 
 Nine base specs in `specs/`: login page + auth-wall enforcement (4), sidebar
 navigation and uncaught page-error watch (2), core page renders (3). Seven
-journey tests on top (the user-level cases from the plan):
+journey tests on top (the user-level cases from the plan). Auth is shared:
+a global setup signs in once through the real login form and every test but
+`10-auth` rides that saved session (`auth-state.json`) — the dashboard
+rate-limits login POSTs and twelve per-test logins inside a minute measured
+rate-limit a mid-suite test into a false failure (2026-12-08, staging-main);
+`10-auth` runs with a clean context so the auth-wall contract stays real.
 
 | Spec | Plan case | Covers (fork group / plugin) |
 | --- | --- | --- |

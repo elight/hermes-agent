@@ -1,5 +1,6 @@
-// Shared journey setup: install the PTY recorder + event log, sign in, and
-// land on a route. Keeps each spec one readable use case.
+// Shared journey setup: install the PTY recorder + event log, open the app
+// on the run's shared session, and land on a route. Keeps each spec one
+// readable use case.
 const { login } = require('./auth');
 const { installPtyRecorder, waitForPtyReady } = require('./pty');
 const { startEventLog } = require('./eventlog');
@@ -9,17 +10,34 @@ const { startEventLog } = require('./eventlog');
 async function startJourney(testInfo, page, { route = null, ready = false } = {}) {
   await page.context().addInitScript(installPtyRecorder);
   const evt = await startEventLog(testInfo, page);
-  await evt.act('sign in', () => login(page));
-  // A feedback survey can modal over the app after deploy ("Help improve
-  // Hermes?"). Decline it so journeys exercise the app, not the banner.
-  const decline = page.getByRole('button', { name: 'No thanks' });
-  if (await decline.count()) {
-    await evt.act('decline feedback survey', () => decline.first().click());
-    await page.waitForTimeout(300);
-  }
-  if (route) {
-    await evt.act(`navigate to ${route}`, () => page.goto(route));
-    if (ready) await waitForPtyReady(page);
+  try {
+    await evt.act('open app (shared session)', async () => {
+      await page.goto('/');
+      if (new URL(page.url()).pathname.startsWith('/login')) {
+        // The shared session did not survive (dashboard restart, expiry,
+        // or setup drift): fall back to a real sign-in so the journey still
+        // tests its own use case.
+        await login(page);
+      }
+    });
+    // A feedback survey can modal over the app after deploy ("Help improve
+    // Hermes?"). Decline it so journeys exercise the app, not the banner.
+    const decline = page.getByRole('button', { name: 'No thanks' });
+    if (await decline.count()) {
+      await evt.act('decline feedback survey', () => decline.first().click());
+      await page.waitForTimeout(300);
+    }
+    if (route) {
+      await evt.act(`navigate to ${route}`, () => page.goto(route));
+      if (ready) await waitForPtyReady(page);
+    }
+  } catch (err) {
+    // Amendment 2 holds even when the setup itself fails (measured: a
+    // login-window rate-limit stranded a test with NO event log — the spec's
+    // try/finally only ever sees post-setup failures). Flush what the
+    // timeline captured up to the throw, then rethrow for the verdict.
+    await evt.flush();
+    throw err;
   }
   return { evt };
 }
