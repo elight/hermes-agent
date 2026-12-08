@@ -38,12 +38,19 @@ passed against a dead provider; that is why the nonce exists).
 `fake-model/install-on-vm.sh` wires a staging profile to it: starts the
 server, inserts a named `providers.smoke-fake` entry (bare `custom:fake`
 without a named entry fails at first turn — measured), repoints the `model:`
-block, and leaves a restore line (`cp config.yaml.fake-model-bak`).
+block, and leaves a restore line (`cp config.yaml.fake-model-bak`). It
+**fails closed**: if the model block does not end up on
+`provider: custom:smoke-fake` with a loopback `base_url` (config drift off
+the known shapes), it prints the actual block and exits non-zero — a real
+model is never left wired in behind a success message.
 `setup-pw-libs.sh` installs chromium's system libraries user-scope
 (`apt-get download` + `dpkg-deb -x`, t64-name tolerant).
 `run-journeys.sh` exports PATH/LD_LIBRARY_PATH/FONTCONFIG, records the run
 environment (`env.json`: fake-model script version, playwright version,
-target — merged into direwolf report meta), and runs the suite.
+target — merged into direwolf report meta), runs the suite, then collects
+the staging server's side of the run window into `server-logs/` (user
+journal between run start and end + `~/.hermes/logs/*.log` files touched
+during the run).
 
 ## Agent-readable failure logs (Amendment 2)
 
@@ -51,8 +58,12 @@ Every journey test writes `events/<test>.json` (also attached to the
 Playwright report as bytes): one ordered timeline per test — navigation,
 actions with the full typed text (password fields `[redacted]`), console
 output, page errors, every network request (body for failures), plus the
-recorded PTY frames and session-stream tail. The direwolf report tarball
-carries the Playwright HTML report; failure cards should link the event log.
+recorded PTY frames and session-stream tail. `run-journeys.sh` adds the
+server side: `server-logs/` carries the user-journal window
+(`journal.log`) and the `~/.hermes/logs` files touched during the run, and
+`push-report.mjs` ships both inside the report tarball (Playwright HTML
+report at the root, `server-logs/` alongside). Failure cards should link
+the failing test's event log.
 
 ## Layout contract (both staging VMs)
 

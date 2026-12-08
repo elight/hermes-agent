@@ -5,10 +5,15 @@ commit can go to production. Each case is something Evan actually does with
 Hermes. Each one says what to click, what should appear, and what counts as a
 failure.
 
-Anything a script can check is not in this plan. It belongs in the test suite
-(see "Not in this plan" at the end). This plan covers only what needs a
-person's eyes: does the page look right, does the reply make sense, does the
-thing you clicked do what you meant.
+Anything a script can check is not this plan's job. Since the 2026-12-05
+amendments most of these cases also run **automated**: the scripted browser
+suite (`tests/smoke/`, Playwright, no LLM in the runner — the app under test
+talks to a fake model endpoint with scripted replies) runs on every staging
+deploy and nightly, per track. What this plan keeps: it is the plan of record
+for what each case *should* look like, the coverage map below, and the
+judgement checks only a person can make (does the reply make sense, does the
+page look right). Per Evan's rule the PM hand-tests only the change being
+deployed — never the whole app.
 
 ## Where this fits
 
@@ -20,9 +25,11 @@ Three branches in `elight/hermes-agent` matter here:
 - `nr-merged-main` is `main` with `upstream-main` merged in. When an upstream
   change breaks something, the fix lands here through a normal PR and CI.
 
-`hermes update` only merges `nr-merged-main` into `main` when every commit on
-`main` is already in `nr-merged-main` **and** this plan passed on that exact
-commit. A pass counts for one commit SHA only. A new commit needs a new run.
+`hermes update` only merges `nr-merged-main` (short: `nmm`) into `main` when
+every commit on `main` is already in `nmm` **and** the automated smoke suite
+is green on that exact commit in direwolf (track `nmm`) **and** the PM passed
+every change that is new in it. A pass counts for one commit SHA only. A new
+commit needs a new run. A green run on one track never counts for the other.
 
 ## Before you start
 
@@ -47,13 +54,49 @@ commit. A pass counts for one commit SHA only. A new commit needs a new run.
 
 ## How to record the result
 
-For each case, record pass, fail, or skipped (with the reason), the screenshot,
-and the SHA from `SOAK.json`. The exact file and format `hermes update` reads
-are set by the card that runs this plan. They are not repeated here, so there
-is only one place to change them.
+Automated runs: the suite posts every run to direwolf — track, SHA tested,
+time, per-test results, the Playwright report, per-test event logs, and the
+staging server log for the run's window. `hermes update` reads direwolf; a
+green run on one track never counts for the other track.
 
-A case that half works is a fail. Write down what you saw. Don't round it up
-to a pass.
+Human passes (the change being deployed): record pass, fail, or skipped (with
+the reason), the screenshot, and the SHA from `SOAK.json`. A case that half
+works is a fail. Write down what you saw. Don't round it up to a pass. A
+failed case opens a card naming the case, the SHA and the screenshot.
+
+## Automated coverage map (Amendment 8)
+
+Suite code lives in `tests/smoke/` (spec list and runner contract in
+`tests/smoke/README.md`). This is the honest map of what the suite covers
+per case, per fork feature group, and per plugin — including what it does
+**not** cover, so nobody mistakes a green track for full coverage.
+
+| Case | Automated status | Spec / gap |
+| --- | --- | --- |
+| 1 start a chat | scripted | `specs/40-chat-journey` — reply nonce proves the scripted provider answered (fork group: providers) |
+| 2 tool call | scripted | `specs/50-tool-call` — fake model issues a real `terminal date -u`; output round-trips into the reply |
+| 3 kanban board | partial | `specs/60-dashboard-kanban` loads the board and asserts column labels exactly (`In Progress`, not `Running`). Card create / comment / drag / archive **not scripted** — a mutating test needs a proven delete path first; the human pass covers those steps |
+| 4 dashboard pages | scripted (render level) | `specs/20-navigation`, `specs/30-pages`, `specs/60-dashboard-kanban`; "does the data look right" stays human |
+| 5 resume a session | scripted | `specs/70-sessions-resume` — SKIPs with a recorded reason while the deployed web bundle predates the control (stale-dist card t_dd76388f) |
+| 6 Matrix in/out | not scripted | no Matrix bot on the staging VMs; never point a test profile at production's bot. Needs a staging-only bot before this can run |
+| 7 scheduled job | partial | cron page render scripted in `specs/60-dashboard-kanban`; create / Trigger now / pause / delete **not scripted** (needs a seeded job); human pass covers them |
+| 8 model switch | partial | models page lists the active model (in `60`); the full switch-and-verify journey **not scripted** |
+| 9 stop + reconnect | scripted | `specs/90-stop-reconnect`; plus `specs/95-gateway-death` (SIGKILL the gateway, chat recovers) for the gateway fork group |
+
+Fork feature groups (`docs/fork-patches.md`): kanban board reads (`60`),
+gateway (`90`, `95`), providers (`40`, `50`, `60`), cron page (`60`).
+**Not covered** (tracked on card t_7071a1d6): kanban deliverable gate,
+respawn guard, healer, review lane, notifier, logging. Matrix group: no
+staging bot (row above).
+
+Plugins (Amendment 8 set: fallback-notice, kanban-board-pause,
+kanban-one-card, llm-controls, push plugins to a fake endpoint, …):
+**not covered yet** — tracked on card t_7071a1d6, which is gated on the
+plugin-repo card (t_d2eac8a5) because staging must install plugins from a
+repo before their behaviour can be pinned and tested.
+
+Rule (checked at review): a new fork patch or plugin with user-visible
+behaviour needs a smoke test in the same PR.
 
 ---
 
