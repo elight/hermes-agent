@@ -17,9 +17,11 @@ programs that read the same module (`hermes_cli/pr_pipeline.py`) so they cannot 
 ## The hand-off (who moves what)
 
 The ship chain is: author -> `principal-engineer` (Levi) reviews -> **go** -> `ops`
-merges + deploys -> done. The verdict travels as a card comment, then a reassign:
+merges + deploys -> done. The verdict travels on the first line of the decider's
+completion call; the kernel turns it into the durable comment and the reassign:
 
-1. The decider run posts a card comment whose **first line** is exactly:
+1. The decider's `kanban_complete` carries the verdict: the summary's **first line**
+   is exactly:
 
    ```
    [principal-engineer] VERDICT: go
@@ -28,10 +30,22 @@ merges + deploys -> done. The verdict travels as a card comment, then a reassign
    (`VERDICT: approve` is accepted as the legacy spelling; `VERDICT: no-go` refuses.
    The deployer reads the **last** such line authored by the reviewer profile; later
    verdicts supersede earlier ones, and prose mentions never count — only line 1.)
-2. The decider run then executes `hermes kanban reassign <task> ops` — the card's
-   assignee is changed to the ops profile, which spawns the deployer worker.
-   The verdict comment must exist **before** the reassign: the ops gate re-reads the
-   board itself and refuses without it.
+2. The kernel carries the hand-off inside that one `kanban_complete`, so the decider
+   needs no CLI call. On boards whose base-home `config.yaml` carries a
+   `kanban.reviewer_roles` seat table with distinct decider and deployer rows the
+   card is NOT completed: the verdict lands as a board comment authored by the
+   decider, the review run closes as `completed`, and the card is reassigned to the
+   deployer profile at `ready`, which spawns the deployer worker. Comment, run close
+   and reassign land in one write transaction, so the ops gate can never observe a
+   reassign without its verdict comment (the gate re-reads the board and refuses
+   without it). A review-seat complete whose first line is not the verdict is refused
+   in place — the run stays open and the reviewer retries with a corrected summary;
+   prose that merely mentions a verdict does not count. A no-go goes through
+   `kanban_request_changes` (back to the author), never through complete. Without the
+   seat table the reviewer's `kanban_complete` stays terminal, byte-for-byte old
+   behaviour. `hermes kanban reassign <task> ops` remains the operator-only path
+   (worker shells are fenced from CLI board mutations) and should not be needed while
+   the seat table is configured.
 
 ## Ops procedure (the deployer seat)
 
@@ -74,8 +88,9 @@ runbook carries the fleet-specific steps around it.
    could not run counts as failed.
 5. **Failed verification -> roll back immediately:** run the PR's `## Rollback` steps,
    post the evidence, and return the card to the reviewer
-   (`hermes kanban reassign <task> principal-engineer` plus a comment saying what
-   failed). Do not "fix forward" on a failed deploy without a fresh review.
+   (`hermes kanban reassign <task> principal-engineer` from the operator shell — worker
+   shells are fenced from CLI board mutations — plus a comment saying what failed). Do
+   not "fix forward" on a failed deploy without a fresh review.
 
 ## The Rollback rule (CI-enforced)
 

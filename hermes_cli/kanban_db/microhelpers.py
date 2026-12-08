@@ -78,3 +78,14 @@ def _git_out(cwd: Path, *args: str, timeout: int = 30) -> Optional[str]:
     if result.returncode != 0:
         return None
     return (result.stdout or "").strip() or None
+
+
+def _head_sha_pair(metadata: Any) -> dict:
+    """``{"head_sha": ...}`` when a handoff metadata declares its head commit,
+    else ``{}`` — spread into the ``review_requested`` event payload so the
+    unchanged-head review gate (t_b670a34c D3) reads the pending head from the
+    board's record of the handoff, not from private run context."""
+    head = metadata.get("head_sha") if isinstance(metadata, dict) else None
+    if isinstance(head, str) and head.strip():
+        return {"head_sha": head.strip()}
+    return {}

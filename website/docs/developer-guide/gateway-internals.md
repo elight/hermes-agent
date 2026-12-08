@@ -371,6 +371,7 @@ including top-level one-shot launches. It does not become a process-wide option.
 | `gateway/platform_registry.py` | Adapter registry, factories, and deferred (lazy) loaders for bundled platform plugins |
 | `plugins/platforms/<name>/` | Bundled messaging adapters (most platforms: `adapter.py` + `plugin.yaml`) |
 | `gateway/platforms/` | Shared `base.py` plus legacy/direct adapters (Signal, API server, webhooks, …) |
+| `gateway/memory_guard.py` | External memory-pressure backstop: watches the gateway's whole cgroup from its own transient sibling unit and warns/contains/pages with hysteresis (see "Gateway Memory Guard" in user-guide/configuration.md) |
 
 ## Optional service installation
 

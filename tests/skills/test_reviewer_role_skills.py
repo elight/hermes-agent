@@ -196,7 +196,7 @@ def test_skill_points_at_canonical_spec(skill: str):
 # test_pipeline_prompts.py, not by these pins.
 APPROVED_SHA256 = {
     "docs/reviewer-comment-format.md": "7a1108671271943a10a4698d62eca353dbc4c488e4994d3d28d00bc1e3a9198e",
-    "hermes_cli/review_format_check.py": "dcbdb6b33e90a7a270da030a5dbd25d43e3d67c745944d34a6084e0910dfeedd",
+    "hermes_cli/review_format_check.py": "b79b7fa83a02863a5f7475ca35d281f804812cf3c3a3f512507d6e7db9e9a639",
     "optional-skills/review/architect1-review/SKILL.md": "0f2b956045450a2e611a195eed2ee7f27527621280ecba7d5689c508f46d6eab",
     "optional-skills/review/architect2-review/SKILL.md": "f5ce1ab56c8996d4ac012253808bef875699d1b9886524ef20224fd472279bf7",
     "optional-skills/review/correctness-review/SKILL.md": "bbb1e6445263c90fa5448ea606bbae49d5e3a6c50e635044dfa8ddd4edfc932e",
@@ -220,7 +220,14 @@ def test_no_shipped_default_wires_the_reviewer_mapping():
     config.yaml is a principal-engineer action. Until then the key must not
     appear in the shipped default configuration.
     """
-    defaults = (ROOT / "hermes_cli" / "config_defaults.py").read_text(encoding="utf-8")
+    # config_defaults became a package (PR #178, 199d221218): the shipped
+    # defaults are the flat module if present plus every package module.
+    flat = ROOT / "hermes_cli" / "config_defaults.py"
+    pkg = ROOT / "hermes_cli" / "config_defaults"
+    parts = [flat.read_text(encoding="utf-8")] if flat.exists() else []
+    parts += [p.read_text(encoding="utf-8") for p in sorted(pkg.glob("*.py"))]
+    assert parts, "hermes_cli/config_defaults (module or package) must ship"
+    defaults = "\n".join(parts)
     assert "reviewer_roles" not in defaults
 
 

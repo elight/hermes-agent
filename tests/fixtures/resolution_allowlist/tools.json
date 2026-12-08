@@ -1,0 +1,187 @@
+[
+  {
+    "path": "tools/bot_relay.py",
+    "symbol": "_hermes_cli",
+    "kind": "bare_which"
+  },
+  {
+    "path": "tools/browser_lightpanda.py",
+    "symbol": "find_lightpanda_binary",
+    "kind": "bare_which"
+  },
+  {
+    "path": "tools/computer_use/cua_backend_daemon.py",
+    "symbol": "_validate_cua_driver_app_signature",
+    "kind": "bare_which"
+  },
+  {
+    "path": "tools/computer_use/cua_backend_driver.py",
+    "symbol": "resolve_cua_driver_cmd",
+    "kind": "bare_which"
+  },
+  {
+    "path": "tools/delegate_tool_config.py",
+    "symbol": "_require_pinned_command",
+    "kind": "bare_which"
+  },
+  {
+    "path": "tools/env_probe.py",
+    "symbol": "_build_probe_line",
+    "kind": "bare_which"
+  },
+  {
+    "path": "tools/env_probe.py",
+    "symbol": "_py_out",
+    "kind": "bare_which"
+  },
+  {
+    "path": "tools/environments/docker.py",
+    "symbol": "find_docker",
+    "kind": "bare_which"
+  },
+  {
+    "path": "tools/environments/local.py",
+    "symbol": "_resolve_hermes_bin_dir",
+    "kind": "bare_which"
+  },
+  {
+    "path": "tools/environments/ssh.py",
+    "symbol": "_ensure_ssh_available",
+    "kind": "bare_which"
+  },
+  {
+    "path": "tools/mcp_tool_config.py",
+    "symbol": "_resolve_stdio_command",
+    "kind": "bare_which"
+  },
+  {
+    "path": "tools/mcp_tool_config.py",
+    "symbol": "_managed_launcher",
+    "kind": "bare_which"
+  },
+  {
+    "path": "tools/mcp_tool_config.py",
+    "symbol": "_outside_package",
+    "kind": "bare_which"
+  },
+  {
+    "path": "tools/mcp_tool_config.py",
+    "symbol": "_packaged_npx_entry",
+    "kind": "bare_which"
+  },
+  {
+    "path": "tools/process_registry.py",
+    "symbol": "_build_systemd_scope_argv",
+    "kind": "bare_which"
+  },
+  {
+    "path": "tools/process_registry_cgroup.py",
+    "symbol": "_stop_systemd_unit",
+    "kind": "bare_which"
+  },
+  {
+    "path": "tools/process_registry.py",
+    "symbol": "_systemd_run_user_scope_available",
+    "kind": "bare_which"
+  },
+  {
+    "path": "tools/process_registry_cgroup.py",
+    "symbol": "scope_oom_killed_journal",
+    "kind": "bare_which"
+  },
+  {
+    "path": "tools/read_extract.py",
+    "symbol": "_pdf_page_texts",
+    "kind": "bare_which"
+  },
+  {
+    "path": "tools/skillevaluator_scan.py",
+    "symbol": "run_tier1_scan",
+    "kind": "bare_which"
+  },
+  {
+    "path": "tools/transcription_audio.py",
+    "symbol": "_convert_caf_to_wav",
+    "kind": "bare_which"
+  },
+  {
+    "path": "tools/transcription_audio.py",
+    "symbol": "_find_binary",
+    "kind": "bare_which"
+  },
+  {
+    "path": "tools/tts_tool_delivery.py",
+    "symbol": "_concat_audio_files",
+    "kind": "bare_which"
+  },
+  {
+    "path": "tools/tts_tool_delivery.py",
+    "symbol": "_finalize_wav_output",
+    "kind": "bare_which"
+  },
+  {
+    "path": "tools/tts_tool_delivery.py",
+    "symbol": "_write_wav_bytes_as",
+    "kind": "bare_which"
+  },
+  {
+    "path": "tools/vision_tools_image_prep.py",
+    "symbol": "_rasterize_svg_to_png",
+    "kind": "bare_which"
+  },
+  {
+    "path": "tools/voice_mode.py",
+    "symbol": "_play_audio_file_impl",
+    "kind": "bare_which"
+  },
+  {
+    "path": "tools/voice_mode.py",
+    "symbol": "_termux_api_app_installed",
+    "kind": "bare_which"
+  },
+  {
+    "path": "tools/voice_mode.py",
+    "symbol": "_termux_microphone_command",
+    "kind": "bare_which"
+  },
+  {
+    "path": "tools/voice_mode.py",
+    "symbol": "_wsl_powershell_player_cmd",
+    "kind": "bare_which"
+  },
+  {
+    "path": "tools/voice_mode.py",
+    "symbol": "_wsl_powershell_tts_available",
+    "kind": "bare_which"
+  },
+  {
+    "path": "tools/bot_desktop/browser.py",
+    "symbol": "_system_executable",
+    "kind": "bare_which"
+  },
+  {
+    "path": "tools/bot_desktop/install.py",
+    "symbol": "_run",
+    "kind": "bare_which"
+  },
+  {
+    "path": "tools/bot_desktop/runtime.py",
+    "symbol": "missing_binaries",
+    "kind": "bare_which"
+  },
+  {
+    "path": "tools/bot_desktop/runtime.py",
+    "symbol": "package_manager",
+    "kind": "bare_which"
+  },
+  {
+    "path": "tools/bot_desktop/runtime.py",
+    "symbol": "installable",
+    "kind": "bare_which"
+  },
+  {
+    "path": "tools/file_operations_lint.py",
+    "symbol": "LintMixin._run_managed_node_linter",
+    "kind": "bare_which"
+  }
+]
