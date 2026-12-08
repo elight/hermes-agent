@@ -125,6 +125,20 @@ if (!process.env.SMOKE_SKIP_ARTIFACT) {
     } else {
       console.error('warning: no server-logs/ in suite dir — report tarball without the server-side window log');
     }
+    // Amendment 2's UI half: events/ holds one ordered agent-readable
+    // timeline per test (helpers/eventlog.js); test-results/ holds the same
+    // logs as per-test attachments plus the trace and screenshot of FAILED
+    // tests only (retain-on-failure deletes passing tests' artifacts, so
+    // size stays bounded). Without them the timeline dies with the VM's
+    // working dir and a failure card has no evidence to read.
+    for (const extra of ['events', 'test-results']) {
+      const src = path.join(dir, extra);
+      if (fs.existsSync(src)) {
+        fs.cpSync(src, path.join(bundle, extra), { recursive: true });
+      } else {
+        console.error(`warning: no ${extra}/ in suite dir — report tarball without it`);
+      }
+    }
     execSync(`tar czf ${tgz} -C ${bundle} .`);
     fs.rmSync(bundle, { recursive: true, force: true });
     const up = await fetch(

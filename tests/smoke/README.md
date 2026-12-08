@@ -66,9 +66,12 @@ output, page errors, every network request (body for failures), plus the
 recorded PTY frames and session-stream tail. `run-journeys.sh` adds the
 server side: `server-logs/` carries the user-journal window
 (`journal.log`) and the `~/.hermes/logs` files touched during the run, and
-`push-report.mjs` ships both inside the report tarball (Playwright HTML
-report at the root, `server-logs/` alongside). Failure cards should link
-the failing test's event log.
+`push-report.mjs` ships all of it inside the report tarball: the Playwright
+HTML report at the root, then `events/`, `server-logs/`, and `test-results/`
+(the per-test event-log attachments plus the trace and screenshot of each
+FAILED test — `retain-on-failure` deletes passing tests' artifacts). Failure
+cards should link the failing test's event log: `events/<test>.json` inside
+the tarball.
 
 ## Layout contract (both staging VMs)
 
