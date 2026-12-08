@@ -21,7 +21,10 @@ async function login(page, user = process.env.SMOKE_USER || 'test') {
   await page.fill('input[name=username]', user);
   await page.fill('input[name=password]', testPassword());
   await page.click('button.provider-btn');
-  await page.waitForURL((u) => !u.pathname.includes('/login'), { timeout: 15_000 });
+  // 30s: staging VMs right after a busy suite stretch can take >15s to
+  // complete the login navigation (measured flake 2026-12-08, full-suite
+  // run); the auth-wall contract itself is asserted by the 10-auth specs.
+  await page.waitForURL((url) => !url.pathname.startsWith('/login'), { timeout: 30_000 });
 }
 
 module.exports = { login, testPassword };
