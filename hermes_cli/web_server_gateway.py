@@ -331,6 +331,40 @@ def _load_configured_gateway_platforms() -> set[str]:
     return {platform.value for platform in load_gateway_config().get_connected_platforms()}
 
 
+# The set is pure config, but computing it runs the full ``load_gateway_config()``: YAML
+# overlay, a global-env transaction, typed construction and validation — measured ~100 ms
+# warm, seconds cold. ``/api/status`` called it on EVERY poll, which (a) burned AnyIO worker
+# GIL directly and (b) worse: each call's env transaction invalidated the process-wide config
+# cache, so concurrent readers (the plugin-consent gate runs on the event loop for every
+# plugin request) rebuilt the merged config with a full YAML re-parse. Both measured in the
+# busy-fleet GIL capture behind t_faaafaf3 (load_gateway_config ~2.4 % of busy GIL under the
+# workers; ~4 % MainThread config rebuilds under the plugin gate at 1 poll/s). A short TTL
+# collapses concurrent pollers to one load per window; a platform add/remove surfaces within
+# the TTL — the set only filters which platform keys are projected, and liveness/state come
+# from gateway_state.json independently.
+_CONFIGURED_PLATFORMS_CACHE_TTL = 2.0
+_CONFIGURED_PLATFORMS_CACHE: dict[str, Any] = {"key": None, "ts": 0.0, "data": None}
+
+
+def _configured_gateway_platforms_cached() -> set[str]:
+    from hermes_cli.config import get_config_path
+    # The loader is config-profile-scope sensitive (a ``?profile=`` poll computes under a
+    # different contextvar scope than a plain poll), so the scoped config path is part of
+    # the key — a warm default-scope entry must never answer a profile-scoped poll. The
+    # producer identity rides in the key so per-case monkeypatching of the loader is a
+    # cache miss (the topology cache's pattern). Concurrent misses recompute harmlessly
+    # instead of taking a lock on the hot path; a loader that raises propagates without
+    # polluting the cache.
+    key = (_load_configured_gateway_platforms, str(get_config_path()))
+    cache = _CONFIGURED_PLATFORMS_CACHE
+    if cache["key"] == key and cache["data"] is not None \
+            and time.monotonic() - cache["ts"] < _CONFIGURED_PLATFORMS_CACHE_TTL:
+        return cache["data"]
+    data = _load_configured_gateway_platforms()
+    _CONFIGURED_PLATFORMS_CACHE.update(key=key, data=data, ts=time.monotonic())
+    return data
+
+
 _WINDOWS_11_MIN_BUILD = 22000
 
 
