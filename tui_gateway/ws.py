@@ -127,16 +127,20 @@ _WS_ANSWER_METHODS = frozenset({"clarify.lock"})
 # alias is one row here, and a second `if` in the read loop is how the two drift apart. ``ping``'s
 # payload mirrors the registered handler in tui_gateway/methods_voice.py.
 _WS_READER_HEARTBEAT_RESULTS: dict[str, dict] = {"gateway.ping": {"ok": True}, "ping": {"pong": True}}
-# Server-side dead-peer backstop for the leg kernel keepalive CANNOT prove dead. SO_KEEPALIVE (see
-# _disable_nagle) and kernel TCP_USER_TIMEOUT (``dashboard.tcp_user_timeout_s``) both only speak to the
-# KERNEL leg: over an overlay (Tailscale) the socket terminates at the LOCAL daemon, which answers probes
-# and ACKs sent data for the vanished far app. No EOF in ``receive_text``, no teardown (detach, orphan
-# reap, poller stop), forever — one leaked session + notification poller per reconnect (2026-12-06 flap
-# incident: ~17 zombie legs from ONE desktop, serve_threads 109→213 in 3h). Only app-level silence proves
-# the peer dead. Every client shape covered by the heartbeat table pings on a healthy leg
+# Server-side dead-peer backstop for the legs PROTOCOL keepalives cannot prove dead. Three layers of
+# liveness exist and the outer two lied on 2026-12-06: the KERNEL leg stayed ESTAB for hours
+# (SO_KEEPALIVE/_disable_nagle, and kernel TCP_USER_TIMEOUT from #178, only speak to the kernel —
+# over the overlay the local daemon ACKs on the far side's behalf), and the WEBSOCKET-PROTOCOL layer
+# was healthy too: uvicorn's own ping ran at its 20/20 default (the event loop sat idle-in-epoll in
+# 191/243 sampled dumps, so pings fired on cadence) across ~500 cycles with zero keepalive closes —
+# every ping was ANSWERED. A pong is emitted by the peer's transport stack, not its app: the far
+# clients' stacks were alive and auto-ponging while the far APPS had abandoned those legs in a
+# reconnect storm (one desktop: ~17 open abandoned legs; serve_threads 109→213 in 3h as every leg
+# pinned a session + notification poller and no teardown ever ran). Only app-level silence proves
+# the PEER GONE. Every client shape covered by the heartbeat table pings on a healthy leg
 # (gateway.ping ~15s desktop/web, bare ping 3-20s Vory), so a transport that has proven it pings
-# (``ping_seen``) and then receives NOTHING for this long is a zombie: close it and let the existing
-# teardown/orphan-reap/reattach machinery run. Clients that never ping are never closed by this
+# (``ping_seen``) and then receives NOTHING for this long is app-plane dead: close it and let the
+# existing teardown/detach/reattach machinery run. Clients that never ping are never closed by this
 # (pre-fix behaviour preserved). ``dashboard.ws_ping_idle_s``, config-only — no HERMES_* env for
 # non-secret behaviour (AGENTS.md); 0 disables (the kill switch).
 _WS_PING_IDLE_S = server._ws_dashboard_setting("ws_ping_idle_s", 120.0)
@@ -437,8 +441,9 @@ async def _heartbeat_idle_watchdog(transport: WSTransport) -> None:
     """Close a proven-pinging transport whose inbound traffic died (see ``_WS_PING_IDLE_S``).
 
     A healthy pinging client refreshes ``last_inbound`` on its heartbeat cadence (``gateway.ping``
-    ~15s, Vory ``ping`` <=20s); a zombie leg (overlay-net half-open, peer process gone) never sends
-    again. Non-ping clients are never reaped here. If the loop itself
+    ~15s, Vory ``ping`` <=20s); an app-abandoned leg — transport stack alive and auto-ponging
+    uvicorn's protocol pings, app gone — never sends an APP frame again. Non-ping clients are never
+    reaped here. If the loop itself
     stalled past the deadline, a healthy client has already hit its own 45s silence deadline and
     reconnected, so closing the stale leg is still the right move (resume re-binds + cancels the orphan
     reap under the existing grace machinery)."""

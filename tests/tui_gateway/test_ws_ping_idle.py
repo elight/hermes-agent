@@ -73,7 +73,12 @@ def test_pinging_client_that_goes_silent_has_its_leg_closed(monkeypatch):
     async def main():
         task = asyncio.create_task(ws_mod.handle_ws(ws))
         inbound.put_nowait(_ping_frame())  # proves the client pings... then never sends again
-        await asyncio.wait_for(task, timeout=3.0)  # returns once the watchdog closes the leg
+        # Condition waits, not the clock (review finding 3): the fixed 3.0s task wait lost 2 of
+        # 26 whole-file runs at load1 9-13 — task completion trails the 1011 by the whole
+        # to_thread teardown, which a loaded box stretches past any wall-clock margin.
+        await async_wait_until(lambda: bool(ws.close_calls), what="watchdog 1011")
+        await async_wait_until(lambda: task.done(), timeout=30.0, what="handle_ws teardown")
+        await task
 
     asyncio.run(main())
     # First close is the watchdog's 1011; a later 1001 is the ordinary handler-exit cleanup.
@@ -91,7 +96,9 @@ def test_vory_bare_ping_arms_the_watchdog_too(monkeypatch):
     async def main():
         task = asyncio.create_task(ws_mod.handle_ws(ws))
         inbound.put_nowait(_ping_frame(method="ping"))  # proves the client pings... then silence
-        await asyncio.wait_for(task, timeout=3.0)
+        await async_wait_until(lambda: bool(ws.close_calls), what="watchdog 1011 (bare ping)")
+        await async_wait_until(lambda: task.done(), timeout=30.0, what="handle_ws teardown")
+        await task
 
     asyncio.run(main())
     assert ws.close_calls and ws.close_calls[0][0] == 1011
@@ -111,7 +118,8 @@ def test_client_that_never_pings_is_never_idle_closed(monkeypatch):
         # health: allow HX013 -- zero inbound frames for 5x the deadline IS the behaviour under test
         await asyncio.sleep(0.5)
         inbound.put_nowait(None)  # client leaves on its own
-        await asyncio.wait_for(task, timeout=3.0)
+        await async_wait_until(lambda: task.done(), timeout=30.0, what="handler exit after client leave")
+        await task
 
     asyncio.run(main())
     # A normal handler exit records one 1001 cleanup close; the watchdog's 1011 must be absent.
@@ -144,7 +152,8 @@ def test_non_heartbeat_frames_never_arm_the_watchdog(monkeypatch):
         assert 1011 not in [code for code, _ in ws.close_calls], \
             "ordinary frames must never arm the heartbeat-silence reaper"
         inbound.put_nowait(None)  # client leaves on its own
-        await asyncio.wait_for(task, timeout=3.0)
+        await async_wait_until(lambda: task.done(), timeout=30.0, what="handler exit after client leave")
+        await task
 
     asyncio.run(main())
     assert 1011 not in [code for code, _ in ws.close_calls]
@@ -185,7 +194,8 @@ def test_healthy_ping_cadence_keeps_the_leg_open(monkeypatch):
             clock.advance(0.6)
         assert 1011 not in [code for code, _ in ws.close_calls], "0.6x gaps must never trip the deadline"
         clock.advance(1.1)  # final ping + past the full deadline: now it is a zombie
-        await asyncio.wait_for(task, timeout=3.0)
+        await async_wait_until(lambda: task.done(), timeout=30.0, what="watchdog close after final silence")
+        await task
 
     asyncio.run(main())
     assert ws.close_calls and ws.close_calls[0][0] == 1011
@@ -193,14 +203,20 @@ def test_healthy_ping_cadence_keeps_the_leg_open(monkeypatch):
 
 def test_idle_close_runs_disconnect_teardown_for_the_pinned_session(monkeypatch):
     """The point of the fix: the close reaches ``handle_ws``'s finally, so
-    ``_close_sessions_for_transport`` detaches the pinned session — making it reaper-eligible and
-    stopping its notification poller — instead of the zombie leg pinning it forever."""
+    ``_close_sessions_for_transport`` detaches the pinned session — and under production's
+    ``ws_orphan_reap_grace_s: 0`` (no reap Timer, no sweep reaper, finalize never runs) the
+    detached-idle poller quiescence (t_ff797608 finding 1) is the ONLY thing that stops the
+    pinned ``tui-notif-poller`` thread. Both halves are asserted here: the park (record on the
+    sentinel, resumable) and the stop (``_notif_stop.is_set()``, thread exited)."""
 
     def _fake_finalize(s, end_reason="tui_close"):
         pass
 
     _idle(monkeypatch)
     monkeypatch.setattr(server, "_finalize_session", _fake_finalize)
+    # grace=0 quiesce path: bridge + sample interval shortened; the reap Timer stays off via _idle.
+    monkeypatch.setattr(server, "_POLLER_QUIESCE_DEFAULT_S", 0.05)
+    monkeypatch.setattr(server, "_POLLER_QUIESCE_CHECK_S", 0.02)
 
     created: list = []
     real_transport = ws_mod.WSTransport
@@ -214,24 +230,41 @@ def test_idle_close_runs_disconnect_teardown_for_the_pinned_session(monkeypatch)
     server._sessions.clear()
     server._live_transports.clear()
     final_rec: dict = {"_gone": True}
+    stop = None
 
     async def main():
+        nonlocal stop
         try:
             task = asyncio.create_task(ws_mod.handle_ws(ws))
-            # Seed a session bound to the live transport, as the real open path would.
+            # Seed a session bound to the live transport, as the real open path would — plus a
+            # REAL notification poller, the leaked thread from the incident (the pre-fix test
+            # asserted only the detach and passed on the config that leaks).
             deadline = asyncio.get_running_loop().time() + 2.0
             while not created:
                 if asyncio.get_running_loop().time() > deadline:
                     raise AssertionError("transport never constructed")
                 await asyncio.sleep(0.005)
-            server._sessions["idle_leak_sid"] = {"transport": created[0], "session_key": "k"}
+            rec = {"transport": created[0], "session_key": "k", "running": False}
+            server._sessions["idle_leak_sid"] = rec
+            stop = server._start_notification_poller("idle_leak_sid", rec)
+            rec["_notif_stop"] = stop
+            poller_thread = next(th for s, th in list(server._notification_pollers) if s is stop)
             inbound.put_nowait(_ping_frame())
             # Teardown runs the real _close_sessions_for_transport (to_thread legs included);
-            # under the isolated test HOME that is slower than the watchdog itself.
-            await asyncio.wait_for(task, timeout=10.0)
+            # under the isolated test HOME that is slower than the watchdog itself — condition
+            # wait with a generous deadline, never a wall-clock bet (finding 3).
+            await async_wait_until(lambda: task.done(), timeout=30.0, what="teardown after watchdog close")
+            await task
+            # grace=0: the poller must stop by itself (finding 1), while the park survives.
+            await async_wait_until(stop.is_set, timeout=30.0,
+                                   what="notif poller stop at grace=0 after detach")
+            poller_thread.join(timeout=5.0)
             final_rec.clear()
             final_rec.update(server._sessions.get("idle_leak_sid") or {"_gone": True})
+            assert not poller_thread.is_alive(), "quiesced notif poller thread never exited"
         finally:
+            if stop is not None:
+                stop.set()
             server._sessions.clear()
             server._live_transports.clear()
 

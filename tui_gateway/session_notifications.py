@@ -196,6 +196,61 @@ _KANBAN_NOTIFY_KINDS = ("completed", "blocked", "gave_up", "crashed", "timed_out
 # every 0.5s queue timeout cost ~a core at 11 sessions (#108005).
 _KANBAN_POLL_SECONDS = _LOOP_POLL_SECONDS = 5.0
 
+# Poller quiescence while detached (t_ff797608 review round 1, finding 1). Production runs
+# ``dashboard.ws_orphan_reap_grace_s: 0``: detached sessions park for resume forever, the WS-orphan
+# reap returns without scheduling (session_lifecycle ``_schedule_ws_orphan_reap``) and the sweep/TTL
+# reapers are not even armed (session_reaper), so ``_finalize_session`` — the only setter of
+# ``_notif_stop`` — never runs: every disconnect permanently pinned its ``tui-notif-poller`` thread.
+# A detached session whose turn settled and which holds no background work has nothing left for the
+# poller to do — it is exactly the pop-now class the reap path finalizes outright when grace > 0 —
+# so the poller retires itself after a reconnect bridge, and the first live re-attach restarts one
+# (_attach_session_transport → _restart_quiesced_poller). The park itself survives: the session
+# record stays registered and instantly resumable; only the thread stops.
+_POLLER_QUIESCE_DEFAULT_S = 20.0   # bridge when grace=0: survive a client flap without churn
+_POLLER_QUIESCE_CHECK_S = 5.0      # background-work predicate is not free; sample it, not each tick
+
+
+def _poller_quiesce_grace_s() -> float:
+    """Reconnect bridge for poller quiescence: mirrors the WS-orphan reap grace when it is armed, so
+    a session that resumes within the same window never churns a thread pair; grace=0 (park forever)
+    still needs a bridge — the flap cadence, not the reap policy — hence the default."""
+    return _WS_ORPHAN_REAP_GRACE_S if _WS_ORPHAN_REAP_GRACE_S > 0 else _POLLER_QUIESCE_DEFAULT_S
+
+
+def _poller_detached_idle(stop_event: threading.Event, sid: str, session: dict, now: float) -> bool:
+    """True once this session has sat detached-and-idle past the quiesce bridge; arms the stop event
+    and marks the record so the next live attach revives a fresh poller.
+
+    The gate replicates the WS-orphan reap's pop predicate (session_lifecycle ``_reap``): not
+    running, no active delegations, no /loop|/heartbeat schedule to fire, no process notification
+    owed. Anything else must keep its poller — that thread IS the detached session's wake-up and
+    completion-delivery machinery. Checked against re-attach races under ``_sessions_lock`` +
+    ``_session_transport_lock`` (the leaf lock ``_close_sessions_for_transport`` documents)."""
+    if not _ws_session_is_detached(session) or session.get("running"):
+        session.pop("_notif_detached_since", None)
+        return False
+    if _session_has_active_delegations(sid, session) \
+            or _session_owns_live_wakeup_schedule(session) \
+            or _session_owns_pending_process_notification(session):
+        session.pop("_notif_detached_since", None)
+        return False
+    since = session.get("_notif_detached_since")
+    if since is None:
+        session["_notif_detached_since"] = now
+        return False
+    if now - since < _poller_quiesce_grace_s():
+        return False
+    with _sessions_lock, _session_transport_lock:
+        if not _ws_session_is_detached(session):
+            # A resume re-attached inside the bridge window: this poller is serving again.
+            session.pop("_notif_detached_since", None)
+            return False
+        session["_notif_poller_parked"] = True
+    stop_event.set()
+    logger.debug("notif poller quiesced sid=%s (detached-idle past %.0fs bridge)",
+                 sid, _poller_quiesce_grace_s())
+    return True
+
 
 def _notif_release_turn(session: dict) -> None:
     with session["history_lock"]:
@@ -886,9 +941,15 @@ def _notification_poller_scoped_loop(stop_event: threading.Event, sid: str, sess
     emitted = session.setdefault("_notification_emitted", set())
     handle = lambda events, deferred: _notif_handle_ready(
         sid, session, events, emitted, process_registry, format_process_notification, deferred)
-    last_kanban_poll = last_loop_poll = 0.0
+    last_kanban_poll = last_loop_poll = last_quiesce_check = 0.0
     while not stop_event.is_set() and not session.get("_finalized"):
         now = time.monotonic()
+        # Detached-idle quiescence (t_ff797608 finding 1): under ws_orphan_reap_grace_s=0 nothing
+        # else will ever stop this thread, and a settled detached session has no work for it.
+        if now - last_quiesce_check >= _POLLER_QUIESCE_CHECK_S:
+            last_quiesce_check = now
+            if _poller_detached_idle(stop_event, sid, session, now):
+                break
         # Completions whose owner process died after this one started (#97202); throttled per profile home.
         async_delegation.maybe_sweep_orphaned_completions(queue)
         # /loop and /heartbeat wakeup drivers: fire a due tick for THIS session while idle (same claim-under-lock
@@ -991,6 +1052,20 @@ def _start_notification_poller(sid: str, session: dict) -> threading.Event:
     _notification_pollers[:] = [(s, th) for (s, th) in _notification_pollers if th.is_alive()] + [(stop, t)]
     t.start()
     return stop
+
+
+def _restart_quiesced_poller(session: dict) -> None:
+    """Revive the poller that ``_poller_detached_idle`` retired while the session sat detached
+    (t_ff797608 finding 1); called by ``_attach_session_transport`` after any successful live
+    attach. No-op unless the park marker is present — fresh sessions and never-quiesced ones are
+    untouched, so exactly one thread pair exists per live session. The retiring thread may still
+    be draining its take_ready tail: both loops dequeue atomically off the same shared queue, so a
+    few-millisecond overlap can double-handle nothing; the old stop event is already set and its
+    loop exits on its next pass."""
+    if not session.pop("_notif_poller_parked", None):
+        return
+    session.pop("_notif_detached_since", None)
+    session["_notif_stop"] = _start_notification_poller(_lifecycle_own_sid(session), session)
 
 
 def _hud_surface_note(session: dict) -> str:
