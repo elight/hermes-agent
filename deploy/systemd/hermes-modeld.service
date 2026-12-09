@@ -1,0 +1,28 @@
+[Unit]
+Description=hermes-modeld warm-RAM model-list daemon (loopback :8788, polls gpud et al.)
+Documentation=file:/home/claude/repos/elight/hermes-agent/deploy/RUNBOOK.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# The MAIN canonical clone checkout (not a worktree, not the production
+# runtime checkout ~/.hermes/hermes-agent). modeld is stdlib-only; running it
+# from the checkout's venv interpreter is belt-and-braces for future deps.
+WorkingDirectory=/home/claude/repos/elight/hermes-agent
+ExecStart=/home/claude/repos/elight/hermes-agent/.venv/bin/python -m modeld
+# Upstreams: slug=base_url pairs, polled every HERMES_MODELD_POLL_S seconds
+# (default 2) with conditional GETs. Point this at whatever gpud-style
+# /v1/models endpoints exist on this network.
+Environment=HERMES_MODELD_UPSTREAMS=gpud=http://192.168.1.97:8080/v1
+Environment=HERMES_MODELD_URL=http://127.0.0.1:8788
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+# Comfortable ceiling for a ~10 MB RSS daemon; the point of the daemon is a
+# small footprint, not living near this cap.
+MemoryMax=128M
+
+[Install]
+WantedBy=default.target

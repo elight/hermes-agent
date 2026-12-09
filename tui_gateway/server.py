@@ -123,16 +123,27 @@ _IDEMPOTENCY_KEY_TTL = 300.0  # 5 min: longer than any realistic retry window
 _session_resume_lock = threading.Lock()
 _SLASH_WORKER_TIMEOUT_S = max(5.0, env_float("HERMES_TUI_SLASH_TIMEOUT_S", 45.0))
 
-def _ws_orphan_setting(env_var: str, cfg_key: str, default: float) -> float:
-    """``dashboard.<cfg_key>`` seconds; the env var is an internal override that wins when set."""
-    raw = os.environ.get(env_var)
-    if raw is None or not str(raw).strip():
-        raw = None
-        with contextlib.suppress(Exception):
-            from hermes_cli.config import load_config
-            raw = (load_config().get("dashboard") or {}).get(cfg_key)
+def _ws_dashboard_setting(cfg_key: str, default: float) -> float:
+    """``dashboard.<cfg_key>`` seconds, read from config.yaml only. New non-secret dials get no
+    HERMES_* env override (AGENTS.md: config.yaml is the config surface); comments in
+    hermes_cli/config_defaults/_dashboard.py are the user-facing docs."""
+    raw = None
+    with contextlib.suppress(Exception):
+        from hermes_cli.config import load_config
+        raw = (load_config().get("dashboard") or {}).get(cfg_key)
     with contextlib.suppress(ValueError, TypeError):
         return max(0.0, float(raw) if raw is not None else default)
+    return max(0.0, default)
+
+
+def _ws_orphan_setting(env_var: str, cfg_key: str, default: float) -> float:
+    """``dashboard.<cfg_key>`` seconds; the env var is an internal override that wins when set
+    (grandfathered keys predating the no-env rule; new keys use ``_ws_dashboard_setting``)."""
+    raw = os.environ.get(env_var)
+    if raw is None or not str(raw).strip():
+        return _ws_dashboard_setting(cfg_key, default)
+    with contextlib.suppress(ValueError, TypeError):
+        return max(0.0, float(raw))
     return max(0.0, default)
 
 
@@ -184,7 +195,11 @@ _DETAIL_MODES = frozenset({"hidden", "collapsed", "expanded"})
 # interrupts); voice.*/wake.* = SYNCHRONOUS faster-whisper install (300s); session.workspace.move =
 # git subprocess probes on an arbitrary (maybe slow) mount; session.save = a full stored-session read + JSON
 # render (up to sessions.max_export_messages rows, ~0.8s at the default cap); onboarding.start = session
-# creation + a prompt.submit; onboarding.state = a bounded wait on the boot-time due answer.
+# creation + a prompt.submit; onboarding.state = a bounded wait on the boot-time due answer;
+# config.set / rollback.* / session.undo / session.branch_whole = resolve through _sess, which waits up
+# to 30s on a cold agent build — inline, that stall starves every frame queued behind them on the
+# socket's serial lane, liveness pings included (t_4cb0b4be; same class as the approval lane fix,
+# t_37db4569 — those handlers read only creation-time fields and moved the other way, to no-wait).
 _LONG_HANDLERS = frozenset({
     "session.foreign.list", "session.foreign.preview", "session.foreign.import",
     "billing.state", "subscription.state", "subscription.preview", "subscription.change",
@@ -203,6 +218,11 @@ _LONG_HANDLERS = frozenset({
     "onboarding.start", "onboarding.state", "subagent.roster",
     "command.dispatch",  # /goal draft invokes the auxiliary model; never block the RPC reader
     "shared_metrics.set",  # consent reconcile waits on the metrics store's write lock
+    # Build-waiting session RPCs, pooled so the wait runs off the socket's serial lane (t_4cb0b4be).
+    "config.set",  # model switch mutates the live agent: waits on the build, plus a durable config write
+    "rollback.list", "rollback.diff", "rollback.restore",  # read agent._checkpoint_mgr via live_session=True
+    "session.branch_whole",  # sibling of session.branch (already pooled); _branch_live rebinds the live agent
+    "session.undo",  # rewinds history and rebinds the live agent's persistence (live=True)
 })
 
 _rpc_pool_workers = max(2, env_int("HERMES_TUI_RPC_POOL_WORKERS", 8))

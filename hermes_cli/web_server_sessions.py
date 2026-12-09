@@ -339,7 +339,7 @@ def _open_session_db_at_path(db_path: Path, *, read_only: bool):
     from fastapi import HTTPException
     from hermes_cli.web_routers._common import is_transient_store_error
     from persistence.core.errors import CorruptStoreError, DeclarativeDrift, PersistenceError, StoreReplaced
-    from persistence_assembly import open_persistence, open_persistence_reader, open_store_admin, profile_scope
+    from persistence_assembly import open_browse_reader, open_persistence, open_store_admin, profile_scope
     from storage_errors import is_malformed_db_error
 
     if not read_only:
@@ -355,15 +355,18 @@ def _open_session_db_at_path(db_path: Path, *, read_only: bool):
             detail="Session store is not initialized. Start this profile's gateway to initialize it.")
 
     def reader():
-        # The drift probe runs on the reader's own connection as it opens: one connection per browse.
+        # The browse pool hands out serve's open read-only handle while the store keeps its inode
+        # and its schema cookie, so the drift probe runs on the first open after a change instead
+        # of on every browse; every typed error (replacement, drift, contention) still raises here
+        # at acquisition, exactly as when each browse opened its own connection.
         context = ExitStack()
-        store = context.enter_context(open_persistence_reader(db_path, check_drift=True))
+        store = context.enter_context(open_browse_reader(db_path))
         try:
             store.ready()
         except BaseException:
             context.close()
             raise
-        # The reader stays open while its handle lives; the handle's ``close`` releases it.
+        # The store stays open while the pool holds it; closing this handle returns its borrow.
         store._context = context
         return store
 

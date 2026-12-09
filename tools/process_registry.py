@@ -46,6 +46,7 @@ from tools.process_registry_cgroup import (
     ProcessScopeOomMixin, _worker_memory_max_bytes,
     runs_under_supervised_gateway as _runs_under_supervised_gateway)
 from tools.process_registry_wait import max_wait_timeout
+from tools.process_registry_run_jobs import ProcessRunJobsMixin, stamp_run_ownership
 
 logger = logging.getLogger(__name__)
 
@@ -164,6 +165,9 @@ class ProcessSession:
     handoff_note: str = ""                      # why a subagent handed this process to its parent (rides the notice)
     persist_on_release: bool = False           # opt out of agent-lifecycle cleanup (release()/turn-abandon kill
                                                 # sweeps), per terminal(background=true, persist_on_release=true) (#41225)
+    kanban_task_id: str = ""                    # owning kanban run (t_055dd556): stamped from a granted
+    kanban_run_id: int = 0                      # admission at spawn; unstamped == intentionally detached (#41225)
+    kanban_board: str = ""                      # board slug the stamp was validated against
     output_log: str = ""                        # file the process writes to (worker spawns; no pipe to lose)
     pty_fallback: str = ""                      # why a pty=true local spawn runs in pipe mode instead
     # Watcher/notification routing (persisted for crash recovery)
@@ -257,7 +261,8 @@ _CHECKPOINT_FIELDS = (
     "started_at", "task_id", "owner_task_id", "session_key",
     *(f"watcher_{k}" for k in _WATCHER_ROUTE_KEYS), "watcher_interval",
     "parent_session_id", "notify_on_complete", "completion_output_chars", "watch_patterns",
-    "heartbeat_seconds", "persist_on_release", "output_log")
+    "heartbeat_seconds", "persist_on_release", "output_log",
+    "kanban_task_id", "kanban_run_id", "kanban_board")
 _CHECKPOINT_DEFAULTS = {
     f.name: ([] if f.name == "watch_patterns" else f.default)
     for f in ProcessSession.__dataclass_fields__.values()
@@ -272,7 +277,7 @@ _WSL_CHAIN_NOTE = (
 )
 
 
-class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOutputLogMixin, ProcessOwnershipMixin, ProcessEnvScopeMixin, ProcessScopeOomMixin):
+class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOutputLogMixin, ProcessOwnershipMixin, ProcessEnvScopeMixin, ProcessScopeOomMixin, ProcessRunJobsMixin):
     """In-memory registry of running and finished background processes.
     Thread-safe: accessed from executor threads (terminal_tool, process handlers),
     the gateway asyncio loop (watchers, reset checks) and the cleanup thread."""
@@ -742,6 +747,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
 
     def _track_started(self, session: ProcessSession, reader_target, reader_name: str, extra_args=()) -> None:
         """Register before the reader can publish completion, even for an exited child."""
+        stamp_run_ownership(session)  # granted kanban admission, if any (t_055dd556)
         from contextvars import copy_context
 
         # Reader completion must retain the producer's multiplex profile scope.

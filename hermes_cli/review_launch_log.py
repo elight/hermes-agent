@@ -6,11 +6,17 @@ Every fixed pipeline prompt is a git-managed file under
 t_1f2a243c, "Reviewer fan-out and review auditor") starts a seat, it logs one
 line of the shape::
 
-    review_launch task=<task> role=<role> profile=<profile> attempt=<n> pid=<pid> prompt=<file>@<git sha>
+    review_launch task=<task> role=<role> profile=<profile> attempt=<n> pid=<pid> prompt=<file>@<git sha> ts=<epoch>
 
 so every verdict on a card traces to the exact prompt text that produced it.
 This module owns that line's shape and the one provenance question the launcher
 must never improvise: which commit last touched the prompt file.
+
+The ``ts`` field (added in t_1f2a243c review round 1, MF5) is the launcher's
+clock at the moment of spawn. The review auditor uses it as the lower bound of
+the comment-attribution window for that (role, attempt): a comment can only
+satisfy the attempt it was posted inside, so a pre-planted or stale comment
+under a seat's author column can never satisfy a seat that has not run yet.
 
 Design rules (from the card):
 
@@ -37,7 +43,8 @@ __all__ = [
 ]
 
 # One line, one launch. `prompt` is a repo-root-relative path and a full
-# lowercase hex sha; anything else fails the parse.
+# lowercase hex sha; `ts` is the launcher's wall-clock seconds at spawn (the
+# auditor's comment-window anchor). Anything else fails the parse.
 LAUNCH_LINE_RE = re.compile(
     r"^review_launch "
     r"task=(?P<task>\S+) "
@@ -45,7 +52,8 @@ LAUNCH_LINE_RE = re.compile(
     r"profile=(?P<profile>\S+) "
     r"attempt=(?P<attempt>\d+) "
     r"pid=(?P<pid>\d+) "
-    r"prompt=(?P<prompt>[A-Za-z0-9][A-Za-z0-9._/-]*)@(?P<sha>[0-9a-f]{40})$"
+    r"prompt=(?P<prompt>[A-Za-z0-9][A-Za-z0-9._/-]*)@(?P<sha>[0-9a-f]{40}) "
+    r"ts=(?P<ts>\d+)$"
 )
 
 # A hung git must stop the launch (LookupError), not hang the launcher forever.
@@ -89,6 +97,7 @@ def format_launch_line(
     pid: int,
     prompt_relpath: str,
     prompt_sha: str,
+    ts: int,
 ) -> str:
     """Render the one-line launch record. Values must be single tokens."""
     for name, value in (
@@ -99,11 +108,11 @@ def format_launch_line(
             raise ValueError(f"{name} must be a non-empty single token, got {value!r}")
     if not re.fullmatch(r"[0-9a-f]{40}", prompt_sha):
         raise ValueError(f"prompt_sha must be a full lowercase hex sha, got {prompt_sha!r}")
-    if attempt < 1 or pid < 1:
-        raise ValueError("attempt and pid must be positive")
+    if attempt < 1 or pid < 1 or int(ts) < 1:
+        raise ValueError("attempt, pid and ts must be positive")
     return (
         f"review_launch task={task} role={role} profile={profile} "
-        f"attempt={attempt} pid={pid} prompt={prompt_relpath}@{prompt_sha}"
+        f"attempt={attempt} pid={pid} prompt={prompt_relpath}@{prompt_sha} ts={int(ts)}"
     )
 
 

@@ -258,6 +258,20 @@ class TestRuntimeFtsRebuild:
             return real_stat(path_s, *args, **kwargs)
         monkeypatch.setattr(state_holders.os, "stat", _stat)
 
+        # Determinism for the uid gate: fake status files + /proc reads routed
+        # into the projection (pid 222 may exist for real on the test host).
+        for fake_pid in (111, 222, 333):
+            (proc_root / str(fake_pid) / "status").write_text(
+                f"Uid:\t{os.geteuid()}\t{os.geteuid()}\t{os.geteuid()}\t{os.geteuid()}\n"
+            )
+
+        def _open(file, *args, **kwargs):
+            if isinstance(file, str) and file.startswith("/proc/"):
+                file = str(proc_root / file[len("/proc/"):])
+            return open(file, *args, **kwargs)
+
+        monkeypatch.setattr(state_holders, "open", _open, raising=False)
+
         holders = state_holders.foreign_state_db_holders(db_path)
         assert holders == [(222, db_path_wal + " (deleted)")]
 
@@ -302,6 +316,16 @@ class TestRuntimeFtsRebuild:
             except OSError:
                 return None
         monkeypatch.setattr(state_holders, "_read_proc_argv", _fake_argv)
+
+        # Determinism for the uid gate: pid 222 may exist for real on the
+        # test host; route /proc file reads into the projection (no fake
+        # status file -> the proc-dir-owner fallback resolves same-uid there).
+        def _open(file, *args, **kwargs):
+            if isinstance(file, str) and file.startswith("/proc/"):
+                file = str(proc_root / file[len("/proc/"):])
+            return open(file, *args, **kwargs)
+
+        monkeypatch.setattr(state_holders, "open", _open, raising=False)
 
         holders = state_holders.foreign_state_db_holders(db_path)
         # Should include PID 222 with the cmdline info

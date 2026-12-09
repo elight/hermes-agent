@@ -705,9 +705,12 @@ def _run_quick_snapshots() -> Optional[str]:
 
 
 def _run_full_backup() -> None:
-    """Zip HERMES_HOME under ``backups/`` (restorable via ``hermes import``). Never raises."""
+    """Zip HERMES_HOME under ``backups/`` (restorable via ``hermes import``).
+
+    Never raises except ``BackupStagingUnavailable``: an unusable configured
+    ``updates.backup_staging_dir`` aborts the update before anything changes."""
     try:
-        from hermes_cli.backup import create_pre_update_backup
+        from hermes_cli.backup import BackupStagingUnavailable, create_pre_update_backup
     except Exception as exc:
         print(f"⚠ Pre-update backup: could not load backup module ({exc}); continuing update.")
         print()
@@ -722,6 +725,16 @@ def _run_full_backup() -> None:
     t0 = _time.monotonic()
     try:
         out_path = create_pre_update_backup(keep=int(_keep))
+    except BackupStagingUnavailable as exc:
+        # Falling back to the Hermes-home volume is exactly the failure the configured
+        # destination exists to prevent, so this one exception escapes the never-raises
+        # backup path; the update command records the stop and exits before any mutation.
+        print(f"  ✗ Backup destination unusable: {exc}")
+        print("  Update aborted before any changes.")
+        print("  Remount or free updates.backup_staging_dir, or set")
+        print("  updates.pre_update_backup: off to skip backups entirely.")
+        print()
+        raise
     except Exception as exc:  # defensive — helper already swallows, but just in case
         print(f"  ⚠ Backup failed: {exc}")
         print("  Continuing with update.")
@@ -984,6 +997,15 @@ def _run_post_update_maintenance(
     runtime withholds success (and is reported) but is not tail work.
     """
     from hermes_cli.update_receipt import record_followup
+
+    # Stages abandoned by killed runs must not squat on the configured backup volume or
+    # the home one. Marked, lease-dead stages only (a live concurrent backup is never
+    # touched), and cleanup after a finished update never fails it.
+    from hermes_cli.backup_staging import reclaim_backup_staging_after_update
+    try:
+        reclaim_backup_staging_after_update()
+    except Exception as _sweep_exc:  # health: allow BLE001 -- post-update cleanup never fails an update
+        logger.debug("Post-update backup staging sweep failed: %s", _sweep_exc)
 
     def owed_step(name, run):
         try:

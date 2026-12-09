@@ -5,6 +5,10 @@ The acceptance bar from card t_04714e3c: the seeded ledger parses over the real
 divergence, the tree and ledger agree (drift clean), a PR over a ledger path without
 the annotation is refused, and the pre-merge verdict says NO exactly when the merge
 diff carries ledger paths. Git-dependent tests build tiny throwaway repos.
+
+Card t_327591bb adds the blast-radius direction that parked five PRs: the PR gate
+must judge the PR's OWN side (merge-base diff), so a head whose base predates main's
+tip — folded or not — never inherits main's ledger-path commits.
 """
 
 from __future__ import annotations
@@ -19,6 +23,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT))
 
+import scripts.check_upstream_divergence as scud
 from hermes_cli import pr_pipeline
 from hermes_cli import update_upstream_gate as gate
 from hermes_cli import upstream_divergence as ud
@@ -216,3 +221,100 @@ def test_gate_blocks_when_push_machinery_fails(sandbox: Path) -> None:
     assert reason  # the merge stays refused even when the PR leg is broken
     assert not any(" ".join(c).startswith("gh pr create") for c in run.calls)
     assert len(run.calls) == 2  # both branch attempts tried, then manual instructions
+
+
+# ── the PR blast radius is the PR's own side (card t_327591bb) ─────────────────
+#
+# Five parked PRs (#180 #189 #206 #237 #37) went red because the CI gate diffed
+# the PR head against main's TIP two-dot: main's commits after the PR's fork point
+# appear reversed in that diff, so an untouched PR inherited main's ledger-path
+# touches and the annotation gate fired on a clean PR. The fix under test: judge
+# `base...head` (since the merge base — GitHub's own "Files changed" semantics).
+
+_GUARDED_V2 = "#" + " house: t_deadbeef — bug fix lives here\nX = 2  # main moved on\n"
+
+
+def _advance_main(repo: Path, edits: dict[str, str]) -> str:
+    """New commits on main: the base moving out from under a parked PR."""
+    _git(repo, "checkout", "-q", "main")
+    for rel, text in edits.items():
+        (repo / rel).write_text(text, encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "main moves on")
+    return _git(repo, "rev-parse", "HEAD").strip()
+
+
+def _fold_main_in(repo: Path, branch: str, main_sha: str) -> str:
+    """Merge main INTO the branch (the sanctioned additive fold — never a rebase)."""
+    _git(repo, "checkout", "-q", branch)
+    _git(repo, "merge", "-q", "--no-edit", main_sha)
+    sha = _git(repo, "rev-parse", "HEAD").strip()
+    _git(repo, "checkout", "-q", "main")
+    return sha
+
+
+def _ci_verdict(repo: Path, monkeypatch, base_sha: str, head_sha: str,
+                *, body: str = "", branch: str = "feature") -> tuple[int, str]:
+    """Run the CI gate's main() against a fake PR record; returns (exit, stdout)."""
+    pr = {"number": 7, "base": {"sha": base_sha}, "labels": [], "body": body,
+          "head": {"ref": branch}}
+    monkeypatch.setattr(pr_pipeline, "resolve_repo", lambda _repo=None, **_kw: "x/y")
+    monkeypatch.setattr(scud, "_find_pr", lambda *_a, **_kw: pr)
+    import contextlib
+    import io
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = scud.main(["--ci", "--repo", "x/y", "--pr", "7",
+                        "--repo-dir", str(repo), "--sha", head_sha])
+    return rc, buf.getvalue()
+
+
+def test_pr_diff_is_the_prs_own_side(sandbox: Path) -> None:
+    """Unit: merge-base diff never reports main's own commits as the PR's."""
+    head = _branch_off_head(sandbox, "feature", {"free.py": "Y = 3\n"})
+    base = _advance_main(sandbox, {"guarded.py": _GUARDED_V2})
+    assert ud.pr_changed_files(sandbox, base, head) == ["free.py"]
+    # The two-dot view the guard used to take DOES see main's edit — that was the bug.
+    assert "guarded.py" in ud.changed_files(sandbox, base, head)
+
+
+def test_parked_head_with_stale_base_passes_unannotated(sandbox: Path, monkeypatch) -> None:
+    """Red→green (the #237 shape): clean PR, base older than main's tip, no
+    annotation. Main's ledger-path commit must NOT be blamed on the PR."""
+    head = _branch_off_head(sandbox, "feature", {"free.py": "Y = 3\n"})
+    base = _advance_main(sandbox, {"guarded.py": _GUARDED_V2})
+    rc, out = _ci_verdict(sandbox, monkeypatch, base, head)
+    assert rc == 0, out
+    assert "zero ledger paths" in out
+
+
+def test_folded_head_passes(sandbox: Path, monkeypatch) -> None:
+    """The card's go-condition: after merging origin/main in, the head must gate
+    green — the fold commit itself adds no files to the blast radius."""
+    _branch_off_head(sandbox, "feature", {"free.py": "Y = 3\n"})
+    base = _advance_main(sandbox, {"guarded.py": _GUARDED_V2})
+    folded = _fold_main_in(sandbox, "feature", base)
+    rc, out = _ci_verdict(sandbox, monkeypatch, base, folded)
+    assert rc == 0, out
+    assert "zero ledger paths" in out
+
+
+def test_own_ledger_rewrite_stays_red_folded_or_not(sandbox: Path, monkeypatch) -> None:
+    """The ratchet still ratchets: a head whose OWN diff rewrites a ledger path is
+    refused unannotated — unfolded, after folding main in, and as main keeps moving."""
+    head = _branch_off_head(sandbox, "dirty", {"guarded.py":
+                                               "# guarded rewrite\n" + _GUARDED_V2})
+    main_tip = _git(sandbox, "rev-parse", "HEAD").strip()
+    rc, out = _ci_verdict(sandbox, monkeypatch, main_tip, head, branch="dirty")
+    assert rc == 1 and "guarded.py" in out and "house intent:" in out
+    folded = _fold_main_in(sandbox, "dirty", _advance_main(sandbox, {"free.py": "Y = 9\n"}))
+    rc, out = _ci_verdict(sandbox, monkeypatch, _git(sandbox, "rev-parse", "HEAD").strip(),
+                          folded, branch="dirty")
+    assert rc == 1 and "guarded.py" in out, out
+    # ...and the documented escape hatches still let it through.
+    rc, out = _ci_verdict(sandbox, monkeypatch, main_tip, head, branch="dirty",
+                          body="Annotation: upstream-touched")
+    assert rc == 0 and "reviewer has been shown" in out, out
+    rc, out = _ci_verdict(sandbox, monkeypatch, main_tip, head,
+                          branch="upstream-sync/2026-12-08")
+    assert rc == 0, out
