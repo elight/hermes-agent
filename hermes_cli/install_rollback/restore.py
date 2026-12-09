@@ -50,7 +50,7 @@ def restore(change_id: str, *, home: Path | str | None = None, restart: bool = F
     resolved_home = home_path(home)
     checkpoint = store_dir(resolved_home) / change_id
     record = mf.load_manifest(checkpoint)
-    revalidate_manifest(record)
+    revalidate_manifest(record, home=resolved_home, checkpoint=checkpoint)
     steps: list[dict] = []
     try:
         _guard_downgrade(record, resolved_home, git_cmd, steps)
@@ -74,18 +74,66 @@ def restore(change_id: str, *, home: Path | str | None = None, restart: bool = F
     return {"change_id": change_id, "steps": steps, "restarted": restarted}
 
 
-def revalidate_manifest(record: dict) -> None:
-    """Fail closed on ANY manifest naming a denied path (begin-time check may predate it)."""
-    named = [entry.get("path") for entry in record.get("config_files") or []]
-    named += [entry.get("path") for entry in record.get("plugin_dirs") or []]
+def revalidate_manifest(record: dict, *, home: Path, checkpoint: Path) -> None:
+    """Fail closed on ANY manifest naming a denied path or an out-of-contract one.
+
+    The begin-time validator (:func:`manifest.validate_paths`) never sees a
+    manifest tampered with afterwards, so the same boundary is re-enforced
+    here from the manifest alone: every ``path`` must be a non-empty home-
+    relative target that stays inside the home and off the deny-list; every
+    ``copy`` must resolve inside the checkpoint directory (an absolute value
+    replaces the base under pathlib — caught, not trusted); every ``backup``
+    must resolve inside the home and off the deny-list. One violation refuses
+    the whole restore before anything moves.
+    """
+    for entry in record.get("config_files") or []:
+        _revalidate_target(record, entry.get("path"), home)
+        _revalidate_copy(record, entry.get("copy"), checkpoint)
+        _revalidate_backup(record, entry.get("backup"), home)
+    for entry in record.get("plugin_dirs") or []:
+        _revalidate_target(record, entry.get("path"), home)
+        _revalidate_copy(record, entry.get("copy"), checkpoint)
     metadata = record.get("plugin_metadata") or {}
     if metadata.get("present"):
-        named.append(metadata.get("path"))
-    for rel in named:
-        if not rel or mf.is_denied_rel(str(rel)):
-            raise DeniedPathError(
-                f"checkpoint {record.get('change_id')} names {rel!r}, which rollback may never "
-                "restore (session/state/kanban data and out-of-contract paths are refused)")
+        _revalidate_target(record, metadata.get("path"), home)
+        _revalidate_copy(record, metadata.get("copy"), checkpoint)
+
+
+def _refuse(record: dict, named: object, why: str) -> None:
+    raise DeniedPathError(
+        f"checkpoint {record.get('change_id')} names {named!r}, which rollback may never "
+        f"restore ({why})")
+
+
+def _revalidate_target(record: dict, rel: object, home: Path) -> None:
+    if not rel:
+        _refuse(record, rel, "empty path")
+    try:
+        mf.allowed_rel(home, str(rel))  # same containment + deny-list as begin-time
+    except DeniedPathError as exc:
+        _refuse(record, rel, str(exc))
+
+
+def _revalidate_copy(record: dict, value: object, checkpoint: Path) -> None:
+    """The copy source must live inside THIS checkpoint dir — never elsewhere
+    in the home (that would let a manifest read e.g. state.db into a target)."""
+    if not value:
+        return
+    candidate = Path(str(value))
+    resolved = (candidate if candidate.is_absolute() else checkpoint / candidate).resolve()
+    try:
+        resolved.relative_to(checkpoint.resolve())
+    except ValueError:
+        _refuse(record, value, "copy pointer resolves outside the checkpoint directory")
+
+
+def _revalidate_backup(record: dict, value: object, home: Path) -> None:
+    if not value:
+        return
+    try:
+        mf.allowed_rel(home, str(value))  # inside the home AND off the deny-list
+    except DeniedPathError as exc:
+        _refuse(record, value, f"backup pointer: {exc}")
 
 
 # ── downgrade guard (the guard's probe, imported — never re-implemented) ─────

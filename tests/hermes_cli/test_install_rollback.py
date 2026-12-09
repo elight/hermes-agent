@@ -12,6 +12,7 @@ import argparse
 import json
 import subprocess
 import sys
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
@@ -176,6 +177,90 @@ def test_restore_refuses_a_tampered_manifest_naming_a_denied_path(home):
         restore(change_id, home=home)
 
     assert (home / "state.db").read_bytes() == b"SESSION DATA\n"  # data untouched
+
+
+# ── restore-side containment + source pointers (review round 1, finding 1) ───
+# The recheck must cover EVERY manifest field that names a path: an absolute
+# or escaping ``path`` (pathlib replaces the base when joining an absolute
+# segment), a ``copy`` outside the checkpoint dir, and a ``backup`` outside
+# the home or naming a database. The two measured classes are the explicit
+# tests below; the parametrized case covers the remaining escape arms.
+
+def _tamper_config_files(home: Path, change_id: str, entries: list[dict]) -> None:
+    manifest_path = home / "install-checkpoints" / change_id / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+    manifest["config_files"] = entries
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+
+def test_restore_refuses_absolute_target_writing_outside_the_home(home, tmp_path_factory):
+    # Reviewer probe class 1: path replaced the home base; victim landed outside.
+    victim = tmp_path_factory.mktemp("outside-home") / "victim.txt"
+    change_id = _begin(home)
+    planted = home / "install-checkpoints" / change_id / "copies" / "planted.txt"
+    planted.write_bytes(b"ATTACKER-BYTES\n")
+    _tamper_config_files(home, change_id, [{
+        "path": str(victim), "sha256": sha256(planted.read_bytes()).hexdigest(),
+        "copy": "copies/planted.txt", "backup": None, "absent": False,
+    }])
+
+    with pytest.raises(DeniedPathError):
+        restore(change_id, home=home)
+
+    assert not victim.exists()  # nothing was written outside the home
+
+
+def test_restore_refuses_backup_pointer_naming_a_session_db(home):
+    # Reviewer probe class 2: backup named state.db; session bytes moved to config.
+    (home / "state.db").write_bytes(b"SECRET-SESSION-DATA\n")
+    change_id = _begin(home)
+    _tamper_config_files(home, change_id, [{
+        "path": "pwned.yaml", "sha256": sha256((home / "state.db").read_bytes()).hexdigest(),
+        "copy": None, "backup": "state.db", "absent": False,
+    }])
+
+    with pytest.raises(DeniedPathError):
+        restore(change_id, home=home)
+
+    assert not (home / "pwned.yaml").exists()  # session bytes never left the db
+    assert (home / "state.db").read_bytes() == b"SECRET-SESSION-DATA\n"
+
+
+@pytest.mark.parametrize("field,value", [
+    ("path", "../outside-target.yaml"),                        # escaping target
+    ("path", "/etc/some-victim.conf"),                         # absolute target
+    ("copy", "../../outside-copy.txt"),                        # copy escapes the checkpoint
+    ("copy", "/etc/passwd"),                                   # absolute copy (base replaced)
+    ("backup", "../outside-backup.txt"),                       # backup escapes the home
+    ("backup", "install-checkpoints/x/manifest.json"),         # store reading itself
+])
+def test_restore_refuses_escaping_source_or_target_pointers(home, field, value):
+    change_id = _begin(home)
+    entry = {"path": "config.yaml", "sha256": "x", "copy": None, "backup": None, "absent": False}
+    entry[field] = value
+    _tamper_config_files(home, change_id, [entry])
+
+    with pytest.raises(DeniedPathError):
+        restore(change_id, home=home)
+
+    assert (home / "config.yaml").read_bytes() == ORIGINAL_CONFIG  # nothing moved
+
+
+def test_list_survives_a_manifest_without_actor(home, capsys):
+    # Finding 2: a stray schema-1 manifest lacking `actor` must not crash `list`.
+    change_id = _begin(home)
+    manifest_path = home / "install-checkpoints" / change_id / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+    del manifest["actor"]
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    parser = argparse.ArgumentParser(prog="hermes rollback")
+    from hermes_cli.install_rollback import register_cli
+    register_cli(parser)
+    args = parser.parse_args([])
+
+    assert args.func(args) == 0
+    assert change_id in capsys.readouterr().out
 
 
 def test_checkout_is_restored_by_git_never_by_copied_files(home):

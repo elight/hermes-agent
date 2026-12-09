@@ -51,7 +51,8 @@ def cmd_list(args: argparse.Namespace) -> int:
         checkout = rec.get("checkout") or {}
         commit = str(checkout.get("commit") or "")[:12] or "-"
         state = rec.get("outcome") or "open"
-        print(f"{rec.get('change_id')}  {rec.get('created_at')}  {rec.get('actor'):<5}  "
+        actor = str(rec.get("actor") or "-")  # a stray manifest may lack the advisory field
+        print(f"{rec.get('change_id')}  {rec.get('created_at')}  {actor:<5}  "
               f"code@{commit}  {state}  {rec.get('name') or ''}".rstrip())
     return 0
 
