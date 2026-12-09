@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# house: t_c5701324 — every PR body must carry a concrete ## Rollback (Evan ruling 2026-12-04)
 """CI gate: every pull request must ship a ``## Rollback`` plan (card t_c5701324).
 
 Evan's ruling, 2026-12-04: "every PR needs a rollback plan — except for the rare case where

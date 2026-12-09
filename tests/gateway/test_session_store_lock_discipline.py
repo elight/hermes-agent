@@ -14,6 +14,9 @@ These tests pin the contract the fix established:
   the stale-write protection ``_persist_routing_data`` was built for;
 * the owner-loop lock handoff refuses with a retryable ``runtime_busy``
   instead of stalling;
+* a fast-path single-row UPSERT or a local-reset bindings write in flight
+  must likewise leave ``_lock`` free (t_29986836): the candidate is persisted
+  BEFORE it is published, but the persist itself runs off the lock;
 * the watchdog's JSON record names where the loop was stuck.
 """
 from __future__ import annotations
@@ -221,6 +224,96 @@ class TestLoopLockDeadline:
             pass
         store.close_all_db_handles()
 
+    def test_warm_reclaim_refuses_with_retryable_runtime_busy(self, tmp_path, monkeypatch):
+        """The warm re-claim branch of ``publish_local_session`` is on the owner loop.
+
+        A ``cron.submit`` claim for a session that is already live, whose route the
+        loaded store cannot see, takes this branch. A worker thread parks holding
+        ``_lock`` across state.db-writer-queued I/O (the disclosed
+        ``_save_entry(lock_held=True)`` fast path): the loop must answer retryable
+        ``runtime_busy``, not block. Red on the bare ``with store._lock`` warm
+        branch — the loop thread is still parked when the join bound expires.
+        """
+        from gateway.session_authority import LiveSession
+        from persistence.core.errors import AuthorityRefusal
+
+        import gateway.session_local_recovery as lrec
+        monkeypatch.setattr(lrec, "_LOOP_STORE_LOCK_TIMEOUT_S", 0.2)
+
+        store = _make_store(tmp_path, monkeypatch)
+        entry = store.get_or_create_session(_source("user-a"))
+        route, sid = entry.session_key, entry.session_id
+
+        class _Runner:  # only .session_store, .session_authorities and .adapters are reached here
+            session_authorities = None
+
+        class _Authority:  # publish_local_session's surface: runner, sessions, profile_id
+            profile_id = "test"
+
+        runner = _Runner()
+        runner.session_store = store
+        runner.adapters = {}
+        authority = _Authority()
+        authority.runner = runner
+        source = _source("user-a")
+        authority.sessions = {sid: LiveSession(source, route)}
+        adapter = lrec.local_adapter(authority)
+        adapter.register_source(source)
+        policy = {"yolo": False}  # stored policy as restored; the branch compares by value
+        adapter.policies[source.chat_id] = policy
+        # A route the loaded store cannot see: the warm re-claim's rebuild path, the
+        # one shape of this branch that writes and therefore must take the lock.
+        del store._entries[route]
+        prepared = ({"session_id": sid, "lineage": [sid]}, source, route, entry, policy)
+
+        parked = threading.Event()
+        release = threading.Event()
+
+        def fast_path_holder():
+            store._lock.acquire()
+            try:
+                parked.set()
+                assert release.wait(timeout=15), "test released the parked holder too late"
+            finally:
+                store._lock.release()
+
+        holder = threading.Thread(target=fast_path_holder, name="fastpath-holder")
+        holder.start()
+        assert parked.wait(timeout=10), "holder thread never took the store lock"
+
+        outcome = {}
+
+        def owner_loop():  # stands in for the owner loop the 17:53 stall froze
+            try:
+                outcome["ref"] = lrec.publish_local_session(authority, sid, prepared)
+            except AuthorityRefusal as exc:
+                outcome["refusal"] = exc
+
+        loop_thread = threading.Thread(target=owner_loop, name="owner-loop")
+        loop_thread.start()
+        try:
+            # 3 s bound vs the 0.2 s deadline: the refusal lands in ms; a bare
+            # ``store._lock`` acquire is still parked here (the holder is held until
+            # ``release``, which only the finally performs).
+            loop_thread.join(timeout=3.0)
+            assert not loop_thread.is_alive(), (
+                "warm re-claim stalled the owner loop on store._lock (no deadline)")
+        finally:
+            release.set()
+            holder.join(timeout=15)
+            loop_thread.join(timeout=15)
+
+        refusal = outcome.get("refusal")
+        assert refusal is not None, f"expected a runtime_busy refusal, got {outcome!r}"
+        assert refusal.reason == "runtime_busy"
+        assert route not in store._entries, "a refused publish must not mutate the store"
+
+        # Over-refusal guard: with the lock free the same claim publishes normally.
+        ref = lrec.publish_local_session(authority, sid, prepared)
+        assert ref.session_id == sid
+        assert store._entries[route].session_id == sid
+        store.close_all_db_handles()
+
 
 class TestWatchdogNamesTheStall:
     def test_loop_stack_frames_name_the_innermost_frames(self):
@@ -262,3 +355,254 @@ class TestWatchdogNamesTheStall:
         stack = captured["snapshot"]["loop_stack"]
         assert stack and "test_fire_snapshot_carries_the_loop_stack" in " ".join(stack)
         assert captured["snapshot"]["strikes"] == 3
+
+
+# ---------------------------------------------------------------------------
+# Fast-path publishes (t_29986836): the ``_save_entry(lock_held=True)`` sites
+# and the local-reset bindings write must not hold _lock across their writes.
+# ---------------------------------------------------------------------------
+
+
+def _block_first_fast_upsert(store: SessionStore, monkeypatch):
+    """Park the first single-row routing UPSERT inside ``upsert_routing_entry``.
+
+    Returns ``(entered, release)``: ``entered`` fires once the fake is inside
+    the write (holding whatever the caller still holds), ``release`` lets it
+    finish. The one-UPSERT parking mirrors ``_block_first_full_write`` for the
+    fast path."""
+    routing = store._routing_persistence.routing
+    real_upsert = routing.upsert_routing_entry
+    entered = threading.Event()
+    release = threading.Event()
+    calls = {"n": 0}
+
+    def slow_upsert(session_key, entry_json, **kw):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            entered.set()
+            assert release.wait(10.0), "parked fast-path UPSERT never released"
+        return real_upsert(session_key, entry_json, **kw)
+
+    monkeypatch.setattr(routing, "upsert_routing_entry", slow_upsert)
+    return entered, release
+
+
+def _probe_lock(store: SessionStore):
+    """Try to take ``_lock`` the way the owner loop does; return the result and
+    how long the acquire took. Never blocks past 0.1 s."""
+    t0 = time.perf_counter()
+    acquired = store._lock.acquire(timeout=0.1)
+    held_for = time.perf_counter() - t0
+    if acquired:
+        store._lock.release()
+    return acquired, held_for
+
+
+class _StubLocalAuthority:
+    """Stand-in for the persistence handle ``reset_local_session`` writes through."""
+
+    class _Scope:
+        hermes_home_key = "stub"
+
+    class _Bindings:
+        def __init__(self):
+            self.entered = threading.Event()
+            self.release = threading.Event()
+            self.calls: list[dict] = []
+
+        def reset_target(self, **kw):
+            self.calls.append(kw)
+            self.entered.set()
+            assert self.release.wait(10.0), "parked bindings write never released"
+
+    def __init__(self):
+        self.scope = self._Scope()
+        self.bindings = self._Bindings()
+
+
+class TestFastPathLeavesLockFree:
+    """The per-turn fast paths queue behind the state.db writer mutex too.
+
+    Under the contention that killed the gateway (2026-12-06 17:53) a SINGLE
+    parked row write must not become a loop stall: ``mark_turn_active``,
+    ``set_prompt_pin`` and the local-reset ``reset_target`` all persisted
+    while their caller held ``_lock``. The candidate-before-publish ordering
+    survives (these tests assert it); only the lock hold moves."""
+
+    def test_mark_turn_active_upsert_leaves_the_store_lock_free(self, tmp_path, monkeypatch):
+        store = _make_store(tmp_path, monkeypatch)
+        entry = store.get_or_create_session(_source("fast-mark"))
+        key = entry.session_key
+        entered, release = _block_first_fast_upsert(store, monkeypatch)
+        failures: list[str] = []
+        published: dict = {}
+
+        def _worker():
+            try:
+                published["token"] = store.mark_turn_active(key)
+            except Exception as exc:  # reported via failures
+                failures.append(f"worker raised {exc!r}")
+
+        t = threading.Thread(target=_worker, daemon=True)
+        t.start()
+        assert entered.wait(5.0), "fast-path UPSERT never ran"
+        acquired, held_for = _probe_lock(store)
+        unpublished = None
+        if acquired:
+            with store._lock:
+                unpublished = store._entries[key].active_turn_token is None
+        release.set()
+        t.join(5.0)
+
+        assert not t.is_alive(), "mark_turn_active never finished after release"
+        assert failures == []
+        assert acquired, (
+            f"mark_turn_active held _lock across a parked single-row UPSERT "
+            f"(probe blocked {held_for:.3f}s)")
+        # Candidate-before-publish, now off the lock: while the gate write is
+        # still in flight the marker must NOT yet be visible in memory.
+        assert unpublished is True, "marker was published before its UPSERT landed"
+        token = published["token"]
+        assert token
+        with store._lock:
+            assert store._entries[key].active_turn_token == token
+        row = store._routing_persistence.routing.load_routing_entries(
+            routing_scope=store._routing_scope())[key]
+        assert json.loads(row)["active_turn_token"] == token
+
+    def test_set_prompt_pin_upsert_leaves_the_store_lock_free(self, tmp_path, monkeypatch):
+        store = _make_store(tmp_path, monkeypatch)
+        entry = store.get_or_create_session(_source("fast-pin"))
+        key = entry.session_key
+        pin = {"version": 1, "context_key": "ctx", "context_prompt": "durable prompt",
+               "redact_pii": False}
+        entered, release = _block_first_fast_upsert(store, monkeypatch)
+        failures: list[str] = []
+        published: dict = {}
+
+        def _worker():
+            try:
+                published["ok"] = store.set_prompt_pin(key, pin, expected_session_id=entry.session_id)
+            except Exception as exc:  # reported via failures
+                failures.append(f"worker raised {exc!r}")
+
+        t = threading.Thread(target=_worker, daemon=True)
+        t.start()
+        assert entered.wait(5.0), "fast-path UPSERT never ran"
+        acquired, held_for = _probe_lock(store)
+        unpublished = None
+        if acquired:
+            with store._lock:
+                unpublished = store._entries[key].prompt_pin is None
+        release.set()
+        t.join(5.0)
+
+        assert not t.is_alive(), "set_prompt_pin never finished after release"
+        assert failures == []
+        assert acquired, (
+            f"set_prompt_pin held _lock across a parked single-row UPSERT "
+            f"(probe blocked {held_for:.3f}s)")
+        assert unpublished is True, "pin was published before its UPSERT landed"
+        assert published["ok"] is True
+        with store._lock:
+            assert store._entries[key].prompt_pin["context_key"] == "ctx"
+        row = store._routing_persistence.routing.load_routing_entries(
+            routing_scope=store._routing_scope())[key]
+        assert json.loads(row)["prompt_pin"]["context_prompt"] == "durable prompt"
+
+    def test_local_reset_binding_write_leaves_the_store_lock_free(self, tmp_path, monkeypatch):
+        """Scope item 2: ``reset_local_session`` ran ``bindings.reset_target``
+        (a state.db transaction) while ``reset_session`` held ``_lock``."""
+        store = _make_store(tmp_path, monkeypatch)
+        entry = store.get_or_create_session(_source("local-reset"))
+        authority = _StubLocalAuthority()
+        monkeypatch.setattr(store, "_persistence_for_key", lambda session_key: authority)
+        monkeypatch.setattr(store, "_local_authority_epoch", 1, raising=False)
+        failures: list[str] = []
+        result: dict = {}
+
+        def _worker():
+            try:
+                result["entry"] = store.reset_session(entry.session_key)
+            except Exception as exc:  # reported via failures
+                failures.append(f"worker raised {exc!r}")
+
+        t = threading.Thread(target=_worker, daemon=True)
+        t.start()
+        assert authority.bindings.entered.wait(5.0), "bindings.reset_target never ran"
+        acquired, held_for = _probe_lock(store)
+        not_swapped = None
+        if acquired:
+            with store._lock:
+                not_swapped = store._entries[entry.session_key] is entry
+        release = authority.bindings.release
+        release.set()
+        t.join(5.0)
+
+        assert not t.is_alive(), "reset_session never finished after release"
+        assert failures == []
+        assert acquired, (
+            f"reset_local_session held _lock across a parked bindings write "
+            f"(probe blocked {held_for:.3f}s)")
+        assert not_swapped is True, "child route was published before the txn committed"
+        assert result["entry"] is not None
+        with store._lock:
+            assert store._entries[entry.session_key] is result["entry"]
+
+    def test_newer_full_save_during_the_gate_does_not_swallow_the_marker(
+            self, tmp_path, monkeypatch):
+        """Convergence: if a NEWER full snapshot is allocated while the gate
+        write is in flight (its data cannot contain a marker not yet
+        published), the post-publish refresh must re-persist the live entry —
+        the DB ends with the published token, not with the stale full
+        snapshot."""
+        store = _make_store(tmp_path, monkeypatch)
+        entry = store.get_or_create_session(_source("fast-refresh"))
+        key = entry.session_key
+        entered, release = _block_first_fast_upsert(store, monkeypatch)
+        failures: list[str] = []
+        published: dict = {}
+
+        def _worker():
+            try:
+                published["token"] = store.mark_turn_active(key)
+            except Exception as exc:  # reported via failures
+                failures.append(f"worker raised {exc!r}")
+
+        t = threading.Thread(target=_worker, daemon=True)
+        t.start()
+        assert entered.wait(5.0), "fast-path UPSERT never ran"
+        acquired, held_for = _probe_lock(store)
+        if not acquired:
+            release.set()
+            t.join(5.0)
+            pytest.fail(
+                f"fast path held _lock across a parked UPSERT (probe blocked {held_for:.3f}s)")
+        # Another writer persists a newer whole-index snapshot while the gate
+        # is parked (it queues behind the fast save on _save_lock, which is
+        # exactly the serialization the stale-write guards must survive). Its
+        # memory snapshot has no marker yet.
+        full_done = threading.Event()
+
+        def _full_writer():
+            try:
+                store._save_entries()
+            except Exception as exc:  # reported via failures
+                failures.append(f"full writer raised {exc!r}")
+            full_done.set()
+
+        t2 = threading.Thread(target=_full_writer, daemon=True)
+        t2.start()
+        # let the full writer block behind the parked gate
+        time.sleep(0.2)  # health: allow HX013 -- widens the race window only; the writer's stale snapshot comes from _save_lock ordering, not this delay
+        release.set()
+        t.join(5.0)
+        t2.join(5.0)
+
+        assert full_done.is_set(), "concurrent full save never finished"
+        assert not t.is_alive() and failures == []
+        token = published["token"]
+        assert token
+        row = store._routing_persistence.routing.load_routing_entries(
+            routing_scope=store._routing_scope())[key]
+        assert json.loads(row)["active_turn_token"] == token

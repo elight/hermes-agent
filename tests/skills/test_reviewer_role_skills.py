@@ -12,7 +12,8 @@ Proves the review fan-out's shared contract in CI:
      section (acceptance: same skills, different starting strategy);
   5. the architect skills keep test files out of scope and keep the No-taste rule;
   6. ``docs/reviewer-roles.yaml`` maps the four roles to profiles/skills/prompts, with
-     Architect 1 pinned to ``principal-engineer`` and Architect 2 to ``architect2``.
+     Architect 1 pinned to ``architect-a`` and Architect 2 to ``architect-b``
+     (live seat profiles; re-ruled on t_dd916d85).
 """
 
 from __future__ import annotations
@@ -31,13 +32,13 @@ REVIEW_SKILLS = ROOT / "optional-skills" / "review"
 CHECKER = ROOT / "hermes_cli" / "review_format_check.py"
 MAPPING = ROOT / "docs" / "reviewer-roles.yaml"
 
-# skill directory -> tag present INSIDE the shipped skill body. The architect
-# bodies still carry the pre-rename tags (pinned approved bytes); the seat
-# profiles moved to architect-a / architect-b on card t_dd916d85 and a retag
-# follow-up must re-pin these bodies. Seat truth: test_reviewer_seat_tags.py.
+# skill directory -> tag present INSIDE the shipped skill body. Retagged at
+# t_a2990ee2 to the live seat profiles (Evan ruling 2026-12-04, executed from
+# t_dd916d85): the architect bodies sign architect-a / architect-b, the profile
+# each skill directory is installed on. Seat truth: test_reviewer_seat_tags.py.
 ROLE_SKILLS = {
-    "architect1-review": "principal-engineer",
-    "architect2-review": "architect2",
+    "architect1-review": "architect-a",
+    "architect2-review": "architect-b",
     "correctness-review": "correctness",
     "test-review": "test-viewer",
 }
@@ -153,8 +154,8 @@ def test_architect_drift_gate():
     assert pre1 == pre2, "architect bodies drifted before the strategy section"
     assert tail1 == tail2, "architect bodies drifted after the strategy section"
     assert strat1 != strat2, "the two architects must carry different starting strategies"
-    assert "Strategy A" in strat1 and "principal-engineer" in strat1
-    assert "Strategy B" in strat2 and "architect2" in strat2
+    assert "Strategy A" in strat1 and "architect-a" in strat1
+    assert "Strategy B" in strat2 and "architect-b" in strat2
 
 
 @pytest.mark.parametrize("skill", ["architect1-review", "architect2-review"])
@@ -194,12 +195,22 @@ def test_skill_points_at_canonical_spec(skill: str):
 # git-managed files under docs/pipeline-prompts/ (schema v2, no inline prompts in
 # docs/reviewer-roles.yaml); the prompts are gated by tests/skills/
 # test_pipeline_prompts.py, not by these pins.
+# Re-pinned at t_a2990ee2 (card approved 2026-12-07; ruling dates to Evan 2026-12-04):
+# reviewer skill bodies, the spec's seat table + section 2.1/2.2 examples, and the
+# checker EXAMPLES are retagged from the tentative names (principal-engineer as an
+# architect seat, architect2) to the LIVE seat profiles architect-a / architect-b.
+# The architect bodies' shared tail swaps the chatty-clean-review example to the
+# seat-agnostic [<your-profile>] placeholder. Grammar, method, role keys, and
+# strategy semantics unchanged; directory names stay architect1-review/architect2-review
+# (the live install mapping routes those names). Note: the checker pin here had
+# already drifted on main after t_dd916d85 shipped (recorded on t_b677bb0e); this
+# re-pin folds that delta in — the pin now matches main@retag byte-for-byte.
 APPROVED_SHA256 = {
-    "docs/reviewer-comment-format.md": "7a1108671271943a10a4698d62eca353dbc4c488e4994d3d28d00bc1e3a9198e",
-    "hermes_cli/review_format_check.py": "dcbdb6b33e90a7a270da030a5dbd25d43e3d67c745944d34a6084e0910dfeedd",
-    "optional-skills/review/architect1-review/SKILL.md": "0f2b956045450a2e611a195eed2ee7f27527621280ecba7d5689c508f46d6eab",
-    "optional-skills/review/architect2-review/SKILL.md": "f5ce1ab56c8996d4ac012253808bef875699d1b9886524ef20224fd472279bf7",
-    "optional-skills/review/correctness-review/SKILL.md": "bbb1e6445263c90fa5448ea606bbae49d5e3a6c50e635044dfa8ddd4edfc932e",
+    "docs/reviewer-comment-format.md": "a67a7420a0319f36b664c124f3aeb75e036e5ce314f8b1db4ea38297ba35cb12",
+    "hermes_cli/review_format_check.py": "8ea51377ebd9db390a5f0747b3139ed02480fe9e46f6d2601c10e6c85296b28d",
+    "optional-skills/review/architect1-review/SKILL.md": "443120a4f550cc3f70296083f1299528310a722c809273979fbb5722e703f30c",
+    "optional-skills/review/architect2-review/SKILL.md": "842002d8fbc9d677753116b58dc9c3ae75dac2b9d18c499fbc71baed11496ecf",
+    "optional-skills/review/correctness-review/SKILL.md": "0021cadb39cdf1026eeb3e54dad7f39bd376588921be1979878339dfa97c2231",
     "optional-skills/review/test-review/SKILL.md": "2deecc8e8e7312d9beb0c6f58d668e1562e5250b78ad731c430a92c6e57342ac",
 }
 
@@ -220,7 +231,14 @@ def test_no_shipped_default_wires_the_reviewer_mapping():
     config.yaml is a principal-engineer action. Until then the key must not
     appear in the shipped default configuration.
     """
-    defaults = (ROOT / "hermes_cli" / "config_defaults.py").read_text(encoding="utf-8")
+    # config_defaults became a package (PR #178, 199d221218): the shipped
+    # defaults are the flat module if present plus every package module.
+    flat = ROOT / "hermes_cli" / "config_defaults.py"
+    pkg = ROOT / "hermes_cli" / "config_defaults"
+    parts = [flat.read_text(encoding="utf-8")] if flat.exists() else []
+    parts += [p.read_text(encoding="utf-8") for p in sorted(pkg.glob("*.py"))]
+    assert parts, "hermes_cli/config_defaults (module or package) must ship"
+    defaults = "\n".join(parts)
     assert "reviewer_roles" not in defaults
 
 

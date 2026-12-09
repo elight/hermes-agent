@@ -1211,6 +1211,7 @@ class SessionStore(
     def reset_session(self, session_key: str, display_name: Optional[str] = None) -> Optional[SessionEntry]:
         """Force reset a session, creating a new session ID."""
         db_create_kwargs = None  # built below on the non-local path only
+        local_reset = False
         with self._lock:
             old_entry = self._entry_locked(session_key)
             if old_entry is None:
@@ -1218,10 +1219,7 @@ class SessionStore(
             now = _now()
             session_id = _new_session_id(now)
             local_reset = bool(old_entry.origin and old_entry.origin.platform == Platform.LOCAL)
-            if local_reset:
-                from gateway.session_local_recovery import reset_local_session
-                new_entry = reset_local_session(self, old_entry, session_id, now, display_name)
-            else:
+            if not local_reset:
                 db_create_kwargs = self._session_create_kwargs(
                     session_id=session_id, session_key=session_key, origin=old_entry.origin,
                     source_value=old_entry.platform.value if old_entry.platform else "unknown",
@@ -1235,7 +1233,10 @@ class SessionStore(
         # The routing write queues under the lock and lands here, off it (t_7c5ed02d).
         self._persist_deferred_routing_saves()
         if local_reset:
-            return new_entry
+            # reset_target is a state.db transaction too: it runs HERE, off the
+            # lock, and publishes the child route fenced (t_29986836).
+            from gateway.session_local_recovery import reset_local_session
+            return reset_local_session(self, old_entry, session_id, now, display_name)
         try:
             self._finish_route_transition(
                 session_key, end_session_id=old_entry.session_id, end_reason="session_reset",

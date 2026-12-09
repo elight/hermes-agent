@@ -102,7 +102,7 @@ def test_root_boot_storm_past_the_cap_never_kills_a_reconnect(tmp_path, monkeypa
     import hermes_constants
 
     async def _admit_after(payload, seconds, home):
-        await asyncio.sleep(seconds)
+        await asyncio.sleep(seconds)  # health: allow HX013 -- the root's boot duration IS the behaviour under test: admission must land only after the adaptive cap has expired
         payload.update(state="ready", capabilities=["session-authority-v1"], authority_epoch=1,
                        api_origin="http://127.0.0.1:39017", supervisor="none",
                        served_profiles=[{"profile_id": str(home), "home": str(home)}])

@@ -355,7 +355,6 @@ def stop_authority_turns(authority, *, in_process=False, reason=None):
         return signalled
     from agent.interrupt_compat import request_hard_interrupt
     from gateway.run import _AGENT_PENDING_SENTINEL
-    from gateway.session_managed_worker import ManagedWorker
     running = getattr(authority.runner, '_running_agents', {})
     for sid, live in list(authority.sessions.items()):
         generation = live.event_stream.execution.get('execution_generation')
@@ -364,14 +363,6 @@ def stop_authority_turns(authority, *, in_process=False, reason=None):
         adopted_generation, agent = authority.adopted.get(sid, (None, None))
         if adopted_generation != generation:
             agent = running.get(live.route)
-        if isinstance(agent, ManagedWorker):
-            # A managed session adopts its WORKER HANDLE, not an agent. The live worker was
-            # stopped by the loop above and the spawning one by the latch below; a handle
-            # reached here is settling (execute_managed pops _managed_workers before
-            # settlement clears this entry). Re-signalling a closing handle stops nothing and
-            # writing its closed control pipe raises — and an in-process hard interrupt is
-            # the wrong ABI for it entirely.
-            continue
         if agent is None or agent is _AGENT_PENDING_SENTINEL:
             authority.pending_stops[sid] = generation
         else:
