@@ -127,8 +127,14 @@ def _read_byte(fd: int) -> bytes:
 
 
 def _decode(data: bytearray) -> str:
+    # Decode with the SAME error handler stdin uses. The default POSIX stream is surrogateescape,
+    # so a locale-invalid byte comes back as a lone surrogate exactly as input() returns it
+    # (measured: b"\xff" -> "\udcff"), never as a UnicodeDecodeError the builtin would not raise.
+    # A stream that reports no handler gets that production default; "strict" is only what a
+    # stream that declares it asks for, and then it raises exactly when that stream would.
     encoding = getattr(sys.stdin, "encoding", None) or "utf-8"
-    return bytes(data).decode(encoding)  # UnicodeDecodeError reaches the prompt, as input() raises it
+    errors = getattr(sys.stdin, "errors", None) or "surrogateescape"
+    return bytes(data).decode(encoding, errors)
 
 
 class BoundedInput:

@@ -440,6 +440,38 @@ def test_carriage_return_stays_content_on_a_non_tty(pipe_stdin):
     assert BoundedInput(timeout=30.0)() == "a\rb\r"
 
 
+def test_invalid_utf8_bytes_return_surrogates_like_the_builtin(pipe_stdin):
+    """Measured builtin behaviour (``printf '\\xff\\n' | python -c 'input()'`` on a default POSIX
+    stdin returns ``'\\udcff'`` — surrogateescape, not an error): the bound decodes with stdin's
+    error handler, so a locale-invalid byte stays garbage the prompt's own handling rejects
+    instead of raising a UnicodeDecodeError the builtin would never raise."""
+    pipe_stdin(b"\xff\n", close_writer=True)
+    from hermes_cli.update_cmd_wait import BoundedInput
+    assert BoundedInput(timeout=30.0)() == "\udcff"
+
+
+def test_a_stream_that_declares_its_error_handler_is_honoured(monkeypatch):
+    """Pass-through direction: a stdin that declares ``errors='strict'`` gets strict decoding —
+    the UnicodeDecodeError reaches the prompt exactly when that stream's own builtin would raise
+    it, not because the bound invented a policy of its own."""
+    read_fd, write_fd = os.pipe()
+    try:
+        os.write(write_fd, b"\xff\n")
+        os.close(write_fd)
+
+        class _StrictStdin(_PipeStdin):
+            @property
+            def errors(self) -> str:
+                return "strict"
+
+        monkeypatch.setattr(sys, "stdin", _StrictStdin(read_fd))
+        from hermes_cli.update_cmd_wait import BoundedInput
+        with pytest.raises(UnicodeDecodeError):
+            BoundedInput(timeout=30.0)()
+    finally:
+        os.close(read_fd)
+
+
 def test_stdin_without_a_descriptor_falls_back_to_the_real_builtin(monkeypatch):
     """In-process harnesses that replace sys.stdin with a StringIO must not wedge on select."""
     monkeypatch.setattr(sys, "stdin", io.StringIO("hello\n"))
