@@ -1,14 +1,21 @@
 """Perf-telemetry middleware for the OpenAI-compatible aiohttp listener (ADR-293, Decision 6).
 
 One middleware appended innermost to the api_server chain: it times request→response for the
-whole OpenAI-compatible surface. SSE responses are NOT timed at handler return (the handler
-returns as soon as the stream is set up): ``write``/``write_eof`` are wrapped on the response
-instance so the stream contributes ONE aggregate record at close (ttfb + total ms + frame count,
-Decision 2 — never a record per frame). The wrapping exists only when the
-``HERMES_PERF_TELEMETRY`` knob is on; with it off the middleware is one attribute check per
-request and the response object is untouched.
+whole OpenAI-compatible surface. A stream contributes ONE aggregate record at close (ttfb +
+total ms + frame count, Decision 2 — never a record per frame). The wrap CANNOT be installed
+after ``await handler(request)`` returns: the real SSE handlers (``_prepare_sse_response`` →
+``response.write`` per frame, ``api_server_runs`` too) call ``prepare()`` and write every frame
+INSIDE the handler, so by handler return the stream is already over — the round-1 review
+measured ``frames=0`` with that shape. Instead the middleware parks a per-request state box on
+``request``, and ``build_api_app`` registers :func:`_on_prepare` on ``app.on_response_prepare``
+— the hook aiohttp fires inside ``StreamResponse._start``, after the head is prepared and
+before any byte reaches the wire — where ``write``/``write_eof`` are wrapped in time to count
+every frame. With the knob off there is no state box, no wrap, and the hook is not even
+registered: the cost stays the single boolean inside ``perf_telemetry.now()``.
 
-Lives in its own module because ``api_server.py`` sits above the FILE_LINES cap and may not grow.
+Lives in its own module because ``api_server.py`` sits above the FILE_LINES cap and may not
+grow; the ``on_response_prepare`` signal freezes at app startup, so the registration rides the
+app construction through :func:`build_api_app` rather than a new line in ``connect()``.
 The dashboard proxies HTTP into internal gateway RPC (hermes_cli/gateway_connection.py) and the
 api_server dispatches into runner RPC: the same work can appear as an ``http`` record here and a
 ``ws``/``stdio`` RPC record from the tui_gateway seam — deliberate, the two surfaces measure
@@ -23,6 +30,10 @@ from typing import Any
 from aiohttp import web
 
 import perf_telemetry
+
+# Per-request state box key (aiohttp request storage takes str keys). Namespaced so a handler
+# key can never collide with it.
+_STATE_KEY = "_herme…etry"
 
 
 def _op_of(request: web.Request) -> str:
@@ -42,15 +53,28 @@ def _conn_of(request: web.Request) -> str:
     return str(getattr(request, "remote", None) or "unknown")
 
 
-def _wrap_stream(t0: float, request: web.Request, response: web.StreamResponse) -> None:
-    state = {"first_s": None, "frames": 0}
+def build_api_app(**kwargs: Any) -> web.Application:
+    """Construct the api_server's aiohttp Application, registering the prepare hook.
+
+    Called from ``ApiServerAdapter.connect()`` in place of ``web.Application(...)`` (that file
+    may not grow). ``on_response_prepare`` freezes at startup, so this is the only moment the
+    hook can attach. Knob off → plain Application, zero telemetry surface.
+    """
+    app = web.Application(**kwargs)
+    if perf_telemetry.ENABLED:
+        app.on_response_prepare.append(_on_prepare)
+    return app
+
+
+def _wrap_stream(state: dict, response: web.StreamResponse) -> None:
+    """Count frames on the live response. Runs from the prepare hook: the head and every frame
+    written from here on pass through the wrappers."""
     original_write = response.write
     original_eof = response.write_eof
-    op, conn = _op_of(request), _conn_of(request)
 
     async def counted_write(data):
         if state["first_s"] is None:
-            state["first_s"] = time.monotonic() - t0
+            state["first_s"] = time.monotonic() - state["t0"]
         state["frames"] += 1
         return await original_write(data)
 
@@ -58,25 +82,54 @@ def _wrap_stream(t0: float, request: web.Request, response: web.StreamResponse) 
         try:
             return await original_eof(*args, **kwargs)
         finally:
-            perf_telemetry.finish_stream(t0, proto="http", surface="api_server", op=op,
-                                         conn=conn, first_byte_s=state["first_s"],
-                                         frames=state["frames"])
+            if not state["done"]:
+                state["done"] = True
+                perf_telemetry.finish_stream(state["t0"], proto="http", surface="api_server",
+                                             op=state["op"], conn=state["conn"],
+                                             first_byte_s=state["first_s"],
+                                             frames=state["frames"])
 
     response.write = counted_write  # type: ignore[method-assign]
     response.write_eof = counted_eof  # type: ignore[method-assign]
 
 
+async def _on_prepare(request: web.Request, response: web.StreamResponse) -> None:
+    """``app.on_response_prepare`` receiver: the only point that sees an SSE stream before its
+    first frame (``StreamResponse._start`` sends this after ``_prepare_headers``, before the
+    head is written)."""
+    state = request.get(_STATE_KEY)
+    if not isinstance(state, dict) or state["done"] or state["wrapped"]:
+        return
+    if response.content_type == "text/event-stream":
+        state["wrapped"] = True
+        _wrap_stream(state, response)
+
+
 @web.middleware
 async def api_perf_middleware(request: web.Request, handler):
-    """One record per completed exchange on the api_server listener; stream→one aggregate at close."""
+    """One record per completed exchange on the api_server listener; a stream → one aggregate
+    at its ``write_eof`` (emitted by the prepare-time wrapper, never here)."""
     t0 = perf_telemetry.now()
     if t0 is None:
         return await handler(request)
 
-    def _finish(*, status, streaming: bool = False) -> None:
+    state = {"t0": t0, "first_s": None, "frames": 0, "wrapped": False, "done": False,
+             "op": _op_of(request), "conn": _conn_of(request)}
+    request[_STATE_KEY] = state
+
+    def _finish(*, status) -> None:
+        # Exactly-one guarantee: an errored stream is recorded here as its failed exchange
+        # (aggregate fields kept — a fast-but-failing stream is still a hotspot); the eof
+        # wrapper then sees ``done`` and stays quiet.
+        state["done"] = True
+        if state["wrapped"]:
+            perf_telemetry.finish_stream(state["t0"], proto="http", surface="api_server",
+                                         op=state["op"], conn=state["conn"],
+                                         first_byte_s=state["first_s"],
+                                         frames=state["frames"], status=status)
+            return
         perf_telemetry.finish_http(t0, surface="api_server", path=request.path,
-                                   route=_op_of(request), conn=_conn_of(request),
-                                   status=status, streaming=streaming)
+                                   route=state["op"], conn=state["conn"], status=status)
 
     try:
         response = await handler(request)
@@ -86,9 +139,10 @@ async def api_perf_middleware(request: web.Request, handler):
     except Exception:
         _finish(status="error")
         raise
-    if getattr(response, "content_type", "") == "text/event-stream":
-        # Handler return only sets the stream up: the aggregate lands at write_eof, not here.
-        _wrap_stream(t0, request, response)
+    if state["wrapped"]:
+        # Headers flushed inside the handler: the aggregate lands at write_eof — the protocol
+        # closes even a handler that forgot to. A stream-shaped response never prepared stays
+        # unwrapped and records as a plain request: honest, there was no streamed body to time.
         return response
     _finish(status=response.status)
     return response

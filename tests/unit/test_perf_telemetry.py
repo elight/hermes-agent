@@ -11,6 +11,7 @@ plus the amended Decision 3 line shape: every record starts ``ts=<RFC3339Nano UT
 logfmt fields, on a dedicated capped file that never shares agent.log's budget.
 """
 
+import contextlib
 import json
 import logging
 import re
@@ -253,62 +254,87 @@ def test_turn_stream_emits_one_aggregate_not_per_delta_records(capture):
     assert 0 <= ttfb <= total
 
 
-async def _drive_api_server_stream(capture, monkeypatch):
-    """Drive the aiohttp middleware's SSE branch against a stand-in StreamResponse."""
-    from gateway.platforms.api_server_perf import api_perf_middleware
-
-    class _Resp:
-        status = 200
-        content_type = "text/event-stream"
-
-        def __init__(self):
-            self.writes = []
-
-        async def write(self, data):
-            self.writes.append(data)
-
-        async def write_eof(self, data=b""):
-            return None
-
-    class _MatchInfo:
-        route = None
-
-    class _Url:
-        path = "/v1/chat/completions"
-
-    class _Req:
-        path = "/v1/chat/completions"
-        remote = "10.0.0.5"
-        match_info = _MatchInfo()
-        url = _Url()
-
-    resp = _Resp()
-
-    async def handler(request):
-        return resp
-
-    returned = await api_perf_middleware(_Req(), handler)
-    assert returned is resp
-    for i in range(12):
-        await resp.write(f"data: frame {i}\n\n".encode())
-    await resp.write_eof()
-
-
-def test_sse_stream_produces_one_aggregate_record(capture, monkeypatch):
+def test_sse_stream_on_real_server_reports_frames_and_ttfb(capture):
+    """Round-1 review: a REAL aiohttp TestServer whose handler prepares and writes every frame
+    INSIDE itself (the shape of _prepare_sse_response). The e74a326fad middleware wrapped
+    write/write_eof only after the handler returned and recorded frames=0 with no ttfb_ms —
+    this test fails on that head and pins the prepare-time wrap. One aggregate, never per-frame.
+    """
     import asyncio
 
-    asyncio.run(_drive_api_server_stream(capture, monkeypatch))
-    lines = capture.lines()
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from gateway.platforms.api_server_perf import api_perf_middleware, build_api_app
+
+    frames_at_first_write = []
+
+    async def _go():
+        async def handler(request):
+            resp = web.StreamResponse(status=200, headers={"Content-Type": "text/event-stream"})
+            await resp.prepare(request)
+            for i in range(12):
+                await resp.write(f"data: frame {i}\n\n".encode())
+                if not frames_at_first_write:
+                    frames_at_first_write.append(len(capture.lines()))  # nothing logged mid-stream
+                await asyncio.sleep(0.05)  # spread the stream so ttfb < total is meaningful
+            await resp.write_eof()
+            return resp
+
+        app = build_api_app(middlewares=[api_perf_middleware])
+        app.router.add_post("/v1/chat/completions", handler)
+        async with TestClient(TestServer(app)) as client:
+            async with client.post("/v1/chat/completions") as resp:
+                assert resp.status == 200
+                return (await resp.read()).count(b"data: frame")
+
+    frames_seen = asyncio.run(_go())
+    assert frames_seen == 12  # the client really got the stream the record claims to measure
+    assert frames_at_first_write == [0], frames_at_first_write
+    lines = [ln for ln in capture.lines() if "surface=api_server" in ln]
     assert len(lines) == 1, lines
     line = lines[0]
     assert "kind=stream" in line and "frames=12" in line
-    assert "op=/v1/chat/completions" in line and "surface=api_server" in line
-    assert "ttfb_ms=" in line and "status=ok" in line
+    assert "op=/v1/chat/completions" in line and "status=ok" in line
+    ttfb = float(re.search(r"\bttfb_ms=([\d.]+)", line).group(1))
+    total = float(re.search(r"\bms=([\d.]+)", line).group(1))
+    assert 0 <= ttfb < total, line
 
 
-def test_sse_writes_emit_nothing_until_the_stream_closes():
-    # The wrap exists to batch: intermediate writes must not log anything at all.
-    # (Covered structurally by the one-line assertion above; this pins the gate-off variant.)
+def test_sse_handler_crash_reports_one_error_stream_record(capture):
+    """A stream that dies mid-body is a hotspot too: exactly ONE record, kind=stream,
+    status=error, and the frames already flushed still count."""
+    import asyncio
+
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from gateway.platforms.api_server_perf import api_perf_middleware, build_api_app
+
+    async def _go():
+        async def handler(request):
+            resp = web.StreamResponse(status=200, headers={"Content-Type": "text/event-stream"})
+            await resp.prepare(request)
+            await resp.write(b"data: one\n\n")
+            await resp.write(b"data: two\n\n")
+            raise RuntimeError("mid-stream boom")
+
+        app = build_api_app(middlewares=[api_perf_middleware])
+        app.router.add_post("/v1/responses", handler)
+        async with TestClient(TestServer(app)) as client:
+            with contextlib.suppress(Exception):  # a cut mid-stream reply may surface either way
+                await client.post("/v1/responses")
+
+    asyncio.run(_go())
+    lines = [ln for ln in capture.lines() if "surface=api_server" in ln]
+    assert len(lines) == 1, lines
+    line = lines[0]
+    assert "kind=stream" in line and "status=error" in line and "frames=2" in line
+
+
+def test_sse_writes_emit_nothing_until_the_stream_closes(off):
+    # Gate-off pass-through: no state box, no wrap, nothing logged. (The knob-ON batching is
+    # pinned structurally by the one-line assertions in the real-server tests above.)
     import asyncio
 
     from gateway.platforms.api_server_perf import api_perf_middleware
@@ -333,11 +359,74 @@ def test_sse_writes_emit_nothing_until_the_stream_closes():
     async def handler(request):
         return _Resp()
 
-    async def go():
-        return await api_perf_middleware(_Req(), handler)
-
-    resp = asyncio.run(go())
+    resp = asyncio.run(api_perf_middleware(_Req(), handler))
     assert resp.status == 200  # gate off: middleware passes through, wraps nothing
+    assert off.lines() == []
+
+
+def test_gate_off_builds_a_plain_app_without_the_prepare_hook(off):
+    """Decision 1: with the knob off there is no telemetry surface at all — the
+    on_response_prepare hook is not even registered."""
+    from aiohttp import web
+
+    from gateway.platforms.api_server_perf import build_api_app
+
+    app = build_api_app(middlewares=[])
+    assert len(list(app.on_response_prepare)) == 0
+    assert isinstance(app, web.Application)
+
+
+def test_dashboard_sse_route_records_event_count_not_a_timed_request(capture):
+    """Round-1 review: through BaseHTTPMiddleware, call_next returns Starlette's
+    _StreamingResponse wrapper whose media_type attribute is None — the e74a326fad check
+    (media_type == "text/event-stream") could never fire and timed every dashboard stream as
+    kind=request. This drives the REAL production middleware through a real FastAPI stack and
+    asserts the header-based check: SSE → kind=event-count, no ms (out-of-scope rule: header
+    time says nothing about a stream's duration)."""
+    import asyncio
+
+    asyncio.run(_drive_dashboard_sse_route(capture))
+
+
+async def _drive_dashboard_sse_route(capture):
+    import httpx
+    from fastapi.responses import StreamingResponse
+
+    from hermes_cli import web_server as W
+
+    probe_path = "/__perf_telemetry_sse_probe"
+
+    async def _sse_probe():
+        async def gen():
+            yield b"data: one\n\n"
+            yield b"data: two\n\n"
+        return StreamingResponse(gen(), media_type="text/event-stream")
+
+    W.app.get(probe_path)(_sse_probe)
+    # Hoist above the SPA-fallback {path:path} catch-alls (427 import-time routes; a late
+    # appended one is shadowed and 404s before ever reaching the handler).
+    W.app.router.routes.insert(0, W.app.router.routes.pop())
+
+    try:
+        # Loopback base_url so the Host-header boundary middleware accepts it (the self-test
+        # precedent); the session header answers the auth middleware the SPA itself uses.
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=W.app),
+                                     base_url="http://127.0.0.1") as client:
+            async with client.stream("GET", probe_path,
+                                     headers={W._SESSION_HEADER_NAME: W._SESSION_TOKEN}) as resp:
+                body = b""
+                async for chunk in resp.aiter_bytes():
+                    body += chunk
+                assert resp.status_code == 200
+    finally:
+        W.app.router.routes[:] = [r for r in W.app.router.routes
+                                  if getattr(r, "path", None) != probe_path]
+    assert b"data: one" in body  # the stream really streamed through the real middleware stack
+    lines = [ln for ln in capture.lines() if probe_path in ln]
+    assert len(lines) == 1, lines
+    assert "surface=dashboard" in lines[0] and "kind=event-count" in lines[0]
+    assert " ms=" not in lines[0], lines[0]  # timed-at-header would be the bug
+    assert "status=200" in lines[0]
 
 
 # ── relay: send stamp → settle result ────────────────────────────────────────

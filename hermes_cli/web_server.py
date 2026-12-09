@@ -596,9 +596,11 @@ async def _perf_telemetry_middleware(request: Request, call_next):
         perf_telemetry.finish_http(t0, surface="dashboard", path=path, route=route,
                                    conn=conn, status="error")
         raise
+    # call_next hands back Starlette's _StreamingResponse wrapper whose media_type attribute is
+    # None — the content-type header is the only truth about an SSE lane through BaseHTTPMiddleware.
     perf_telemetry.finish_http(t0, surface="dashboard", path=path, route=route, conn=conn,
                                status=response.status_code,
-                               streaming=(getattr(response, "media_type", "") == "text/event-stream"))
+                               streaming=response.headers.get("content-type", "").startswith("text/event-stream"))
     return response
 
 
