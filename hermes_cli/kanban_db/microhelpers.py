@@ -8,10 +8,8 @@ name, so ``kb._row_get`` / ``_kb._lossy_text`` keep resolving from the facade.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
-import sqlite3
 import subprocess
 from pathlib import Path
 from typing import Any, Optional
@@ -91,53 +89,3 @@ def _head_sha_pair(metadata: Any) -> dict:
     if isinstance(head, str) and head.strip():
         return {"head_sha": head.strip()}
     return {}
-
-
-def _sha256_file(path: Path) -> Optional[str]:
-    """sha256 hex digest of a file on disk; ``None`` when it cannot be read.
-
-    Hashes what is actually stored (not the in-memory source) so a
-    write/copy-time corruption shows up in the recorded digest itself.
-    """
-    digest = hashlib.sha256()
-    try:
-        with open(path, "rb") as fh:
-            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-                digest.update(chunk)
-    except OSError:
-        return None
-    return digest.hexdigest()
-
-
-def backfill_attachment_hashes(conn: sqlite3.Connection, *, dry_run: bool = False) -> dict:
-    """One-time catch-up hashing of ``task_attachments`` rows predating content hashes.
-
-    Runs ONLY when explicitly invoked (``/kanban attach-backfill``), never as
-    an implicit connect-time pass: an implicit rewrite would touch rows on
-    every board startup, and a missing blob must stay visibly NULL because the
-    unhashable row is exactly the anomaly trail reviewers hunt (t_c02edf6e).
-    Existing non-NULL hashes are never recomputed — the stored bytes define
-    the truth, not whatever the path points at today. Returns counts
-    ``{"hashed", "missing", "already"}``.
-    """
-    rows = conn.execute(
-        "SELECT id, stored_path FROM task_attachments WHERE content_hash IS NULL"
-    ).fetchall()
-    hashed = missing = 0
-    for row in rows:
-        digest = _sha256_file(Path(row["stored_path"]))
-        if digest is None:
-            missing += 1
-            continue
-        if not dry_run:
-            conn.execute(
-                "UPDATE task_attachments SET content_hash = ? WHERE id = ?",
-                (digest, row["id"]),
-            )
-        hashed += 1
-    if not dry_run and hashed:
-        conn.commit()
-    already = conn.execute(
-        "SELECT COUNT(*) FROM task_attachments WHERE content_hash IS NOT NULL"
-    ).fetchone()[0]
-    return {"hashed": hashed, "missing": missing, "already": int(already)}
