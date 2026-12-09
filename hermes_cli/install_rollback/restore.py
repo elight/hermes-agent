@@ -240,9 +240,9 @@ def _restore_checkout(record: dict, git_cmd: Optional[list[str]], steps: list[di
         args = ["checkout", "--force", commit]
     argv = (git_cmd or [mf.git_bin()]) + [*args]
     try:
-        cp = subprocess.run(argv, cwd=str(checkout), capture_output=True, text=True,
-                            encoding="utf-8", errors="replace", check=False,
-                            stdin=subprocess.DEVNULL, timeout=_GIT_RESTORE_TIMEOUT)
+        cp = subprocess.run(argv, cwd=str(checkout), capture_output=True, text=True, encoding="utf-8",
+                            errors="replace", check=False, stdin=subprocess.DEVNULL,
+                            timeout=_GIT_RESTORE_TIMEOUT)
         ok = cp.returncode == 0
         detail = f"{' '.join(args[:2])} -> {commit[:12]}" if ok else (cp.stderr or "").strip()[:400]
     except (OSError, subprocess.SubprocessError) as exc:

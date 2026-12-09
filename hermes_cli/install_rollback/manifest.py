@@ -182,9 +182,8 @@ def git_bin() -> str:
 def git_out(cwd: Path, *args: str) -> str | None:
     """stdout of a read-only git command, or None (never raises)."""
     try:
-        cp = subprocess.run([git_bin(), *args], cwd=str(cwd), capture_output=True, text=True,
-                            encoding="utf-8", errors="replace", check=False,
-                            stdin=subprocess.DEVNULL, timeout=_GIT_TIMEOUT)
+        cp = subprocess.run([git_bin(), *args], cwd=str(cwd), capture_output=True, text=True, encoding="utf-8",
+                            errors="replace", check=False, stdin=subprocess.DEVNULL, timeout=_GIT_TIMEOUT)
     except (OSError, subprocess.SubprocessError):
         return None
     return cp.stdout.strip() if cp.returncode == 0 else None
