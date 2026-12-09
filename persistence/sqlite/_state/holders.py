@@ -317,6 +317,126 @@ def _argv_scoped_to_other_home(argv: Sequence[str], db_path: Path) -> bool:
     return other_home_seen
 
 
+def _read_proc_euid(pid: int) -> Optional[int]:
+    """Effective uid of ``pid`` from ``/proc/<pid>/status``; proc-dir owner as fallback.
+
+    ``None`` when neither resolves (pid gone, unreadable status, unmapped uid):
+    callers must treat an unknown uid as NOT provably foreign and keep the
+    fail-closed suspicion.  Tests redirect this module's ``open`` (patch the
+    global via ``monkeypatch.setattr(state_holders, "open", ..., raising=False)``)
+    to read a fake /proc tree instead of the host's.
+    """
+    try:
+        with open(f"/proc/{pid}/status", "rb") as handle:
+            for raw_line in handle:
+                line = raw_line.decode("utf-8", "replace")
+                if line.startswith("Uid:"):
+                    # Uid:\treal\teffective\tsaved\tfs — the kernel DAC-checks the
+                    # second field, so parse exactly that one.
+                    fields = line.split()[1:3]
+                    return int(fields[1]) if len(fields) == 2 else None
+    except (OSError, ValueError):
+        pass
+    try:
+        return os.stat(f"/proc/{pid}").st_uid
+    except OSError:
+        return None
+
+
+def _store_dac_protected(db_path: Path, watched: set[str], candidate_euid: int) -> bool:
+    """True when DAC makes it impossible for the CANDIDATE uid to hold this store.
+
+    Two independent proofs; either one licenses the exclusion. Both are judged
+    against the candidate's effective uid, because DAC binds non-owners: a
+    mode that looks locked still fully admits its owner, so an ancestor or a
+    watched file OWNED by the candidate voids that proof. (Review defect: a
+    root scanner counting the store owner's own 0700 dir / 0600 file as
+    blocking THAT owner dismissed the owner's live gateway from the scan.)
+
+    * traversal — some directory on the store's parent chain grants group AND
+      other no execute bit (``& 0o011 == 0``) AND is not owned by the
+      candidate, so the candidate cannot reach the file at all. ``/tmp``
+      (1777) does not block, but the 0700 pytest/scratch directories below it
+      do; production stores sit behind the 0700 home the same way.
+    * file bits — every existing watched file is 0600-shaped (no group/other
+      bits) AND not owned by the candidate, so ``open()`` by that uid is
+      refused even on a traversable path; the owner opens through its user
+      bits no matter how empty the group/other mask is.
+
+    Anything unreadable counts as NOT protected: the caller stays fail-closed.
+    Accepted assumptions (documented for review): the caller never excludes
+    euid 0 (CAP_DAC_OVERRIDE bypasses DAC); a fd-passing smuggling attack
+    across accounts could theoretically hand a descriptor past DAC, which is
+    the same trust assumption every 0700-home isolation model already makes.
+    """
+    try:
+        directory = os.path.dirname(os.path.realpath(os.fspath(db_path)))
+        chain = [directory]
+        while True:
+            parent = os.path.dirname(directory)
+            if parent == directory or os.stat(parent).st_dev != os.stat(directory).st_dev:
+                break  # filesystem root: its own mode never gates traversal into itself
+            chain.append(parent)
+            directory = parent
+        if any(
+            (st := os.stat(path)).st_mode & 0o011 == 0 and st.st_uid != candidate_euid
+            for path in chain
+        ):
+            return True
+        seen_file = False
+        for candidate in watched:
+            try:
+                st = os.stat(candidate)
+            except FileNotFoundError:
+                continue
+            if st.st_mode & 0o077 or st.st_uid == candidate_euid:
+                return False
+            seen_file = True
+        return seen_file
+    except OSError:
+        return False
+
+
+def _cross_uid_holder_is_excluded(pid: int, db_path: Path, watched: set[str]) -> bool:
+    """True only when the uid and the store's DAC together PROVE this pid cannot hold it.
+
+    A foreign effective uid alone proves nothing if the store is DAC-open; an
+    unresolvable uid proves nothing at all; root proves nothing because
+    CAP_DAC_OVERRIDE ignores DAC entirely. All three keep the suspicion. The
+    DAC proof is judged against this candidate's own uid: the store owner is
+    never dismissed by modes that bind only non-owners.
+    """
+    euid = _read_proc_euid(pid)
+    if euid is None or euid == os.geteuid() or euid == 0:
+        return False
+    return _store_dac_protected(db_path, watched, euid)
+
+
+def _uninspectable_holder_suspicion(
+    pid: int, db_path: Path, watched: set[str]
+) -> Optional[tuple[int, str]]:
+    """Holder record for a hermes-shaped pid whose ``fd`` table could not be read.
+
+    Returns ``None`` when the pid is PROVABLY not a holder of ``db_path``: a
+    foreign effective uid plus the store's DAC rules make an open descriptor
+    impossible, or its argv selects another HERMES home. Field defect: another
+    account's gateway carries no home selector in argv (its HOME lives in its
+    environment), so argv-scoping cannot dismiss it and only the kernel-level
+    uid/DAC proof can — while the same-uid unprovable case stays a holder
+    (that is the safety property).
+    """
+    if _cross_uid_holder_is_excluded(pid, db_path, watched):
+        return None
+    argv = _read_proc_argv(pid)
+    if (
+        argv is None
+        or not _looks_like_hermes(argv)
+        or _argv_scoped_to_other_home(argv, db_path)
+    ):
+        return None
+    return (pid, f"uninspectable holder: {' '.join(argv)[:80]}")
+
+
 _RM_ERROR_MORE_DATA = 234
 _RM_SESSION_KEY_LEN = 33  # CCH_RM_SESSION_KEY + 1
 
@@ -472,14 +592,13 @@ def foreign_state_db_holders(db_path: Path) -> list[tuple[int, str]]:
                 try:
                     fds = os.listdir(fd_dir)
                 except OSError:
-                    argv = _read_proc_argv(pid)
-                    if (
-                        argv is not None
-                        and _looks_like_hermes(argv)
-                        and not _argv_scoped_to_other_home(argv, db_path)
-                    ):
-                        cmdline = " ".join(argv)
-                        holders.append((pid, f"uninspectable holder: {cmdline[:80]}"))
+                    # Cross-uid dismissal lives inside the helper: a foreign-euid
+                    # pid on a DAC-protected store cannot hold it (field defect:
+                    # another account's gateway poisoned every scan); the same-uid
+                    # unprovable case stays fail-closed.
+                    suspicion = _uninspectable_holder_suspicion(pid, db_path, watched)
+                    if suspicion is not None:
+                        holders.append(suspicion)
                     continue
                 for fd in fds:
                     fd_path = f"{fd_dir}/{fd}"

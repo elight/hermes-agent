@@ -398,13 +398,12 @@ def get_current_board() -> str:
         if f.exists():
             # utf-8-sig read fix (ours): tolerate BOM-persisted current-board files.
             val = f.read_text(encoding="utf-8-sig").strip()
-            if val:
-                try:
-                    normed = _normalize_board_slug(val)
-                    if normed and board_exists(normed):
-                        return normed
-                except ValueError:
-                    pass
+            # Same policy as the env candidates via _existing: a tombstoned
+            # slug must not be current (`boards switch <archived>` passes
+            # board_exists; stale pointer = all-is_current, t_c83bbe1e).
+            found = _existing(val)
+            if found:
+                return found
     except OSError:
         pass
     return DEFAULT_BOARD
@@ -4083,6 +4082,7 @@ from hermes_cli.kanban_db_boards import (
     _default_board_display_name,
     _dir_holds_board,
     board_metadata_path,
+    canonical_kanban_db_path,
     create_board,
     list_boards,
     read_board_metadata,

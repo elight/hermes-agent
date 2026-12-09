@@ -15,9 +15,9 @@ reviewer roles post one comment each when a card enters the review lane:
 
 | Role | Profile name (tag) | Notes |
 |---|---|---|
-| Architect 1 | `principal-engineer` | Levi. Keeps its existing profile name. |
-| Architect 2 | `architect2` | Tentative name; if Evan renames it, only the tag changes, never the grammar. |
-| Correctness | `correctness` | Tentative name, same rule. |
+| Architect 1 | `architect-a` | Live profile (Evan ruling 2026-12-04; was the tentative `principal-engineer`). Levi's `principal-engineer` is the decider seat, never a reviewer tag. |
+| Architect 2 | `architect-b` | Live profile (same ruling; was `architect2`). If Evan renames it, only the tag changes, never the grammar. |
+| Correctness | `correctness` | Live profile name, same rename rule. |
 | Test | `test-viewer` | Renamed by Evan 2026-12-04 (`test` is a reserved Hermes profile name); same rule otherwise. |
 
 The auditor is 100% code, no LLM (Evan's rule). A comment that fails any check
@@ -144,18 +144,18 @@ so skills do not be surprised). Severities:
 One per role. These are copied verbatim into the reference checker's self-test
 (`review_format_check.py --self-test`), so they are guaranteed to parse.
 
-### 2.1 `principal-engineer` — Architect 1, two findings + a preamble line
+### 2.1 `architect-a` — Architect 1, two findings + a preamble line
 
 ```
-[principal-engineer] Review of the dispatch retry change, callers-first pass.
+[architect-a] Review of the dispatch retry change, callers-first pass.
 FINDING: hermes_cli/kanban_db_dispatch.py#L2147-L2150 _force_load_skill mutates the shared skill registry instead of a per-run copy, so concurrent reviews cross-load skills; violates Single Responsibility — the claim path should ask, not mutate. must-fix
 FINDING: hermes_cli/kanban_db_dispatch.py#L2224-L2230 the comment says ready and review loops share one budget but nothing enforces it; extract a named Budget class (Extract Class). should-fix
 ```
 
-### 2.2 `architect2` — Architect 2, precedent-first pass
+### 2.2 `architect-b` — Architect 2, precedent-first pass
 
 ```
-[architect2]
+[architect-b]
 FINDING: plugins/kanban/service.py#L88-L104 this re-implements per-profile lock files; hermes_cli/update_lock.py#L595-L620 already solves profile-scoped locking and is used by two other callers — adopt that precedent (Don't Repeat Yourself) or justify in a comment. should-fix
 ```
 
