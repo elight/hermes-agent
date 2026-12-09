@@ -6,8 +6,10 @@ column holds NULL and the reader hydrators re-derive the carrier key
 the migration twin for rows written before that encoding: it NULLs ``reasoning_content`` exactly
 where the encoder would have stored NULL, under the same predicate, in batches.
 
-Lossless by contract: every reader restores the pair from ``reasoning``, so reclamation is invisible
-to replay, repair, browse and export (pinned by tests/persistence_sqlite/housekeeping/test_reasoning_reclaim.py).
+Lossless by contract, assistant-only: every reader restores the pair from ``reasoning`` on the
+rows the encoding covers, so reclamation is invisible to replay, repair, browse and export
+(pinned by tests/persistence_sqlite/housekeeping/test_reasoning_reclaim.py). Non-assistant rows
+are never touched — nothing restores a carrier there, so their equal pairs keep both columns.
 
 Nothing here runs on its own: the reclaim has no auto-wiring and no config flag — an operator runs
 it (``hermes sessions reclaim-reasoning --apply``), which is the approval. No destructive backfill
@@ -34,11 +36,13 @@ DEFAULT_BATCH_ROWS = 5000
 # Wait out a short legitimate writer (the maintenance path opens its own connection).
 _BUSY_TIMEOUT_MS = 30_000
 
-# The exact write-encoding predicate: a non-empty reasoning whose duplicate column repeats it.
-# Empty pairs are load-bearing for round-trip contracts, and the DeepSeek/Kimi thinking pads
-# (reasoning_content ' ' over an empty reasoning) are asymmetric on purpose.
+# The exact write-encoding predicate: a non-empty assistant reasoning whose duplicate column
+# repeats it. Assistant-only, symmetric with the encoder and the restore: no reader re-derives a
+# non-assistant carrier, so NULLing one would destroy its only copy. Empty pairs are
+# load-bearing for round-trip contracts, and the DeepSeek/Kimi thinking pads (reasoning_content
+# ' ' over an empty reasoning) are asymmetric on purpose.
 _DUPLICATE_WHERE = ("reasoning_content IS NOT NULL AND reasoning_content = reasoning "
-                    "AND reasoning != ''")
+                    "AND reasoning != '' AND role = 'assistant'")
 
 
 @dataclass(frozen=True)

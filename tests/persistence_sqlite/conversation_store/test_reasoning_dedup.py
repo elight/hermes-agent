@@ -6,7 +6,7 @@ an equal non-empty pair is stored once (``reasoning`` column kept, ``reasoning_c
 every reader hydrator re-derives the duplicate key, so the dicts consumers see stay byte-identical
 to the pre-encoding shape. These tests pin the encode at the single bind site, the decode at the
 three hydrators, and the preservation of every asymmetry (DeepSeek/Kimi pads, non-equal pairs,
-empty-string pairs).
+empty-string pairs, a stored empty-string carrier, non-assistant equal pairs).
 """
 
 import sqlite3
@@ -76,10 +76,20 @@ def test_thinking_pad_pair_is_stored_verbatim(store):
 
 def test_empty_pair_is_not_deduped(store):
     """'' == '' is not worth a reclaim and the empty-string pair is load-bearing for a
-    contract test pinning reasoning_content='' round trips (test_messages.py)."""
+    contract test pinning reasoning_content='' round trips
+    (tests/contracts/conversation/test_messages.py:127)."""
     holder, path = store
     row_id = append_message(holder, "s1", "assistant", "final", reasoning="", reasoning_content="")
     assert _columns(path, row_id) == ("", "")
+
+
+def test_non_assistant_equal_pair_is_stored_verbatim(store):
+    """The encode is assistant-only (symmetric with the restore): no hydrator re-derives a
+    tool/user row's carrier, so NULLing its duplicate would destroy the only copy."""
+    holder, path = store
+    row_id = append_message(holder, "s1", "tool", "out", reasoning=REASONING,
+                            reasoning_content=REASONING)
+    assert _columns(path, row_id) == (REASONING, REASONING)
 
 
 # --------------------------------------------------------------------------- decode
@@ -111,6 +121,19 @@ def test_pad_row_replay_shape_is_unchanged(store):
     assistant = get_messages_as_conversation(holder, "s1")[-1]
     assert assistant.get("reasoning_content") == " "
     assert "reasoning" not in assistant, "the pad must not fabricate reasoning text"
+
+
+def test_stored_empty_string_carrier_is_never_replaced_by_reasoning(store):
+    """The encode marker is NULL, not falsy: a provider that sent reasoning_content='' beside
+    streamed reasoning stored ('' verbatim), and every reader must hand that '' back — deriving
+    the reasoning text there would fabricate a carrier the producer never wrote."""
+    holder, path = store
+    row_id = append_message(holder, "s1", "assistant", "final", reasoning=REASONING,
+                            reasoning_content="")
+    assert _columns(path, row_id) == (REASONING, ""), "the empty carrier is stored verbatim"
+    conversation = get_messages_as_conversation(holder, "s1")[-1]
+    assert conversation.get("reasoning_content") == ""
+    assert get_messages(holder, "s1")[-1].get("reasoning_content") == ""
 
 
 def test_legacy_stored_pair_still_round_trips(store):
@@ -170,6 +193,7 @@ def test_encode_matrix(reasoning, rc, expected):
 @pytest.mark.parametrize("msg,expected_rc", [
     ({"role": "assistant", "reasoning": "r"}, "r"),
     ({"role": "assistant", "reasoning": "r", "reasoning_content": "x"}, "x"),
+    ({"role": "assistant", "reasoning": "r", "reasoning_content": ""}, ""),
     ({"role": "assistant", "reasoning": ""}, None),
     ({"role": "assistant", "reasoning_content": " "}, " "),
     ({"role": "user", "reasoning": "r"}, None),

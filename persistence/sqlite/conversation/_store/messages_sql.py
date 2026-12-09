@@ -102,6 +102,8 @@ def encode_reasoning_content_columns(reasoning: Any, reasoning_content: Any) -> 
     column exactly, and every reader hydrator restores the key via ``derive_reasoning_content``.
     Empty pairs and non-equal pairs are stored verbatim — the DeepSeek/Kimi thinking pads (a single-space
     ``reasoning_content`` over an empty reasoning) are asymmetric on purpose and must survive untouched.
+    Callers apply this to ASSISTANT rows only: the restore is assistant-only, so a non-assistant NULL
+    would have no inverse.
     """
     if reasoning_content is not None and reasoning_content == reasoning and reasoning_content != "":
         return reasoning, None
@@ -112,13 +114,15 @@ def derive_reasoning_content(msg: dict) -> None:
     """Inverse of ``encode_reasoning_content_columns`` at read time: a stored-once reasoning row
     (duplicate column NULL, canonical column set) hands back the dict the producer wrote, so replay,
     repair adoption and browse/export all see the pre-encoding shape. Assistant rows only — a tool or
-    user row's NULLs are not an encoding, and deriving there would fabricate a carrier. Empty canonical
+    user row's NULLs are not an encoding, and deriving there would fabricate a carrier. An assistant
+    row that stored reasoning with NO carrier is column-identical to the fold marker and derives the
+    carrier too (the encoding has no provenance bit; measured zero such live rows). Empty canonical
     text never derived (mirrors the encoder's non-empty rule); a stored ``reasoning_content`` of any
-    value, including the single-space pad, is never overwritten."""
+    value, including the single-space pad and the empty string, is never overwritten."""
     if msg.get("role") != "assistant":
         return
     reasoning = msg.get("reasoning")
-    if reasoning and not msg.get("reasoning_content"):
+    if reasoning and msg.get("reasoning_content") is None:
         msg["reasoning_content"] = reasoning
 
 

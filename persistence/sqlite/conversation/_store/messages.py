@@ -208,8 +208,12 @@ def _message_row_params(holder: StoreHolder, session_id: str, role: str, msg: di
     }
     # One stored copy of an identical reasoning pair (t_3e2947b0): the reasoning_content column
     # carries only text the reasoning column does not already hold; hydrators re-derive the rest.
-    reasoning_pair = encode_reasoning_content_columns(
-        _scrub_surrogates(_reasoning("reasoning")), _scrub_surrogates(_reasoning("reasoning_content")))
+    # Assistant-only, symmetric with the restore: nothing re-derives a non-assistant carrier, so
+    # NULLing one would destroy its only copy.
+    _reasoning_pair = (_scrub_surrogates(_reasoning("reasoning")),
+                       _scrub_surrogates(_reasoning("reasoning_content")))
+    reasoning_pair = (encode_reasoning_content_columns(*_reasoning_pair) if role == "assistant"
+                      else _reasoning_pair)
     return (session_id, role, encoded_content, msg.get("tool_call_id"),
         encoded_tool_calls, encoded_tool_name,
         msg.get("effect_disposition"), message_timestamp, msg.get("token_count"), msg.get("finish_reason"),

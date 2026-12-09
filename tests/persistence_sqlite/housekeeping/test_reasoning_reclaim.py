@@ -58,6 +58,10 @@ def seeded(tmp_path):
             "INSERT INTO messages (session_id, role, content, timestamp, reasoning,"
             " reasoning_content, active) VALUES ('s2', 'assistant', 'e', 3.0, NULL, 'rc only', 1)",
             ).lastrowid
+        rows["legacy_tool_equal"] = conn.execute(
+            "INSERT INTO messages (session_id, role, content, timestamp, reasoning,"
+            " reasoning_content, active) VALUES ('s2', 'tool', 'f', 4.0, ?, ?, 1)",
+            (BLOB, BLOB)).lastrowid
         conn.commit()
     yield path, rows
     holder.close()
@@ -112,6 +116,30 @@ def test_apply_nulls_exactly_the_equal_pairs(seeded):
     assert _columns(path, rows["empty_pair"]) == ("", "")
     assert _columns(path, rows["user"]) == (None, None)
     assert _columns(path, rows["legacy_rc_only"]) == (None, "rc only")
+    # Non-assistant rows are outside the encoding: readers never restore a carrier there,
+    # so NULLing one would destroy the only copy. The equal pair must survive verbatim.
+    assert _columns(path, rows["legacy_tool_equal"]) == (BLOB, BLOB)
+
+
+def test_non_assistant_equal_pair_survives_reclaim_with_reader_parity(seeded):
+    """The defect the assistant-only predicate pins: a tool row's equal pair has NO restore
+    surface, so the reclaim must leave it alone — columns AND every reader dict unchanged."""
+    path, rows = seeded
+    estimate = estimate_reasoning_duplicates(path)
+    assert estimate.rows == 1 and estimate.min_id != rows["legacy_tool_equal"], \
+        "the estimate must count only the assistant legacy row"
+    holder = StoreHolder(db_path=path)
+    before = get_messages(holder, "s2")
+    holder.close()
+    reclaim_reasoning_duplicates(path, dry_run=False)
+    assert _columns(path, rows["legacy_tool_equal"]) == (BLOB, BLOB)
+    holder = StoreHolder(db_path=path)
+    after = get_messages(holder, "s2")
+    holder.close()
+    tool_dicts = [m for m in after if m.get("role") == "tool" and m.get("reasoning_content") is not None]
+    assert tool_dicts and all(m["reasoning_content"] == BLOB for m in tool_dicts), \
+        "the browse/export carrier on the tool row must survive the reclaim"
+    assert after == before
 
 
 def test_reclaim_is_idempotent(seeded):
