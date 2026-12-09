@@ -112,6 +112,20 @@ def test_non_reviewer_comment_does_not_clear(conn, caplog):
         assert staleness.warn_stale_reviews(conn, THRESHOLD) == 1
 
 
+def test_human_reopen_resets_the_review_clock(conn, caplog):
+    # Regression (t_ab9fa6f0): the scanner listed the phantom kind
+    # "reopened_review"; the kernel's reopen writes "review_reopened"
+    # (kanban_db.reopen_review_task), so the human's reopen never counted
+    # as review activity and the aged review_requested warned anyway.
+    tid = _in_review(conn)
+    _age_review_requested(conn, tid, THRESHOLD + 60)
+    kb._append_event(conn, tid, "review_reopened", None)
+    conn.commit()
+    with caplog.at_level(logging.WARNING):
+        assert staleness.warn_stale_reviews(conn, THRESHOLD) == 0
+    assert staleness.STALE_TOKEN not in caplog.text
+
+
 def test_done_task_is_silent(conn, caplog):
     tid = _in_review(conn)
     _age_review_requested(conn, tid, THRESHOLD + 60)

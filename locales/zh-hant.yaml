@@ -646,6 +646,7 @@ gateway:
     smart_deny_heading: "⚠️ **智慧拒絕 — 擁有者覆寫僅限單次操作：**"
     timed_out_notice: "⌛ 批准已逾時（{window}）— 指令「未」執行。如果你仍需要，請再要求我試一次，或在 config.yaml 中提高 approvals.timeout。"
     timed_out_card_body: "{notice}\n```\n{command}\n```"
+    restart_cancelled_notice: "⚠️ 上一次執行的批准請求 `{request_id}` 已取消：Hermes 在等待期間重新啟動，指令「未」執行。目前沒有待批事項——如果你仍需要，請重新發起請求。"
     action_once: "允許一次"
     action_session: "允許本次工作階段"
     action_always: "永久允許"
@@ -1396,6 +1397,7 @@ platform:
       legend_session: "🌀 = 本次工作階段批准"
       legend_always: "♾️ = 永久批准"
       legend_deny: "❎ = 拒絕"
+      vanished_notice: "⚠️ 請求 `{request_id}` 的批准卡片在本房間中已遺失（它曾被接收，隨後變得無法讀取）。任何指令均未執行。你仍可使用 `!approve`（執行一次）或 `!deny` 回應；否則這次批准會自行逾時。"
       invalid_reaction: "此反應對這個批准提示無效。"
       expired: "此批准提示已逾期。若仍要批准，請重新執行該指令。"
     picker:

@@ -11,14 +11,19 @@ from unittest.mock import patch
 import pytest
 
 @pytest.fixture
-def store(tmp_path, monkeypatch):
+def store(tmp_path, monkeypatch, request):
     """A cron.suggestions module bound to an isolated HERMES_HOME."""
     home = tmp_path / ".hermes"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
     import hermes_constants
-    importlib.reload(hermes_constants)
     import cron.suggestions as s
+    from tests._fixtures.module_state import snapshot_for_restore
+
+    # Undo the reload on teardown so later tests keep their import-time
+    # module identities (see tests/_fixtures/module_state).
+    request.addfinalizer(snapshot_for_restore(hermes_constants, s))
+    importlib.reload(hermes_constants)
     importlib.reload(s)
     return s
 
@@ -52,12 +57,17 @@ class TestStore:
         assert explicit_file.exists()
         assert not (profile_home / "cron" / "suggestions.json").exists()
 
-    def test_profile_override_routes_writes_to_current_home(self, tmp_path):
+    def test_profile_override_routes_writes_to_current_home(self, tmp_path, request):
         from hermes_constants import (
             reset_hermes_home_override,
             set_hermes_home_override,
         )
         import cron.suggestions as suggestions_mod
+        from tests._fixtures.module_state import snapshot_for_restore
+
+        # Undo the reload below on teardown so later tests keep their
+        # import-time module identities (see tests/_fixtures/module_state).
+        request.addfinalizer(snapshot_for_restore(suggestions_mod))
 
         profile_a = tmp_path / "profile-a"
         profile_b = tmp_path / "profile-b"
