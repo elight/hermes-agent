@@ -67,6 +67,7 @@ If a skill is missing from this list but present in the repo, the catalog is reg
 
 | Skill | Description | Path |
 |-------|-------------|------|
+| [`forget`](../user-guide/skills/bundled/note-taking/note-taking-forget.md) | Forget a topic across all five stores and prove it in chat. | `note-taking/forget` |
 | [`obsidian`](../user-guide/skills/bundled/note-taking/note-taking-obsidian.md) | Read, search, create, and edit notes in the Obsidian vault. | `note-taking/obsidian` |
 
 ## productivity
