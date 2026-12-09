@@ -277,7 +277,7 @@ def test_sse_stream_on_real_server_reports_frames_and_ttfb(capture):
                 await resp.write(f"data: frame {i}\n\n".encode())
                 if not frames_at_first_write:
                     frames_at_first_write.append(len(capture.lines()))  # nothing logged mid-stream
-                await asyncio.sleep(0.05)  # spread the stream so ttfb < total is meaningful
+                await asyncio.sleep(0.05)  # health: allow HX013 -- the spread IS the behaviour under test: ttfb_ms must be measured strictly inside the stream window
             await resp.write_eof()
             return resp
 
