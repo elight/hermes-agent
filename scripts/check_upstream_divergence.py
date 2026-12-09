@@ -121,9 +121,9 @@ def _ci(root: Path, args: argparse.Namespace, ledger: list[ud.Entry]) -> int:
         print("✗ divergence gate: PR record carries no base sha — cannot measure the diff")
         return 1
     try:
-        touched = ud.changed_files(root, base_sha, sha)
+        touched = ud.pr_changed_files(root, base_sha, sha)
     except ud.LedgerError as exc:
-        print(f"✗ divergence gate: cannot diff PR head against its base: {exc}")
+        print(f"✗ divergence gate: cannot diff the PR against its merge base: {exc}")
         return 1
     hits = ud.intersect(ledger, touched)
     if not hits:
