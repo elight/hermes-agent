@@ -561,6 +561,23 @@ def _neutralize_gateway_guard_spawn(request, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _neutralize_cpu_load_guard(monkeypatch):
+    """Pin the CPU-load dispatch guards (t_bf3a5f0f) off for every test.
+
+    Both the kanban CPU lane and the cron tick hold classify ``load1/cores``
+    from ``/proc/loadavg`` — and that file is HOST-wide (containers share it).
+    Left live, a busy CI runner would silently shrink spawn budgets and flip
+    cron ticks to held: results would ride the runner's load, not the test.
+    Thresholds of 99 make every plausible load ``ok``. Guard tests script the
+    seams directly (``host_pressure.cpu_pressure_level``,
+    ``cron.scheduler_tick._cpu_pressure_level``) or ``setenv`` their own
+    thresholds — an in-test monkeypatch runs after this fixture and wins.
+    """
+    monkeypatch.setenv("HERMES_CPU_GUARD_ELEVATED", "99")
+    monkeypatch.setenv("HERMES_CPU_GUARD_CRITICAL", "99")
+
+
+@pytest.fixture(autouse=True)
 def _neutralize_git_safe_directory_read(request, monkeypatch):
     """Skip the ``git config --get-all safe.directory`` pre-read in ``noninteractive_git_env()``.
 

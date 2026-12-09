@@ -46,6 +46,71 @@ def _config_memory_max_mb() -> int:
         return _DEFAULT_MEMORY_MAX_MB
 
 
+# Scope CPU weight (t_bf3a5f0f): the 2026-12-09 voice-path incident was a
+# worker-scope launch convoy that starved the gateway/serve slice. Worker
+# scopes ask for half the default weight so the scheduler lets interactive
+# hermes units run first UNDER CONTENTION; an idle host never consults
+# weights, so there is no idle cost.
+_DEFAULT_WORKER_CPU_WEIGHT = 50
+_MAX_CPU_WEIGHT = 10000
+# Flipped True by the systemd-run probe when the host's systemd rejects
+# ``CPUWeight=`` (cpu controller not available for transient scopes); the
+# drop is sticky for the process lifetime, same pattern as
+# ``_SYSTEMD_RUN_NO_EXPAND`` for ``--expand-environment``.
+_CPU_WEIGHT_REJECTED = False
+
+
+def _worker_cpu_weight() -> int:
+    """``process.worker_cpu_weight`` from config.yaml; 0 disables the property.
+
+    Runtime knob without a DEFAULT_CONFIG entry (same doctrine as
+    ``terminal.local_memory_max_mb``): unset/unreadable reads 50; values are
+    clamped into systemd's 1..10000 range.
+    """
+    try:
+        from hermes_cli.config import cfg_get, read_raw_config
+
+        value = cfg_get(read_raw_config(), "process", "worker_cpu_weight")
+        if value is None:
+            return _DEFAULT_WORKER_CPU_WEIGHT
+        weight = int(value)
+    except Exception:  # health: allow BLE001 -- config reads raise arbitrarily on broken files; every registry path must fall back, never crash (same doctrine as _config_memory_max_mb)
+        return _DEFAULT_WORKER_CPU_WEIGHT
+    if weight <= 0:
+        return 0
+    return min(weight, _MAX_CPU_WEIGHT)
+
+
+def cpu_weight_properties() -> list[str]:
+    """``--property CPUWeight=...`` argv fragment for worker/probe scopes.
+
+    Empty when disabled (config 0 / non-positive) or once the probe has seen
+    this host's systemd reject the property.
+    """
+    if _CPU_WEIGHT_REJECTED:
+        return []
+    weight = _worker_cpu_weight()
+    if weight <= 0:
+        return []
+    return ["--property", f"CPUWeight={weight}"]
+
+
+def note_cpu_weight_rejection(stderr: bytes) -> bool:
+    """True when a failed ``systemd-run`` stderr shows it rejected ``CPUWeight=``.
+
+    Sticky-drop on the first sighting (re-probes keep it dropped) so hosts
+    without the cpu controller keep spawning scoped workers, just unweighted.
+    """
+    global _CPU_WEIGHT_REJECTED
+    if _CPU_WEIGHT_REJECTED or b"CPUWeight" not in (stderr or b""):
+        return False
+    _CPU_WEIGHT_REJECTED = True
+    logger.warning(
+        "systemd-run rejected CPUWeight= (cpu controller unavailable?); "
+        "worker scopes launch unweighted for this process lifetime")
+    return True
+
+
 def _worker_memory_max_bytes() -> int:
     """Finite per-job cgroup limit that can never widen host risk.
 

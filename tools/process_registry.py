@@ -12,7 +12,6 @@ import os
 import platform
 import shlex
 import signal
-import stat
 import subprocess
 import tempfile
 import threading
@@ -47,8 +46,11 @@ from tools.process_registry_cgroup import (
     ProcessScopeOomMixin,
     _stop_systemd_unit,
     _worker_memory_max_bytes,
+    cpu_weight_properties,
+    note_cpu_weight_rejection,
     runs_under_supervised_gateway as _runs_under_supervised_gateway,
 )
+from tools.process_registry_bus_env import systemd_user_bus_env as _systemd_user_bus_env
 from tools.process_registry_wait import max_wait_timeout, process_deadline_floor
 from tools.process_registry_run_jobs import ProcessRunJobsMixin, stamp_run_ownership
 
@@ -134,71 +136,30 @@ def _systemd_scope_argv(binary: str, unit_name: str, *argv: str) -> list[str]:
     ``MemorySwapMax=0`` makes ``MemoryMax`` lethal: with swap allowed, a runaway at the
     cap thrashes (reclaim stalls, host-wide IO pressure) instead of being OOM-killed —
     measured live on a swap-enabled host where a scope sat pinned at 4 GiB for a full
-    minute (t_0deb97a1). No swap means the cap throttles, exactly like the unit cgroup."""
+    minute (t_0deb97a1). No swap means the cap throttles, exactly like the unit cgroup.
+    ``CPUWeight=`` (config ``process.worker_cpu_weight``, default 50) makes worker
+    scopes yield CPU to the gateway/serve slice under contention (t_bf3a5f0f);
+    dropped automatically on hosts whose systemd rejects the property."""
     no_expand = ["--expand-environment=no"] if _SYSTEMD_RUN_NO_EXPAND else []
     return [
         binary, "--user", "--scope", "--quiet", *no_expand, "--unit", unit_name, "--collect",
         "--property", "MemoryAccounting=yes",
         "--property", f"MemoryMax={_worker_memory_max_bytes()}",
         "--property", "MemorySwapMax=0",
+        *cpu_weight_properties(),
         "--", *argv,
     ]
 
 
-def _default_user_runtime_dir() -> Path:
-    """``/run/user/<uid>``; a function so tests can point it at a temp dir with a real socket."""
-    return Path(f"/run/user/{os.getuid()}")  # windows-footgun: ok — only reached behind the _IS_LINUX gate in systemd_user_bus_env
-
-
-def _secure_user_runtime_dir(path: Path) -> bool:
-    """Accept only an absolute, owned, non-writable real directory."""
-    try:
-        metadata = path.lstat()
-        return (
-            path.is_absolute()
-            and stat.S_ISDIR(metadata.st_mode)
-            and metadata.st_uid == os.getuid()  # windows-footgun: ok — only reached behind the _IS_LINUX gate in systemd_user_bus_env
-            and metadata.st_mode & 0o022 == 0
-        )
-    except OSError:
-        return False
-
-
 def systemd_user_bus_env(base_env: Optional[dict[str, str]] = None) -> dict[str, str]:
-    """Build an environment that can reach this user's lingering systemd manager.
-
-    System-level gateway units run as an unprivileged ``User=`` but normally do
-    not inherit login-session variables.  When the conventional runtime
-    directory is owned by this uid and its bus exists, derive the two standard
-    variables.  Derived fresh on every call rather than adopted once at boot:
-    linger may be enabled after the gateway started (existing installs), so
-    the bus can appear later and the probe's failure TTL must be able to
-    recover (#104893).
-    The returned copy is passed explicitly to the probe and every scoped spawn;
-    ``os.environ`` is left unchanged.
-    """
-    env = dict(os.environ if base_env is None else base_env)
-    if not _IS_LINUX:
-        return env
-    configured = env.get("XDG_RUNTIME_DIR")
-    if configured and _secure_user_runtime_dir(Path(configured)):
-        runtime_dir = Path(configured)
-    else:
-        runtime_dir = _default_user_runtime_dir()
-        if not _secure_user_runtime_dir(runtime_dir):
-            return env
-
-    bus_path = runtime_dir / "bus"
-    try:
-        bus_metadata = bus_path.lstat()
-    except OSError:
-        return env
-    if not stat.S_ISSOCK(bus_metadata.st_mode) or bus_metadata.st_uid != os.getuid():  # windows-footgun: ok — behind the _IS_LINUX gate above
-        return env
-
-    env["XDG_RUNTIME_DIR"] = str(runtime_dir)
-    env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus_path}"
-    return env
+    """Re-export shim — the derivation moved to ``tools.process_registry_bus_env``
+    (t_bf3a5f0f FILE_LINES carve). Kept as a call-through wrapper (not a bare
+    name re-export) so spawn/probe call sites resolve the CURRENT module
+    attribute: tests patch ``process_registry.systemd_user_bus_env`` to observe
+    or neutralize the env every scoped spawn carries. Derivation-internal
+    seams (``_default_user_runtime_dir``) live in the new module; tests of
+    the derivation patch it there."""
+    return _systemd_user_bus_env(base_env)
 
 
 def _systemd_scope_cached() -> Optional[bool]:
@@ -236,7 +197,7 @@ def _systemd_run_user_scope_available() -> bool:
                 if binary:
                     # Unique unit avoids collisions; the timeout bounds D-Bus.
                     probe_unit = f"hermes-probe-scope-{os.getpid()}-{uuid.uuid4().hex[:8]}"
-                    for _attempt in range(2):
+                    for _attempt in range(3):
                         result = subprocess.run(
                             _systemd_scope_argv(binary, probe_unit, "/bin/sh", "-c", "exit 0"),
                             stdin=subprocess.DEVNULL, capture_output=True,
@@ -244,11 +205,17 @@ def _systemd_run_user_scope_available() -> bool:
                             env=systemd_user_bus_env(),
                             check=False,
                         )
-                        if not (result.returncode and _SYSTEMD_RUN_NO_EXPAND
-                                and b"expand-environment" in (result.stderr or b"")):
+                        if not result.returncode:
                             break
-                        # systemd < 254 rejects the option: drop it and probe again.
-                        _SYSTEMD_RUN_NO_EXPAND = False
+                        stderr = result.stderr or b""
+                        if _SYSTEMD_RUN_NO_EXPAND and b"expand-environment" in stderr:
+                            # systemd < 254 rejects the option: drop it and probe again.
+                            _SYSTEMD_RUN_NO_EXPAND = False
+                            continue
+                        if note_cpu_weight_rejection(stderr):
+                            # No cpu controller: drop CPUWeight and probe again (t_bf3a5f0f).
+                            continue
+                        break
                     available = result.returncode == 0
                     if not available:
                         logger.debug(
