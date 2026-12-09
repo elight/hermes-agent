@@ -36,6 +36,19 @@ def validate_contract(value: str | None) -> str:
     return value
 
 
+def is_pr_contract(value: str | None) -> bool:
+    """True when the contract names a PR deliverable — ``pr-merged``,
+    ``OWNER/REPO``, or an exact PR URL — i.e. the card is in the ship chain
+    and a deployer seat has a real PR to merge. Empty/NULL (rows predating
+    the contract column) and ``local-only`` are not: their review
+    completions stay terminal (t_d182d502 — handing a local-only card to
+    the deployer parked it on a merge leg that could never be satisfied).
+    Same predicate the deliverable floor defers on (kanban_deliverable_gate).
+    """
+    stripped = (value or "").strip()
+    return bool(stripped) and stripped != "local-only"
+
+
 def _api(endpoint: str, *, query: str | None = None, paginate: bool = False,
          profile_home: str | None = None):
     command = ["gh", "api", endpoint, "--hostname", "github.com"]
