@@ -14,6 +14,7 @@ import logging
 import socket
 import threading
 import time
+import uuid
 from typing import Any, Callable
 
 from tui_gateway import server
@@ -387,6 +388,46 @@ class WSTransport:
             await self._ws.close(code=code)
         except Exception as exc:
             _log.debug("ws close after %s failed peer=%s error=%s", reason, self._peer, exc)
+
+
+# The private envelope key carrying the receipt stamp to the gateway admission line
+# (``gateway.session_controls.dispatch``). Server-stamped on the read loop AFTER parse, so a
+# client-supplied value never survives. It rides the JSON-RPC envelope, not ``params``: the
+# closed param contract (canonical pydantic, legacy typed) keeps refusing ``_ws_corr`` there,
+# so the stamp can never reach the stored admission payload.
+_WS_SUBMIT_CORR_KEY = "_ws_corr"
+_WS_LOG_SESSION_CAP = 64
+
+
+def _note_submit_receipt(req: Any, peer: str, authority: bool) -> None:
+    """Stamp one ``prompt.submit`` frame with a fresh corr id and log its receipt on ONE
+    INFO line (t_23753f55, wiki voice-gap-server-side-2026-12-09 fix 3).
+
+    The voice lane's 11.7 s dead gap (transcript back -> first turn activity) had no
+    server-side timestamp at ws message receipt, so renderer time, ws-hop time and dispatch-
+    queue time were inseparable. The gateway admission line (``gateway.session_controls``)
+    repeats this corr id, which splits the leg into (frame left the renderer -> here) and
+    (here -> admission). Only the turn-bearing verb is observed, and only when a session
+    authority is attached: a legacy-dispatch backend never sees the private key. The stamp
+    lands on the envelope AFTER parse — a client-supplied key is overwritten, params are
+    never touched — and the user's words never reach the log.
+    """
+    if not authority or not isinstance(req, dict) or req.get("method") != "prompt.submit":
+        return
+    corr = uuid.uuid4().hex[:10]
+    req[_WS_SUBMIT_CORR_KEY] = corr
+    params = req.get("params")
+    if isinstance(params, dict):
+        session = str(params.get("session_id"))[:_WS_LOG_SESSION_CAP]
+        text = params.get("text")
+        chars = len(text) if isinstance(text, str) else -1
+        voice = 1 if params.get("voice_turn") else 0
+    else:
+        # Malformed params: refuse gracefully downstream as invalid_params, but the refused
+        # submit is still a receipt on the leg — log it with what we know.
+        session, chars, voice = "?", -1, 0
+    _log.info("ws prompt.submit received peer=%s corr=%s session=%s chars=%d voice=%s",
+              peer, corr, session, chars, voice)
 
 
 def _ws_peer_label(ws: Any) -> str:
@@ -803,6 +844,7 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
                               "id": req_id}, "send_failed_after_heartbeat",
                              "ws heartbeat reply send failed peer=%s id=%s", peer, req_id)
                 continue
+            _note_submit_receipt(req, peer, authority_connection is not None)
             await _queue_request(req)
     except _SendFailed:
         pass
