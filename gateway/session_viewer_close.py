@@ -24,8 +24,13 @@ from functools import partial
 from gateway.session_history_mount import is_history_mount
 from gateway.session_persistence import authority_persistence
 from persistence.core.errors import AuthorityRefusal
+from agent import loop_stall
 
 logger = logging.getLogger(__name__)
+
+# Re-arm step when a live managed worker pins the session (t_a2028186): short enough that the close
+# lands soon after the attempt settles, long enough not to spin on a wedged run.
+_LIVE_WORK_REARM_S = 60.0
 
 
 def _physical_target(authority, session_id):
@@ -127,12 +132,18 @@ def cancel_persisted_close(authority, session_id):
     forget_persisted_close(authority, session_id, record)
 
 
+def persisted_closes(authority):
+    """Blocking snapshot only; installation and deletion belong to the owner loop."""
+    return dict(authority_persistence(authority).runtime.viewer_closes())
+
+
 def rearm_persisted_closes(authority):
     """Boot/serve recovery, after the local sessions are restored: every stored close whose session
     is mounted with no viewer goes back to ``pending_closes``. The caller schedules the drain, whose
     idle point (after any queued turn; never past an ``unknown`` one) completes it. Returns the ids."""
+    stored = persisted_closes(authority)
     armed = []
-    for session_id, record in authority_persistence(authority).runtime.viewer_closes():
+    for session_id, record in stored.items():
         live = authority.sessions.get(session_id)
         if live is None or is_history_mount(live):
             continue  # not restored (paused, retired): left stored for a later recovery
@@ -226,11 +237,16 @@ def arm_startup_orphan_closes(authority, session_ids):
     that reattaches keeps it open; a fired close still waits for the queued input to settle.
     An idle classic CLI only redials on its next call, so a session idle less than the legacy
     sweep's TTL waits out the rest of it, as that sweep did, before its grace starts to count."""
-    grace = orphan_close_grace(authority, startup=True)
-    for session_id in session_ids:
-        if grace and session_id not in authority.pending_closes and orphan_candidate(authority, session_id):
-            delay = max(grace, STARTUP_IDLE_S - _idle_s(authority, session_id))
+    for session_id, delay in startup_orphan_delays(authority, session_ids).items():
+        if session_id not in authority.pending_closes:
             arm_orphan_close(authority, session_id, 'startup_orphan_reap', delay)
+
+
+def startup_orphan_delays(authority, session_ids):
+    """Blocking config/candidate/idle reads, without touching any live timer or session."""
+    grace = orphan_close_grace(authority, startup=True)
+    return {sid: max(grace, STARTUP_IDLE_S - _idle_s(authority, sid))
+            for sid in session_ids if grace and orphan_candidate(authority, sid)}
 
 
 def cancel_orphan_close(authority, session_id):
@@ -243,6 +259,20 @@ def _fire_orphan_close(authority, session_id, reason):
     authority.orphan_closes.pop(session_id, None)
     live = authority.sessions.get(session_id)
     if live is None or live.subscribers or session_id in authority.pending_closes or _stopping(authority):
+        return
+    if session_id in getattr(authority, '_managed_workers', {}) or \
+            session_id in getattr(authority, '_managed_spawning', {}):
+        # A live managed worker (or a turn still spawning) means a card attempt owns this session:
+        # its claim, not a vanished viewer, decides when it ends. Firing now would persist a close
+        # that boot recovery settles as interrupted across a restart (t_a2028186). Re-arm; the
+        # attempt's own settlement (or the dispatcher's reclaim) opens the way.
+        arm_orphan_close(authority, session_id, reason, _LIVE_WORK_REARM_S)
+        return
+    if loop_stall.in_post_stall_window():
+        # The grace timer may have been scheduled long before a stall, and fire the instant the loop
+        # breathes — deciding on client state the stall invalidated. Wait the window out (t_a2028186).
+        remaining = loop_stall.post_stall_grace_s() - loop_stall.seconds_since_stall()
+        arm_orphan_close(authority, session_id, reason, max(0.25, remaining))
         return
     # The persisted pending close a viewer's own close uses: it completes once the turn settles, and
     # survives a restart. Never ``close_viewer_session``: that would interrupt the delegations.

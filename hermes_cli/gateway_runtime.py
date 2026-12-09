@@ -393,10 +393,22 @@ _REPLACE_FAILED_DETAIL = "an older Hermes gateway still owns this profile after 
 _RETIRING = frozenset({"idle_exit", "replaced"})
 
 
+def run_elsewhere_verdict(home: str | Path) -> GatewayDiscovery | None:
+    """``inaccessible``/``profile_runs_elsewhere`` when a plugin runs the profile at *home* elsewhere."""
+    from hermes_cli.profiles_run_elsewhere import run_elsewhere_for_home
+    if (elsewhere := run_elsewhere_for_home(home)) is None:
+        return None
+    return GatewayDiscovery("inaccessible", reason_code="profile_runs_elsewhere", detail=elsewhere.message()[:500])
+
+
 def _observe_replacing_stale(home: Path, deadline: float, replaced: set[Path]) -> GatewayDiscovery:
     """Discovery, except that a gateway an older Hermes left on this home is stopped once (like
-    ``hermes gateway stop``) and reported as retiring; a refusal keeps ``incompatible`` + its remedy."""
+    ``hermes gateway stop``) and reported as retiring; a refusal keeps ``incompatible`` + its remedy.
+    A profile a plugin runs elsewhere is refused before discovery, so ``ensure`` neither starts it
+    nor attaches to a host gateway that has not dropped it yet."""
     from hermes_cli.gateway_runtime_service import remaining
+    if (refused := run_elsewhere_verdict(home)) is not None:
+        return refused
     observed = discover_gateway_endpoint(home, timeout=remaining(deadline))
     if observed.state != "incompatible" or observed.reason_code != "runtime_protocol":
         return observed
@@ -416,14 +428,17 @@ def ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None = 
     """Ensure once; pending remains pending at deadline.
 
     ``timeout`` None: :data:`DEFAULT_ENSURE_TIMEOUT`, extended while the pending start's owner keeps
-    burning CPU (a starved host), never past ``gateway_runtime_progress.MAX_ADAPTIVE_TIMEOUT``. An
-    explicit ``timeout`` is a hard deadline (``hermes_cli.gateway_runtime_progress``).
+    burning CPU (a starved host), never past ``gateway_runtime_progress.MAX_ADAPTIVE_TIMEOUT`` — the
+    one exception being a multiplexer root this call awaits whose boot is recent, which pays its boot
+    budget instead (``gateway_runtime_progress``). An explicit ``timeout`` is a hard deadline
+    (``hermes_cli.gateway_runtime_progress``).
 
     Never installs anything. The one owner it replaces is a gateway an older Hermes left running on
     this install's own home (``incompatible``/``runtime_protocol``, the upgrade case): it is stopped
     the way ``hermes gateway stop`` stops it, once, and the current one started like any absent
     owner. Another install's or a newer Hermes's gateway stays refused, with the reason in ``detail``
-    (``hermes_cli.gateway_runtime_replace``).
+    (``hermes_cli.gateway_runtime_replace``). A profile a plugin runs elsewhere is never started or
+    attached to (``inaccessible``/``profile_runs_elsewhere``, the profile and plugin in ``detail``).
 
     A successful service command or Popen is not session readiness. After an
     owner/start request is observed this invocation never launches another.
@@ -464,13 +479,16 @@ def ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None = 
             # starting (a wedged READY gateway, which may spin forever) is never sampled: its control
             # timeout is a deadline, as before. A progressing owner moves this loop's deadline, and a
             # macOS launchd job's, whose poll() would otherwise stop reporting an exit at the old one.
-            deadline = runway.extend(tuple(waiting), child)
+            # Homes other than this profile's own are multiplexer roots: a freshly-booting one pays
+            # its boot budget, not the single-start cap (gateway_runtime_progress).
+            deadline = runway.extend(tuple(waiting), child, tuple(p for p in waiting if p != home))
             if isinstance(child, GatewayJob):
                 child.extend_deadline(deadline)
             # Poll BEFORE discovering: an exit observed first, then "absent", cannot be a child that
             # published its owner a moment later. A winning racer shows up as starting/ready instead.
             status = child.poll() if child is not None else None
-            observed = _observe_replacing_stale(home, deadline, replaced)
+            # The home as given too: resolving a link can lead out of the root, past its marker.
+            observed = run_elsewhere_verdict(profile_home) or _observe_replacing_stale(home, deadline, replaced)
             if observed.reason_code == "control_timeout":
                 continue  # the probe used its whole budget; the next one raises unless extended
             if observed.state == "draining" and observed.reason_code in _RETIRING:

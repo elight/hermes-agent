@@ -64,6 +64,45 @@ def _is_live_system_guard(exc: BaseException) -> bool:
     return isinstance(exc, RuntimeError) and "live-system guard" in str(exc)
 
 
+def _fails_only_on_platform(data: dict) -> bool:
+    """*data* names a platform ``Platform()`` cannot resolve yet and parses once that name is a known one."""
+    from gateway.config import Platform
+    from gateway.session import SessionEntry
+    origin = data.get("origin")
+    name = origin.get("platform") if isinstance(origin, dict) else None
+    try:
+        Platform(name)
+        return False  # resolvable (or missing): the row is broken some other way
+    except (ValueError, TypeError):
+        pass
+    try:
+        SessionEntry.from_dict(_with_platform(data, "local"))
+    except (ValueError, KeyError, TypeError):
+        return False
+    return True
+
+
+def _with_platform(data: dict, name: str) -> dict:
+    """*data* (a routing row) with its platform fields set to *name*."""
+    return {**data, "platform": name, "origin": {**data["origin"], "platform": name}}
+
+
+def _held_row_entry(data: dict):
+    """A held row as a ``SessionEntry`` under a stand-in platform, for platform-independent checks."""
+    from gateway.session import SessionEntry
+    return SessionEntry.from_dict(_with_platform(data, "local"))
+
+
+def _apply_to_held_row(data: dict, mutate) -> Optional[dict]:
+    """Run a platform-independent whole-index verdict (turn-marker recovery or discard) on a held row now,
+    through a stand-in platform, so it reaches the row on disk even if the process exits before the
+    plugin registers. The new row, or None when *mutate* left it unchanged."""
+    entry = _held_row_entry(data)
+    if not mutate(entry):
+        return None
+    return _with_platform({**data, **entry.to_dict()}, data["origin"]["platform"])
+
+
 class SessionPersistenceMixin:
     """SessionStore storage plumbing: storage interface handle resolution and routing-index load/save."""
 
@@ -71,11 +110,24 @@ class SessionPersistenceMixin:
         """Publish committed retirement; durable fences reject delayed saves."""
         with self._lock:
             targets = set(session_ids)
-            for key, entry in list(self._entries.items()):
-                if entry.session_id in targets:
-                    del self._entries[key]
+            self._drop_routes_locked(self._route_keys_for_sessions_locked(targets))
             for sid in targets:
                 self._session_owner_hints.pop(sid, None)
+
+    def _route_keys_for_sessions_locked(self, session_ids) -> list[str]:
+        """Every key routing to one of *session_ids*, live or held (platform not registered yet), once
+        each. Lock held."""
+        held = getattr(self, "_unparsed_routes", None) or {}
+        live = [key for key, entry in self._entries.items() if entry.session_id in session_ids]
+        return list(dict.fromkeys(live + [key for key, data in held.items() if data["session_id"] in session_ids]))
+
+    def _drop_routes_locked(self, keys) -> None:
+        """Drop *keys* from the live index AND the held rows: a held copy left behind is written back by
+        the next full save, so the route outlives its removal. Lock held."""
+        held = getattr(self, "_unparsed_routes", None) or {}
+        for key in keys:
+            self._entries.pop(key, None)
+            held.pop(key, None)
 
     def fence_retired_routes(self, session_ids, *, namespace, expiring=()) -> None:
         """Durably retire *session_ids* in the routing index's own database (fences + route
@@ -311,6 +363,9 @@ class SessionPersistenceMixin:
         """Load sessions index from disk if not already loaded."""
         with self._lock:
             self._ensure_loaded_locked()
+        # Boot writes (mirror retire, stale prune) queued themselves rather than
+        # hold ``_lock`` across I/O (t_7c5ed02d); land them now that it is released.
+        self._persist_deferred_routing_saves()
 
     def _entry_locked(self, session_key: str) -> Optional[SessionEntry]:
         """Load the index and return the entry for *session_key*. Lock held."""
@@ -368,10 +423,40 @@ class SessionPersistenceMixin:
                 entry = self._routing_entry_from_json(key, entry_json)
                 if entry is not None:
                     self._entries[key] = entry
+                else:
+                    self._keep_unparsed_route(key, entry_json)
             return True
         except Exception as e:
             logger.warning("gateway.session: state.db routing load failed: %s", e)
             return False
+
+    def _keep_unparsed_route(self, key: str, entry_json: str) -> None:
+        """Hold a row that fails to parse ONLY because its platform's plugin is not registered (installed
+        after boot, a secondary profile's, not installed yet), so the next full save writes it back instead
+        of deleting it and a later start that has the plugin loads it. A row broken any other way is not
+        held: it stays skipped and a valid sessions.json copy can still replace it. Lock held."""
+        with contextlib.suppress(ValueError):
+            data = json.loads(entry_json)
+            if isinstance(data, dict) and data.get("session_id") and _fails_only_on_platform(data):
+                self._lazy("_unparsed_routes", dict)[key] = data
+
+    def _promote_held_routes_locked(self) -> None:
+        """Move a held row into the live index once its platform resolves (a multiplexed profile's plugin
+        registers after the index loaded), so its own state (/stop's ``suspended``, ``resume_pending``) applies
+        on the next lookup instead of a recovered entry replacing it; drop a held copy whose key the live
+        index already owns, so a later prune or delete of that entry cannot restore it. A promoted row already
+        carries every whole-index verdict given while it was held (``_update_all_entries_locked``). Lock held."""
+        from gateway.config import Platform
+        held = getattr(self, "_unparsed_routes", None) or {}
+        for key, data in list(held.items()):
+            if key not in self._entries:
+                if data["origin"].get("platform") not in Platform._value2member_map_:
+                    continue  # still unregistered: no registry lookup per call
+                entry = self._routing_entry_from_json(key, json.dumps(data))
+                if entry is None:
+                    continue
+                self._entries[key] = entry
+            del held[key]
 
     @staticmethod
     def _routing_entry_from_json(key: str, entry_json: str) -> Optional[SessionEntry]:
@@ -395,6 +480,7 @@ class SessionPersistenceMixin:
         """
         if self._loaded:
             self._reconcile_recovered_routing_locked()
+            self._promote_held_routes_locked()
             return
         self.sessions_dir.mkdir(parents=True, exist_ok=True)
         db_load_succeeded = self._load_routing_rows_locked()
@@ -405,18 +491,17 @@ class SessionPersistenceMixin:
         # Heal before the fallback baseline: a heal after it reads as a caller edit, and recovery
         # would then keep the stale mirror entry over the newer DB row.
         self._heal_missing_origins(self._entries.values())
-        self._routing_fallback_baseline = None if db_load_succeeded else self._entries_as_dicts()
+        self._routing_fallback_baseline = None if db_load_succeeded else self._routing_data_locked()
         if mirror_retired and db_load_succeeded:
             # Rewrite the mirror while the fences that kept those routes out still hold: a prune's
-            # ages out, and the import would then restore the retired route.
-            self._save()
+            # ages out, and the import would then restore the retired route. The write itself is
+            # queued and lands once ``_ensure_loaded`` releases ``_lock`` (t_7c5ed02d).
+            self._defer_routing_save_locked()
             if not getattr(self, "_write_sessions_json", True):
-                # That save left an existing mirror as it was: strip the routes from it directly,
-                # or every later start imports them again.
-                try:
-                    self.strip_retired_mirror_routes()
-                except Exception:
-                    logger.warning("gateway.session: could not strip retired routes from sessions.json", exc_info=True)
+                # That save left an existing mirror as it was: strip the routes from it
+                # directly (queued — the boot strip is I/O too, t_7c5ed02d), or every
+                # later start imports them again.
+                self._pending_mirror_strip = True
         # A hard crash skips graceful shutdown and leaves sessions.json pointing at ended sessions.
         self._prune_stale_sessions_locked()
 
@@ -459,7 +544,8 @@ class SessionPersistenceMixin:
             imported = 0
             for key, entry_data in data.items():
                 # "_"-prefixed keys are sentinels (e.g. "_README"), not entries.
-                if key.startswith("_") or key in self._entries:
+                # A held unparsed DB row is the newer copy too (state.db first).
+                if key.startswith("_") or key in self._entries or key in (getattr(self, "_unparsed_routes", None) or {}):
                     continue
                 if not isinstance(entry_data, dict):  # corrupt file must not abort the whole load
                     logger.warning(
@@ -476,6 +562,7 @@ class SessionPersistenceMixin:
                     imported += 1
                 except (ValueError, KeyError, TypeError) as e:
                     logger.warning("Skipping invalid session entry %r: %s", key, e)
+                    self._keep_unparsed_route(key, json.dumps(entry_data))
             if imported and db_had_entries:
                 logger.info(
                     "gateway.session: imported %d legacy sessions.json entr%s missing from "
@@ -511,10 +598,9 @@ class SessionPersistenceMixin:
         except Exception as exc:
             logger.warning("gateway.session: stale-entry pruning skipped due to DB error: %s", exc)
             return
-        for key in stale_keys:
-            del self._entries[key]
+        self._drop_routes_locked(stale_keys)
         if stale_keys or recovered_keys:
-            self._save()
+            self._defer_routing_save_locked()
 
     def _stale_entry_verdict(self, key: str, entry, row):
         """For a routing entry whose row has ended: ``"prune"``, a replacement entry (repoint), or
@@ -580,8 +666,42 @@ class SessionPersistenceMixin:
         return {key: entry.to_dict() for key, entry in self._entries.items()}
 
     def _save(self) -> None:
-        """Persist the routing index while the caller holds ``_lock``."""
+        """Persist the routing index while the caller holds ``_lock``.
+
+        LEGACY / test path only. This holds ``_lock`` across the whole disk write,
+        which is precisely the loop stall that killed the gateway on 2026-12-06
+        (t_7c5ed02d: the owner loop blocked on ``_lock`` in ``publish_local_session``
+        while a turn thread sat inside ``replace_routing_entries``; the liveness
+        watchdog fired, exit 75). Production code snapshots under ``_lock``
+        (``_snapshot_routing_locked``) and persists after releasing it, or queues via
+        ``_defer_routing_save_locked`` when a caller higher up holds the lock.
+        """
         self._persist_routing_data(*self._snapshot_routing_locked())
+
+    def _defer_routing_save_locked(self) -> None:
+        """Queue a routing-index save from a site that holds ``_lock`` but cannot
+        persist before releasing it — a ``*_locked`` helper whose caller acquires
+        further up. The write belongs after ``_lock`` is released (t_7c5ed02d). The
+        single queue slot holds the latest snapshot, and any snapshot-then-persist
+        acquirer supersedes it: the newer generation contains everything an older
+        snapshot contained, because entries are mutated in place under ``_lock``.
+        Lock held."""
+        self._pending_routing_save = self._snapshot_routing_locked()
+
+    def _persist_deferred_routing_saves(self) -> None:
+        """Do whatever ``_defer_routing_save_locked`` and the boot mirror-strip queued.
+        Call AFTER releasing ``_lock``. Raises only what ``_persist_routing_data`` raises."""
+        if getattr(self, "_pending_mirror_strip", False):
+            self._pending_mirror_strip = False
+            try:
+                self.strip_retired_mirror_routes()
+            except Exception:
+                logger.warning("gateway.session: could not strip retired routes from sessions.json", exc_info=True)
+        pending = getattr(self, "_pending_routing_save", None)
+        if pending is None:
+            return
+        self._pending_routing_save = None
+        self._persist_routing_data(*pending)
 
     def _next_routing_generation_locked(self) -> int:
         """Bump and return the shared routing counter (lock held). Full snapshots AND single-entry
@@ -603,10 +723,16 @@ class SessionPersistenceMixin:
         except Exception as exc:
             logger.warning("gateway.session: recovered state.db routing load failed: %s", exc)
             return
-        current = self._entries_as_dicts()
+        current = self._routing_data_locked()  # a held row counts as loaded too (its plugin may register meanwhile)
+        held = self._lazy("_unparsed_routes", dict)
         for key, entry_json in durable.items():
             durable_entry = self._routing_entry_from_json(key, entry_json)
             if durable_entry is None:
+                if key not in self._entries and (
+                        key not in baseline or (key in held and held[key] == baseline[key])):
+                    # A DB-only row is held; an unchanged held mirror copy yields to the DB copy, a changed
+                    # one (a boot marker verdict) or a removed one stays as it is.
+                    self._keep_unparsed_route(key, entry_json)
                 continue
             if key not in baseline:
                 # A key created while on fallback wins over a DB-only key; otherwise restore the
@@ -616,6 +742,7 @@ class SessionPersistenceMixin:
                 continue  # loaded from fallback and deliberately removed
             elif current[key] == baseline[key]:
                 self._entries[key] = durable_entry  # unchanged fallback data yields to the DB copy
+                held.pop(key, None)
         self._heal_missing_origins(self._entries.values())
         self._routing_db_loaded = True
         self._routing_fallback_baseline = None
@@ -623,7 +750,12 @@ class SessionPersistenceMixin:
     def _snapshot_routing_locked(self) -> tuple[dict[str, Any], int]:
         """Capture immutable routing data and a monotonic generation."""
         self._reconcile_recovered_routing_locked()
-        return self._entries_as_dicts(), self._next_routing_generation_locked()
+        return self._routing_data_locked(), self._next_routing_generation_locked()
+
+    def _routing_data_locked(self) -> dict[str, Any]:
+        """Every row a full write persists: held unparsed rows, then live entries (a live entry under the
+        same key wins). Lock held."""
+        return {**(getattr(self, "_unparsed_routes", None) or {}), **self._entries_as_dicts()}
 
     def _persist_routing_data(self, data: dict[str, Any], generation: int) -> None:
         """Serialize all whole-index writers through one durable write lock."""
@@ -678,25 +810,68 @@ class SessionPersistenceMixin:
             data, generation = self._snapshot_routing_locked()
         self._persist_routing_data(data, generation)
 
-    def _save_entry(
-        self, session_key: str, *, entry_data: Optional[dict[str, Any]] = None,
-        lock_held: bool = False) -> None:
-        """Persist ONE routing entry via UPSERT — the per-turn fast path (a full rewrite fsyncs a
-        multi-MB sessions.json). The key -> session_id mapping never changes here: structural
-        transitions use the full rewrite (which also refreshes the sessions.json mirror; it may lag
-        in metadata only). The revision comes from the shared routing generation counter; under
-        ``_save_lock`` the upsert is skipped if a full snapshot or a newer fast save of this key
-        already persisted (the reverse case lives in ``_persist_routing_data``). No DB or a failed
-        upsert falls back to the full rewrite. ``entry_data`` persists a candidate BEFORE it is
-        published to the live entry (failure-atomic transitions); the fallback carries it too."""
-        guard = contextlib.nullcontext() if lock_held else self._lock
-        with guard:
-            entry = self._entries.get(session_key)
-            if entry is None:
-                return
-            serialized = dict(entry_data) if entry_data is not None else entry.to_dict()
-            # The O(n) full snapshot is deferred to the fallback branch.
-            entry_json, revision = json.dumps(serialized), self._next_routing_generation_locked()
+    def _stage_entry_save_locked(
+        self, session_key: str, entry_data: Optional[dict[str, Any]],
+    ) -> Optional[tuple[str, int]]:
+        """Under ``_lock``: serialize the fast-path value and allocate its revision.
+
+        Returns ``(entry_json, revision)`` (None when the key is gone). Pair with
+        :meth:`_persist_entry_save`, which runs AFTER releasing ``_lock``: the
+        single-row UPSERT queues behind the state.db writer mutex, so a caller
+        that kept ``_lock`` across it could stall the owner loop for exactly the
+        reason the full-index shape did (t_7c5ed02d; incident 2026-12-06 17:53).
+        """
+        entry = self._entries.get(session_key)
+        if entry is None:
+            return None
+        serialized = dict(entry_data) if entry_data is not None else entry.to_dict()
+        # The O(n) full snapshot is deferred to the fallback branch.
+        return json.dumps(serialized), self._next_routing_generation_locked()
+
+    def _persist_entry_save(
+        self, session_key: str, staged: Optional[tuple[str, int]],
+        candidate: Optional[dict[str, Any]] = None,
+    ) -> None:
+        """Persist a staged fast-path save OFF ``_lock`` (never call holding it).
+
+        The revision comes from the shared routing generation counter; under
+        ``_save_lock`` the upsert is skipped if a full snapshot or a newer fast
+        save of this key already persisted (the reverse case lives in
+        ``_persist_routing_data``). No DB or a failed upsert falls back to the
+        full rewrite. ``candidate`` is the still-unpublished transition the
+        fallback must carry. A raise here means NOTHING was published: the
+        candidate-before-publish callers treat it as "abort, memory untouched".
+
+        FAST-PATH PUBLISH PROTOCOL (t_29986836) — the ordering guarantee the
+        candidate-before-publish sites (``mark_turn_active``,
+        ``clear_turn_active``, ``set_prompt_pin``) rely on, now that the gate
+        write runs off ``_lock``:
+
+        1. STAGE under ``_lock`` (snapshot + revision allocation; total order
+           shared with full saves, so out-of-order persists stay safe — newer
+           generation wins, fast upserts never advance
+           ``_persisted_routing_generation``).
+        2. PERSIST the staged value here, off the lock. This is the "durable
+           before visible" half: a crash between 2 and 3 leaves a DB marker
+           with no memory publish, which is the pre-existing safe direction
+           (recovery re-derives from the DB; nothing invisible is served).
+        3. REPUBLISH under ``_lock``, fenced: only when the live entry is
+           still the staged object AND its guarded field still holds the
+           pre-stage value. A concurrent reset/mark/pin fences the stale
+           publish out — the same no-op contract ``expected_session_id``
+           gives on the durable write itself.
+        4. REFRESH off the lock: if any generation was allocated between stage
+           and publish, a newer snapshot exists whose data cannot contain the
+           just-published value, so re-persist the live entry (convergence:
+           the newest revision always carries the published truth).
+
+        Steps 1+2 replace what used to be one lock-held ``_save_entry`` call;
+        the observable contract (raise = not durable = nothing published;
+        durable-before-visible) is unchanged.
+        """
+        if staged is None:
+            return
+        entry_json, revision = staged
         store = self._routing_persistence
         if store is not None:
             try:
@@ -713,12 +888,29 @@ class SessionPersistenceMixin:
             except Exception as exc:
                 logger.warning(
                     "gateway.session: single-entry routing save failed for %r (%s); falling back "
-                    "to full index rewrite", session_key, exc)
-        if entry_data is not None:
+                    "to full index rewrite", session_key, exc, exc_info=True)
+        if candidate is not None:
             # Full-snapshot fallback carrying the candidate transition.
-            with guard:
-                fallback_data = self._entries_as_dicts()
-            fallback_data[session_key] = dict(entry_data)
+            with self._lock:
+                fallback_data = self._routing_data_locked()
+            fallback_data[session_key] = dict(candidate)
             self._persist_routing_data(fallback_data, revision)
         else:
             self._save_entries()
+
+    def _save_entry(
+        self, session_key: str, *, entry_data: Optional[dict[str, Any]] = None,
+    ) -> None:
+        """Persist ONE routing entry via UPSERT — the per-turn fast path (a full rewrite fsyncs a
+        multi-MB sessions.json). The key -> session_id mapping never changes here: structural
+        transitions use the full rewrite (which also refreshes the sessions.json mirror; it may lag
+        in metadata only).
+
+        Never call while holding ``_lock``: the write queues behind the state.db
+        writer mutex (t_29986836). Sites that mutate the entry under ``_lock``
+        stage first — see :meth:`_stage_entry_save_locked` and the protocol on
+        :meth:`_persist_entry_save`.
+        """
+        with self._lock:
+            staged = self._stage_entry_save_locked(session_key, entry_data)
+        self._persist_entry_save(session_key, staged, entry_data)

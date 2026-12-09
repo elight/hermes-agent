@@ -560,12 +560,15 @@ class _KanbanNotification:
     def clear_failures(self) -> None:
         self.sub_fail_counts.pop(self.sub_key, None)
 
-    async def delivery_failed(self, fmt: str, prefix: tuple, drop_fmt: str, exc: Exception, exc_info: bool) -> None:
-        """Bump the failure counter; drop the sub past the limit, else rewind the claim so the next tick retries."""
+    async def delivery_failed(self, fmt: str, prefix: tuple, drop_fmt: str, exc: Exception, exc_info: bool,
+                              force_drop: bool = False) -> None:
+        """Bump the failure counter; drop the sub past the limit, else rewind the claim so the next tick
+        retries. ``force_drop`` skips the retry budget: the failure is PROVEN permanent, so waiting out
+        MAX_SEND_FAILURES would only multiply the warnings of a destination that can never deliver."""
         fails = self.sub_fail_counts.get(self.sub_key, 0) + 1
         self.sub_fail_counts[self.sub_key] = fails
         logger.warning(fmt, *prefix, fails, MAX_SEND_FAILURES, exc, exc_info=exc_info)
-        if fails >= MAX_SEND_FAILURES:
+        if force_drop or fails >= MAX_SEND_FAILURES:
             logger.warning(drop_fmt, self.task_id, self.platform_str, fails)
             await self.unsub()
             self.clear_failures()
@@ -688,7 +691,8 @@ class _KanbanNotification:
                 raise RuntimeError(f"Kanban wake profile {self.sub_profile!r} no longer exists")
         async with _async_profile_runtime_scope(self.runner._resolve_profile_home_for_source(_source)):
             await deliver_wake(self.adapter, text=self.synth, session_id=self.session_key, source=_source,
-                               notification_category="diagnostic" if self.wake_diagnostic else "result")
+                               notification_category="diagnostic" if self.wake_diagnostic else "result",
+                               display_text=self.synth.partition("\n")[0])
         self._log_woke()
 
     async def _send_event(self, ev: Any, msg: str) -> bool:
@@ -833,7 +837,20 @@ class _KanbanNotification:
                 for self.synth, self.wake_diagnostic, self.wake_kinds in wake_payloads:
                     await self.wake()
                 self.clear_failures()
-            except WakeNotAccepted:
+            except WakeNotAccepted as exc:
+                if exc.permanent:
+                    # The wake authority PROVED this destination can never be admitted (t_a4202026:
+                    # a receipt whose lineage check failed is final — the stored rows do not change
+                    # on their own). Rewinding rewaked one dead receipt ~36 times a minute forever;
+                    # drop through the same path the failure limit uses, now instead of after
+                    # MAX_SEND_FAILURES rewinds.
+                    await self.delivery_failed(
+                        "kanban notifier: dropping subscription %s: wake refused for good, session %s "
+                        "(reason %s, attempt %d/%d): %s",
+                        (self.task_id, self.sub["chat_id"], exc.reason),
+                        "kanban notifier: dropped subscription %s on %s after %d attempt: permanent wake refusal",
+                        exc, True, force_drop=True)
+                    return
                 # Startup / full queue is not a dead destination. Keep the durable
                 # subscription alive regardless of how long admission takes.
                 await self.rewind()

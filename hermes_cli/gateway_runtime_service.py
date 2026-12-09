@@ -105,6 +105,91 @@ def _exists(path: Path) -> bool:
         return False
 
 
+def _identity_at_start_reread(command: list[str], unit: str, deadline: float,
+                              home: Path, system: bool, *, delay: float = 0.25) -> dict[str, str] | None:
+    """Second manager read after an identity-at-start refusal; fresh props if it verifies clean.
+
+    A single dirty sample is not a verdict: ``systemctl set-property``/``systemctl edit`` and the
+    backend-migration env drop-in all land through ``daemon-reload``, and a check racing the
+    reload window can see an identity-mutating property for an instant that the unit does not
+    carry (2026-11-30: one such instant refused eight cards). A refusal that survives the
+    re-read is the real state of the MANAGER — its last-parsed copy of the unit — which a
+    stale parse can make disagree with the unit on disk; that divergence is judged by
+    ``_identity_reload_reread``, not by sampling the same view twice.
+    """
+    from hermes_cli.gateway_runtime_service_identity import (
+        ForeignRoot, SYSTEMD_IDENTITY_PROPERTIES, verify_systemd)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.5:
+        return None
+    if delay:
+        time.sleep(min(delay, remaining * 0.25))
+    result = _run([*command, "show", unit, "--no-pager", "--all",
+                   "--property=LoadState,ActiveState,SubState,UnitFileState,"
+                   + ",".join(SYSTEMD_IDENTITY_PROPERTIES)], deadline)
+    props = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    if result.returncode or props.get("LoadState") != "loaded":
+        return None
+    environment = _run([*command, "show-environment"], deadline)
+    if environment.returncode:
+        return None
+    try:
+        verify_systemd(props, environment.stdout, home, system=system)
+    except (ValueError, ForeignRoot):
+        return None
+    return props
+
+
+def _unit_fragments(unit: str, system: bool) -> list[Path]:
+    """Every file this scope's manager can load a directive for ``unit`` from: the unit itself,
+    the ``.d`` drop-in dirs beside it, and where runtime changes persist — ``user.control/``
+    for the user manager's ``systemctl set-property``, ``/run/systemd/system`` for the system
+    manager's. Corroboration must read a superset of what systemd merges, or a drop-in outside
+    it would look like disk/manager divergence and buy a useless (though harmless — the fresh
+    read still refuses) reload."""
+    roots = [Path.home() / ".config/systemd/user", Path("/etc/systemd/system"),
+             Path("/usr/lib/systemd/system"), Path("/lib/systemd/system")]
+    if system:
+        roots += [Path("/run/systemd/system"), Path("/usr/local/lib/systemd/system")]
+    else:
+        roots += [Path.home() / ".local/share/systemd/user", Path("/etc/systemd/user"),
+                  Path("/usr/local/lib/systemd/user"), Path("/usr/lib/systemd/user"),
+                  Path.home() / ".config/systemd/user.control"]
+        if runtime := os.environ.get("XDG_RUNTIME_DIR", ""):
+            roots.append(Path(runtime) / "systemd/user")
+    fragments = [root / unit for root in roots if _exists(root / unit)]
+    for root in roots:
+        try:
+            fragments += sorted((root / (unit + ".d")).glob("*.conf"))
+        except OSError:
+            continue  # a missing/unreadable drop-in dir declares nothing
+    return fragments
+
+
+def _identity_reload_reread(exc: Exception, command: list[str], unit: str, deadline: float,
+                            home: Path, system: bool) -> dict[str, str] | None:
+    """Repair a disk/loaded divergence with ONE daemon-reload, then verify the fresh parse once.
+
+    Both manager reads carried an identity-mutating property, and a stale parse agrees with
+    itself, so agreement across reads proves nothing about the unit — only disk does. When a
+    fired property is declared on disk, the mutation is real and a reload changes nothing:
+    refuse without touching the manager. When disk declares none, the manager is holding a
+    fragment copy older than the disk — the 2026-11-30 storm class — and one reload re-reads
+    the fragments, the same unit refresh ``gateway.refresh_systemd_unit_if_needed`` performs
+    after rewriting a unit (gateway.py) and ``gateway_migrate_backends_host`` performs before
+    trusting a unit. A failed reload leaves the manager unproven: refuse.
+    """
+    from hermes_cli.gateway_runtime_service_identity import identity_mutations_declared_on_disk
+    fired = tuple(getattr(exc, "fired", ()))
+    if not fired or deadline - time.monotonic() <= 0.5:
+        return None  # cannot name what fired, or no budget left for reload + verify: refuse
+    if identity_mutations_declared_on_disk(fired, _unit_fragments(unit, system)):
+        return None
+    if _run([*command, "daemon-reload"], deadline).returncode:
+        return None
+    return _identity_at_start_reread(command, unit, deadline, home, system, delay=0.0)
+
+
 def _systemd(home: Path, deadline: float) -> ExistingService | None:
     from hermes_cli import gateway as gw
     from hermes_cli.service_manager import _s6_running
@@ -158,7 +243,20 @@ def _systemd(home: Path, deadline: float) -> ExistingService | None:
             reason = str(exc)
             if reason in {"profile_mismatch", "service_account_mismatch"}:
                 raise RuntimeStartError(reason) from None
-            raise RuntimeStartError("service_identity_unverified", detail=_unverified_detail(exc)) from None
+            identity = bool(getattr(exc, "identity_at_start", False))
+            fresh = _identity_at_start_reread(command, unit, deadline, home, system) if identity else None
+            if identity and fresh is None:
+                # Both manager reads carry the property, and a stale parse agrees with itself:
+                # corroborate against disk. Divergence buys one daemon-reload and a final
+                # re-verify; disk declaring the mutation refuses without touching the manager.
+                fresh = _identity_reload_reread(exc, command, unit, deadline, home, system)
+            if fresh is not None and fresh.get("ActiveState") in {"inactive", "active", "activating", "reloading"}:
+                # A later read verifies clean: the first caught the manager mid reload or on a
+                # stale parse, and the unit's own state stands.
+                state = fresh["ActiveState"]
+            else:
+                raise RuntimeStartError("service_identity_unverified",
+                                        detail=_unverified_detail(exc)) from None
         found.append(ExistingService("systemd", tuple([*command, "--no-ask-password", "start", unit]),
                                      state != "inactive"))
     if len(found) > 1:
@@ -272,7 +370,7 @@ def _windows(home: Path, deadline: float) -> ExistingService | None:
     # Orphaned TaskCache entries print localized one-field diagnostics among the rows (#142140). Only a
     # well-formed row can name our task, so skipping the rest can only fall through to the unmanaged path.
     if any(len(row) == 3 and row[0].lstrip("\\") == name for row in rows):
-        from hermes_cli.gateway_runtime_service_identity import verify_windows_task
+        from hermes_cli.gateway_runtime_service_identity import LogonOnlyTask, verify_windows_task
         unverified = "service_identity_unverified"
         definition = query(unverified, "schtasks.exe", "/Query", "/TN", name, "/XML")
         accounts = list(csv.reader(io.StringIO(query(unverified, "whoami.exe", "/USER", "/FO", "CSV", "/NH"))))
@@ -280,7 +378,14 @@ def _windows(home: Path, deadline: float) -> ExistingService | None:
             raise RuntimeStartError("service_identity_unverified", detail=(
                 f"whoami.exe /USER printed {len(accounts)} row(s) of {[len(row) for row in accounts]} field(s), "
                 "expected one account and SID"))
-        _verify_binding(verify_windows_task, definition, home, *accounts[0])
+        try:
+            _verify_binding(verify_windows_task, definition, home, *accounts[0], task_name=name)
+        except LogonOnlyTask:
+            # The registration installers made before the wscript launcher still runs this home's .cmd
+            # wrapper, with a logon trigger and no restart policy. Running it would open a console
+            # window, so it is left for the next logon like a Startup-folder entry (below). Re-registering
+            # it is `hermes gateway start` / `install`, never client startup.
+            return None
         return ExistingService("windows", ("schtasks.exe", "/Run", "/TN", name))
     # A Startup-folder entry (the fallback when Scheduled Task install was declined/blocked) is login
     # persistence only, with no start verb or identity to verify. Starting a stopped owner is the

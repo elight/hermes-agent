@@ -386,6 +386,11 @@ gateway:
     more_untracked: "\n... y {count} más"
     untracked_label: "**Sin seguimiento:**"
     truncated_note: "\n... (truncado — {lines} líneas en total; usa /diff --stat para ver un resumen)"
+  mute:
+    unmuted: "🔊 Chat reactivado — vuelvo a escuchar."
+    usage: "Uso: `/mute [duration]` — p. ej. `/mute`, `/mute 30m`, `/mute 2h`."
+    muted_timed: "🔇 Silenciado durante {remaining}. Ignoraré los mensajes de este chat hasta entonces — los comandos con barra siguen funcionando, `/mute` lo quita antes."
+    muted_indefinite: "🔇 Silenciado. Ignoraré los mensajes de este chat hasta que envíes `/mute` — los comandos con barra siguen funcionando."
   set_home:
     save_failed: "No se pudo guardar el canal principal: {error}"
     success: "✅ Canal principal establecido en **{name}** (ID: {chat_id}).\nLas tareas cron y los mensajes entre plataformas se entregarán aquí."
@@ -443,7 +448,7 @@ gateway:
     cache_unknown_runtime: "Caché del prompt: desconocida (este entorno fija sus propias opciones de caché, que Hermes no puede observar)."
     cache_unknown_storage: "Caché del prompt: desconocida (no se pudo leer el almacén de la sesión)."
     cache_warming_off: "Keep-alives: desactivados (fallaron dos veces)."
-    cache_tier_pending: "Nivel: 5m hasta la primera pausa de más de 5 minutos, luego 1h."
+    cache_tier_pending: "Nivel: 5m hasta que la caché de 5 minutos caduque por primera vez, luego 1h."
     cache_learned: "Aprendido: {rule}."
     cache_confidence:
       proven: "comprobado"
@@ -559,6 +564,9 @@ gateway:
     label_cost_included: "Costo: incluido"
     label_context: "Contexto: {used} / {total} ({pct}%)"
     label_compressions: "Compresiones: {count}"
+    label_prompt_cache: "Caché del prompt: {state}"
+    cache_live: "activa, quedan {remaining} (hasta las {until})"
+    cache_cold: "fría (el próximo mensaje vuelve a procesar todo el prompt)"
     breakdown_header: "🧩 **Desglose del contexto** _(estimado)_"
     breakdown_line: "• {label}: ~{count} ({pct}%)"
     breakdown_cat_system_prompt: "Prompt del sistema"
@@ -638,6 +646,7 @@ gateway:
     smart_deny_heading: "⚠️ **DENEGACIÓN inteligente — anulación del propietario para una sola operación:**"
     timed_out_notice: "⌛ La aprobación expiró tras {window} — el comando NO se ejecutó. Pídeme que lo intente de nuevo si aún lo quieres, o aumenta approvals.timeout en config.yaml."
     timed_out_card_body: "{notice}\n```\n{command}\n```"
+    restart_cancelled_notice: "⚠️ La solicitud de aprobación `{request_id}` de la ejecución anterior se CANCELÓ: Hermes se reinició mientras esperaba y el comando NO se ejecutó. No queda nada pendiente — vuelve a pedirla si aún la quieres."
     action_once: "Permitir una vez"
     action_session: "Permitir en la sesión"
     action_always: "Permitir siempre"
@@ -1022,8 +1031,6 @@ platform:
       video_failed: "⚠️ No se pudo entregar el video adjunto."
       file_failed: "⚠️ No se pudo entregar el archivo adjunto ({name})."
       attachment_failed: "⚠️ No se pudo entregar el adjunto."
-  weixin:
-    voice_as_attachment: "[mensaje de voz como adjunto]"
   signal:
     batch_pacing_notice: "(Vienen más imágenes — pausa de ~{wait} por el límite de tasa de Signal, lote {batch}/{total}.)"
     wait_seconds: "{count} s"
@@ -1390,6 +1397,7 @@ platform:
       legend_session: "🌀 = aprobar para esta sesión"
       legend_always: "♾️ = aprobar siempre"
       legend_deny: "❎ = denegar"
+      vanished_notice: "⚠️ La tarjeta de aprobación de la solicitud `{request_id}` no sobrevivió en esta sala (se aceptó y luego dejó de ser legible). No se ejecutó nada. Aún puedes responder con `!approve` (ejecutar una vez) o `!deny`; si no, esta aprobación expirará por sí sola."
       invalid_reaction: "Esa reacción no es válida para esta solicitud de aprobación."
       expired: "Esta solicitud de aprobación ha expirado. Ejecuta el comando de nuevo si aún quieres aprobarlo."
     picker:
@@ -1493,21 +1501,9 @@ platform:
       expired: "Esa solicitud ha expirado; envía tu mensaje de nuevo."
     standalone:
       attachments_not_deliverable: "[{count} adjunto(s) generado(s); no se pueden entregar desde cron]"
-  wecom:
-    media:
-      kind_image: "Imagen"
-      kind_video: "Video"
-      kind_voice: "Mensaje de voz"
-      file_too_large: "El archivo pesa {size_mb}MB y supera el límite de 20MB de WeCom, así que no se puede enviar. Prueba comprimirlo o reducir su tamaño."
-      voice_format_downgraded: "El formato de voz {content_type} no es compatible (WeCom solo acepta AMR); se envió como archivo."
-      size_downgraded: "{label} pesa {size_mb}MB y supera el límite de {cap}; se envió como archivo."
   email:
     image_line: "Imagen: {url}"
     standalone_subject: "Hermes Agent"
-  dingtalk:
-    emotion:
-      thinking: "🤔Pensando"
-      done: "🥳Listo"
   irc:
     quit_message: "Hermes Agent se está apagando"
     standalone_quit: "entregado"
@@ -2682,6 +2678,8 @@ cli:
     ctx_fallback: " por defecto"
     ctx_unknown: "ctx --"
     yolo_badge: "⚠ YOLO"
+    cache_live: "● activa"
+    cache_cold: "○ fría"
     stash_header_one: "📌 Guardados ({count} elemento)"
     stash_header_other: "📌 Guardados ({count} elementos)"
     stash_footer: "↑↓ Enter=restaurar  D=eliminar  Esc"
@@ -3390,6 +3388,7 @@ cli:
     label_current_context: "Contexto actual:"
     label_messages: "Mensajes:"
     label_compressions: "Compresiones:"
+    label_prompt_cache: "Caché del prompt:"
   verbose:
     label_off: "Progreso de herramientas: OFF"
     detail_off: "modo silencioso, solo la respuesta final."

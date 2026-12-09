@@ -88,6 +88,69 @@ def test_ensure_waits_for_real_control_owner_without_claiming_pending_is_ready(t
 
 
 @pytest.mark.platforms("linux")
+def test_root_boot_storm_past_the_cap_never_kills_a_reconnect(tmp_path, monkeypatch):
+    """A boot storm of the multiplexer ROOT longer than the adaptive cap must not silently kill a
+    reconnecting worker (t_09402976: production boot storm 380 s vs a 300 s cap, runs 871/872).
+    The arithmetic is shrunk to test seconds — base 2, cap 2, boot 4 — keeping the shape that
+    matters: the root answers 'starting' with an empty roster past the cap, its CPU is healthy
+    background work, and admission lands only after the cap. HEAD dies at the cap labeled
+    'starting'/'deadline'; the boot-aware ceiling rides it out to 'ready'."""
+    import fcntl
+    from gateway.control_socket import GatewayControlServer
+    from hermes_cli import gateway_runtime as runtime
+    from hermes_cli import gateway_runtime_progress as progress, gateway_runtime_start
+    import hermes_constants
+
+    async def _admit_after(payload, seconds, home):
+        await asyncio.sleep(seconds)  # health: allow HX013 -- the root's boot duration IS the behaviour under test: admission must land only after the adaptive cap has expired
+        payload.update(state="ready", capabilities=["session-authority-v1"], authority_epoch=1,
+                       api_origin="http://127.0.0.1:39017", supervisor="none",
+                       served_profiles=[{"profile_id": str(home), "home": str(home)}])
+
+    async def probe():
+        root = tmp_path / "root"
+        root.mkdir(mode=0o700)
+        (root / "config.yaml").write_text("", encoding="utf-8")  # the root's marker: profiles/ under it is real
+        home = root / "profiles" / "worker"
+        home.mkdir(parents=True, mode=0o700)
+        payload = {"runtime_protocol": 1, "state": "starting", "instance_id": "root",
+                   "served_profiles": []}
+        server = GatewayControlServer(root, verb_handlers={"identify": lambda: dict(payload)})
+        assert await server.start()
+        # The root is booting: its lock is held (an in-process flock contends across file
+        # descriptors, so a discovery probe reads the root as 'starting'), roster empty.
+        lock_fd = os.open(root / "gateway.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        # Field arithmetic shrunk: the cap expires well before the root can admit this profile.
+        monkeypatch.setattr(runtime, "DEFAULT_ENSURE_TIMEOUT", 2.0)
+        monkeypatch.setattr(progress, "MAX_ADAPTIVE_TIMEOUT", 2.0)
+        monkeypatch.setattr(progress, "PROGRESS_WINDOW_S", 1.0)
+        monkeypatch.setattr(progress, "_LEAD_S", 2.0)
+        monkeypatch.setattr(progress, "_starting_owner_pid", lambda homes, child: os.getpid())
+        started = time.monotonic()
+        monkeypatch.setattr(progress, "_cpu_seconds", lambda pid: time.monotonic() - started)
+        monkeypatch.setattr(progress, "_recent_root_boot_ceiling",
+                            lambda pid, roots: time.time() + 60.0 if roots else None)
+        # Fence and homes stay on the scratch root: the host's update state must not decide this.
+        monkeypatch.setattr(hermes_constants, "get_process_hermes_home", lambda: home)
+        monkeypatch.setattr(hermes_constants, "get_default_hermes_root", lambda **_kw: root)
+        monkeypatch.setattr(gateway_runtime_start, "spawn_unmanaged_gateway",
+                            lambda *a, **k: pytest.fail("a booting root must never be spawned over"))
+        try:
+            flip = asyncio.create_task(_admit_after(payload, 4.0, home))
+            before = time.monotonic()
+            result = await asyncio.to_thread(runtime.ensure_gateway_runtime, home)
+            elapsed = time.monotonic() - before
+            await flip
+            assert result.state == "ready" and runtime.attachable(result), (result.state, result.reason_code)
+            assert 3.5 < elapsed < 30
+        finally:
+            os.close(lock_fd)
+            await server.stop()
+    asyncio.run(probe())
+
+
+@pytest.mark.platforms("linux")
 def test_installed_service_start_is_nonmutating_and_failed_manager_never_spawns(tmp_path, monkeypatch):
     from hermes_cli import gateway as gw, gateway_runtime as runtime
 

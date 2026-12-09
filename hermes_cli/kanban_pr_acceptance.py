@@ -23,8 +23,16 @@ _PR = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([
 def validate_contract(value: str | None) -> str:
     if value is None or value == "local-only":
         return "local-only"
+    # ``pr-merged``: the PR itself is the deliverable and ops merges it on the
+    # decider's VERDICT: go (docs/ops/deploy-runbook.md). Completion is gated
+    # on the PR's mergedAt being non-null — an unmerged named PR can never
+    # close the card, no matter how green the prose reads.
+    if value == "pr-merged":
+        return "pr-merged"
     if not isinstance(value, str) or not (_REPO.fullmatch(value) or _PR.fullmatch(value)):
-        raise ValueError("completion_contract must be local-only, OWNER/REPO, or an exact GitHub PR URL")
+        raise ValueError(
+            "completion_contract must be local-only, pr-merged, OWNER/REPO, "
+            "or an exact GitHub PR URL")
     return value
 
 
@@ -135,6 +143,56 @@ def _assignee_profile_home(assignee: str | None) -> str | None:
         raise _GateAuthError(f"assignee profile {assignee!r} cannot be resolved") from None
 
 
+def _collect_pr_merged(receipt: dict, published_pr: str | None, profile_home: str | None) -> dict:
+    """``pr-merged`` contract arm — kept separate so ``collect_acceptance``
+    stays inside the complexity cap. Merged-PR gate: fetch only merge facts,
+    never the check suite — deploy_gate already gated CI at head before ops
+    merged, and this gate's whole job is that mergedAt is non-null.
+    """
+    match = _PR.fullmatch(published_pr or "")
+    if not match:
+        receipt["detail"] = (
+            "pr-merged cards name their PR: pass metadata.published_pr "
+            "(the exact https://github.com/OWNER/REPO/pull/N URL that shipped)."
+        )
+        return receipt
+    repo, number = match[1], int(match[2])
+    receipt["pr_url"] = published_pr
+    owner, name = repo.split("/")
+    query = (
+        "{repository(owner:" + json.dumps(owner) + ",name:" + json.dumps(name)
+        + "){pullRequest(number:" + str(number)
+        + "){state mergedAt mergeCommit{oid}}}}}"
+    )
+    repository = _api("graphql", query=query, profile_home=profile_home)["data"]["repository"]
+    pr = (repository or {}).get("pullRequest")
+    if pr is None:  # a PR under a repo the login cannot read resolves to null too
+        raise _GateAuthError(f"GraphQL returned no pull request for {repo}#{number}")
+    receipt["pr_state"] = pr["state"]
+    receipt["merged_at"] = pr.get("mergedAt")
+    receipt["merge_commit"] = (pr.get("mergeCommit") or {}).get("oid")
+    if pr["state"] == "MERGED" and pr.get("mergedAt"):
+        receipt["ok"] = True
+        receipt["classification"] = "merged"
+        receipt["recovery"] = ""
+    elif pr["state"] == "CLOSED":
+        receipt["classification"] = "closed"
+        receipt["detail"] = f"PR {published_pr} was closed without merging."
+        receipt["recovery"] = (
+            "The deliverable did not land — do not complete. Reopen the PR or "
+            "hand the card back for rework."
+        )
+    else:
+        receipt["classification"] = "unmerged"
+        receipt["detail"] = f"PR {published_pr} is state {pr['state']} with mergedAt null."
+        receipt["recovery"] = (
+            "Merge it first: run the deploy gate (python -m hermes_cli.deploy_gate) "
+            "and merge only on its GO, then retry completion. This card is gated "
+            "on mergedAt by its pr-merged completion contract."
+        )
+    return receipt
+
+
 def collect_acceptance(contract: str, published_pr: str | None,
                        assignee: str | None = None) -> dict:
     receipt = {"ok": False, "classification": "missing", "head_sha": None,
@@ -143,6 +201,8 @@ def collect_acceptance(contract: str, published_pr: str | None,
                            "Use kanban_block if human input is needed; receipts remain on the task event log."}
     try:
         profile_home = _assignee_profile_home(assignee)
+        if contract == "pr-merged":
+            return _collect_pr_merged(receipt, published_pr, profile_home)
         declared = _PR.fullmatch(contract)
         url = contract if declared else published_pr
         match = _PR.fullmatch(url or "")
@@ -186,12 +246,16 @@ def collect_acceptance(contract: str, published_pr: str | None,
         for context, app_id in sorted(required, key=str):
             matching = [r for r in runs if r["name"] == context and
                         (app_id in (None, -1) or r["app"]["id"] == app_id)]
-            # A legacy status can satisfy an unpinned context, but never a check pinned to an app.
-            legacy = [s for s in statuses if s["context"] == context] if app_id in (None, -1) else []
-            selected = matching + ([max(legacy, key=lambda s: s["id"])] if legacy else [])
+            # Status APIs expose an actor, not the originating integration ID.
+            observed = [s for s in statuses if s["context"] == context]
+            latest = max(observed, key=lambda s: s["id"]) if observed else None
+            selected = matching + ([latest] if latest and app_id in (None, -1) else [])
             if not selected:
-                outcomes.append("missing")
-                receipt["checks"].append({"name": context, "classification": "missing", "head_sha": sha})
+                if latest and app_id is not None and app_id != -1:
+                    outcomes.append(_record_unverifiable_status(receipt, latest, sha, app_id))
+                else:
+                    outcomes.append("missing")
+                    receipt["checks"].append({"name": context, "classification": "missing", "head_sha": sha})
             for check in selected:
                 is_run = "conclusion" in check
                 outcome = check.get("conclusion") if is_run else check["state"]
@@ -221,9 +285,31 @@ def collect_acceptance(contract: str, published_pr: str | None,
         return receipt
 
 
+def _record_unverifiable_status(receipt: dict, status: dict, sha: str, app_id: int) -> str:
+    """Retain observed status evidence without treating an actor as an App."""
+    classification = "unverifiable_app"
+    receipt["checks"].append({
+        "name": status["context"], "id": status["id"], "url": status.get("target_url"),
+        "head_sha": sha, "classification": classification,
+        "conclusion": status["state"], "required_app_id": app_id,
+    })
+    receipt["detail"] = (
+        "A required context exists as a commit status, but GitHub's status API does not "
+        "expose its originating GitHub App ID; the configured app pin cannot be verified."
+    )
+    receipt["recovery"] = (
+        "Obtain authoritative GitHub App attribution before retrying completion; "
+        "do not remove the source pin or force completion. Use kanban_block to retain "
+        "the task and workspace while this native capability is unavailable."
+    )
+    return classification
+
+
 def _classify(check: dict, sha: str, outcome: str | None, is_run: bool) -> str:
     if check.get("head_sha", check.get("sha")) != sha:
         return "stale"
     if is_run and check.get("status") != "completed":
         return "pending"
+    if outcome is None:
+        return "infra"
     return {"success": "success", "failure": "failure", "error": "infra", "pending": "pending"}.get(outcome, "infra")

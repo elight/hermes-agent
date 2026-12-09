@@ -21,10 +21,13 @@ import pytest
 from hermes_cli.observability.shared_metrics_consent import OFFER_VERSION
 
 from tests.gateway.test_normal_runtime_boot import control
+from tests.fixtures.child_env import hermes_child_env
+from tests.fixtures.tool_gates import require_tool
 
 
 @pytest.mark.platforms("linux")
 def test_native_classic_fresh_resume_and_oneshot(tmp_path, model_peer, request):
+    require_tool("tmux", "the live CLI session runs in tmux")
     home = tmp_path / "state"
     home.mkdir(mode=0o700)
     user = tmp_path / "user"
@@ -43,7 +46,7 @@ def test_native_classic_fresh_resume_and_oneshot(tmp_path, model_peer, request):
         # does: main's interactive chat asks it first on a home that never answered.
         "telemetry": {"shared_metrics": {"enabled": False, "send": False, "offer_version": OFFER_VERSION}},
     }))
-    env = {k: os.environ[k] for k in ("PATH", "LANG", "TZ") if k in os.environ}
+    env = hermes_child_env(("PATH", "LANG", "TZ"))
     env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home),
                PYTHONPATH=str(root), PYTHONUNBUFFERED="1",
                OPENAI_API_KEY="loopback-only", OPENAI_BASE_URL=model_url)

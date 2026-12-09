@@ -67,6 +67,16 @@ export { fileUrlToNativePath } from './file-url'
 export { compactNumber } from './format'
 export { type FuzzyMatch, fuzzyRank, fuzzyScore, fuzzyScoreMulti, type RankedItem } from './fuzzy'
 export * from './gateway-events'
+export {
+  decideLivenessForceClose,
+  LIVENESS_PROBE_FAILURE_STREAK,
+  LIVENESS_PROBE_TIMEOUT_MS,
+  LIVENESS_REPROBE_DELAY_MS,
+  type LivenessForceCloseDecision,
+  type LivenessForceCloseInput,
+  type LivenessForceCloseReason,
+  probeGatewayLiveness
+} from './gateway-liveness-policy'
 export { HERMES_CLOUD_MANAGED, isHermesCloudUrl } from './hermes-cloud'
 export {
   applyDocumentLocale,
@@ -199,7 +209,7 @@ export {
 } from './translucency'
 
 export { type UpdateDebt, updateDebt, type UpdateDebtReceipt, type UpdateDebtStep } from './update-debt'
-export { mergeUsage, usageFromTick, type UsageTickPayload } from './usage-tick'
+export { mergeUsage, promptCacheLive, usageFromTick, type UsageTickPayload } from './usage-tick'
 export {
   BROWSER_NATIVE_DIAL,
   buildHermesWebSocketUrl,

@@ -953,7 +953,7 @@ class GatewaySessionCommandsMixin:
                     session_entry.session_id, new_session_id, compressed):
                 raise RuntimeError(f"failed to persist compressed transcript for session {new_session_id}")
             session_entry.session_id = new_session_id
-            await self.async_session_store._save()
+            await self.async_session_store._save_entries()  # off-lock persist (t_7c5ed02d)
             await asyncio.to_thread(self._sync_telegram_topic_binding, source, session_entry,
                                     reason="compress-command")
         elif not getattr(tmp_agent, "_last_compaction_in_place", False):
@@ -1346,7 +1346,9 @@ class GatewaySessionCommandsMixin:
             include_all_sources=cross_origin, include_unnamed=include_unnamed,
             search_query=search_query,
             # Search filters in SQL: over-fetch so origin-invisible matches don't consume the page.
-            limit=50 if search_query else 10, exclude_sources=["tool"])
+            # Cron runs mint a session per tick, so an active scheduler buries human rows in both the
+            # browse and search pages; they have their own surface (/cron, CLI ``--source cron``).
+            limit=50 if search_query else 10, exclude_sources=["tool", "cron"])
         if not cross_origin:
             rows = [row for row in rows if await self._resume_row_visible(source, row, allow_all=False)]
         rows = rows[:10]

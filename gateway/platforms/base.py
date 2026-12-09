@@ -1560,6 +1560,7 @@ class ExecApprovalPrompt:
     smart_denied: bool
     metadata: Optional[dict[str, Any]] = None
     request_id: Optional[str] = None  # the ``tools.approval`` request this card answers (and only that one)
+    attention: tuple = ()  # line-1 mention ids (e.g. Matrix MXIDs) resolved by the turn runner, never agent text
 
     @property
     def choices(self) -> list[str]:
@@ -1800,10 +1801,9 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
     # adapters (API server). Propagated to ``HERMES_SESSION_ASYNC_DELIVERY`` so tools never promise
     # a delivery they can't keep.
     supports_async_delivery: bool = True
-    # ``send()`` chunks natively via ``truncate_message()`` -> the router skips its truncation.
-    splits_long_messages: bool = False
-    # Prefix users can always TYPE for Hermes commands ("!" where the client eats a leading "/").
-    typed_command_prefix: str = "/"
+    splits_long_messages: bool = False  # ``send()`` chunks natively via ``truncate_message()`` -> the router skips its truncation
+    typed_command_prefix: str = "/"  # Prefix users can always TYPE for Hermes commands ("!" where the client eats a leading "/")
+    approval_attention_mentions: bool = False  # True where a mention IS a notification (Matrix MSC3952): runner resolves line-1 attention ids (audit 2026-11-28)
     # ``in_channel`` continuable-cron surface: job delivered FLAT, plain replies continue it via
     # the whole-channel bucket ``(platform, chat_id, None)``; needs a flat-reply outbound gate too
     # (Slack ``reply_in_thread: false``). False fails SAFE -> ``thread``.
@@ -1916,7 +1916,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
     @property
     def enforces_own_access_policy(self) -> bool:
         """Whether this adapter enforces its own config-driven access policy at intake
-        (``dm_policy``/``group_policy``/``allow_from``: WeCom, Weixin, QQBot, WhatsApp…). The
+        (``dm_policy``/``group_policy``/``allow_from``: WeCom, QQBot, WhatsApp, plugin adapters such as Weixin…). The
         gateway env allowlist runs *after* the adapter; without one it trusts this flag ONLY when
         the effective policy is a real ``"allowlist"`` — never ``"open"`` (the default), which would
         be a network-exposed fail-open (SECURITY.md §2.6). Open access still requires
@@ -2473,11 +2473,10 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         """Hand a flushed batch to the pipeline (adapters with per-chat guards override)."""
         await self.handle_message(event)
 
-    async def _flush_text_batch_now(self, key: str) -> None:
-        """Dispatch the pending batch for ``key`` immediately (no quiet period)."""
+    def _flush_text_batch_now(self, key: str) -> Awaitable[None]:
+        """Take the pending batch for ``key`` NOW (no quiet period); await or schedule its dispatch."""
         event = self._pop_text_batch(key)
-        if event is not None:
-            await self._dispatch_text_batch(event)
+        return self._dispatch_text_batch(event) if event is not None else asyncio.sleep(0)
 
     async def _flush_text_batch(self, key: str) -> None:
         """Wait for the quiet period, then dispatch the batch for ``key``.
@@ -2605,7 +2604,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                    metadata: Optional[dict[str, Any]] = None) -> SendResult:
         """Send ``content`` (may be markdown) to a chat; returns SendResult with message id."""
 
-    # Surfaces needing an explicit finalize edit (DingTalk AI Cards): the consumer never skips it.
+    # Surfaces needing an explicit finalize edit (e.g. a plugin adapter's AI Cards): the consumer never skips it.
     REQUIRES_EDIT_FINALIZE: bool = False
 
     async def create_handoff_thread(self, parent_chat_id: str, name: str) -> Optional[str]:
@@ -2617,8 +2616,8 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
     async def edit_message(
         self, chat_id: str, message_id: str, content: str, *, finalize: bool = False) -> SendResult:
         """Edit a sent message (optional: success=False makes callers send anew). ``finalize`` marks
-        the last edit of a streamed response; surfaces with a distinct "in progress" state (DingTalk
-        AI Cards) close the message on it and set ``REQUIRES_EDIT_FINALIZE`` so it's routed even
+        the last edit of a streamed response; surfaces with a distinct "in progress" state (plugin
+        adapters such as DingTalk's AI Cards) close the message on it and set ``REQUIRES_EDIT_FINALIZE`` so it's routed even
         when content is unchanged."""
         return SendResult(success=False, error="Not supported")
 
@@ -2744,7 +2743,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
     async def send_exec_approval(
         self, chat_id: str, command: str, session_key: str, description: Optional[str] = None,
         metadata: Optional[dict[str, Any]] = None, allow_permanent: bool = True, allow_session: bool = True,
-        smart_denied: bool = False, request_id: Optional[str] = None,
+        smart_denied: bool = False, request_id: Optional[str] = None, attention: tuple = (),
     ) -> SendResult:
         """Interactive exec-approval prompt; a press resolves via ``tools.approval.resolve_gateway_approval``.
         Text and choice set are shared; adapters render them natively in ``_send_exec_approval_prompt``.
@@ -2761,7 +2760,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
             actions = [row for row in actions if row[1] == "deny"]
         return await self._send_exec_approval_prompt(ExecApprovalPrompt(
             chat_id=chat_id, session_key=session_key, metadata=metadata, command=command, description=description,
-            smart_denied=smart_denied, request_id=request_id, text=text, actions=actions))
+            smart_denied=smart_denied, request_id=request_id, text=text, actions=actions, attention=tuple(attention or ())))
 
     async def _send_exec_approval_prompt(self, prompt: ExecApprovalPrompt) -> SendResult:
         """Render ``prompt`` with the platform's native buttons; the default has none."""
@@ -3518,7 +3517,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         error_str = result.error or ""
         # A rate-limited / flood-capped send is transient: back off (honoring the server's retry_after) rather
         # than fall through to the plain-text fallback, which re-enters the ban and can truncate content. The
-        # platform-neutral classifier also matches a rate limit with no retry_after (Weixin's bare RuntimeError).
+        # platform-neutral classifier also matches a rate limit with no retry_after (a plugin adapter's bare RuntimeError).
         is_rate_limited = self._is_rate_limited_error(error_str)
         is_network = (
             result.retryable

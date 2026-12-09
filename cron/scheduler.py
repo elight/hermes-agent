@@ -532,7 +532,8 @@ from cron.execution_identity import enter_cron_execution, exit_cron_execution
 from cron.executions import (
     FIRER_FINISHED_STATES, _TERMINAL_STATES, HANDOFF_ADOPTION_GRACE_SECONDS, create_execution, finish_execution,
     get_execution, mark_execution_handoff_pending, mark_execution_running,
-    recover_interrupted_executions, settle_unstarted_execution, terminalize_dead_owner)
+    recover_interrupted_executions, settle_unacked_claims, settle_unstarted_execution,
+    terminalize_dead_owner, UNACKED_CLAIM_SHUTDOWN_REASON)
 from cron.scheduler_liveness import ExecutionProgressStamper, _inactivity_watchdog_loop
 from cron.scheduler_bookkeeping import _BoundedCronSessionDB, _classify_delivery_outcome
 from cron.cancellation import (CancelRequest, _CancelEventLike, _CombinedCancelEvent, cancel_reason,
@@ -1158,6 +1159,13 @@ def mark_running_jobs_interrupted(
                     marked.append(job_id)
         except Exception as e:
             logger.warning("Failed to mark job %s interrupted: %s", job_id, e)
+    # Claims that never started ran nothing: there is nothing to interrupt, but their terminal
+    # ``missed`` receipt must be written now rather than riding into the next scheduler as
+    # dead-owner recovery's problem (t_2c353f83). Idempotent across shutdown phases.
+    try:
+        settle_inflight_unacked_claims()
+    except Exception as e:
+        logger.warning("Failed to settle never-started cron claims: %s", e, exc_info=True)
     return marked
 
 
@@ -1185,6 +1193,46 @@ def _consume_interrupted_flag(job_id: str, token: Optional[object] = None) -> bo
             _interrupted_job_ids.discard(key)
             hit = True
         return hit
+
+
+def settle_inflight_unacked_claims() -> list[str]:
+    """File this process's cron claims that never started as terminal ``missed``.
+
+    Run at the tail of ``mark_running_jobs_interrupted`` (gateway shutdown): the kill sweep just
+    ended runs that had STARTED; a dispatch claim that never won its ``started`` CAS ran nothing
+    (``started_at`` is written strictly before any user code), so it needs a terminal receipt,
+    not an interrupt — and ``interrupted`` would be a lie. Without this the claim rides into
+    the next scheduler as dead-owner recovery's problem, and a restart that never gets a clean
+    window (the update fence's deferred self-restart, episode 2) left those rows reading
+    ``unknown`` with false side-effect doubt. Sweeps every profile home this gateway holds
+    in-flight claims for (multiplex), then the active scope. Best-effort: a ledger failure
+    must not delay shutdown, and the next scheduler's dead-owner sweep is the backstop.
+    """
+    homes: dict[str, Optional[Path]] = {}
+    with _running_lock:
+        keys = list(_running_since)
+    for key in keys:
+        home = _inflight_home_path(key[0])
+        homes.setdefault(hermes_home_key(home), home)
+    settled: list[str] = []
+    sweep: list[Optional[Path]] = list(homes.values())
+    if hermes_home_key(_get_hermes_home()) not in homes:
+        # The active cron scope too: a claim made before/independent of in-flight
+        # registration (single-profile gateways live here entirely).
+        sweep.append(None)
+    for home in sweep:
+        try:
+            if home is None:
+                settled.extend(settle_unacked_claims(UNACKED_CLAIM_SHUTDOWN_REASON))
+            else:
+                with use_cron_store(home):
+                    settled.extend(settle_unacked_claims(UNACKED_CLAIM_SHUTDOWN_REASON))
+        except Exception as exc:
+            logger.debug("settle never-started claims (home=%s): %s", home, exc, exc_info=True)
+    if settled:
+        logger.info("Shutdown: settled %d never-started cron claim(s) as missed: %s",
+                    len(settled), ", ".join(sorted(set(settled))))
+    return settled
 
 
 def _cron_inactivity_seconds() -> float:
@@ -2027,6 +2075,17 @@ def _final_response_from_result(result: dict, job_id: str, job_name: str, AIAgen
     final_response_text = (result.get("final_response") or "").strip()
     max_iteration_summary = is_max_iteration_handoff(result)
     if result.get("failed") is True or (result.get("completed") is False and not max_iteration_summary):
+        # Distinguish "the request was never dispatched because the serving
+        # engine was waking/asleep" from a genuine agent failure (kanban
+        # t_dec50558): the former is transient and self-healing, and the
+        # run_job retry loop gives it in-run backoff retries before it books.
+        # Only when the run executed nothing — a run that already ran tools
+        # must never be re-run (duplicate side effects), so it books normally.
+        from cron.engine_wake import (
+            EngineWakePendingError, looks_like_engine_wake_pending, run_executed_nothing)
+        if looks_like_engine_wake_pending(result.get("error")) and run_executed_nothing(result):
+            raise EngineWakePendingError(
+                result.get("error") or final_response_text or "engine was waking; request was not sent")
         raise RuntimeError(result.get("error") or final_response_text or "agent reported failure")
     if max_iteration_summary:
         logger.warning(
@@ -2074,6 +2133,52 @@ def _final_response_from_result(result: dict, job_id: str, job_name: str, AIAgen
                 job_id, turn_exit_reason)
             final_response = ""
     return final_response
+
+
+def _run_with_engine_wake_retry(
+    agent, prompt: str, job: dict, job_id: str, job_name: str, task_id: str,
+    cancel_event, worker_state: Optional[dict], AIAgent,
+) -> tuple:
+    """One cron agent attempt (watchdog + result verdict), re-run in-run on
+    ``EngineWakePendingError`` — the serving engine was waking and the request
+    was never dispatched (kanban t_dec50558). Backs off along
+    ``cron.engine_wake.RETRY_DELAYS_SECONDS`` and books the failure (re-raises)
+    only once the ladder is exhausted, disabled, or the run is cancelled.
+
+    Safe because the exception is only raised for a run that executed nothing
+    (``run_executed_nothing``); re-running re-sends the whole prompt, which at
+    worst leaves the retried session holding the prompt twice. Claim heartbeats
+    run at this level's caller (fire claim) and the one-shot run_claim TTL is
+    inactivity-timeout x3, far beyond the ladder's total sleep.
+
+    Returns ``(result, final_response)``.
+    """
+    from cron.engine_wake import engine_wake_retry_enabled, run_with_engine_wake_retry
+
+    def _retry_enabled() -> bool:
+        try:
+            from hermes_cli.config import load_config
+            cfg = load_config()
+        except Exception:
+            # Fail-open: retrying a never-dispatched request is the safer
+            # default, so an unreadable config must not silently disable it.
+            logger.warning(
+                "Job '%s': config unreadable for engine-wake retry flag; "
+                "defaulting to retry-on", job_name, exc_info=True)
+            return True
+        return engine_wake_retry_enabled(cfg if isinstance(cfg, dict) else {})
+
+    def _run_once():
+        result = _run_agent_with_watchdog(
+            agent, prompt, job, job_id, job_name, task_id, cancel_event,
+            worker_state=worker_state,
+        )
+        return result, _final_response_from_result(result, job_id, job_name, AIAgent)
+
+    # A cancel observed between attempts must not sit out another backoff.
+    stop = cancel_event.is_set if cancel_event is not None else None
+    return run_with_engine_wake_retry(
+        _run_once, enabled=_retry_enabled(), job_name=job_name, should_stop=stop)
 
 
 def _finalize_cron_session(session_db, agent, job_id: str, job_name: str, cron_session_id: str,
@@ -2530,23 +2635,23 @@ def run_job(
     job_id = job["id"]
     job_name = str(job.get("name") or job.get("prompt") or job_id or "cron job")
 
-    early, prompt = _prepare_job_prompt(job, job_id, job_name, extra_prompt, cancel_event)
-    if early is not None:
-        return early
-    from run_agent import AIAgent
-
     _cron_session_id = (owner_execution[1] if owner_execution is not None else
                         f"cron_{job_id}_{_hermes_now().strftime('%Y%m%d_%H%M%S')}")
-    logger.info("Running job '%s' (ID: %s)", job_name, job_id)
-    logger.info("Prompt: %s", prompt[:100])
-
     agent = None
     model = ""
     _session_db = None
     _audit: Optional[_FireAudit] = None
     _worker_state: dict = {}
-    scope = _CronRunScope(job, job_id, execution_id)
+    scope = None
     try:
+        early, prompt = _prepare_job_prompt(job, job_id, job_name, extra_prompt, cancel_event)
+        if early is not None:
+            return early
+        from run_agent import AIAgent
+
+        logger.info("Running job '%s' (ID: %s)", job_name, job_id)
+        logger.info("Prompt: %s", prompt[:100])
+        scope = _CronRunScope(job, job_id, execution_id)
         scope.enter()
         if scope.workdir:
             logger.info("Job '%s': using task-scoped workdir %s", job_id, scope.workdir)
@@ -2566,10 +2671,12 @@ def run_job(
                                       session_db=_session_db, persistence=_session_db)
         _audit = _FireAudit(job, job_id, model)
 
-        result = _run_agent_with_watchdog(
+        # A request refused because the serving engine was waking (never
+        # dispatched) is retried in-run with backoff — a transient engine
+        # sleep/wake must not burn the run; failure books only after the ladder.
+        result, final_response = _run_with_engine_wake_retry(
             agent, prompt, job, job_id, job_name, scope.task_id, cancel_event,
-            worker_state=_worker_state)
-        final_response = _final_response_from_result(result, job_id, job_name, AIAgent)
+            worker_state=_worker_state, AIAgent=AIAgent)
         if (setup.fallback_notice and final_response.strip() and not _is_cron_silence_response(final_response)
                 and _cron_failure_marker_error(final_response) is None):
             # Pre-agent provider switch (#74349) rides with the delivered report; silence and the
@@ -2591,6 +2698,10 @@ def run_job(
         return True, output, final_response, None
 
     except (Exception, ConfigBackendUnavailable) as e:  # the plane being down fails THIS fire only
+        if scope is None:
+            # Preparation exceptions historically propagate to the owner, rather than becoming
+            # a scheduler result. The finally still owns the admission row's end attempt.
+            raise
         from storage_user_copy import error_type_name
         error_msg = f"{error_type_name(e)}: {e!s}"
         logger.exception("Job '%s' failed: %s", job_name, error_msg)
@@ -2620,26 +2731,9 @@ def run_job(
         return False, output, "", error_msg
 
     finally:
-        from cron.scheduler_detached_worker import defer_teardown_to_running_worker
-        _worker_teardown_deferred = defer_teardown_to_running_worker(
-            _worker_state.get("future"), _session_db, agent, job_id, job_name, _cron_session_id,
-            workdir=scope.workdir)
-        scope.exit()
-        if _session_db and not _worker_teardown_deferred:
-            _finalize_cron_session(_session_db, agent, job_id, job_name, _cron_session_id,
-                                   workdir=scope.workdir)
-        # Tear down the ephemeral agent or the gateway leaks fds per tick (EMFILE). With deferred teardown, hand the
-        # live agent back: delivery needs a live async client. Release subprocesses, terminal sandboxes, browser
-        # daemons, and the main OpenAI/httpx client held by this ephemeral cron agent. Without this, a gateway that
-        # ticks cron every N minutes leaks fds per job until it hits EMFILE (#10200 / "too many open files"). When the
-        # caller opted to defer teardown (passed a list), hand the live agent back instead of closing it here — delivery
-        # must run against a live async client, and the caller tears down afterwards (#58720).
-        if not _worker_teardown_deferred:
-            if defer_agent_teardown is not None:
-                if agent is not None:
-                    defer_agent_teardown.append(agent)
-            else:
-                _teardown_cron_agent(agent, job_id)
+        from cron.scheduler_session_cleanup import finish_cron_run
+        finish_cron_run(job, job_name, _cron_session_id, owner_execution, scope, _session_db,
+                        agent, _worker_state.get("future"), defer_agent_teardown)
 
 
 def _teardown_cron_agent(
@@ -3077,7 +3171,7 @@ def _save_compose_deliver(
         return
     d.unresolved_origin = (
         _normalize_deliver_value(_delivery_lane_value(job, for_failure=not d.success)) == "origin"
-        and not _resolve_delivery_targets(job, for_failure=not d.success)
+        and not _resolve_delivery_targets(job, for_failure=not d.success, skipped=(skipped := [])) and not skipped
     )
     execution_id = job.get('execution_id')
     if execution_id and not job.get('no_agent'):
@@ -3146,7 +3240,7 @@ def _deliver_crash_failure(
     unresolved_origin = bool(
         not delivery_error
         and normalized_deliver == "origin"
-        and not _resolve_delivery_targets(job, for_failure=True)
+        and not _resolve_delivery_targets(job, for_failure=True, skipped=(skipped := [])) and not skipped
     )
     delivery_outcome = _classify_delivery_outcome(
         delivery_error=delivery_error, should_deliver=True, unresolved_origin=unresolved_origin,
@@ -4008,16 +4102,16 @@ def _worktree_maintenance_repos() -> list[str]:
 
     with contextlib.suppress(Exception):
         from cron.jobs import load_jobs
+        from hermes_platform.resolver.git import resolve_usable_git
 
-        for job in load_jobs():
+        for job in load_jobs() if (git := resolve_usable_git()) else ():
             workdir = str(job.get("workdir") or "").strip()
             if not workdir or not Path(workdir).is_dir():
                 continue
             try:
                 probe = subprocess.run(
-                    ["git", "rev-parse", "--show-toplevel"],
-                    capture_output=True, text=True, encoding="utf-8",
-                    errors="replace", timeout=5, cwd=workdir, check=False)
+                    [git, "-C", workdir, "rev-parse", "--show-toplevel"],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, check=False)
                 if probe.returncode == 0 and probe.stdout.strip():
                     repos.add(probe.stdout.strip())
             except Exception:

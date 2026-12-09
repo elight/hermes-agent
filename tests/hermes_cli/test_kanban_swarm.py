@@ -225,6 +225,10 @@ def test_swarm_verifier_and_synthesis_are_dependency_gated(tmp_path):
             synthesizer_assignee="writer",
         )
 
+        # Swarm dependency-gating test: these synthetic cards ship nothing.
+        for _tid in [*created.worker_ids, created.verifier_id, created.synthesizer_id]:
+            kb.add_comment(conn, _tid, "worker", "deliverable: none")
+
         kb.complete_task(
             conn,
             created.worker_ids[0],

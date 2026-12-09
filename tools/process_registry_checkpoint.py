@@ -12,6 +12,36 @@ logger = logging.getLogger("tools.process_registry")
 
 
 class ProcessCheckpointMixin:
+    # One-shot recovery receipt: set at the top of recover_from_checkpoint; startup callers
+    # satisfy it, workers that deferred the boot import satisfy it at first tool use.
+    _recover_ran = False
+
+    # A worker imports this module only when the tool is first dispatched, so the registered
+    # handler wraps itself: arriving at process_manage IS that admission's first use (t_3d306600,
+    # ~0.89 s of import + checkpoint read kept off the pre-ready path). Gateways already ran
+    # recover_from_checkpoint at startup, so the one-shot makes this a no-op there; non-worker
+    # processes never recover from tool use (the import-fence contract).
+    def wrap_first_use(self, handler):
+        import functools
+
+        @functools.wraps(handler)
+        def first_use(args, **kw):
+            from agent.runtime_session_store import is_worker_process
+            if is_worker_process():
+                self.ensure_recovered()
+            return handler(args, **kw)
+
+        return first_use
+
+    def ensure_recovered(self) -> None:
+        """Recovery for a process that deferred it at boot (managed workers, t_3d306600):
+        adopt the previous admission's jobs now — this call is that admission's first use.
+        The check-then-act below is deliberately unguarded: worker tool dispatch and
+        checkpoint writes are serial, and a double recovery is harmless anyway because
+        recover_from_checkpoint dedupes every entry against _running under the lock."""
+        if not self._recover_ran:
+            self.recover_from_checkpoint()
+
     def _detached_host_fate(self, pid: Optional[int], expected_start: Optional[int]) -> str:
         """Subclass supplies the live PID decision. See ProcessRegistry."""
         raise NotImplementedError
@@ -28,6 +58,13 @@ class ProcessCheckpointMixin:
         if hosted_scope() is not None:
             return
         from agent.runtime_session_store import is_worker_process
+        # A registration write must never precede adoption (t_3d306600, review round 1): the
+        # merge below keeps only foreign handoffs with adoptable logs, so a foreign live
+        # no-log entry (a gateway job) survives only if this worker already adopted it.
+        # One-shot; re-entry from recover_from_checkpoint's own write is fenced by the
+        # flag it sets first.
+        if is_worker_process():
+            self.ensure_recovered()
         # Every interpreter on the home writes this file; ``hermes update --force`` sweeps only what
         # the gateway it killed owns (update_cmd_force_stop): a managed worker's jobs are its owner's.
         owner_pid = os.getppid() if is_worker_process() else os.getpid()  # windows-footgun: ok — getppid exists on Windows
@@ -91,6 +128,7 @@ class ProcessCheckpointMixin:
         )
         from tools.process_registry_output_log import adoptable_log
 
+        self._recover_ran = True  # satisfies ensure_recovered() for this process
         # This host adopts what a crashed predecessor left running, so the jobs it starts must
         # survive its own crash for the next one: they stay out of the owner-death supervisor.
         self._jobs_outlive_host = True

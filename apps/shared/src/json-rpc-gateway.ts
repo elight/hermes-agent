@@ -1,3 +1,4 @@
+import type { CanonicalClientIdentity } from './gateway-contract.generated.js'
 import type { GatewayEvent, GatewayEventName } from './gateway-events.js'
 import {
   DEFAULT_HEARTBEAT_DEADLINE_MS,
@@ -34,6 +35,15 @@ export interface GatewayClientOptions {
   replay?: boolean
   requestIdPrefix?: string
   requestTimeoutMs?: number
+  /**
+   * In-flight-work signal for the channel's stall probe (see
+   * `JsonRpcRequestChannelOptions.workingSessionCount`). Every gateway client
+   * gets the probe — the 45 s blind interval is shared by desktop and web —
+   * and clients without a session store (web, defaults to 0) answer the
+   * policy's question "is a turn running?" with "no", so a probe failure
+   * drops on the first failure. The Desktop passes `$workingSessionIds`.
+   */
+  workingSessionCount?: () => number
   socketFactory?: (url: string) => WebSocketLike
   notConnectedErrorMessage?: string
 }
@@ -178,6 +188,11 @@ export class JsonRpcGatewayClient {
     return false
   }
 
+  /** Which client this is, announced once per connection on its first `gateway.ready` (`JsonRpcRequestChannelOptions.clientIdentity`); none by default. */
+  protected clientIdentity(): CanonicalClientIdentity | null | Promise<CanonicalClientIdentity | null> {
+    return null
+  }
+
   constructor(options: GatewayClientOptions = {}) {
     this.options = {
       closedErrorMessage: options.closedErrorMessage ?? 'WebSocket closed',
@@ -194,9 +209,11 @@ export class JsonRpcGatewayClient {
       onUncorrelatedError: options.onUncorrelatedError,
       onUnhandledRequest: options.onUnhandledRequest,
       requestTimeoutMs: options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+      workingSessionCount: options.workingSessionCount ?? (() => 0),
       socketFactory: options.socketFactory
     }
     this.channel = new JsonRpcRequestChannel({
+      clientIdentity: () => this.clientIdentity(),
       createRequestId: this.options.createRequestId,
       desktopLocal: () => this.isDesktopLocal(),
       heartbeatDeadlineMs: this.options.heartbeatDeadlineMs,
@@ -210,7 +227,8 @@ export class JsonRpcGatewayClient {
       onRequestHandlerError: this.options.onRequestHandlerError,
       onUncorrelatedError: this.options.onUncorrelatedError,
       onUnhandledRequest: this.options.onUnhandledRequest,
-      requestTimeoutMs: this.options.requestTimeoutMs
+      requestTimeoutMs: this.options.requestTimeoutMs,
+      workingSessionCount: this.options.workingSessionCount
     })
   }
 
@@ -218,9 +236,23 @@ export class JsonRpcGatewayClient {
     return this.state
   }
 
+  /**
+   * Ms this client has seen no inbound frame (0 before the first attach). The
+   * close-edge consumer (the reconnect episode's `blind_ms`) reads it at the
+   * close: how long the transport was already gone while the user watched.
+   */
+  get silenceMs(): number {
+    return this.channel.silenceMs
+  }
+
   /** The connected canonical owner admits `clarify_batch` on `prompt.submit` (`client.capabilities`). */
   protected get backendClarifyBatch(): boolean {
     return this.channel.clarifyBatch
+  }
+
+  /** The connected backend keeps `client.activity` reports (`client.capabilities`); send none otherwise. */
+  get clientActivity(): boolean {
+    return this.channel.clientActivity
   }
 
   async connect(wsUrl: string): Promise<void> {

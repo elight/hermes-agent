@@ -534,6 +534,12 @@ def _(rid, params: dict) -> dict:
     transport = _caller_transport()
     # Each call updates what it names: the Desktop sends ``desktop_local`` on its own, so a backend older
     # than the field refuses only that call and keeps the ``server_requests`` it already accepted.
+    # A refused ``client`` answers before anything else in the call takes effect.
+    if "client" in params and hasattr(transport, "client_identity"):
+        from gateway.session_client import client_problem, normalized_client
+        if problem := client_problem(params["client"]):
+            return _err(rid, 4001, f"client {problem}")
+        transport.client_identity = normalized_client(params["client"])
     if "server_requests" in params:
         server_requests.advertise(transport, bool(params.get("server_requests")))
     if "desktop_local" in params and hasattr(transport, "auth_identity"):
@@ -542,13 +548,25 @@ def _(rid, params: dict) -> dict:
             from tui_gateway import server
             server.begin_local_desktop_boot()
     return _ok(rid, {"server_requests": sorted(contracts.SERVER_REQUESTS), "declines_not_shown": True,
-                     "canonical_clarify_batch": True})
+                     "canonical_clarify_batch": True,
+                     "client_activity": getattr(transport, "client_presence", None) is not None})
+
+
+@method("client.activity")
+def _(rid, params: dict) -> dict:
+    """Whether the user is at the calling client, for the sessions it shows (gateway/session_presence.py).
+    A transport that keeps no presence accepts it and keeps nothing."""
+    from gateway.session_presence import report
+    if problem := report(_caller_transport(), params):
+        return _err(rid, 4001, problem)
+    return _ok(rid, {})
 
 
 @method("ping")
 def _(rid, params: dict) -> dict:
-    """Cheapest liveness probe, answered on the WS reader thread (works while every agent is mid-turn)
-    so the desktop can tell a half-open socket after sleep/wake."""
+    """Cheapest liveness probe. On WS the read loop answers it directly — see
+    ``ws._WS_READER_HEARTBEAT_RESULTS`` (works while every agent is mid-turn); this body is the
+    dispatch-lane fallback and owns the reply shape that fast path mirrors."""
     return _ok(rid, {"pong": True})
 
 
