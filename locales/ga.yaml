@@ -646,6 +646,7 @@ gateway:
     smart_deny_heading: "⚠️ **DIÚLTÚ cliste — sárú úinéara d'oibríocht amháin:**"
     timed_out_notice: "⌛ Chuaigh an cead thar am tar éis {window} — NÍOR ritheadh an t-ordú. Iarr orm triail eile a bhaint as más mian leat é fós, nó ardaigh approvals.timeout i config.yaml."
     timed_out_card_body: "{notice}\n```\n{command}\n```"
+    restart_cancelled_notice: "⚠️ Cealaíodh an t-iarratas cheadaithe `{request_id}` ón rít roimhe seo — atosíodh Hermes agus é ar fanacht agus NÍOR ritheadh an t-ordú. Níl aon rud ar fanacht — iarr arís más mian leat é fós."
     action_once: "Ceadaigh Uair Amháin"
     action_session: "Ceadaigh don Seisiún"
     action_always: "Ceadaigh i gCónaí"
@@ -1396,6 +1397,7 @@ platform:
       legend_session: "🌀 = ceadaigh don seisiún seo"
       legend_always: "♾️ = ceadaigh i gcónaí"
       legend_deny: "❎ = diúltaigh"
+      vanished_notice: "⚠️ Níor mhair an cárta cheadaithe don iarratas `{request_id}` sa seomra seo (glacadh leis agus tháinig sé ina neamhléite ina dhiaidh sin). Níor ritheadh aon rud. Is féidir leat freagra a thabhairt le `!approve` (rith uair amháin) nó `!deny` fós; mura ndéanfar, rachaidh an cead thar am leis féin."
       invalid_reaction: "Níl an frithghníomh sin bailí don leid cheada seo."
       expired: "Tá an leid cheada seo imithe in éag. Rith an t-ordú arís má tá tú fós ag iarraidh é a cheadú."
     picker:

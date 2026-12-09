@@ -25,7 +25,7 @@ from urllib.parse import urljoin
 
 import httpx
 
-from hermes_constants import get_hermes_home
+from hermes_constants import get_hermes_home, mkdir_under_hermes_home
 from tools.url_safety import is_safe_url
 from tools.url_safety import create_ssrf_safe_client
 from tools.website_policy import check_website_access
@@ -504,7 +504,9 @@ def append_audit_log(action: str, skill_name: str, source: str,
                      trust_level: str, verdict: str, extra: str = "") -> None:
     """Append one space-separated line to the audit log (best-effort)."""
     audit_log = _audit_log()
-    audit_log.parent.mkdir(parents=True, exist_ok=True)
+    # Guarded creation: never resurrect a deleted profile's hub or a poisoned profiles
+    # container just to append an audit line (t_f8003eef).
+    mkdir_under_hermes_home(audit_log.parent)
     timestamp = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     parts = [timestamp, action, skill_name, f"{source}:{trust_level}", verdict]
     if extra:
@@ -521,10 +523,16 @@ def append_audit_log(action: str, skill_name: str, source: str,
 # ---------------------------------------------------------------------------
 
 def ensure_hub_dirs() -> None:
-    """Create the .hub directory structure if it doesn't exist."""
-    _hub_dir().mkdir(parents=True, exist_ok=True)
-    _quarantine_dir().mkdir(exist_ok=True)
-    _index_cache_dir().mkdir(exist_ok=True)
+    """Create the .hub directory structure if it doesn't exist.
+
+    Creation goes through ``mkdir_under_hermes_home``: a poisoned
+    ``HERMES_HOME=<root>/profiles`` boot is refused there instead of materializing
+    ``profiles/skills/.hub`` (kanban t_f8003eef), and a deleted profile's hub is not
+    resurrected by a stray ``skills list``.
+    """
+    mkdir_under_hermes_home(_hub_dir())
+    mkdir_under_hermes_home(_quarantine_dir())
+    mkdir_under_hermes_home(_index_cache_dir())
     for path, initial in (
         (_lock_file(), '{"version": 1, "installed": {}}\n'),
         (_audit_log(), ""),

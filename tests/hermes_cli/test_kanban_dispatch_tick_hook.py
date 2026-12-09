@@ -19,7 +19,24 @@ import pytest
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
-from hermes_cli.plugins import get_plugin_manager
+
+
+def _live_plugin_manager():
+    """The plugin manager exactly as the dispatcher will resolve it *now*.
+
+    Import inside the function on purpose: an earlier test file in the same
+    pytest process may purge ``sys.modules`` and re-import the package (the
+    cap-double-spawn-leak fixture does), which splits every module-level
+    ``hermes_cli`` reference into a stale twin. A hook registered through a
+    module-level import then lands on the stale PluginManager singleton while
+    ``dispatch_once``'s ``has_hook`` probe resolves the fresh one — the hook
+    never fires and both order-sensitive tests here see zero events
+    (t_233c4d15). Resolving here keeps registration and consumption on one
+    manager regardless of collection order.
+    """
+    from hermes_cli.plugins import get_plugin_manager
+
+    return get_plugin_manager()
 
 @pytest.fixture
 def kanban_home(tmp_path, monkeypatch):
@@ -33,7 +50,7 @@ def kanban_home(tmp_path, monkeypatch):
 @pytest.fixture
 def captured_ticks(monkeypatch):
     """Register a capturing callback for the dispatch tick hook."""
-    mgr = get_plugin_manager()
+    mgr = _live_plugin_manager()
     events: list[dict] = []
     saved = {k: list(v) for k, v in mgr._hooks.items()}
     mgr._hooks.setdefault("on_kanban_dispatch_tick", []).append(
@@ -68,7 +85,7 @@ def test_tick_hook_fires_after_dispatch_lock_released(kanban_home):
     descriptors within one process, so this fails if the hook still fires
     while ``dispatch_once`` holds the lock."""
     db_path = kb.kanban_db_path()
-    mgr = get_plugin_manager()
+    mgr = _live_plugin_manager()
     saved = {k: list(v) for k, v in mgr._hooks.items()}
     acquired: list[bool] = []
 
@@ -89,7 +106,7 @@ def test_tick_hook_fires_after_dispatch_lock_released(kanban_home):
 
 def test_misbehaving_subscriber_does_not_break_dispatcher(kanban_home):
     """A hook callback that raises must not break the dispatch tick."""
-    mgr = get_plugin_manager()
+    mgr = _live_plugin_manager()
     saved = {k: list(v) for k, v in mgr._hooks.items()}
 
     def _boom(**kw):
