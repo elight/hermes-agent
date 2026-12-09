@@ -996,18 +996,28 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     title = getattr(args, "title", None)
     body = getattr(args, "body", None)
     priority = getattr(args, "priority", None)
+    contract = getattr(args, "completion_contract", None)
     if result is None and (summary is not None or raw_metadata is not None):
         return _err("kanban edit: --summary and --metadata require --result", 2)
-    if all(value is None for value in (title, body, priority, result)):
-        return _err("kanban edit: provide --title, --body, --priority, or --result", 2)
+    if all(value is None for value in (title, body, priority, result, contract)):
+        return _err("kanban edit: provide --title, --body, --priority, "
+                    "--completion-contract, or --result", 2)
     metadata, rc = _parse_metadata_flag(raw_metadata)
     if rc:
         return rc
+    ok = True
     with kbc.connect_closing() as conn:
-        ok = kb.edit_task(
-            conn, args.task_id, title=title, body=body, priority=priority,
-            result=result, summary=summary, metadata=metadata,
-        )
+        if contract is not None:
+            # Operator escape hatch (t_36018e10): re-spell a contract stuck on an
+            # unusable GitHub arm. validate_contract rejects junk before any write;
+            # the whole edit action stays fenced from delegated children/workers.
+            from hermes_cli.kanban_db.pr_contract import set_completion_contract
+            ok = set_completion_contract(conn, args.task_id, contract)
+        if (title, body, priority, result) != (None, None, None, None):
+            ok = kb.edit_task(
+                conn, args.task_id, title=title, body=body, priority=priority,
+                result=result, summary=summary, metadata=metadata,
+            ) and ok
     return _ok_or_err(
         ok,
         f"cannot edit {args.task_id} (unknown id, or --result used on a task that is not done)",
