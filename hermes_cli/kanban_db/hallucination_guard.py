@@ -30,10 +30,13 @@ breaking, same pattern as ``kanban_db_boards``) so monkeypatching
 
 from __future__ import annotations
 
+import logging
 import re
 import sqlite3
 from pathlib import Path
 from typing import Iterable, Optional
+
+_log = logging.getLogger(__name__)
 
 # Matches ``kanban_create`` (12 hex) and ``_new_task_id`` (8 hex) ids. The
 # floor is permissive (7+) so a cite that dropped one character is still
@@ -153,7 +156,8 @@ def _resolve_ids_on_foreign_boards(
             for row in rows:
                 found.setdefault(row["id"], {"board": label, "created_by": row["created_by"]})
         return found
-    except Exception:  # health: allow BLE001 -- lookup degradation must never propagate
+    except Exception as exc:  # health: allow BLE001 -- lookup degradation must never propagate
+        _log.debug("fleet id lookup degraded to own-board-only: %s", exc)
         return None
 
 
@@ -340,8 +344,8 @@ def _flag_phantom_prose_refs(
             _kb._append_event(
                 conn, task_id, "suspected_hallucinated_references", payload, run_id=run_id,
             )
-    except Exception:  # health: allow BLE001 -- advisory only; completion is already durable
-        pass
+    except Exception as exc:  # health: allow BLE001 -- advisory only; completion is already durable
+        _log.debug("phantom prose scan skipped (advisory): %s", exc)
 
 
 # Late-bound origin namespace (see module docstring); imported LAST so this
