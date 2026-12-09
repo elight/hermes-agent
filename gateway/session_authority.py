@@ -1392,7 +1392,10 @@ class SessionAuthority:
         except Exception:
             import logging
             logging.getLogger(__name__).exception('Admitted turn %s failed', row['admission_id'])
-            return 'The admitted turn failed.', 'failed'
+            # Same notice ``execute_admission`` registered for the drain's send, so whichever side
+            # delivers (this waiter, or the drain when the waiter registered late) says the same.
+            from gateway.session_ingress import TURN_FAILED_NOTICE
+            return TURN_FAILED_NOTICE, 'failed'
 
     async def _drain(self, ref):
         from gateway.session_managed_worker import ManagedExecutionUnknown
