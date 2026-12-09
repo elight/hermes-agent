@@ -2359,13 +2359,8 @@ def probe_api_models(
             continue
         if _neg_key is not None:
             _probe_neg_cache.pop(_neg_key, None)
-        from hermes_cli.chat_catalog import note_catalog_item
-
-        probed = []
-        for item in data.get("data", []):
-            if isinstance(item, dict) and note_catalog_item(item):
-                continue
-            probed.append(item.get("id", ""))
+        from hermes_cli.chat_catalog import model_ids_from_payload_data
+        probed = model_ids_from_payload_data(data)
         return _probe_result(
             probed, url, candidate_base.rstrip("/"),
             alternate_base if alternate_base != candidate_base else normalized, is_fallback)
@@ -2519,6 +2514,11 @@ def fetch_api_models(
     api_mode: Optional[str] = None, headers: Optional[dict[str, str]] = None,
 ) -> Optional[list[str]]:
     """Fetch the list of available model IDs from the provider's ``/models`` endpoint."""
+    from modeld.client import try_get_model_ids
+
+    warm = try_get_model_ids(base_url)  # warm modeld leg (card t_b1f635f3); None = direct probe below
+    if warm is not None:
+        return warm
     result = probe_api_models(api_key, base_url, timeout=timeout, api_mode=api_mode, request_headers=headers)
     return result.get("models")
 

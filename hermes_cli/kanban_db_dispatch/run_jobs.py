@@ -1,15 +1,17 @@
-"""Run-job reaper + the terminal-worker reaper (split out of ``__init__``).
+"""Run-job reaper (split out of ``__init__``) + terminal-worker reaper re-export.
 
-Two sweeps live here, both ending things that outlived their run:
-
-* ``reap_terminal_workers`` — the #111791 worker-process reaper, moved here
-  verbatim so the dispatch package's ``__init__`` stays under its FILE_LINES
-  cap. ``kanban_db_dispatch`` re-exports it (identity, not a fork): existing
-  callers and tests patching ``kbd.reap_terminal_workers`` still see one impl.
-* ``reap_run_jobs`` — incident t_0deb97a1 step 3: jobs (including
+* ``reap_run_jobs`` -- incident t_0deb97a1 step 3: jobs (including
   ``persist_on_release`` ones) whose kanban run ended. Classification rule and
   the #41225 immunity live in ``tools/process_registry_run_jobs.py``; the
   run-end predicate here is single: ``tasks.current_run_id != entry.kanban_run_id``.
+* ``reap_terminal_workers`` -- RE-EXPORT ONLY (t_da05cfe4 review round 1). This
+  module grew a second broker-only copy of the #111791 reaper when main moved
+  the sweep out of the package ``__init__``; the single implementation lives in
+  ``hermes_cli.kanban_terminal_reap`` (kill set = every pid the run recorded:
+  row pid, tasks-row pid of the current run, latest spawned/worker_bound). The
+  re-export keeps the identity pin of test_kanban_run_jobs_reaper
+  (``kbd.reap_terminal_workers is run_jobs.reap_terminal_workers``) true and
+  ``TERMINAL_WORKER_REAP_GRACE_SECONDS`` has exactly one literal, in that module.
 """
 
 from __future__ import annotations
@@ -26,10 +28,20 @@ from tools.process_registry_run_jobs import (
     kanban_job_max_age_seconds,
 )
 
+# Single implementation + single grace literal live in kanban_terminal_reap;
+# re-exported here (identity, not a fork). That module imports nothing from
+# this package at module level, so this top-level import cannot cycle.
+from hermes_cli.kanban_terminal_reap import (
+    TERMINAL_WORKER_REAP_GRACE_SECONDS,
+    reap_terminal_workers,
+)
+
 logger = logging.getLogger("hermes_cli.kanban_db_dispatch.run_jobs")
 
-# Same clock as the dispatcher's terminal-worker grace (see below): the
-# worker's fast path must usually beat the board sweep by design.
+# The worker's own fast path must usually beat the board sweeps by design; both
+# grace clocks are single-source: KANBAN_JOB_REAP_GRACE_SECONDS from
+# tools.process_registry_run_jobs, TERMINAL_WORKER_REAP_GRACE_SECONDS from
+# hermes_cli.kanban_terminal_reap.
 __all__ = [
     "KANBAN_JOB_REAP_GRACE_SECONDS",
     "TERMINAL_WORKER_REAP_GRACE_SECONDS",
@@ -41,84 +53,6 @@ __all__ = [
     "reap_terminal_workers",
 ]
 
-TERMINAL_WORKER_REAP_GRACE_SECONDS = 120
-
-
-# --------------------------------------------------------------------------
-# Terminal-worker reaper (issue #111791) — moved from the package __init__.
-# Late imports bind the package modules at call time (the __init__ imports
-# this module; a top-level import back would cycle). Bodies unchanged.
-# --------------------------------------------------------------------------
-
-def reap_terminal_workers(conn: sqlite3.Connection, *, signal_fn=None) -> list[str]:
-    """End host-local workers that outlived their run (issue #111791) — a worker
-    that called ``kanban_complete`` and then hung keeps its ``state.db`` sidecar
-    fds open and no ``running``-only sweep can see it once ``tasks.worker_pid`` is
-    cleared. Keys on the closed ``task_runs`` row's retained pid + spawn
-    fingerprint: a legacy row (NULL fingerprint) or a recycled PID is never
-    signalled; a pid that is simply gone just has its evidence cleared. A run
-    that ended less than ``TERMINAL_WORKER_REAP_GRACE_SECONDS`` ago is left
-    alone so a worker still finalising after its own transition is not killed.
-    One row's failure (signal, /proc probe) is logged and skips only that row.
-    Returns the task ids whose worker was terminated."""
-    from hermes_cli import kanban_db as _kb
-    from hermes_cli.kanban_db_dispatch import (
-        TERMINAL_WORKER_REAP_GRACE_SECONDS as _grace,
-        _worker_alive,
-    )
-
-    rows = conn.execute(
-        "SELECT id, task_id, worker_pid, worker_started_at, claim_lock FROM task_runs "
-        "WHERE ended_at IS NOT NULL AND ended_at <= ? "
-        "AND worker_pid IS NOT NULL AND worker_started_at IS NOT NULL",
-        (int(time.time()) - _grace,),
-    ).fetchall()
-    host_prefix = _kb._host_prefix()
-    reaped: list[str] = []
-    for row in rows:
-        try:
-            _reap_terminal_worker_row(conn, row, host_prefix, signal_fn, reaped)
-        except Exception:
-            _kb._log.debug(
-                "kanban dispatch: terminal worker reap failed for run %s (task %s)",
-                row["id"], row["task_id"], exc_info=True,
-            )
-    return reaped
-
-
-def _reap_terminal_worker_row(conn, row, host_prefix: str, signal_fn, reaped: list[str]) -> None:
-    from hermes_cli import kanban_db as _kb
-    from hermes_cli.kanban_db_dispatch import (
-        UNVERIFIED_WORKER_FINGERPRINT,
-        _terminate_reclaimed_worker,
-        _worker_alive,
-    )
-
-    pid, fingerprint = int(row["worker_pid"]), row["worker_started_at"]
-    if pid == os.getpid() or not str(row["claim_lock"] or "").startswith(host_prefix):
-        return
-    if fingerprint == UNVERIFIED_WORKER_FINGERPRINT and _kb._pid_alive(pid):
-        return  # unproven identity: never signalled; its evidence is cleared once the pid is gone
-    alive = _worker_alive(pid, fingerprint)
-    termination = None
-    if alive:
-        termination = _terminate_reclaimed_worker(
-            pid, row["claim_lock"], signal_fn=signal_fn, started_at=fingerprint)
-        if not termination["terminated"]:
-            return  # still alive: try again next tick
-    with _kb.write_txn(conn):
-        conn.execute(
-            "UPDATE task_runs SET worker_pid = NULL, worker_started_at = NULL "
-            "WHERE id = ? AND worker_pid = ? AND worker_started_at = ?",
-            (row["id"], pid, fingerprint),
-        )
-        if alive:
-            _kb._append_event(
-                conn, row["task_id"], "terminal_worker_reaped",
-                {"pid": pid, "worker_started_at": fingerprint, **(termination or {})}, run_id=row["id"],
-            )
-    if alive:
-        reaped.append(row["task_id"])
 
 
 # --------------------------------------------------------------------------

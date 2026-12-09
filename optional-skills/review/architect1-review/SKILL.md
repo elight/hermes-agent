@@ -39,13 +39,14 @@ What the review fan-out (wiring card t_25a0538e) sends, and what triggers what:
 
 | Review request / prompt | Delivered to profile | Instructions it triggers |
 |---|---|---|
-| Architecture review of card `<id>` (implementation pass) | `principal-engineer` | This skill in full, **Starting strategy A** (callers-upward). Reports sign `[principal-engineer]`. |
-| The same architecture-review prompt | `architect2` | This skill in full, **Starting strategy B** (precedent-first). Reports sign `[architect2]`. |
+| Architecture review of card `<id>` (implementation pass) | `architect-a` | This skill in full, **Starting strategy A** (callers-upward). Reports sign `[architect-a]`. |
+| The same architecture-review prompt | `architect-b` | This skill in full, **Starting strategy B** (precedent-first). Reports sign `[architect-b]`. |
 | Correctness-review prompt | `correctness` | NOT this skill — the `correctness-review` skill answers it. Never answer it under an architect tag. |
 | Test-review prompt | `test-viewer` | NOT this skill — the `test-review` skill answers it. Never answer it under an architect tag. |
 
-Profile names other than `principal-engineer` are tentative (per card t_a15f7e2f): if a profile
-is renamed, only the tag and the routing row change — never the method in this file. Both
+Profile names are LIVE (Evan ruling 2026-12-04, seat tags shipped on card t_dd916d85):
+`principal-engineer` is the decider seat and never a reviewer tag. If a profile is
+renamed, only the tag and the routing row change — never the method in this file. Both
 architect profiles run the identical procedure; they differ ONLY in the Starting strategy
 section. Any other difference between the two installed files is drift (see Verification).
 
@@ -66,7 +67,7 @@ Both architects execute the same procedure below; they enter the change differen
 strategy section of your profile is your first move, and its named artifact must be written
 in your working notes before you file your first finding.
 
-### Strategy A — callers-upward (Architect 1, profile `principal-engineer`)
+### Strategy A — callers-upward (Architect 1, profile `architect-a`)
 
 Your first move after pinning the change and dropping test paths: start at each changed hunk
 and **follow callers upward** — callers, callers' callers — several calls up, in the direction
@@ -79,32 +80,32 @@ Completion criterion before any judgment: the caller chains you actually walked 
 down, `path#Lx-Ly` per level. A caller you did not read is a finding you did not earn; a
 chain you claim but did not walk is a finding that lies.
 
-Sign every report `[principal-engineer]`. Example finding comments — each fenced block below
+Sign every report `[architect-a]`. Example finding comments — each fenced block below
 is one complete, valid comment body for this profile; each was machine-proved with
-`python3 -I review_format_check.py --author principal-engineer --body-file <block>`:
+`python3 -I review_format_check.py --author architect-a --body-file <block>`:
 
 ```review-comment
-[principal-engineer] Review of the gateway retry change, callers-upward pass.
+[architect-a] Review of the gateway retry change, callers-upward pass.
 FINDING: gateway/run.py#L120-L134 Breaks the Single Responsibility Principle (SRP): retry policy and transport handling sit in one function; extract a Strategy should-fix
 ```
 
 ```review-comment
-[principal-engineer]
+[architect-a]
 FINDING: hermes_cli/service_manager.py#L120-L141 restart() now returns None on the systemd path while every other backend returns a handle that callers chain on; a caller substituting this backend crashes at distance, breaks the Liskov Substitution Principle (LSP). must-fix
 ```
 
 ```review-comment
-[principal-engineer]
+[architect-a]
 FINDING: hermes_cli/review_auditor.py#L88-L104 every new reviewer role adds another elif to classify_role(), so extending it requires editing this file; register roles as a Strategy instead (Open/Closed Principle, change-cost principle). should-fix
 ```
 
 ```review-comment
-[principal-engineer]
+[architect-a]
 FINDING: tools/skill_manager_tool.py#L60-L74 callers import the module's private index-path constant directly, so the on-disk layout leaks across the module boundary and the next storage change touches every caller (information hiding, Parnas 1971); route access through the module's public path function. should-fix
 ```
 
 ```review-comment
-[principal-engineer] No findings.
+[architect-a] No findings.
 ```
 
 ## Procedure
@@ -324,7 +325,7 @@ read, at the reviewed commit.
   little minds." Style findings are "style or preference" — `nit` per spec §1.5, never
   blocking; a guide's MUST wording does not upgrade severity, only §1.5's must-fix clause
   does.
-- **Chatty clean review.** `[principal-engineer] Looks solid. No findings.` is INVALID —
+- **Chatty clean review.** `[<your-profile>] Looks solid. No findings.` is INVALID —
   the exact sentence alone, or the auditor retries you as if you crashed.
 - **Stale spec.** Grammar details in this file are a convenience copy; on any disagreement
   the canonical spec on t_a15f7e2f wins. Re-read it.

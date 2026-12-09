@@ -39,13 +39,14 @@ What the review fan-out (wiring card t_25a0538e) sends, and what triggers what:
 
 | Review request / prompt | Delivered to profile | Instructions it triggers |
 |---|---|---|
-| Architecture review of card `<id>` (implementation pass) | `principal-engineer` | This skill in full, **Starting strategy A** (callers-upward). Reports sign `[principal-engineer]`. |
-| The same architecture-review prompt | `architect2` | This skill in full, **Starting strategy B** (precedent-first). Reports sign `[architect2]`. |
+| Architecture review of card `<id>` (implementation pass) | `architect-a` | This skill in full, **Starting strategy A** (callers-upward). Reports sign `[architect-a]`. |
+| The same architecture-review prompt | `architect-b` | This skill in full, **Starting strategy B** (precedent-first). Reports sign `[architect-b]`. |
 | Correctness-review prompt | `correctness` | NOT this skill — the `correctness-review` skill answers it. Never answer it under an architect tag. |
 | Test-review prompt | `test-viewer` | NOT this skill — the `test-review` skill answers it. Never answer it under an architect tag. |
 
-Profile names other than `principal-engineer` are tentative (per card t_a15f7e2f): if a profile
-is renamed, only the tag and the routing row change — never the method in this file. Both
+Profile names are LIVE (Evan ruling 2026-12-04, seat tags shipped on card t_dd916d85):
+`principal-engineer` is the decider seat and never a reviewer tag. If a profile is
+renamed, only the tag and the routing row change — never the method in this file. Both
 architect profiles run the identical procedure; they differ ONLY in the Starting strategy
 section. Any other difference between the two installed files is drift (see Verification).
 
@@ -66,7 +67,7 @@ Both architects execute the same procedure below; they enter the change differen
 strategy section of your profile is your first move, and its named artifact must be written
 in your working notes before you file your first finding.
 
-### Strategy B — precedent-first (Architect 2, profile `architect2`)
+### Strategy B — precedent-first (Architect 2, profile `architect-b`)
 
 Your first move after pinning the change and dropping test paths: **before judging
 anything, search the codebase for existing precedent** for the same kind of problem — the
@@ -84,27 +85,27 @@ Completion criterion before any judgment: the precedent set is written down — 
 precedent as `path#Lx-Ly` with the problem it solves, or the explicit note that the search
 found none.
 
-Sign every report `[architect2]`. Example finding comments — each fenced block below is one
+Sign every report `[architect-b]`. Example finding comments — each fenced block below is one
 complete, valid comment body for this profile; each was machine-proved with
-`python3 -I review_format_check.py --author architect2 --body-file <block>`:
+`python3 -I review_format_check.py --author architect-b --body-file <block>`:
 
 ```review-comment
-[architect2]
+[architect-b]
 FINDING: plugins/kanban/service.py#L88-L104 this re-implements per-profile lock files; hermes_cli/update_lock.py#L595-L620 already solves profile-scoped locking and is used by two other callers — adopt that precedent (change-cost principle: two lock implementations drift apart and the next lock change gets harder) or justify in a comment. should-fix
 ```
 
 ```review-comment
-[architect2]
+[architect-b]
 FINDING: hermes_cli/review_auditor.py#L120-L150 reads task_comments with inline SQL while hermes_cli/kanban_db.py#L887-L893 already mediates every access to that table through a collection-like layer; bypasses the repo's Repository precedent (Fowler PoEAA: "mediates between the domain and data mapping layers using a collection-like interface for accessing domain objects") — adopt it or justify the split. should-fix
 ```
 
 ```review-comment
-[architect2]
+[architect-b]
 FINDING: hermes_cli/review_auditor.py#L60-L80 the new Report class mixes queries with business logic, but every sibling object in this layer keeps persistence in the db module (Data Mapper precedent, hermes_cli/kanban_db.py#L210-L265); the Active Record problem statement (an object whose interface mirrors a database table) does not match this code's situation, split persistence out. should-fix
 ```
 
 ```review-comment
-[architect2] No findings.
+[architect-b] No findings.
 ```
 
 ## Procedure
@@ -324,7 +325,7 @@ read, at the reviewed commit.
   little minds." Style findings are "style or preference" — `nit` per spec §1.5, never
   blocking; a guide's MUST wording does not upgrade severity, only §1.5's must-fix clause
   does.
-- **Chatty clean review.** `[principal-engineer] Looks solid. No findings.` is INVALID —
+- **Chatty clean review.** `[<your-profile>] Looks solid. No findings.` is INVALID —
   the exact sentence alone, or the auditor retries you as if you crashed.
 - **Stale spec.** Grammar details in this file are a convenience copy; on any disagreement
   the canonical spec on t_a15f7e2f wins. Re-read it.

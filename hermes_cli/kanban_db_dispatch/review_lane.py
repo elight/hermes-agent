@@ -211,12 +211,19 @@ def _escalate_review_deadlock(conn, task_id: str, trips: int) -> None:
         _kb._append_event(conn, task_id, REVIEW_DEADLOCK_EVENT, payload)
 
 
-def run_review_lane_gates(conn, task_id: str, result, *, dry_run: bool) -> bool:
+def run_review_lane_gates(conn, task_id: str, result, *, dry_run: bool,
+                          skip_pingpong: bool = False) -> bool:
     """Per-row review-lane policy, BEFORE any claim (t_b670a34c D2/D3/D4).
 
     Returns True when the row must NOT spawn this tick. A refusal never
     consumes the shared spawn budget (the caller simply continues to the next
     queue row) and never changes the task status: parked, not dropped.
+
+    ``skip_pingpong`` stands D4 down for this call (t_1f2a243c: in fan-out
+    mode the review auditor's 3-strikes ladder — 3 no-go rounds → block +
+    page Evan — is the escalation of record, and D4's 2-trip reassign would
+    preempt it a round early). D2/D3 stay on: they gate the artifact, not the
+    escalation. Default False keeps single-reviewer behaviour unchanged.
 
     Reported in ``DispatchResult.escalated_review_deadlocks`` /
     ``parked_review_rows`` and written as task events unless ``dry_run`` (a
@@ -226,7 +233,7 @@ def run_review_lane_gates(conn, task_id: str, result, *, dry_run: bool) -> bool:
     # D4 first: a deadlock is terminal, its park reason must not be masked
     # by a dependency or head park.
     trips, escalated = _round_trips(conn, task_id)
-    if trips >= PINGPONG_ESCALATION_ROUNDS:
+    if not skip_pingpong and trips >= PINGPONG_ESCALATION_ROUNDS:
         if not escalated:
             result.escalated_review_deadlocks.append(task_id)
             if not dry_run:

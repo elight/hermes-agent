@@ -72,6 +72,25 @@ def verdict_from_comments(comments: Iterable[Any], profile: str) -> str | None:
     return verdict
 
 
+def verdict_from_first_line(text: str | None, profile: str) -> str | None:
+    """Parse one handoff summary's first line as *profile*'s verdict line.
+
+    Same contract as :func:`verdict_from_comments` applied to a single body:
+    the first line must be ``[<profile>] VERDICT: go|approve|no-go`` and the
+    bracket tag must equal ``profile`` — prose that merely mentions a verdict
+    never moves the gate. Used by the decider seat: ``kanban_complete`` is the
+    transport, and its summary's first line is the verdict record.
+    """
+    body = (text or "").strip()
+    if not body:
+        return None
+    first = body.splitlines()[0]
+    match = _VERDICT_LINE.match(first)
+    if not match or match.group("tag").strip().lower() != profile.lower():
+        return None
+    return "go" if match.group("verdict").lower() in _GO_WORDS else "no-go"
+
+
 # --- rollback section (PR body) -------------------------------------------------------
 _ROLLBACK_HEADER = re.compile(r"^##\s+Rollback\s*$", re.IGNORECASE)
 _H2_BOUNDARY = re.compile(r"^##(?!#)\s")  # the next level-2 heading ends the section (h3 stays in)

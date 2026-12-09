@@ -69,15 +69,21 @@ from hermes_cli.kanban_db_dispatch.worker_exit_evidence import (
 # runs per review row before claiming — dependency park (D2), unchanged-head
 # dedup (D3), ping-pong escalation (D4).
 from hermes_cli.kanban_db_dispatch.review_lane import run_review_lane_gates
-from hermes_cli.kanban_db_dispatch.run_jobs import (  # re-export: one impl, patched via kbd.*
+from hermes_cli.kanban_db_dispatch.run_jobs import reap_local_run_jobs, reap_run_jobs
+# The terminal-run worker reaper is ONE implementation in ``kanban_terminal_reap``
+# (kill-set fix t_da05cfe4: it signals every pid the run recorded — broker row,
+# tasks row, spawned/worker_bound — not just the broker). ``run_jobs`` re-exports
+# the same object, so ``kbd.reap_terminal_workers is run_jobs.reap_terminal_workers``
+# holds; patching ``kbd.*`` still patches the sweep the reclaim phase calls.
+from hermes_cli.kanban_terminal_reap import (  # re-export: one impl, patched via kbd.*
     TERMINAL_WORKER_REAP_GRACE_SECONDS,
-    reap_local_run_jobs,
-    reap_run_jobs,
     reap_terminal_workers,
 )
 from hermes_cli.kanban_review_staleness import warn_stale_reviews
 # Crash-text grammar lives in its own module (t_d63d98a8; FILE_LINES: dispatch may only shrink).
 from hermes_cli.kanban_worker_error import WORKER_OUTPUT_SEP, error_fingerprint as _error_fingerprint
+# Review-lane fan-out (t_1f2a243c): mode resolution + auditor tick (facade pattern, no cycle).
+from hermes_cli.kanban_db_dispatch import review_fanout_lane
 
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import Task
@@ -91,12 +97,6 @@ DEFAULT_FAILURE_LIMIT = 2
 # and make a terminal board call (kanban_block/kanban_complete/kanban_request_review)
 # before max_runtime_seconds kills it.
 KANBAN_TERMINAL_TIMEOUT_GRACE_SECONDS = 30
-
-# A healthy worker is still alive for a while after kanban_complete /
-# kanban_request_review returns (final assistant turn, session persistence), so
-# a run's retained worker is only reaped once ended_at is at least this old
-# (two default dispatch ticks). The value lives in run_jobs (FILE_LINES cap);
-# it is re-exported above and tests patch through this module path.
 
 # ---------------------------------------------------------------------------
 # Respawn guard constants
@@ -2027,9 +2027,9 @@ def _tick_spawn_budget(
 def _lane_rows(conn: sqlite3.Connection, status: str) -> list[sqlite3.Row]:
     """Unclaimed rows of one lane in dispatch order. ``priority`` and
     ``created_at`` ride along for the merged cross-lane sort in
-    :func:`_dispatch_once_locked` (t_b670a34c D1)."""
+    :func:`_dispatch_once_locked` (t_b670a34c D1) plus ``workspace_path`` (t_1f2a243c MF2: attempt-1 seats must review the same checkout as relaunches)."""
     return conn.execute(
-        "SELECT id, assignee, priority, created_at FROM tasks "
+        "SELECT id, assignee, priority, created_at, workspace_path FROM tasks "
         f"WHERE status = '{status}' AND claim_lock IS NULL "
         "ORDER BY priority DESC, created_at ASC"
     ).fetchall()
@@ -2089,7 +2089,8 @@ def _dispatch_once_locked(
     may_spawn, spawn_budget = _tick_spawn_budget(
         conn, result, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board,
     )
-    if not may_spawn:
+    proceed, spawn_budget, _fanout = review_fanout_lane.tick_gate(result, may_spawn, spawn_budget)  # t_1f2a243c MF1: fan-out mode resolved BEFORE the gate — a busy ready lane freezes ready rows only; reviews + auditor ride the fan-out cap; critical memory pressure still freezes the whole tick
+    if not proceed:
         return result
 
     ready_rows = _lane_rows(conn, "ready")
@@ -2139,27 +2140,24 @@ def _dispatch_once_locked(
     spawned = 0
     for lane, row in queue:
         if spawn_budget is not None and spawned >= spawn_budget:
-            break
+            if not _fanout[2]:
+                break  # dark: a spent budget stops the whole queue, as before (byte-preserved)
+            elif lane == "ready":
+                continue  # MF1: review rows behind this one ride their own cap, not this budget
+        row_assignee = row["assignee"]
         if lane == "ready":
-            row_assignee = row["assignee"]
             if not row_assignee:
                 row_assignee = _kbda.fill_default_assignee(conn, row["id"], default_assignee, result, dry_run=dry_run)
                 if not row_assignee:
                     continue
-        else:
-            row_assignee = row["assignee"]
-            if not row_assignee:
-                result.skipped_unassigned.append(row["id"])
-                continue
-            # A review agent (sdlc-review) approves (→ done) or requests
-            # changes (→ ready/todo). Review-lane gates (t_b670a34c D2/D3/D4)
-            # park doomed spawns — unshipped upstream, unchanged head,
-            # ping-pong escalation — with a board-visible reason, holding no
-            # slot and changing no status.
-            if run_review_lane_gates(conn, row["id"], result, dry_run=dry_run):
-                continue
+        # Review-row policy (gates, ping-pong stand-down, fan-out) lives in review_fanout_lane.
+        elif review_fanout_lane.review_row_action(
+            conn, row, result, fanout=_fanout, board=board, dry_run=dry_run,
+        ):
+            continue
         if _dispatch_lane_task(conn, row, row_assignee, result, lane=lane, **lane_kwargs):
             spawned += 1
+    review_fanout_lane.run_auditor_tick(conn, board, _fanout[1])
     return result
 
 
