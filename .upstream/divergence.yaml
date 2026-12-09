@@ -119,6 +119,11 @@ entries:
     intent: an owner-wire loss is infrastructure, not a worker failure — respawn, do not block
     area: kanban-dispatch
     date: 2026-12-05
+  - path: hermes_cli/kanban_db_respawn_guard.py
+    card: t_3ed53b2b
+    intent: repeated owner-attach deaths on one card are spaced by one short per-card backoff window
+    area: kanban-dispatch
+    date: 2026-12-08
   - path: hermes_cli/kanban_worker_client.py
     card: t_fce58510
     intent: worker exits 79 on owner-wire loss so kanban books it as infrastructure (t_fce58510)
