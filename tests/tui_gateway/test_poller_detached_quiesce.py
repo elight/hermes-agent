@@ -93,8 +93,7 @@ def test_running_detached_session_keeps_its_poller(monkeypatch):
     server._sessions["q_running"] = rec
     try:
         stop, _thread = _start_poller("q_running", rec)
-        # health: allow HX013 — the ABSENCE of a stop across >5x the bridge is the behaviour
-        # under test; there is no positive condition to wait on while correctly kept alive.
+        # health: allow HX013 — absence of the stop across >5x bridge IS the behaviour under test.
         time.sleep(0.3)
         assert not stop.is_set(), "a running detached session must keep its poller"
         assert "_notif_poller_parked" not in rec
