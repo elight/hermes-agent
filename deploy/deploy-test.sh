@@ -2,7 +2,7 @@
 # ============================================================================
 # deploy-test.sh — deploy a ref to the TEST Hermes (the card's ship-rule step 3).
 #
-#   canonical clone : $CANON_DIR   (default /home/claude/work/hermes-agent)
+#   canonical clone : $CANON_DIR   (default /home/claude/repos/elight/hermes-agent)
 #   test checkout   : $REPO_DIR    (default /home/claude/work/hermes-agent-test)
 #                     — a git WORKTREE of the canonical clone, detached at the
 #                       deployed ref. Never a second clone: this repo's clone
@@ -30,16 +30,19 @@
 #   6. print the deployed commit sha
 #   7. rewrite SOAK.json at the checkout root: {ref, kind, commit, deployed_at,
 #      card, ...} — what the slot is holding. kind=soak for an elight-stable-*
-#      tag; the daily probe (deploy/soak-probe.sh -> the same tools dir) pins
+#      tag; the daily probe (deploy/soak-probe.sh -> a copy in $BIN_DIR) pins
 #      its PASS/FAIL checks to this file and records its counters in it.
 #
 # Idempotent: every step is "make it so", not "do it once"; running it twice
 # back-to-back is this tool's acceptance test.
 #
-# Self-heal: the script keeps a copy at $TOOLS_DIR/deploy-test.sh (untracked,
+# Self-heal: the script keeps a copy at $BIN_DIR/deploy-test.sh (untracked,
 # survives the reset) so it can deploy a ref that does not yet contain this
 # file — including main, before the deploy-tooling PR merges. Run either copy;
-# behaviour is identical.
+# behaviour is identical. The resident home is ~/.hermes/bin, NOT
+# ~/.hermes/tools: that is pm's install store, and `hermes pm gc` (6-hourly
+# ops cron) rmtree's every dir under it that facts.json does not record —
+# which is how the soak probe kept vanishing (cards t_b0414488, t_e921904e).
 #
 # NEVER touches: hermes-serve.service (:9119, production), hermes-webui.service
 # (:9120), the default profile, the canonical clone's own checkout, or any
@@ -57,7 +60,7 @@
 # ============================================================================
 set -euo pipefail
 
-CANON_DIR="${CANON_DIR:-/home/claude/work/hermes-agent}"
+CANON_DIR="${CANON_DIR:-/home/claude/repos/elight/hermes-agent}"
 REPO_DIR="${REPO_DIR:-/home/claude/work/hermes-agent-test}"
 BRANCH="${BRANCH:-}"
 REF="${REF:-}"
@@ -75,7 +78,7 @@ INSTALL_UNIT="${INSTALL_UNIT:-1}"
 PROFILE_HOME="/home/claude/.hermes/profiles/hermes-test"
 UNIT_SRC="deploy/systemd/hermes-test-serve.service"
 UNIT_DST="/home/claude/.config/systemd/user/hermes-test-serve.service"
-TOOLS_DIR="/home/claude/.hermes/tools/test-deploy"
+BIN_DIR="/home/claude/.hermes/bin"
 
 log()  { printf 'deploy-test: %s\n' "$*"; }
 fail() { printf 'deploy-test: ERROR: %s\n' "$*" >&2; exit 1; }
@@ -115,18 +118,22 @@ fi
 
 # --- 0. self-heal: keep a copy that survives the reset ----------------------
 # Any copy may deploy: when run from the test checkout itself, this installs
-# the checkout's own version, so $TOOLS_DIR always holds the newest script
-# that has ever been deployed.
-mkdir -p "$TOOLS_DIR"
+# the checkout's own version, so $BIN_DIR always holds the newest script
+# that has ever been deployed. $BIN_DIR is not a pm store root, so
+# `hermes pm gc` never prunes these copies.
+mkdir -p "$BIN_DIR"
 SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
-cp "$SELF" "$TOOLS_DIR/deploy-test.sh"
+# The flat home makes this run's own file the install target when the operator
+# invoked the resident copy — cp/install refuse same-file, so skip the leg that
+# would copy a file onto itself.
+[ "$SELF" = "$BIN_DIR/deploy-test.sh" ] || cp "$SELF" "$BIN_DIR/deploy-test.sh"
 # The soak probe rides along: deploy/ ships both scripts, cron runs the copy
-# in $TOOLS_DIR (see RUNBOOK "Soak pinning") so the probe always matches what
+# in $BIN_DIR (see RUNBOOK "Soak pinning") so the probe always matches what
 # the slot was last deployed with, and survives checkouts of refs that
 # predate deploy/ entirely.
 PROBE_SRC="$(dirname "$SELF")/soak-probe.sh"
-if [ -f "$PROBE_SRC" ]; then
-  install -m 0755 "$PROBE_SRC" "$TOOLS_DIR/soak-probe.sh"
+if [ -f "$PROBE_SRC" ] && [ "$PROBE_SRC" != "$BIN_DIR/soak-probe.sh" ]; then
+  install -m 0755 "$PROBE_SRC" "$BIN_DIR/soak-probe.sh"
 fi
 
 # --- 0b. create the test worktree on first run ------------------------------
@@ -217,7 +224,7 @@ if [ "$INSTALL_UNIT" = "1" ]; then
       systemctl --user daemon-reload
     fi
   else
-    [ -f "$UNIT_DST" ] || fail "no $UNIT_SRC at this ref and no installed unit; deploy a ref that carries the deploy tooling (or run $TOOLS_DIR/deploy-test.sh after one that does)"
+    [ -f "$UNIT_DST" ] || fail "no $UNIT_SRC at this ref and no installed unit; deploy a ref that carries the deploy tooling (or run $BIN_DIR/deploy-test.sh after one that does)"
     log "note: this ref has no $UNIT_SRC; keeping the installed unit as-is"
   fi
 fi

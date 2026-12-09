@@ -1,0 +1,467 @@
+"""Tests for the ship-pipeline gates (card t_c5701324).
+
+Three surfaces, all offline (no network, no board DB):
+
+* ``hermes_cli.pr_pipeline`` — the verdict-line contract, the ``## Rollback`` section rule,
+  and the GitHub client's fail-closed behaviour (fake opener raising HTTP errors).
+* ``hermes_cli.deploy_gate`` — ops's pre-merge gate: refuses without a go verdict, refuses
+  without green CI at the PR head, refuses without a rollback plan, and fails closed when
+  GitHub is unreadable. 0/2/3 exit codes.
+* ``scripts.check_pr_rollback`` — the CI step: fails a PR body without ``## Rollback``,
+  passes a compliant one, passes a non-PR build, fails closed on lookup errors.
+
+Style per tests/AGENTS.md: fake the boundary (opener/gh), not the logic under test.
+"""
+
+from __future__ import annotations
+
+import email.message
+import io
+import json
+import urllib.error
+from dataclasses import dataclass
+
+import pytest
+
+from hermes_cli import deploy_gate, pr_pipeline
+from hermes_cli.pr_pipeline import PipelineError
+
+REPO = "elight/hermes-agent"
+SHA = "a" * 40
+PROFILE = "principal-engineer"
+
+
+@dataclass
+class Comment:
+    """Stand-in for kanban_db.Comment: the gate reads .author and .body only."""
+
+    author: str
+    body: str
+
+
+def _pull(body: str, *, state: str = "open", sha: str = SHA) -> dict:
+    return {"number": 134, "state": state, "body": body, "head": {"sha": sha}}
+
+
+class FakeGitHub:
+    """pr_pipeline.GitHub stand-in returning canned answers (or raising PipelineError)."""
+
+    def __init__(self, *, pr=None, ci=None, boom=None):
+        self._pr = pr if pr is not None else _pull(BODY_OK)
+        self._ci = ci if ci is not None else ("success", [])
+        self._boom = boom
+
+    def pull_request(self, repo, number):
+        if self._boom == "pr":
+            raise PipelineError("simulated: GitHub unreachable")
+        return self._pr
+
+    def ci_state_at_head(self, repo, sha):
+        if self._boom == "ci":
+            raise PipelineError("simulated: status endpoint down")
+        return self._ci
+
+    def open_prs_for_commit(self, repo, sha):
+        if self._boom == "prs":
+            raise PipelineError("simulated: commit->PR lookup down")
+        return [] if self._pr.get("state") != "open" else [self._pr]
+
+
+class FakeResponse(io.BytesIO):
+    """Minimal urllib response: context manager over a JSON body."""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc) -> None:
+        return None
+
+
+def _http_error(code: int) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError(
+        "https://api.github.com/x", code, "boom", email.message.Message(), None)
+
+
+def _gh_with(script, *, attempts=3):
+    """GitHub client whose opener replays `script`: Exception instances are raised, other
+    objects are returned as JSON responses. Records calls and sleeps for assertions."""
+    remaining = list(script)
+    calls = []
+    sleeps = []
+
+    def opener(request, timeout):
+        calls.append((request, timeout))
+        if not remaining:
+            raise AssertionError("opener called past the scripted responses")
+        item = remaining.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return FakeResponse(json.dumps(item).encode())
+
+    return pr_pipeline.GitHub(env={}, opener=opener, sleep=sleeps.append, attempts=attempts), calls, sleeps
+
+
+# --- rollback section rule ---------------------------------------------------------------
+
+BODY_OK = """## Summary
+Adds the deployer gate.
+
+## Rollback
+- `git revert <merge-sha>` on main and push
+- ops redeploys main and re-runs the version check
+
+## Test plan
+pytest
+"""
+
+BODY_MISSING = """## Summary
+Adds the deployer gate.
+
+## Test plan
+pytest
+"""
+
+BODY_NO_STEPS = """## Summary
+x
+
+## Rollback
+Just revert the PR if anything goes wrong.
+"""
+
+BODY_IRREVERSIBLE_OK = """## Rollback
+IRREVERSIBLE DATA MIGRATION — rewrites the kanban task_links rows.
+- Data store: kanban.db shared board database
+- Backup command: `sqlite3 kanban.db ".backup /srv/backups/kanban-pre.sqlitedb"`
+- Backup lands: `/srv/backups/` on llmbox
+- Restore command: `sqlite3 kanban.db ".restore /srv/backups/kanban-pre.sqlitedb"` after stopping the gateway
+"""
+
+BODY_IRREVERSIBLE_MISSING_FIELD = """## Rollback
+IRREVERSIBLE DATA MIGRATION
+- Data store: kanban.db
+- Restore command: `sqlite3 kanban.db ".restore ..."`
+"""
+
+
+class TestRollbackSection:
+    def test_missing_section_fails(self):
+        assert pr_pipeline.check_rollback_section(BODY_MISSING) == [pr_pipeline.NO_SECTION]
+
+    def test_prose_only_section_fails(self):
+        assert pr_pipeline.check_rollback_section(BODY_NO_STEPS) == [pr_pipeline.NO_STEPS]
+
+    def test_step_list_passes(self):
+        assert pr_pipeline.check_rollback_section(BODY_OK) == []
+
+    def test_fenced_commands_count_as_steps(self):
+        body = "## Rollback\n```bash\ngit revert d00d57\n```\n"
+        assert pr_pipeline.check_rollback_section(body) == []
+
+    def test_case_insensitive_header_and_h3_survive(self):
+        body = "## rollback\n### manual\n- revert the merge commit\n"
+        assert pr_pipeline.check_rollback_section(body) == []
+
+    def test_section_ends_at_next_h2_not_h3(self):
+        # A rollback section that swallowed the next h2 would let that section's bullets pass.
+        section = pr_pipeline.rollback_section(BODY_OK)
+        assert section is not None
+        assert "pytest" not in section
+
+    def test_irreversible_needs_all_four_fields(self):
+        assert pr_pipeline.check_rollback_section(BODY_IRREVERSIBLE_OK) == []
+        reasons = pr_pipeline.check_rollback_section(BODY_IRREVERSIBLE_MISSING_FIELD)
+        assert len(reasons) == 2
+        assert any("Backup command" in r for r in reasons)
+        assert any("Backup lands" in r for r in reasons)
+
+    def test_irreversible_words_outside_section_ignored(self):
+        body = "## Summary\nThis is not an IRREVERSIBLE DATA MIGRATION.\n\n" + BODY_OK
+        assert pr_pipeline.check_rollback_section(body) == []
+
+    def test_empty_body_fails(self):
+        assert pr_pipeline.check_rollback_section("") == [pr_pipeline.NO_SECTION]
+
+
+# --- verdict contract ----------------------------------------------------------------------
+
+
+class TestVerdict:
+    def _v(self, *comments):
+        return pr_pipeline.verdict_from_comments(comments, PROFILE)
+
+    def test_go_line_counts(self):
+        assert self._v(Comment(PROFILE, "[principal-engineer] VERDICT: go\nship it")) == "go"
+
+    def test_approve_is_legacy_go(self):
+        assert self._v(Comment(PROFILE, "[principal-engineer] VERDICT: approve")) == "go"
+
+    def test_no_go_blocks(self):
+        assert self._v(Comment(PROFILE, "[principal-engineer] VERDICT: no-go\nblocked on X")) == "no-go"
+
+    def test_last_verdict_wins(self):
+        comments = [
+            Comment(PROFILE, "[principal-engineer] VERDICT: no-go\nfirst pass"),
+            Comment(PROFILE, "[principal-engineer] VERDICT: go\nfixed in 2nd round"),
+        ]
+        assert self._v(*comments) == "go"
+
+    def test_other_profiles_verdict_ignored(self):
+        assert self._v(Comment("ops", "[ops] VERDICT: go")) is None
+
+    def test_tag_must_match_author(self):
+        # A comment authored by a non-reviewer cannot fake the tag.
+        assert self._v(Comment("random-passersby", "[principal-engineer] VERDICT: go")) is None
+
+    def test_prose_mention_does_not_count(self):
+        body = "Notes.\n[principal-engineer] VERDICT: go\nwas the requested wording."
+        assert self._v(Comment(PROFILE, body)) is None
+
+    def test_no_comments_is_none(self):
+        assert self._v() is None
+
+
+# --- GitHub client fail-closed behaviour --------------------------------------------------------
+
+
+class TestGitHubClient:
+    def test_rate_limit_is_pipeline_error_not_retry(self):
+        gh, calls, sleeps = _gh_with([_http_error(403)])
+        with pytest.raises(PipelineError, match="rate limit"):
+            gh.pull_request(REPO, 134)
+        assert len(calls) == 1  # never hammer a refusing API
+        assert sleeps == []
+
+    def test_404_is_pipeline_error(self):
+        gh, calls, _ = _gh_with([_http_error(404)])
+        with pytest.raises(PipelineError, match="404"):
+            gh.pull_request(REPO, 134)
+        assert len(calls) == 1
+
+    def test_transient_urlerror_retries_then_raises(self):
+        gh, calls, sleeps = _gh_with([urllib.error.URLError("down")] * 3, attempts=3)
+        with pytest.raises(PipelineError, match="gave up"):
+            gh.pull_request(REPO, 134)
+        assert len(calls) == 3
+        assert len(sleeps) == 2  # backoff between attempts, none before the first
+
+    def test_commit_to_pr_lookup_uses_pulls_endpoint(self):
+        # Pipeline 150 (2026-12-05) proved the endpoint spelling is load-bearing:
+        # /pull-requests answers HTTP 422 and the gate fails closed. Pin the URL
+        # so a regression is caught offline, not in CI.
+        gh, calls, _ = _gh_with([[{"number": 134, "state": "open"}], _pull(BODY_OK)])
+        pulls = gh.open_prs_for_commit(REPO, SHA)
+        assert calls[0][0].full_url.endswith(f"/repos/{REPO}/commits/{SHA}/pulls")
+        assert [p["number"] for p in pulls] == [134]
+
+    def test_commit_to_pr_lookup_rejects_non_list_response(self):
+        gh, _, _ = _gh_with([{"message": "surprise object"}])
+        with pytest.raises(PipelineError, match="expected a list"):
+            gh.open_prs_for_commit(REPO, SHA)
+
+    def test_transient_recovers(self):
+        gh, calls, sleeps = _gh_with(
+            [urllib.error.URLError("blip"), {"state": "success", "statuses": []}],
+            attempts=3,
+        )
+        assert gh.ci_state_at_head(REPO, SHA) == ("success", [])
+        assert len(calls) == 2
+        assert len(sleeps) == 1
+
+    def test_zero_statuses_report_pending(self):
+        gh, _, _ = _gh_with([{"state": "pending", "statuses": []}])
+        assert gh.ci_state_at_head(REPO, SHA) == ("pending", [])
+
+    def test_non_green_contexts_listed(self):
+        payload = {"state": "failure", "statuses": [
+            {"context": "ci/woodpecker/manual/gate", "state": "success"},
+            {"context": "rollback-plan", "state": "failure"},
+        ]}
+        gh, _, _ = _gh_with([payload])
+        state, non_green = gh.ci_state_at_head(REPO, SHA)
+        assert state == "failure"
+        assert non_green == ["rollback-plan"]
+
+    def test_token_header_and_timeout_argument(self):
+        seen = {}
+
+        def opener(request, timeout):
+            seen["auth"] = request.get_header("Authorization")
+            seen["timeout"] = timeout
+            return FakeResponse(b"{}")
+
+        gh = pr_pipeline.GitHub(env={"GH_TOKEN": "t"}, opener=opener, sleep=lambda s: None)
+        gh.pull_request(REPO, 1)
+        assert seen["auth"] == "Bearer t"
+        assert seen["timeout"] == pr_pipeline.FETCH_TIMEOUT_S  # HX006: timeout is threaded down
+
+    def test_no_token_no_header(self):
+        seen = {}
+
+        def opener(request, timeout):
+            seen["auth"] = request.get_header("Authorization")
+            return FakeResponse(b"{}")
+
+        pr_pipeline.GitHub(env={}, opener=opener, sleep=lambda s: None).pull_request(REPO, 1)
+        assert seen["auth"] is None
+
+
+class TestResolveRepo:
+    @pytest.mark.parametrize("url", [
+        "https://github.com/elight/hermes-agent.git",
+        "https://github.com/elight/hermes-agent",
+        "git@github.com:elight/hermes-agent.git",
+        "ssh://git@github.com/elight/hermes-agent",
+    ])
+    def test_remote_spellings(self, url):
+        assert pr_pipeline._slug_from_url(url) == "elight/hermes-agent"
+
+    def test_env_ci_repo(self):
+        assert pr_pipeline.resolve_repo(None, env={"CI_REPO": "elight/hermes-agent"}) == \
+            "elight/hermes-agent"
+
+    def test_env_owner_name(self):
+        env = {"CI_REPO_OWNER": "elight", "CI_REPO_NAME": "hermes-agent"}
+        assert pr_pipeline.resolve_repo(None, env=env) == "elight/hermes-agent"
+
+    def test_unresolvable_raises(self):
+        with pytest.raises(PipelineError):
+            pr_pipeline.resolve_repo("not a repo", env={}, cwd="/nonexistent-xyz")
+
+
+# --- deploy_gate: the card's "both refusals" plus fail-closed --------------------------------
+
+
+def _comments(*verdicts):
+    return [Comment(PROFILE, f"[{PROFILE}] VERDICT: {v}") for v in verdicts]
+
+
+def _evaluate(gh, comments):
+    return deploy_gate.evaluate(repo=REPO, pr_number=134, task_id="t_x",
+                                profile=PROFILE, gh=gh, comments=comments)
+
+
+class TestDeployGateEvaluate:
+    def test_all_green_passes(self):
+        report = _evaluate(FakeGitHub(ci=("success", [])), _comments("go"))
+        assert report.ok and not report.undecided and not report.reasons
+        assert report.evidence  # every pass still carries the evidence lines for the card
+
+    def test_refuses_without_go(self):
+        report = _evaluate(FakeGitHub(), [])
+        assert not report.ok and not report.undecided
+        assert any("VERDICT" in r for r in report.reasons)
+
+    def test_refuses_no_go(self):
+        report = _evaluate(FakeGitHub(), _comments("no-go"))
+        assert not report.ok
+        assert any("no-go" in r for r in report.reasons)
+
+    def test_refuses_stale_ci(self):
+        gh = FakeGitHub(ci=("failure", ["ci/woodpecker/manual/gate", "rollback-plan"]))
+        report = _evaluate(gh, _comments("go"))
+        assert not report.ok
+        assert any("final head" in r and "rollback-plan" in r for r in report.reasons)
+
+    def test_refuses_pending_ci(self):
+        report = _evaluate(FakeGitHub(ci=("pending", [])), _comments("go"))
+        assert not report.ok
+        assert any("pending" in r for r in report.reasons)
+
+    def test_refuses_missing_rollback(self):
+        gh = FakeGitHub(pr=_pull(BODY_MISSING))
+        report = _evaluate(gh, _comments("go"))
+        assert not report.ok
+        assert any("Rollback" in r for r in report.reasons)
+
+    def test_refuses_incomplete_irreversible_migration(self):
+        gh = FakeGitHub(pr=_pull(BODY_IRREVERSIBLE_MISSING_FIELD))
+        report = _evaluate(gh, _comments("go"))
+        assert not report.ok
+        assert any("Backup lands" in r for r in report.reasons)
+
+    def test_accepts_complete_irreversible_migration(self):
+        gh = FakeGitHub(pr=_pull(BODY_IRREVERSIBLE_OK))
+        assert _evaluate(gh, _comments("go")).ok
+
+    def test_refuses_closed_pr(self):
+        gh = FakeGitHub(pr=_pull(BODY_OK, state="closed"))
+        report = _evaluate(gh, _comments("go"))
+        assert not report.ok
+        assert any("not open" in r for r in report.reasons)
+
+    def test_unreachable_github_is_undecided_not_pass(self):
+        for boom in ("pr", "ci"):
+            report = _evaluate(FakeGitHub(boom=boom), _comments("go"))
+            assert not report.ok and report.undecided, boom
+
+    def test_verdict_and_ci_failures_accumulate(self):
+        gh = FakeGitHub(ci=("failure", ["rollback-plan"]))
+        report = _evaluate(gh, [])
+        assert len(report.reasons) >= 2  # operator sees the full list, not one at a time
+
+
+class TestDeployGateMain:
+    def _run(self, gh, comments, **overrides):
+        args = ["--repo", REPO, "--pr", "134", "--task", "t_x"]
+        return deploy_gate.main(args, gh=gh, comments_fn=lambda board, task: comments)
+
+    def test_exit_codes(self):
+        assert self._run(FakeGitHub(), _comments("go")) == deploy_gate.EXIT_GO
+        assert self._run(FakeGitHub(), []) == deploy_gate.EXIT_REFUSED
+        assert self._run(FakeGitHub(boom="pr"), _comments("go")) == deploy_gate.EXIT_UNDECIDED
+
+    def test_board_read_failure_is_undecided(self):
+        def boom(board, task):
+            raise RuntimeError("board db locked")
+
+        args = ["--repo", REPO, "--pr", "134", "--task", "t_x"]
+        assert deploy_gate.main(args, gh=FakeGitHub(), comments_fn=boom) == \
+            deploy_gate.EXIT_UNDECIDED
+
+
+# --- CI step ---------------------------------------------------------------------------------
+
+
+class TestCheckPrRollback:
+    def _import_step(self):
+        import importlib.util
+        from pathlib import Path
+
+        repo = Path(deploy_gate.__file__).resolve().parent.parent
+        spec = importlib.util.spec_from_file_location(
+            "check_pr_rollback", repo / "scripts" / "check_pr_rollback.py")
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_passes_compliant_pr(self, capsys):
+        step = self._import_step()
+        rc = step.main(["--repo", REPO, "--sha", SHA], gh=FakeGitHub(), env={})
+        assert rc == 0
+        assert "carries a concrete ## Rollback plan" in capsys.readouterr().out
+
+    def test_fails_pr_without_rollback(self, capsys):
+        step = self._import_step()
+        gh = FakeGitHub(pr=_pull(BODY_MISSING))
+        assert step.main(["--repo", REPO, "--sha", SHA], gh=gh, env={}) == 1
+        assert "FAIL" in capsys.readouterr().out
+
+    def test_non_pr_build_passes(self, capsys):
+        step = self._import_step()
+        gh = FakeGitHub(pr=_pull(BODY_OK, state="closed"))  # merged: no open PR at sha
+        assert step.main(["--repo", REPO, "--sha", SHA], gh=gh, env={}) == 0
+        assert "not a PR build" in capsys.readouterr().out
+
+    def test_lookup_failure_fails_closed(self, capsys):
+        step = self._import_step()
+        gh = FakeGitHub(boom="prs")
+        assert step.main(["--repo", REPO, "--sha", SHA], gh=gh, env={}) == 1
+        assert "FATAL" in capsys.readouterr().out
+
+    def test_manual_event_without_pr_number_finds_pr_by_commit(self):
+        step = self._import_step()
+        # CI_PULL_REQUEST empty (poller-triggered manual build) must not skip the gate.
+        rc = step.main(["--repo", REPO, "--sha", SHA], gh=FakeGitHub(),
+                       env={"CI_PULL_REQUEST": ""})
+        assert rc == 0

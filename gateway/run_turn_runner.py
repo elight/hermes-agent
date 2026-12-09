@@ -797,7 +797,53 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             authority.register_approval(session_id, generation, self._ctx.session_key, approval_data,
                                         timeout_s=local_viewer_events.prompt_timeout_s(self, "approval"))
 
-    def _render_approval_sync(self, approval_data: dict, *, background=False) -> None:
+    def _approval_attention_targets(self, approval_data: dict) -> tuple:
+        """Platform-native ids to mention on line 1 of an approval prompt (audit 2026-11-28).
+
+        Resolution order: the turn's requester (inbound metadata) → the pending entry's requester
+        → its named approvers. ``*`` ("anyone admitted") is not a person and never becomes a
+        mention. Only adapters whose mentions are real notifications (``approval_attention_mentions``)
+        are consulted; elsewhere this is empty and the card renders exactly as before. The ids come
+        from the gateway's own metadata/authority — never from agent-authored text.
+        """
+        adapter = self._ctx._status_adapter
+        if not getattr(type(adapter), "approval_attention_mentions", False):
+            return ()
+        metadata = self._ctx._status_thread_metadata or {}
+        requester = str(metadata.get("requester_user_id") or "").strip()
+        if requester:
+            return (requester,)
+        # Cron/wake/automation turns carry no inbound metadata requester; the queue entry's
+        # authority (who asked + who config named) does.
+        try:
+            from tools.approval import list_gateway_approval_authority
+            rows = list_gateway_approval_authority(self._ctx.session_key or "")
+        except Exception:  # attention is best-effort: a lookup failure must not swallow the prompt
+            logger.debug("approval attention: authority lookup failed", exc_info=True)
+            rows = []
+        row = next((r for r in rows if r.get("request_id") == approval_data.get("request_id")), None) or {}
+        requester = str(row.get("requester_id") or "").strip()
+        if requester and requester != "*":
+            return (requester,)
+        return tuple(sorted({a for a in (str(x).strip() for x in (row.get("approvers") or [])) if a and a != "*"}))
+
+    def _approval_ledger_track(self, approval_data: dict) -> None:
+        """Ledger a delivered gate so a process death mid-wait cancels it loudly next boot
+        (fleet post-mortem t_ef5e789b: a restart used to forget live gates with zero markers).
+        Never raises — losing the ledger entry must not break the delivery it annotates."""
+        try:
+            from gateway.approval_pending_ledger import track_pending
+            ctx = self._ctx
+            platform = (getattr(getattr(ctx, "source", None), "platform", None)
+                        or getattr(ctx._status_adapter, "platform", None))
+            track_pending(approval_data.get("request_id") or "", ctx.session_key or "",
+                          getattr(platform, "value", platform) or "", ctx._status_chat_id,
+                          (ctx._status_thread_metadata or {}).get("thread_id"))
+        except Exception:
+            logger.warning("approval ledger: could not track delivered gate %s",
+                           approval_data.get("request_id"), exc_info=True)
+
+    def _render_approval_sync(self, approval_data: dict, *, background: bool = False) -> None:
         """Send the approval request from the agent thread: the adapter's interactive button
         approvals (``send_exec_approval``) when available, else plain text with ``/approve`` steps."""
         from gateway.run import _approval_send_outcome, _interim_metadata, _redact_approval_command
@@ -815,6 +861,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         cmd = _redact_approval_command(approval_data.get("command", ""))
         desc = _redact_approval_command(approval_data.get("description")) or ea_default_reason_text()
         flags = {k: approval_data.get(k, d) for k, d in (("allow_permanent", True), ("allow_session", True), ("smart_denied", False))}
+        # Line-1 attention mention on platforms where a mention is a real notification (Matrix).
+        attention = self._approval_attention_targets(approval_data)
         # Check the *class*, not the instance — MagicMock auto-creates attributes in tests.
         if _renders_exec_approval_buttons(type(adapter)):
             try:
@@ -822,7 +870,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                     adapter.send_exec_approval(
                         chat_id=ctx._status_chat_id, command=cmd, session_key=ctx.session_key or "",
                         description=desc, metadata=ctx._status_thread_metadata,
-                        request_id=approval_data.get("request_id"), **flags,
+                        request_id=approval_data.get("request_id"), attention=attention, **flags,
                     ),
                     "send_exec_approval scheduling error",
                 )
@@ -840,6 +888,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                     register_timeout_notice(
                         self, approval_data, command=cmd,
                         card_message_id=getattr(fut.result(timeout=0), "message_id", None))
+                    # Ledger the gate: if this process dies mid-wait, next boot cancels it loudly.
+                    self._approval_ledger_track(approval_data)
                     return
                 if outcome == "ambiguous":
                     # Timeout ≠ failure: the card may have posted with a late ack. The prompt
@@ -850,6 +900,9 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                         "as possibly-delivered (no re-send; the prompt "
                         "stays armed for a late tap)"
                     )
+                    # Possibly on screen and pending: a death from now on must be as visible
+                    # as for an acked card — ledger it too.
+                    self._approval_ledger_track(approval_data)
                     return
                 if outcome == "declined":
                     # P5(b): the connector AUTHORIZED this destination and
@@ -888,6 +941,13 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         # in Slack threads and reserved by Matrix clients.
         msg = approval_text_prompt(adapter, ctx._status_chat_id, ctx.session_key or "", approval_data.get("request_id"),
                                    cmd, desc, getattr(adapter, "typed_command_prefix", "/"), **flags)
+        # Same attention line as the card path: with no card to decorate, the mention opens
+        # the sent text. Fall back to the adapter's pinned handles when no identity is known.
+        _tokens = attention or (
+            tuple(getattr(adapter, "approval_attention_handles", ()) or ())
+            if getattr(type(adapter), "approval_attention_mentions", False) else ())
+        if _tokens:
+            msg = " ".join(_tokens) + "\n\n" + msg
         try:
             # Mark as approval prompt: WeCom routes it through the control lane and Telegram pushes it
             # in "important" mode (#132516). Never ``notify`` — A2A reads that as the turn-final reply.
@@ -908,6 +968,9 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 # No card to edit on the text path: the prompt has no buttons to drop and carries
                 # the /approve instructions, so the timeout notice is posted as a new message.
                 register_timeout_notice(self, approval_data, command=cmd, card_message_id=None)
+                if outcome in ("sent", "ambiguous"):
+                    # On screen (or possibly on screen) and pending: ledger against process death.
+                    self._approval_ledger_track(approval_data)
             if background and outcome not in ("sent", "ambiguous"):
                 # Nobody else can still show a background child's prompt: undelivered fails it closed.
                 raise RuntimeError("Approval notification was not delivered")
@@ -1243,7 +1306,9 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                     )
                 else:
                     entry.session_id = agent_session_id
-                    runner.session_store._save()
+                    # Snapshot-under-lock + persist-off-lock (t_7c5ed02d); the old ``_save()``
+                    # here took the routing lock across the full-index write from a worker.
+                    runner.session_store._save_entries()
                     runner.session_store._record_gateway_session_peer(agent_session_id, ctx.session_key, ctx.source)
                     persisted = True
             # Only after this run published its split — a stale /stop→/new predecessor must not

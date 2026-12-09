@@ -39,3 +39,7 @@ optional_env:
     description: "Display name for the Matrix home room"
     prompt: "Home room display name"
     password: false
+  - name: MATRIX_AGENT_USER_IDS
+    description: "Comma-separated MXIDs of peer Hermes agents; alphanumeric-free DM text from them in 1:1 agent rooms is dropped as echo-loop residue (empty = guard off)"
+    prompt: "Peer agent MXIDs (comma-separated)"
+    password: false
