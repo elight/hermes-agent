@@ -316,7 +316,9 @@ def _escalate(conn, task_id, age, board) -> None:
     try:
         _kb.block_task(conn, task_id, reason=reason, kind="needs_input")
     except Exception:  # health: allow BLE001 — a refused block still leaves the digest line
-        pass
+        _DIGEST.warning(
+            "heal_pr_hold board=%s task=%s action=block_refused prs=%s",
+            board or "default", task_id, ";".join(parts), exc_info=True)
     _DIGEST.warning(
         "heal_pr_hold board=%s task=%s action=escalated age_s=%d prs=%s",
         board or "default", task_id, age, ";".join(parts))
