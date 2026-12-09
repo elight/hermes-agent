@@ -106,6 +106,40 @@ _SET_CODEX_REASONING_SQL = "UPDATE messages SET codex_reasoning_items = ? WHERE 
 _INVALID = object()  # _json_or sentinel where the fallback must be distinguishable from JSON null
 
 
+def encode_reasoning_content_columns(reasoning: Any, reasoning_content: Any) -> tuple:
+    """Storage encoding for the ``(reasoning, reasoning_content)`` column pair.
+
+    OpenAI-compat producers persist the streamed reasoning under the internal ``reasoning`` key and
+    replay it to thinking models under the ``reasoning_content`` carrier, so the pair is byte-identical
+    on ~99.998% of reasoning rows (measured live, t_3e2947b0) — a pure duplicate worth ~330MB per busy
+    profile. Store the text once: the duplicate column holds NULL whenever it would repeat the canonical
+    column exactly, and every reader hydrator restores the key via ``derive_reasoning_content``.
+    Empty pairs and non-equal pairs are stored verbatim — the DeepSeek/Kimi thinking pads (a single-space
+    ``reasoning_content`` over an empty reasoning) are asymmetric on purpose and must survive untouched.
+    Callers apply this to ASSISTANT rows only: the restore is assistant-only, so a non-assistant NULL
+    would have no inverse.
+    """
+    if reasoning_content is not None and reasoning_content == reasoning and reasoning_content != "":
+        return reasoning, None
+    return reasoning, reasoning_content
+
+
+def derive_reasoning_content(msg: dict) -> None:
+    """Inverse of ``encode_reasoning_content_columns`` at read time: a stored-once reasoning row
+    (duplicate column NULL, canonical column set) hands back the dict the producer wrote, so replay,
+    repair adoption and browse/export all see the pre-encoding shape. Assistant rows only — a tool or
+    user row's NULLs are not an encoding, and deriving there would fabricate a carrier. An assistant
+    row that stored reasoning with NO carrier is column-identical to the fold marker and derives the
+    carrier too (the encoding has no provenance bit; measured zero such live rows). Empty canonical
+    text never derived (mirrors the encoder's non-empty rule); a stored ``reasoning_content`` of any
+    value, including the single-space pad and the empty string, is never overwritten."""
+    if msg.get("role") != "assistant":
+        return
+    reasoning = msg.get("reasoning")
+    if reasoning and msg.get("reasoning_content") is None:
+        msg["reasoning_content"] = reasoning
+
+
 def _coerce_timestamp(value: Any, default: float) -> float:
     """Explicit message timestamp (datetime or number) or *default* when invalid or outside the sane
     epoch window — the write-side twin of the readers' ``coerce_epoch``: a bad row is never persisted."""
