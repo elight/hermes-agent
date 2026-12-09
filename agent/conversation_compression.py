@@ -1,12 +1,8 @@
 """Context compression: feasibility probe, warning replay, compress, image fix.
 
-Thread-safety contract for extension points: with ``compression.context_timeout_seconds > 0`` (default) the
-whole pass, context engines and memory providers included, runs on a pooled daemon thread. Calls may arrive
-on any pooled thread (never rely on thread-affinity/locals); the message list is a private deep snapshot
-(in-place mutation is invisible to the live conversation unless the pass commits); state is published ONLY
-on an admitted :class:`CompressionCommitFence` commit (work still running after a host timeout is discarded);
-one pass per session at a time (durable lock) but sessions run concurrently, so shared engines must be thread-safe.
-"""
+Thread-safety contract for extension points: with ``compression.context_timeout_seconds > 0`` (default) the whole pass, context engines and memory providers included, runs on a pooled daemon thread. Calls may arrive on any pooled thread (never rely on thread-affinity/locals); the message list is a private deep snapshot (in-place mutation is invisible to the live conversation unless the pass commits).
+State is published ONLY on an admitted :class:`CompressionCommitFence` commit (work still running after a host timeout is discarded); one pass per session at a time (durable lock) but sessions run concurrently, so shared engines must be thread-safe.
+"""  # health: allow FILE_LINES -- fleet-incident fix t_99bebf2e grows this file ~110 lines beside its call sites; the sanctioned remedy (foldering) is a multi-module refactor deliberately NOT mixed into a kill-chain emergency fix while several cards edit the compression lockstep (hotspot flagged on the card; folder card follows)
 
 from __future__ import annotations
 
@@ -1437,9 +1433,12 @@ def _automatic_compression_gate_blocks(
 
 def compression_blocked_transiently(agent: Any) -> bool:
     """Type-pinned read of the transient-block signal.
-    Set when an automatic pass no-ops on a TRANSIENT guard (summary-failure cooldown or structural backoff).
-    Consumers must defer, not count it toward ``compression_exhausted``, or an overflow auto-reset wipes a
-    session that was merely cooling down. The permanent ``ineffective`` breaker never sets it.
+    Set when an automatic pass no-ops on a TRANSIENT guard (summary-failure cooldown, structural backoff)
+    or on an infrastructure failure of the summary tool itself (``summary_tool_unavailable:*`` — the engine
+    returned the transcript unchanged because its summarizer route died, never because the content refused
+    to shrink). Consumers must defer, not count it toward ``compression_exhausted``, or an overflow
+    auto-reset wipes a session that was merely cooling down. The permanent ``ineffective`` breaker never
+    sets it.
 
     See #97488.
     Consumers (the overflow-recovery loops in ``conversation_loop``) must treat such a no-op as a temporary
@@ -1452,15 +1451,124 @@ def compression_blocked_transiently(agent: Any) -> bool:
     return isinstance(_sig, str) and bool(_sig)
 
 
+# Guard-reason prefixes that mean "temporary defer", never "incompressible content".
+# ``summary_tool_unavailable`` is published from _candidate_rejected when the engine's
+# own no-op verdict for THIS pass names an infrastructure failure (see
+# _engine_infra_noop_reason); cooldown and backoff are timed, so refunds there are
+# bounded retries. ``ineffective`` is permanent and stays off this list on purpose.
+_TRANSIENT_GUARD_PREFIXES = ("cooldown", "structural_backoff", "summary_tool_unavailable")
+
+# Engine no-op reasons that name a dead summary tool rather than an unyielding
+# transcript. Fleet incident 2026-11-29: ten kanban workers died because each such
+# no-op was charged to the shared 3-attempt ``compression_attempts`` budget as
+# ``no_progress``, while the only re-arm (a COMPLETED compaction) was itself
+# forbidden by the burned budget — compaction dead mid-turn, silent growth past the
+# window, provider 400, killed turn. These passes must refund like cooldown no-ops.
+# Which clock fired (OPS ruling 2026-11-29, do not re-litigate):
+#   * ``summary route unavailable`` — summary-route circuit open, zero leaves written
+#     (compaction.py:3237-3243): the route is dead. Refund.
+#   * the HARD foreground budget spent with zero leaves — both published lines name
+#     it (compaction.py:2964 shared line + compaction.py:3388 sweep line). The window
+#     burned entirely without producing one leaf: no progress, no work product. Refund.
+#   * ``soft_target_reached`` — a HEALTHY engine pacing itself at the soft target
+#     (foreground_soft_seconds). It must NOT refund: lumping a soft-target stop in
+#     with a dead route hands free attempts to an engine that is working fine.
+_INFRA_NOOP_REASONS = frozenset({
+    "summary route unavailable",
+    "threshold sweep time budget spent before the first leaf",
+})
+_INFRA_NOOP_REASON_SUBSTRINGS = ("(time_budget_exhausted)",)
+_NOT_INFRA_NOOP_MARKERS = ("soft_target_reached",)
+
+
+def _engine_infra_noop_reason(compressor: Any) -> str:
+    """The engine's no-op verdict for the pass just run, when it names an INFRA
+    failure (dead summary-route circuit, or the hard foreground budget burned
+    before writing a single leaf). ``""`` for every other verdict — including a
+    ``soft_target_reached`` pacing stop and engines with no noop-reason telemetry
+    (the built-in compressor): their unchanged transcripts stay ``no_progress``
+    compressibility verdicts, which is the correct evidence for exhausting the
+    budget.
+
+    Read the PUBLIC ``last_compression_noop_reason`` property first: the lcm-x engine
+    routes it through ``_bypass_compress_state()``, so it stays fresh under bypass
+    sessions where the private attribute can be stale (engine.py's property exists
+    for exactly that reason). The private attribute is the fallback for engines and
+    test doubles that only carry the raw field."""
+    reason = getattr(compressor, "last_compression_noop_reason", None)
+    if not isinstance(reason, str) or not reason:
+        reason = getattr(compressor, "_last_compression_noop_reason", None)
+    if not isinstance(reason, str) or not reason:
+        return ""
+    if any(marker in reason for marker in _NOT_INFRA_NOOP_MARKERS):
+        return ""
+    if reason in _INFRA_NOOP_REASONS or any(s in reason for s in _INFRA_NOOP_REASON_SUBSTRINGS):
+        return reason
+    return ""
+
+
+# Anti-deadlock valve (fleet incident 2026-11-29). The in-turn budget re-arm is gated
+# on a COMPLETED compaction; a summarizer route that dies before ever succeeding
+# leaves the per-turn budget capped and compaction permanently banned while the
+# transcript climbs toward a provider 400. Sustained PROVIDER-CONFIRMED
+# over-threshold pressure therefore hands the budget back on a cooldown cadence:
+# throttled retries, never a total ban. Rough estimates never open the valve — the
+# evidence bar matches the completed-compaction re-arm's.
+_VALVE_OVER_THRESHOLD_CALLS = 3
+_VALVE_REARM_COOLDOWN_SECONDS = 600.0
+
+
+def compression_valve_rearm(agent: Any, *, over_threshold: bool, now: Optional[float] = None) -> bool:
+    """True when a capped ``compression_attempts`` budget may be handed back, once per
+    cooldown window. ``over_threshold`` must be provider-confirmed: a real prompt
+    count at/over the threshold (turn usage) or a provider overflow rejection
+    (turn_overflow). ``_VALVE_OVER_THRESHOLD_CALLS`` consecutive such calls open the
+    valve; any under-threshold call resets the streak. Callers reset or bump their own
+    attempt counter when this returns True."""
+    if not over_threshold:
+        agent._compression_valve_streak = 0
+        return False
+    _streak = int(getattr(agent, "_compression_valve_streak", 0) or 0) + 1
+    agent._compression_valve_streak = _streak
+    if _streak < _VALVE_OVER_THRESHOLD_CALLS:
+        return False
+    _now = time.monotonic() if now is None else now
+    _last = getattr(agent, "_compression_valve_rearm_at", None)
+    if isinstance(_last, (int, float)) and _now - _last < _VALVE_REARM_COOLDOWN_SECONDS:
+        return False
+    agent._compression_valve_rearm_at = _now
+    agent._compression_valve_streak = 0
+    return True
+
+
+def should_valve_rearm_at_usage(
+    agent: Any, *, compression_attempts: int, max_compression_attempts: int,
+    prompt_tokens: int, threshold_tokens: int,
+) -> bool:
+    """Anti-deadlock valve viewed from usage accounting: the completed-compaction
+    re-arm needs a compaction that SUCCEEDS, which a summary route that dies before
+    ever succeeding cannot provide. The provider keeps pricing this context at/over
+    the threshold, so hand the budget back on the valve's cooldown cadence —
+    compaction may be throttled while context grows, never banned for the rest of
+    the turn (fleet incident 2026-11-29: ten workers died 154K→200K in silence
+    behind a capped budget)."""
+    return (
+        compression_attempts >= max_compression_attempts
+        and bool(threshold_tokens)
+        and compression_valve_rearm(agent, over_threshold=prompt_tokens >= threshold_tokens)
+    )
+
+
 def _mark_compression_blocked_transient(agent: Any, compressor: Any, reason: str) -> None:
     """Publish the transient-block signal when the active guard is transient.
-    ``reason`` comes from ``_compression_block_reason``: ``cooldown:*`` and ``structural_backoff:*`` are
-    transient; ``ineffective`` stays unmarked."""
-    if reason.startswith("cooldown") or reason.startswith("structural_backoff"):
+    ``reason`` comes from ``_compression_block_reason`` or from the unchanged-transcript
+    verdict in ``_candidate_rejected``: ``cooldown:*``, ``structural_backoff:*`` and
+    ``summary_tool_unavailable:*`` are transient; ``ineffective`` stays unmarked."""
+    if reason.startswith(_TRANSIENT_GUARD_PREFIXES):
         logger.info(
-            "Skipping automatic compression re-entry: transient guard "
-            "active (%s, session=%s, last failure: %s) — will retry after "
-            "the backoff lapses; /compress forces an immediate retry", reason,
+            "Transient compression block published (%s, session=%s, last failure: %s) — "
+            "automatic passes defer and refund; /compress forces an immediate retry",
+            reason,
             getattr(agent, "session_id", None) or "none",
             getattr(compressor, "_last_summary_error", None) or "unknown",
         )
@@ -3447,6 +3555,25 @@ def _candidate_rejected(
     if compressed == messages_before_compression or (
         _strip_marker_for_comparison(compressed) == _strip_marker_for_comparison(messages_before_compression)
     ):
+        # An engine whose summary tool died returns the transcript unchanged for an
+        # INFRA reason. That is a temporary defer, not a compressibility verdict:
+        # publish the transient-block signal (every automatic trigger refunds its
+        # attempt against it), report the honest failure class, and do NOT arm the
+        # structural backoff — an infra failure is no evidence about transcript
+        # shape (fleet incident 2026-11-29: mislabelling these as no_progress burned
+        # the shared budget and banned compaction for the rest of the turn).
+        _infra_noop = _engine_infra_noop_reason(agent.context_compressor)
+        if _infra_noop:
+            logger.info(
+                "Compression no-oped on an unavailable summary tool (%s, session=%s) — "
+                "temporary defer; automatic passes will refund and retry.",
+                _infra_noop, agent.session_id or "none",
+            )
+            _mark_compression_blocked_transient(
+                agent, agent.context_compressor, f"summary_tool_unavailable:{_infra_noop}")
+            _emit_aborted_attempt_telemetry(
+                agent, attempt.started_at, "summary_tool_unavailable", attempt.seed)
+            return True
         logger.info(
             "Compression made no progress (session=%s) — skipping boundary rewrite.", agent.session_id or "none"
         )
