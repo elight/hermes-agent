@@ -56,3 +56,17 @@ def test_empty_junit_never_reports_green(tmp_path):
     j.write_text('<?xml version="1.0"?><testsuites/>')
     tests = direwolf_push.tests_or_synthetic(str(j))
     assert len(tests) == 1 and tests[0]["status"] == "failed"
+
+
+def test_unreachable_service_reports_not_tracebacks(monkeypatch):
+    # Round-1 review nit: a refused connection must surface as a clean
+    # (code 0, transport-error) pair so main() returns 1 fail-closed —
+    # not escape as an URLError traceback.
+    def refused(*a, **k):
+        raise direwolf_push.urllib.error.URLError("connection refused")
+
+    monkeypatch.setattr(direwolf_push.urllib.request, "urlopen", refused)
+    code, body = direwolf_push.post_json(
+        "http://127.0.0.1:1/api/v1/reports", "tok", {"x": 1})
+    assert code == 0
+    assert "transport error" in body

@@ -78,6 +78,10 @@ def post_json(url: str, token: str, payload: dict) -> tuple[int, str]:
             return resp.status, resp.read().decode(errors="replace")
     except urllib.error.HTTPError as e:
         return e.code, e.read().decode(errors="replace")
+    except urllib.error.URLError as e:
+        # connection refused / DNS / timeout: a reportable transport
+        # failure (main() returns 1), never a traceback.
+        return 0, f"transport error: {e.reason}"
 
 
 def put_artifact(url: str, token: str, tarpath: str) -> int:
@@ -98,6 +102,9 @@ def put_artifact(url: str, token: str, tarpath: str) -> int:
     except urllib.error.HTTPError as e:
         print(f"direwolf-push: artifact HTTP {e.code}: {e.read().decode(errors='replace')[:300]}", file=sys.stderr)
         return e.code
+    except urllib.error.URLError as e:
+        print(f"direwolf-push: artifact unreachable: {e.reason}", file=sys.stderr)
+        return 0
 
 
 def main() -> int:
