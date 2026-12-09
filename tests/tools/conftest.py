@@ -12,6 +12,15 @@ from unittest.mock import patch
 
 import pytest
 
+# Imported at collection time on purpose. ptyprocess.util binds `which` from
+# shutil at its FIRST import; TestSystemdCgroupIsolation below imports
+# ptyprocess while `patch("shutil.which")` returns a fake systemd-run path.
+# If ptyprocess were first imported inside that patch scope, its internal
+# which('/bin/bash') stays the fake for the whole process and every later real
+# PTY spawn execs `/usr/bin/systemd-run -lic ...`, dying with
+# "invalid option -- 'l'" in unrelated tests (TestStdinHelpers) that run after.
+import ptyprocess
+
 
 @pytest.fixture(autouse=True)
 def _no_host_browser_use_cli():

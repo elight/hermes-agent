@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- fold step (t_933652c3): main's stricter ratchet re-judges nmm's long-standing methods_tools.py at 2009 lines (main 1999); the growth rides from the nmm lane, not this PR's own diff (tests/tools/conftest.py). A topic-module split takes its own card, not this additive fold.
 """Tools & system / slash / insights / rollback / plugins / cron / skills / MCP JSON-RPC handlers.
 
 Rebound onto server.py's globals at install time (``method_ctx.bind_module``), so
