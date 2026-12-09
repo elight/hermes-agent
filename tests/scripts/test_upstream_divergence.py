@@ -318,3 +318,95 @@ def test_own_ledger_rewrite_stays_red_folded_or_not(sandbox: Path, monkeypatch) 
     rc, out = _ci_verdict(sandbox, monkeypatch, main_tip, head,
                           branch="upstream-sync/2026-12-08")
     assert rc == 0, out
+
+
+# ── the CI clone does not contain the base object (card t_97702c9c) ──────────
+#
+# The Woodpecker clone carries the PR ref plus its history — never main's newer
+# tip — while GitHub's PR record reports that tip as the base. Any `git diff
+# base...head` then died "fatal: Invalid revision range" and the guard failed
+# closed on clean PRs: every open PR went red at once when main merged (pipelines
+# 480/481/482 on 2026-12-08 09:23Z; PR #252 again in 513/532). The fix under test:
+# fetch the base when the clone lacks it (GitHub serves fetch-by-sha for commits
+# reachable from a ref; the fixture turns on the same uploadpack knob), stay fail
+# closed when the object cannot be fetched at all, and print an actionable note
+# when the resolved base is not an ancestor of head (the branch is behind main).
+
+def _clone_single_branch(repo: Path, dest: Path, branch: str) -> Path:
+    """Clone ONE branch through the file:// transport — the CI clone topology.
+
+    A plain local-path clone must not be used here: it hardlinks the source's
+    whole object store, so main's tip is present and the defect is invisible —
+    the same artifact that makes the failure unreproducible in a dev's full clone.
+    """
+    _git(repo, "clone", "-q", "--single-branch", "-b", branch, repo.as_uri(), str(dest))
+    return dest
+
+
+def _allow_sha_want(repo: Path) -> None:
+    """Turn on the uploadpack setting GitHub runs with for reachable commits."""
+    _git(repo, "config", "uploadpack.allowReachableSHA1InWant", "true")
+
+
+def _has_object(repo: Path, sha: str) -> bool:
+    proc = subprocess.run(["git", "cat-file", "-e", f"{sha}^{{commit}}"],
+                          cwd=str(repo), capture_output=True, text=True, check=False)
+    return proc.returncode == 0
+
+
+def test_ci_fetches_base_absent_from_single_ref_clone(sandbox: Path, monkeypatch) -> None:
+    """Red→green (pipelines 480/481/482): the PR head's clone never contained
+    main's new tip. The guard must fetch the base and judge the PR's own diff —
+    a clean PR stays green and the output says WHY the view is merge-base-based."""
+    head = _branch_off_head(sandbox, "feature", {"free.py": "Y = 3\n"})
+    _allow_sha_want(sandbox)
+    clone = _clone_single_branch(sandbox, sandbox / "ci-clone", "feature")
+    base = _advance_main(sandbox, {"guarded.py": _GUARDED_V2})
+    # Premise: this is the CI topology — the clone cannot resolve the base yet.
+    assert not _has_object(clone, base)
+    rc, out = _ci_verdict(clone, monkeypatch, base, head)
+    assert rc == 0, out
+    assert "zero ledger paths" in out, out
+    assert "behind main" in out, out  # the actionable note, not a silent pass
+    assert _has_object(clone, base)   # the base arrived, it was not skipped
+
+
+def test_ci_fails_closed_when_base_cannot_be_fetched(sandbox: Path, monkeypatch) -> None:
+    """Fetch trouble stays fail closed — but with a reason and a remedy, not a
+    raw `Invalid revision range`: main was rewritten past the base and the
+    object is gone host-side, so neither fetch route can resolve it."""
+    head = _branch_off_head(sandbox, "feature", {"free.py": "Y = 3\n"})
+    clone = _clone_single_branch(sandbox, sandbox / "ci-clone", "feature")
+    base = _advance_main(sandbox, {"free.py": "Y = 4\n"})
+    # Rewrite main past the base (a force-push shape) and then destroy the object
+    # host-side: expire unreachable reflog entries and prune, so no fetch route
+    # can produce it — the faithful shape of "the fetch itself fails".
+    fork = _git(sandbox, "merge-base", base, "feature").strip()
+    _git(sandbox, "checkout", "-q", "main")
+    _git(sandbox, "reset", "--hard", fork)
+    (sandbox / "free.py").write_text("Y = 5\n", encoding="utf-8")
+    _git(sandbox, "commit", "-qam", "main rewritten without the base")
+    _git(sandbox, "reflog", "expire", "--expire-unreachable=now", "--all")
+    _git(sandbox, "gc", "--prune=now", "-q")
+    rc, out = _ci_verdict(clone, monkeypatch, base, head)
+    assert rc == 1, out
+    assert "cannot resolve" in out and base[:10] in out, out
+    assert "Invalid revision range" not in out  # the old bare-git death is gone
+
+
+def test_base_position_note_only_when_branch_is_behind(sandbox: Path) -> None:
+    """No noise for a fresh or folded head; the note names the remedy otherwise."""
+    head = _branch_off_head(sandbox, "feature", {"free.py": "Y = 3\n"})
+    contained = _git(sandbox, "rev-parse", "main").strip()
+    assert ud.base_position_note(sandbox, contained, head) == ""
+    tip = _advance_main(sandbox, {"free.py": "Y = 9\n"})
+    note = ud.base_position_note(sandbox, tip, head)
+    assert "behind main" in note and "gh pr update-branch" in note
+
+
+def test_ensure_revision_is_noop_when_object_present(sandbox: Path) -> None:
+    """A full dev clone pays no fetch: resolvable means done."""
+    sha = _git(sandbox, "rev-parse", "HEAD").strip()
+    ud.ensure_revision(sandbox, sha)
+    with pytest.raises(ud.LedgerError, match="cannot resolve"):
+        ud.ensure_revision(sandbox, "0" * 40, remote="no/such/remote")
