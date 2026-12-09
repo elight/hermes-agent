@@ -85,20 +85,24 @@ def session(tmp_path, no_build, request):
     sid = f"approval-cold-{request.node.name}"
     record = building_session(tmp_path, sid)
     # Warm the one-time deferred imports these handlers do (``from tools import
-    # approval``; the side-agent spawner's context/retirement chain). On the
-    # real server these imports complete long before the first RPC; measuring a
-    # fresh interpreter's module import against the 200 ms build-wait budget
-    # would test the interpreter, not the contract. And for the side-agent
-    # family it is more than timing: ``_set_session_context`` pulls in
-    # ``hermes_cli.profiles`` on the spawned thread, and a slow first import
-    # leaves the module partially initialized in sys.modules while conftest's
-    # autouse ``_reset_profile_list_cache`` teardown reads it — a teardown
-    # AttributeError racing the daemon thread (t_4cb0b4be).
+    # approval``; the side-agent spawner's context/retirement chain; the
+    # process.kill registry chain). On the real server these imports complete
+    # long before the first RPC; measuring a fresh interpreter's module import
+    # against the 200 ms build-wait budget would test the interpreter, not the
+    # contract (t_1c262032: a cold first run pays the ``tools.process_registry``
+    # import — measured 0.4-8 s on this fleet — INSIDE the timed process.kill
+    # call, overrunning the ceiling exactly when host load stretches it). And
+    # for the side-agent family it is more than timing: ``_set_session_context``
+    # pulls in ``hermes_cli.profiles`` on the spawned thread, and a slow first
+    # import leaves the module partially initialized in sys.modules while
+    # conftest's autouse ``_reset_profile_list_cache`` teardown reads it — a
+    # teardown AttributeError racing the daemon thread (t_4cb0b4be).
     import tools.approval
     import hermes_cli.profiles
     import hermes_cli.backend_retirement
     import agent.memory_provider
     import gateway.session_context
+    import tools.process_registry  # the ONLY lazy import in the process.kill body
     yield sid, record
     server._sessions.pop(sid, None)
 
@@ -200,6 +204,14 @@ def test_process_kill_answers_not_found_while_agent_is_building(session):
     outlive the agent that started them, so this RPC must keep working — and
     answering — while the agent is (re-)building)."""
     sid, record = session
+
+    # Hermetic pre-call, off the clock: the fixture warmed the module import,
+    # this pays the body's remaining first-call work (``registry.get``'s lazy
+    # completed-results read and prefix resolution). Only the second, identical
+    # call is timed, so the 200 ms budget measures the handler's answer path —
+    # the contract — and never a one-time cost (t_1c262032).
+    warm = call("process.kill", {"session_id": sid, "process_id": "proc-gone"})
+    assert warm["error"]["code"] == 4044
 
     response, elapsed = answer_within_two_seconds(
         "process.kill", {"session_id": sid, "process_id": "proc-gone"})
