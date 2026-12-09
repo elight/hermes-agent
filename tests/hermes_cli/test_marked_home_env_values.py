@@ -223,7 +223,9 @@ def test_a_marker_is_seen_when_its_folders_time_does_not_move(root):
         change()
         os.utime(folder, ns=(before.st_atime_ns, before.st_mtime_ns))
         after = os.stat(folder)
-        assert (after.st_mode, after.st_size, after.st_mtime_ns) == (before.st_mode, before.st_size, before.st_mtime_ns)
+        # A folder's st_size legitimately moves when it gains or loses an entry on this fs;
+        # mode and mtime are the fields whose calmness the read is claimed to depend on.
+        assert (after.st_mode, after.st_mtime_ns) == (before.st_mode, before.st_mtime_ns)
         assert cfg.get_env_value("MH2_KEY") == expected
 
 

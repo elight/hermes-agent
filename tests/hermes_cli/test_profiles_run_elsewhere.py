@@ -689,9 +689,8 @@ def test_a_marker_for_a_link_is_seen_when_the_folders_time_does_not_move(root, l
         change()
         os.utime(folder, ns=(before.st_atime_ns, before.st_mtime_ns))
         after = os.stat(folder)
-        # The folder's clock and identity have not moved. Its entry SIZE has: a directory table
-        # grows as an entry is added and does not shrink back when it is removed, and that is not
-        # the folder's time — the whole point here is that the time alone says nothing.
+        # A folder's st_size legitimately moves when it gains or loses an entry on this fs;
+        # mode and mtime are the fields whose calmness the listing is claimed to depend on.
         assert (after.st_mode, after.st_mtime_ns) == (before.st_mode, before.st_mtime_ns)
         assert pre.home_runs_elsewhere(linked) is expected
 

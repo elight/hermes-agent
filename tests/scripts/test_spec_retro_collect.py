@@ -313,6 +313,42 @@ def test_root_board_db_is_scanned_as_root_and_absence_is_silent(tmp_path):
     assert payload["errors"] == [] and payload["stubs"] == []
 
 
+def test_root_db_reachable_via_board_symlink_is_scanned_once(tmp_path):
+    """Dedup regression (nit, round-2 review of t_0f322c6f): the root-db dedup
+    branch (collect(): root_db.resolve() not in {p.resolve() ...}) must skip
+    the root target when the boards glob already found the same file. On a
+    box where ~/.hermes/kanban.db is also reachable inside the boards root
+    (symlink boards/<x>/kanban.db -> it), scanning it twice would silently
+    double-count that board's failures in the Monday retro."""
+    # Stands in for ~/.hermes/kanban.db: a real root DB OUTSIDE the boards
+    # root, reachable INSIDE it only through a symlinked board directory.
+    home_db = tmp_path.parent / "dedup-home.kanban.db"
+    con = sqlite3.connect(home_db)
+    con.executescript(
+        "CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT NOT NULL);"
+        "CREATE TABLE task_comments (id INTEGER PRIMARY KEY, task_id TEXT NOT NULL,"
+        " author TEXT NOT NULL, body TEXT NOT NULL, created_at INTEGER NOT NULL);"
+    )
+    con.close()
+    seed_card(home_db, "t_root1", "Root board card")
+    seed_comment(home_db, "t_root1", "pm",
+                 "spec_check severity=major", et(2026, 11, 24, 9))
+    mirror = tmp_path / "mirrored"
+    mirror.mkdir()
+    (mirror / "kanban.db").symlink_to(home_db)
+
+    payload = src.collect(tmp_path, since=WEEK_START, until=WEEK_END,
+                          root_db=home_db)
+
+    # One file on disk is one scan, and its card is counted exactly once.
+    assert payload["boards_scanned"] == 1
+    assert len(payload["failures"]) == 1
+    # The board appears under exactly one name: the boards-glob directory
+    # name wins and the dedup drops the duplicate "root" target.
+    assert {f["board"] for f in payload["failures"]} == {"mirrored"}
+    assert payload["errors"] == [] and payload["stubs"] == []
+
+
 def test_cli_scans_root_db_via_flag(tmp_path, capsys):
     make_board(tmp_path, "hermes-agent")
     home_db = tmp_path / "root-home.kanban.db"
