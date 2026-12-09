@@ -259,3 +259,105 @@ class TestReapUntrackedGroupGuard:
         finally:
             proc.kill()
             proc.wait()
+
+
+# --- The killer reaps its own child on every path (t_d1a55f7e) ---------------
+#
+# _kill_process_group_posix refuses to SIGNAL a group whose leader identity
+# cannot be confirmed (#43044) — correct — but the bail-outs also skipped
+# waiting on its OWN direct child.  A command that exited just before its kill
+# was left ``Z (zombie)`` until the parent process died; observed piling up
+# under hermes-gateway.service, the :9119 dashboard and card-worker brokers on
+# the hermes host.  Reaping is NOT signalling: waitpid on a PID we created can
+# never touch a recycled stranger, so the PID-reuse guard must never gate the
+# reap.
+
+
+def _proc_state(pid: int):
+    """``'Z (zombie)'`` / ``'R (running)'`` / ... — None once /proc says the pid
+    is gone (reaped)."""
+    try:
+        with open(f"/proc/{pid}/status", encoding="utf-8-sig") as fh:
+            for line in fh:
+                if line.startswith("State"):
+                    return line.split(":", 1)[1].strip()
+    except OSError:
+        return None
+    return "?"
+
+
+def _spawn_fast_exited_command():
+    """Spawn the way LocalEnvironment's owned spawn does (own session, recorded
+    PGID + start-time baseline) and wait until the command has EXITED: from that
+    moment it is a zombie until its parent waits on it."""
+    from gateway.status import get_process_start_time
+
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import os; os._exit(0)"], start_new_session=True,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    proc._hermes_pgid = proc._hermes_owned_pgid = proc.pid
+    proc._hermes_pgid_start = get_process_start_time(proc.pid)
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and _proc_state(proc.pid) != "Z (zombie)":
+        time.sleep(0.02)
+    assert _proc_state(proc.pid) == "Z (zombie)", (
+        f"child never became a zombie (state={_proc_state(proc.pid)!r}) — premise broken")
+    return proc
+
+
+def _assert_reaped_within(proc, seconds: float = 1.0) -> str | None:
+    deadline = time.monotonic() + seconds
+    state = _proc_state(proc.pid)
+    while state is not None and time.monotonic() < deadline:
+        time.sleep(0.05)
+        state = _proc_state(proc.pid)
+    return state
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX waitpid//proc semantics")
+def test_guard_refusal_still_reaps_own_exited_child():
+    """The leak (repro case B): the #43044 guard refuses to signal because the
+    recorded start-time baseline no longer matches the leader's reading, and the
+    early-return abandoned our own already-exited child — /proc/<pid>/status
+    kept reporting ``Z (zombie)`` until the parent died."""
+    proc = _spawn_fast_exited_command()
+    try:
+        # The exact condition the guard refuses on: the baseline no longer
+        # matches (recycled/unknown leader identity).
+        proc._hermes_pgid_start -= 5000
+        object.__new__(LocalEnvironment)._kill_process(proc)
+        state = _assert_reaped_within(proc)
+        assert state is None, (
+            f"child {proc.pid} LEFT A ZOMBIE by the guard-refused kill path "
+            f"(state={state!r}) — the bail-outs must reap their own child")
+        assert proc.returncode is not None, "the reap must set Popen.returncode"
+    finally:
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX waitpid//proc semantics")
+def test_kill_by_pid_route_still_reaps_own_exited_child(monkeypatch):
+    """Belt for the ``_kill_known_pids`` routes (child sharing OUR process
+    group — the Darwin posix_spawn shim, #107029; and the macOS zombie-group
+    EPERM, #116855): the killer tears down by PID and must still reap its own
+    exited child on the way out."""
+    proc = _spawn_fast_exited_command()
+    killpg_calls = []
+    monkeypatch.setattr(os, "getpgid", lambda _pid: proc.pid)
+    monkeypatch.setattr(os, "getpgrp", lambda: proc.pid)
+    monkeypatch.setattr(os, "killpg", lambda pgid, sig: killpg_calls.append((pgid, sig)))
+    try:
+        object.__new__(LocalEnvironment)._kill_process(proc)
+        assert killpg_calls == [], "the own-group route must never killpg"
+        state = _assert_reaped_within(proc)
+        assert state is None, (
+            f"child {proc.pid} LEFT A ZOMBIE by the by-PID kill route "
+            f"(state={state!r}) — the killer's tail must reap its own child")
+    finally:
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
