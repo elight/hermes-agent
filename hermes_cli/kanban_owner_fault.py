@@ -1,3 +1,4 @@
+# house: t_6e91f690 — evidence-gated owner-fault verdict, persisted at incident open
 """Owner-fault recognition for the kanban healer (card t_6e91f690).
 
 The failure family: an ASSIGNEE PROFILE that cannot serve workers. Either

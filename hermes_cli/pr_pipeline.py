@@ -1,3 +1,4 @@
+# house: t_c5701324 — shared PR-pipeline mechanics; the CI gate and deploy gate must not drift
 """Shared mechanics for the ship-pipeline gates (card t_c5701324).
 
 The pipeline ends ``reviewer go -> ops merges -> ops deploys main -> verify``. Two mechanical
@@ -69,6 +70,25 @@ def verdict_from_comments(comments: Iterable[Any], profile: str) -> str | None:
             continue
         verdict = "go" if match.group("verdict").lower() in _GO_WORDS else "no-go"
     return verdict
+
+
+def verdict_from_first_line(text: str | None, profile: str) -> str | None:
+    """Parse one handoff summary's first line as *profile*'s verdict line.
+
+    Same contract as :func:`verdict_from_comments` applied to a single body:
+    the first line must be ``[<profile>] VERDICT: go|approve|no-go`` and the
+    bracket tag must equal ``profile`` — prose that merely mentions a verdict
+    never moves the gate. Used by the decider seat: ``kanban_complete`` is the
+    transport, and its summary's first line is the verdict record.
+    """
+    body = (text or "").strip()
+    if not body:
+        return None
+    first = body.splitlines()[0]
+    match = _VERDICT_LINE.match(first)
+    if not match or match.group("tag").strip().lower() != profile.lower():
+        return None
+    return "go" if match.group("verdict").lower() in _GO_WORDS else "no-go"
 
 
 # --- rollback section (PR body) -------------------------------------------------------

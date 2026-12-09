@@ -1370,6 +1370,38 @@ Sessions that are mid-turn, the `protect_recent` most recently used ones, and an
 Agent cache pressure: anon RSS 6802MB over budget 6656MB — evicting 5 LRU session(s): ...
 ```
 
+## Gateway Memory Guard
+
+The agent cache pass can only shed the gateway's own memory. When something *else* inside `hermes-gateway.service`'s cgroup runs away — a sweep launched from an outer shell, a stray tool process that never went through the process registry — the whole unit climbs toward its `MemoryHigh`/`MemoryMax` and the gateway is throttled or OOM-killed along with it. The memory guard is the backstop for that case: a separate unit that watches the gateway's cgroup as a whole, names the process doing the growing, and steps in when the pressure is sustained.
+
+It runs **outside** the cgroup it rescues: a transient systemd user service (`hermes-memory-guard.service`) spawned at gateway start with its own `MemoryLow` floor, `CPUWeight`, a small `MemoryMax` of its own, and `MemorySwapMax=0` (a swapped-out protector could not act — the Dec 6 incident proved it). A service rather than a scope so `Restart=always` brings the guard back without waiting for the next gateway boot. A thread inside the gateway could not do this job — it shares the throttled cgroup and dies with the gateway, which is exactly the failure the guard exists to catch.
+
+```yaml
+gateway:
+  memory_guard:
+    enabled: true            # master switch (checked at gateway start)
+    interval_secs: 10        # sample cadence
+    sustain_secs: 300        # how long pressure must persist before acting
+    cooloff_secs: 600        # quiet period after a containment action
+    high_ratio: 1.0          # breach point, as a fraction of memory.high
+    grow_margin_mb: 256      # a PID must grow at least this much to be an offender
+    kill_enabled: true       # allow SIGKILL of unscoped runaway processes
+    page_enabled: true       # allow the host-wide PAGE rung (log-only today)
+    psi_full_avg60_page: 50  # host memory PSI full avg60 (%) counted as thrash
+    scope_memory_low_mb: 256 # the guard unit's own MemoryLow floor
+    cpu_weight: 200          # the guard unit's own CPUWeight
+```
+
+Each sample reads `memory.current` against `memory.high`/`memory.max`, the `memory.events` `high` counter (how often the kernel has already throttled the unit), and PSI `some`/`full` pressure stalls — both for the unit and for the host. Sustained means what it says: the breach must persist for `sustain_secs` (default five minutes) of continuous readings before anything happens, so a burst that clears on its own never trips the guard.
+
+The ladder is deliberately boring. Every rung logs under the `HERMES-MEMORY-GUARD` marker in the gateway journal — that string plus the log severity is what the fleet alerts on:
+
+- **Sustained breach of `memory.high`** → `HERMES-MEMORY-GUARD WARN:` at warning level, naming the top growth offenders — every PID in the unit's `cgroup.procs` minus the gateway itself, ranked by how much RSS they gained since the breach window opened.
+- **Growth continues past the warn rung** → `HERMES-MEMORY-GUARD KILL:` at warning level, SIGKILL to the largest offender, then a `cooloff_secs` silence. The killable set is exactly the processes sharing the gateway's cgroup that are not the gateway and not one of its direct children (the ticker, housekeeping, and anything else the gateway forked itself). Background jobs spawned through the process registry live in their own scoped units (see `terminal.local_memory_max_mb`) and are already handled there. If no unprotected process is growing — the leak belongs to the gateway or its children — the guard only warns; it never kills the gateway.
+- **Host-wide memory pressure stalls (`full` avg60) sustained over `psi_full_avg60_page`** → `HERMES-MEMORY-GUARD PAGE:` at error level, once per thrash episode. This rung is evaluated on every tick independently of the unit-level ladder: it fires whether or not the gateway's own cgroup is under pressure, and it can accompany a WARN or KILL rather than being swallowed by one. Someone else's box-wide problem the unit-level guard cannot contain.
+
+The guard spawns itself only when it can do its job: a systemd user manager, a real `memory.high`/`memory.max` on the gateway's cgroup, and the gateway under supervised launch. A laptop, a plain container, or an uncapped unit leaves no guard running at all. If you want it off regardless: `enabled: false`.
+
 ## Context Engine
 
 The context engine controls how conversations are managed when approaching the model's token limit. The built-in `compressor` engine uses lossy summarization (see [Context Compression](../developer-guide/context-compression-and-caching.md)). Plugin engines can replace it with alternative strategies.

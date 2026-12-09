@@ -1,6 +1,6 @@
 ---
 name: pm-weekly-retro-cron
-version: 1
+version: 2
 ---
 
 # PM weekly spec retro: Monday-morning digest of major-or-worse spec failures (profile `pm`)
@@ -17,20 +17,29 @@ with a Script Output data block, and the retro card you report on is one you cre
 
 The Script Output block of this run holds one JSON document from
 `scripts/spec_retro_collect.py` (this repo): the week's spec-check verdicts scanned from
-every board's `kanban.db` (the SQLite file holding each board's cards and comments).
+every board's `kanban.db` (the SQLite file holding each board's cards and comments) and
+from the root board database `~/.hermes/kanban.db` (reported as board `root`).
 Fields you use: `window` (the week being reported, Eastern), `failures`
 (`severity=major|critical` verdicts, each with card id/title, board, the quoted spec
 words, what shipped instead, evidence, the pipeline step that missed it when the seat
 recorded them), `spec_wrong_flags` (verdicts flagged `spec_check spec_wrong=yes` at any
 severity — a spec wrong at review time is itself a pipeline failure), `drills_skipped`
-and `malformed_comments` (diagnostics, never retro content), `errors` (boards the scan
-could not read).
+and `malformed_comments` (diagnostics, never retro content), `stubs` (legacy
+zero-table board databases that hold no cards — a benign permanent condition, a
+diagnostic only: never retro content and never a job-health incident), `errors`
+(databases the scan could not read: corrupt, unreadable, or missing tables they
+should have).
 
 If the Script Output block is missing, is not parseable JSON, or `errors` is non-empty,
 that is a job-health incident, not a retro: skip the draft, skip the consult, and deliver
 one Matrix message whose first line is the bare mention `@evan:llmbox.tail291e4.ts.net`
 saying the weekly spec-retro collector degraded, with the exact error text. Never
 deliver a silent week when the collector is broken.
+
+`errors` is the only degrade trigger. `stubs`, `drills_skipped`, and
+`malformed_comments` never page and never suppress the retro: they are information
+only. A steady benign condition that pages every week is worse than no page at all —
+it teaches Evan to ignore the page.
 
 ## Week with zero failures
 

@@ -1,3 +1,4 @@
+# house: t_6e91f690 — owner-fault crash-loop recognition; route incidents to ops, auto-release on clear
 """The kanban healer: self-heal cards that the crash breaker parked (card t_4765f873).
 
 Evan's directive (2026-12-01): "I can't have agents crying to me because a
