@@ -42,13 +42,13 @@ from hermes_cli.kanban_db.microhelpers import (  # facade surface: callers use k
 from hermes_cli.kanban_db.self_closed import (
     CLOSE_CAS_CLAUSE, amend_blocked_reason, owns_self_closed_block,
 )
+from hermes_cli.kanban_db_project_link import project_from_source_task
 from hermes_cli.kanban_db.deployer_seat import (  # facade surface: callers use kb.DeployerSeatVerdictError
     DeployerSeatVerdictError, try_decider_handoff,
 )
 from hermes_cli.kanban_db.live_claims import (  # facade surface: callers use kb.LiveClaimError etc.
     LiveClaimError, _claim_is_live, _prefence_live_claim,
 )
-from hermes_cli.kanban_db_project_link import project_from_source_task
 from hermes_cli.worker_exit_codes import (  # facade surface: callers import these from this package
     KANBAN_OWNER_WIRE_LOSS_EXIT_CODE, KANBAN_RATE_LIMIT_EXIT_CODE, KANBAN_TERMINAL_PROVIDER_EXIT_CODE,
 )

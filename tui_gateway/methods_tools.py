@@ -114,31 +114,6 @@ def _mcp_rpc(name: str, required=_NAME):
     return _scoped_rpc(f"mcp.servers.{name}", required=required, catch_resolve=False)
 
 
-def _mcp_server_rows():
-    config_servers = _tools_mod("hermes_cli.mcp_config")._get_mcp_servers()
-    return _tools_mod("tui_gateway.mcp_rpc_helpers").server_configs_with_sources(config_servers)
-
-
-def _mcp_named_server(rid, params):
-    """(name, servers, None) for a configured server, else (name, servers, 4064 error)."""
-    name, servers = _str_arg(params, "name"), _mcp_server_rows()[0]
-    return name, servers, None if name in servers else _err(rid, 4064, f"server '{name}' not found")
-
-
-def _mcp_plugin_write_error(rid, name: str, plugins: dict):
-    plugin = plugins.get(name)
-    if plugin is not None:
-        return _err(rid, 4090, f"server '{name}' is provided by plugin '{plugin}' and cannot be modified")
-    return None
-
-
-def _mcp_config_server_or_error(rid, params):
-    name, servers, err = _mcp_named_server(rid, params)
-    if err:
-        return name, servers, err
-    return name, servers, _mcp_plugin_write_error(rid, name, _mcp_server_rows()[1])
-
-
 def _busy_error(rid, session, cmd: str):
     if session.get("running"):
         return _err(rid, 4009, busy_message(cmd, bool(session.get("_manual_compress_active"))))
@@ -305,59 +280,6 @@ def _(rid, params: dict) -> dict:
     if proc is None or str(getattr(proc, "session_key", "") or "") != str(session.get("session_key") or ""):
         return _err(rid, 4044, f"no such process: {proc_id}")
     return _ok(rid, registry.kill_process(proc_id))
-
-
-def _mcp_reload_confirm_required() -> bool:
-    """``approvals.mcp_reload_confirm`` from disk config; True (safe) on any failure."""
-    try:
-        cfg = _tools_mod("hermes_cli.config").load_config()
-        approvals = cfg.get("approvals") if isinstance(cfg, dict) else None
-        return bool(approvals.get("mcp_reload_confirm", True)) if isinstance(approvals, dict) else True
-    except Exception:
-        return True
-
-
-def _refresh_live_sessions(home=None, *, preserve_prefix: bool = False,
-                           plugin_note: tuple[str, str] | None = None) -> None:
-    """Rebuild live sessions' cached tool snapshots from the registry and push session.info (agents
-    never re-read the registry). The MCP pool is process-global, so refreshing only the requester
-    would leave sibling sessions on stale tools until /new — and a request without a resolvable
-    session_id (desktop passes ``activeSessionId ?? undefined``) would refresh nothing while still
-    answering "reloaded". ``enabled_override`` re-resolves toolsets so a server enabled this session
-    (config or a just-installed plugin) is in the session's ``tool_call`` scope.
-
-    ``home``: only sessions of that profile home (a session with no ``profile_home`` belongs to the
-    launch home). ``preserve_prefix``: append-only rebuild inside a live conversation. ``plugin_note``:
-    ``(plugin_key, text)`` queued once per session for its next tool result or turn
-    (``agent/plugin_live_notes.py``)."""
-    from agent.onboarding_session import carry_onboarding_toolset
-    from hermes_constants import hermes_home_key
-    want = hermes_home_key(home) if home is not None else None
-    with _sessions_lock:
-        live = [(sid, sess) for sid, sess in _sessions.items() if sess.get("agent") is not None and (
-            want is None or hermes_home_key(sess.get("profile_home") or get_process_hermes_home()) == want)]
-    refresh = _tools_mod("tools.mcp_tool_agent").refresh_agent_mcp_tools
-    for sid, sess in live:
-        agent = sess["agent"]
-        try:
-            with _session_profile_runtime_scope(sess):
-                enabled = carry_onboarding_toolset(_load_enabled_toolsets(getattr(agent, "platform", None)), agent)
-                disabled = _load_disabled_toolsets()
-                refresh(agent, enabled_override=enabled, disabled_override=disabled,
-                        quiet_mode=True, preserve_prefix=preserve_prefix)
-        except Exception as _exc:
-            logger.warning("Failed to refresh cached agent tools (session %s): %s", sid, _exc)
-        if plugin_note:
-            _tools_mod("agent.plugin_live_notes").queue_plugin_notice(agent, *plugin_note)
-        _emit("session.info", sid, _session_info(agent, sess))
-
-
-def refresh_plugin_sessions(home, plugin_key: str, note: str) -> None:
-    """A plugin just went live in ``home``: append its MCP tools to that profile's open chats (deferred
-    behind tool_search, so the model-facing tool array is unchanged) and queue ``note``, replacing an
-    older one for ``plugin_key``, for their next tool result or turn. Called by
-    ``hermes_cli.plugins_activation.load_and_go_live``."""
-    _refresh_live_sessions(home, preserve_prefix=True, plugin_note=(plugin_key, note) if note else None)
 
 
 @_rpc("reload.mcp", 5015)
@@ -1684,46 +1606,6 @@ def _(rid, params: dict) -> dict:
 
 
 # ─── Plugins ─────────────────────────────────────────────────────────────────
-def _plugin_rows() -> list[dict]:
-    pc = _tools_mod("hermes_cli.plugins_cmd")
-    cat = _tools_mod("hermes_cli.plugins_cmd_catalog")
-    enabled, disabled = pc._get_enabled_set(), pc._get_disabled_set()
-    # pins power the desktop's "Update to <pin>" affordance; titles are the server-sentence display
-    # names. One live-catalog resolution for the whole listing (see ``catalog_rows_maps``).
-    pins, versions, titles = cat.catalog_rows_maps()
-    ref_pins = pc._read_install_metadata()  # ``--ref`` installs: pinned_sha so the desktop can show the pin
-    # git installs the last update check found behind (the gateway's daily check or `check-updates`); no
-    # network here — the listing must stay fast.
-    git_updates = _tools_mod("hermes_cli.plugins_cadence").cached_git_updates(ref_pins)
-    out = []
-    active = pc._category_active_names()
-    owned_tools = _plugin_tool_ownership()
-    for name, version, desc, source, _dir, key in sorted(pc._discover_all_plugins()):
-        # Bundled backends/platforms/providers and the live memory provider run without an explicit
-        # enable: _plugin_status reports the truthful default instead of "not enabled" (reads as OFF).
-        status = pc._plugin_status(name, enabled, disabled, key=key, source=source, dir_path=_dir, active=active)
-        # key = canonical registry key (names collide across category dirs); portable = Agent Plugins v1.
-        # ``has_desktop_half``: the package also ships a Desktop UI half (``desktop_source``: a root or
-        # ``desktop/`` plugin.js). The app pairs its app-level copy of that half with this ONE row.
-        _dir_path = Path(str(_dir)) if _dir else None
-        portable = pc._is_portable_plugin_dir(_dir)
-        out.append({
-            "name": name, "key": key, "version": str(version or ""), "description": desc or "",
-            "source": source, "status": status, "portable": portable,
-            "install_dir": str(_dir_path) if _dir_path else "",
-            "has_desktop_half": bool(_dir_path and _tools_mod("hermes_cli.desktop_plugin_halves").desktop_source(_dir_path)),
-            # Manifest ``config_schema`` + current values: the Plugins hub renders these as a form.
-            "settings_schema": _tools_mod("hermes_cli.plugins_settings").plugin_settings_fields(key, _dir_path),
-            "servers": _plugin_server_rows(_dir_path, key, portable=portable, catalog_titles=titles),
-            # Tools this package's own code registered: Desktop's tool-media renderer ownership check.
-            "tools": owned_tools.get(key, []),
-            **cat.catalog_row_fields(_dir, pins, versions),
-            **({"update_available": True, "update_target": target}
-               if _dir_path and (target := git_updates.get(_dir_path.name)) else {}),
-            **({"pinned_sha": sha} if (sha := pc.pinned_revision(name, ref_pins)) else {})})
-    return out
-
-
 # Latest ``on_plugin_loaded`` summaries by plugin name — the TUI server's own subscription, so an
 # install/toggle/update result reports what the load actually activated (#87770). One listener per manager.
 _plugin_activations: dict = {}
@@ -2005,6 +1887,7 @@ def _(rid, params: dict) -> dict:
 def register(server) -> None:
     """Rebind this module's helpers + handlers onto ``server`` and register the handlers."""
     bind_module(globals(), server, skip=("_",))
-    from . import methods_tools_plugin_commands  # the plugin-command stage's helpers, same namespace
+    from . import methods_tools_mcp_servers, methods_tools_plugin_commands  # same-namespace helper stages
 
+    methods_tools_mcp_servers.register(server)  # mcp.servers.* lookup + /reload mcp refresh
     methods_tools_plugin_commands.register(server)

@@ -2,8 +2,8 @@
 
 
 
-from tools.process_registry import ProcessRegistry
 from agent.completion_notices.rendering import format_process_notification
+from tools.process_registry import ProcessRegistry
 from tests.tools.test_process_registry._helpers import _make_session
 
 # =========================================================================
