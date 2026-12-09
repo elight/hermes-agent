@@ -22,22 +22,49 @@ import tempfile
 import pytest
 
 
+def _purged_module_names():
+    """Names in sys.modules this fixture deliberately purges + re-imports."""
+    return [
+        name for name in sys.modules
+        if name.startswith("hermes_cli")
+        or name.startswith("hermes_state")
+        or name == "hermes_constants"
+    ]
+
+
 @pytest.fixture()
 def isolated_kanban_home_with_profiles(monkeypatch):
-    """Fresh HERMES_HOME with kanban DB + alpha/beta/default profiles."""
+    """Fresh HERMES_HOME with kanban DB + alpha/beta/default profiles.
+
+    The purge + re-import is deliberate: the test body needs a hermes_cli
+    module set bound to the temp home. But teardown MUST restore the snapshot
+    — every later test file in this process that bound hermes_cli names at
+    import time holds references to the originals, and without a restore it
+    patches stale twins while late-bound imports resolve to the fresh ones
+    (split module identity / split singletons; t_aa8a546e reddened three
+    test_kanban_review_fanout_dispatch.py cases with FakePopen.calls == 0).
+    """
     test_home = tempfile.mkdtemp(prefix="kanban_cap_leak_test_")
     for prof in ("alpha", "beta", "default"):
         os.makedirs(os.path.join(test_home, "profiles", prof), exist_ok=True)
         with open(os.path.join(test_home, "profiles", prof, "config.yaml"), "w") as fh:
             fh.write("{}\n")
     monkeypatch.setenv("HERMES_HOME", test_home)
-    for mod in list(sys.modules.keys()):
-        if mod.startswith("hermes_cli") or mod.startswith("hermes_state") or mod == "hermes_constants":
-            del sys.modules[mod]
-    from hermes_cli import kanban_db
-    from hermes_cli import kanban_db_dispatch
-    monkeypatch.setattr(kanban_db_dispatch, "_system_memory_sample", dict)
-    yield kanban_db
+    saved = {name: sys.modules[name] for name in _purged_module_names()}
+    for name in saved:
+        del sys.modules[name]
+    try:
+        from hermes_cli import kanban_db
+        from hermes_cli import kanban_db_dispatch
+        monkeypatch.setattr(kanban_db_dispatch, "_system_memory_sample", dict)
+        yield kanban_db
+    finally:
+        # Drop the fresh twins AND anything lazily imported under these
+        # names during the test before restoring, so no fresh/original mix
+        # can survive into later files (they would re-import cleanly).
+        for name in _purged_module_names():
+            del sys.modules[name]
+        sys.modules.update(saved)
 
 
 def _fake_spawn(*args, **kwargs):
