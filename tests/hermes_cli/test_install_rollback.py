@@ -408,3 +408,106 @@ def test_restart_hands_off_to_the_guarded_gateway_verb(home):
 def test_unknown_change_id_is_refused(home):
     with pytest.raises(UnknownChangeError):
         restore("20200101T000000Z-ffffff", home=home)
+
+
+# ── checkout-section revalidation (review round 2, finding 3) ────────────────
+# ``checkout.path`` is the repository ``git reset --hard <commit>`` runs in and
+# ``checkout.commit`` is argv to that command. A tampered manifest may point
+# neither outside the home (reviewer cell X1 @3a400368ac: RETURNED-OK, victim
+# HEAD rewound c2->c1, dirty work discarded) nor at a revspec/flag. Containment
+# ONLY here, never ``manifest.allowed_rel``: its deny-list intentionally denies
+# the checkout root (``hermes-agent``) from copied FILES, and reusing it would
+# false-refuse 100% of legitimate manifests — code moves by commit/ref, not copy.
+
+def _make_repo(base: Path, branch: str = "master") -> tuple[Path, str, str]:
+    """A two-commit repo with dirty work: (repo, recorded c1, current HEAD c2)."""
+    ident = ("-c", "user.name=T", "-c", "user.email=t@example.invalid")
+    base.mkdir(parents=True)
+    _git(base, "init", "-b", branch, "-q")
+    (base / "work.txt").write_bytes(b"COMMIT-ONE\n")
+    _git(base, *ident, "add", ".")
+    _git(base, *ident, "commit", "-qm", "c1")
+    c1 = _git(base, "rev-parse", "HEAD")
+    (base / "work.txt").write_bytes(b"COMMIT-TWO\n")
+    _git(base, *ident, "commit", "-qam", "c2")
+    (base / "uncommitted.txt").write_bytes(b"USER-DIRTY-WORK\n")
+    return base, c1, _git(base, "rev-parse", "HEAD")
+
+
+def _tamper_checkout(home: Path, change_id: str, checkout: object) -> None:
+    manifest_path = home / "install-checkpoints" / change_id / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+    manifest["checkout"] = checkout
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+
+@pytest.mark.parametrize("arm", ["absolute", "escaping", "symlink"])
+def test_restore_refuses_checkout_path_outside_home(home, arm):
+    victim, c1, head_c2 = _make_repo(home.parent / f"victim-{arm}")
+    if arm == "absolute":
+        named = str(victim)
+    elif arm == "escaping":
+        named = f"../victim-{arm}"
+    else:  # in-home symlink resolving onto an outside repo
+        (home / "repo-link").symlink_to(victim)
+        named = "repo-link"
+    change_id = _begin(home)
+    _tamper_checkout(home, change_id, {"path": named, "commit": c1, "ref": "master", "dirty": True})
+
+    with pytest.raises(DeniedPathError):
+        restore(change_id, home=home)
+
+    assert _git(victim, "rev-parse", "HEAD") == head_c2  # victim HEAD did not move
+    assert (victim / "uncommitted.txt").is_file()        # its dirty work survived
+
+
+@pytest.mark.parametrize("commit", ["HEAD~1", "main", "c1 && touch pwned", "123456", "f" * 41])
+def test_restore_refuses_checkout_commit_that_is_not_a_sha(home, commit):
+    # Only the commit-shape check can refuse these: checkout.path stays the
+    # legitimate IN-HOME repo (containment alone would wave them through).
+    # At 3a400368ac "HEAD~1"/"main" actually moved the home checkout and the
+    # restore returned OK.
+    change_id = _begin(home)
+    commit_b = _mutate_everything(home)
+    _tamper_checkout(home, change_id, {
+        "path": str(home / "hermes-agent"), "commit": commit, "ref": "main", "dirty": False})
+
+    with pytest.raises(DeniedPathError):
+        restore(change_id, home=home)
+
+    assert _git(home / "hermes-agent", "rev-parse", "HEAD") == commit_b  # nothing moved
+
+
+def test_restore_anchors_missing_checkout_path_to_home_not_cwd(home, tmp_path_factory, monkeypatch):
+    # A manifest with no `path` means the DEFAULT checkout — never whatever
+    # directory the operator happened to launch the CLI from.
+    stranger, _, stranger_head = _make_repo(tmp_path_factory.mktemp("stranger") / "repo")
+    change_id = _begin(home)
+    commit_a = _git(home / "hermes-agent", "rev-parse", "HEAD")
+    _mutate_everything(home)
+    manifest_path = home / "install-checkpoints" / change_id / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+    del manifest["checkout"]["path"]
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    monkeypatch.chdir(stranger)
+
+    result = restore(change_id, home=home)
+
+    assert all(s["ok"] for s in result["steps"]), result["steps"]
+    assert _git(home / "hermes-agent", "rev-parse", "HEAD") == commit_a  # home checkout rewound
+    assert _git(stranger, "rev-parse", "HEAD") == stranger_head          # cwd repo untouched
+
+
+@pytest.mark.parametrize("section", ["checkout", "plugin_metadata"])
+def test_restore_refuses_a_section_that_is_not_a_mapping(home, section):
+    change_id = _begin(home)
+    commit_a = _git(home / "hermes-agent", "rev-parse", "HEAD")
+    manifest_path = home / "install-checkpoints" / change_id / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+    manifest[section] = "pwned"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    with pytest.raises(DeniedPathError):
+        restore(change_id, home=home)
+
+    assert _git(home / "hermes-agent", "rev-parse", "HEAD") == commit_a

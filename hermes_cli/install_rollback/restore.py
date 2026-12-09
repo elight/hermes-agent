@@ -18,6 +18,7 @@ restart`` itself, which carries the live-session lifecycle guards
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 from hashlib import sha256
@@ -34,6 +35,11 @@ from hermes_cli.install_rollback.errors import (
 from hermes_cli.install_rollback.receipts import write_receipt
 
 _GIT_RESTORE_TIMEOUT = 300
+#: The ONLY shape that may enter ``git reset --hard <commit>`` / ``git
+#: checkout --force <commit>``: begin_change records full ``rev-parse`` shas,
+#: so this pin never false-refuses a legitimate manifest but closes the
+#: revspec/flag shapes a tampered one can smuggle into argv.
+_CHECKOUT_COMMIT_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 
 
 def restore(change_id: str, *, home: Path | str | None = None, restart: bool = False,
@@ -60,7 +66,7 @@ def restore(change_id: str, *, home: Path | str | None = None, restart: bool = F
     _restore_config_files(resolved_home, checkpoint, record, steps)
     _restore_plugin_metadata(resolved_home, checkpoint, record, steps)
     _restore_plugin_dirs(resolved_home, checkpoint, record, steps)
-    _restore_checkout(record, git_cmd, steps)
+    _restore_checkout(record, resolved_home, git_cmd, steps)
     failed = [s for s in steps if not s["ok"]]
     if failed:
         _receipt(record, "failed", steps)
@@ -83,8 +89,10 @@ def revalidate_manifest(record: dict, *, home: Path, checkpoint: Path) -> None:
     relative target that stays inside the home and off the deny-list; every
     ``copy`` must resolve inside the checkpoint directory (an absolute value
     replaces the base under pathlib — caught, not trusted); every ``backup``
-    must resolve inside the home and off the deny-list. One violation refuses
-    the whole restore before anything moves.
+    must resolve inside the home and off the deny-list; and the ``checkout``
+    section must name a sha-shaped commit and a repository inside the home —
+    that is where ``git reset --hard`` runs. One violation refuses the whole
+    restore before anything moves.
     """
     for entry in record.get("config_files") or []:
         _revalidate_target(record, entry.get("path"), home)
@@ -93,10 +101,14 @@ def revalidate_manifest(record: dict, *, home: Path, checkpoint: Path) -> None:
     for entry in record.get("plugin_dirs") or []:
         _revalidate_target(record, entry.get("path"), home)
         _revalidate_copy(record, entry.get("copy"), checkpoint)
-    metadata = record.get("plugin_metadata") or {}
+    metadata = record.get("plugin_metadata")
+    if metadata is not None and not isinstance(metadata, dict):
+        _refuse(record, metadata, "plugin_metadata section is not a mapping")
+    metadata = metadata or {}
     if metadata.get("present"):
         _revalidate_target(record, metadata.get("path"), home)
         _revalidate_copy(record, metadata.get("copy"), checkpoint)
+    _revalidate_checkout(record, home)
 
 
 def _refuse(record: dict, named: object, why: str) -> None:
@@ -136,6 +148,45 @@ def _revalidate_backup(record: dict, value: object, home: Path) -> None:
         _refuse(record, value, f"backup pointer: {exc}")
 
 
+def _checkout_dir(snapshot: dict, home: Path) -> Path:
+    """The repository the checkout step moves — ONE dialect for the guard, the
+    restore, and the revalidation. A missing ``path`` means the default
+    checkout, never this process's cwd; a relative ``path`` anchors on the
+    home, never on wherever the CLI happened to be launched from."""
+    raw = str(snapshot.get("path") or "").strip()
+    if not raw:
+        return default_checkout_dir(home)
+    candidate = Path(raw)
+    return candidate if candidate.is_absolute() else home / candidate
+
+
+def _revalidate_checkout(record: dict, home: Path) -> None:
+    """A tampered ``checkout`` must not point ``git reset --hard <commit>`` at
+    another repository, nor smuggle a revspec/flag into its argv.
+
+    Containment ONLY (resolve/relative_to), deliberately not
+    :func:`manifest.allowed_rel`: its deny-list denies the checkout root
+    (``hermes-agent``) for copied FILES on purpose — code moves by commit/ref,
+    never by copy — so reusing it here would false-refuse every legitimate
+    manifest. The commit shape is pinned: ``begin_change`` records only a full
+    ``rev-parse`` sha, so legitimate restores can never trip it.
+    """
+    snapshot = record.get("checkout")
+    if snapshot is None:
+        return
+    if not isinstance(snapshot, dict):
+        _refuse(record, snapshot, "checkout section is not a mapping")
+    commit = str(snapshot.get("commit") or "")
+    if not commit:
+        return  # _guard_downgrade/_restore_checkout skip an empty commit
+    if not _CHECKOUT_COMMIT_RE.match(commit):
+        _refuse(record, commit, "checkout commit is not a 7-40 char hex sha")
+    try:
+        _checkout_dir(snapshot, home).resolve().relative_to(home.resolve())
+    except ValueError:
+        _refuse(record, snapshot.get("path"), "checkout path resolves outside the home")
+
+
 # ── downgrade guard (the guard's probe, imported — never re-implemented) ─────
 
 def _guard_downgrade(record: dict, home: Path, git_cmd: Optional[list[str]], steps: list[dict]) -> None:
@@ -143,7 +194,7 @@ def _guard_downgrade(record: dict, home: Path, git_cmd: Optional[list[str]], ste
     commit = str(snapshot.get("commit") or "")
     if not commit:
         return  # nothing to move back
-    checkout = Path(snapshot.get("path") or default_checkout_dir(home))
+    checkout = _checkout_dir(snapshot, home)
     if mf.git_out(checkout, "rev-parse", "HEAD") == commit:
         steps.append(_step("checkout", True, f"already at {commit[:12]}"))
         return
@@ -271,14 +322,15 @@ def _restore_plugin_dirs(home: Path, checkpoint: Path, record: dict, steps: list
             steps.append(_step(name, False, str(exc)))
 
 
-def _restore_checkout(record: dict, git_cmd: Optional[list[str]], steps: list[dict]) -> None:
+def _restore_checkout(record: dict, home: Path, git_cmd: Optional[list[str]],
+                      steps: list[dict]) -> None:
     snapshot = record.get("checkout") or {}
     commit = str(snapshot.get("commit") or "")
     if not commit:
         return
     if any(s["name"] == "checkout" for s in steps):
         return  # the guard step already recorded "already at <commit>"
-    checkout = Path(snapshot.get("path") or "")
+    checkout = _checkout_dir(snapshot, home)
     current_ref = mf.git_out(checkout, "rev-parse", "--abbrev-ref", "HEAD")
     # Same branch (the deploy fast-forwards ``main``): rewind the branch pointer.
     # Different/detached ref: force-checkout the commit (dirty tree included).
