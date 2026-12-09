@@ -17,6 +17,7 @@ import { Check, Download, Loader2, Palette, Trash2 } from '@/lib/icons'
 import { selectableCardClass } from '@/lib/selectable-card'
 import { normalize } from '@/lib/text'
 import { cn } from '@/lib/utils'
+import { $portalRecentSectionEnabled } from '@/store/agent-sidebar-preferences'
 import { $backdrop, setBackdrop } from '@/store/backdrop'
 import { $chatTextScale, CHAT_TEXT_SCALE_PRESETS, setChatTextScale } from '@/store/chat-text-scale'
 import { $composerAutopredict, setComposerAutopredict } from '@/store/composer-autopredict'
@@ -753,6 +754,26 @@ function ReadingWidthRow() {
   )
 }
 
+/** The sidebar's Recent section (store/agent-sidebar-preferences.ts): the selected agent's unpinned chats. */
+function RecentChatsRow() {
+  const { locale } = useI18n()
+  const [title, description] = appearanceAdvancedCopy(locale).recentChats
+  const enabled = useStore($portalRecentSectionEnabled)
+
+  return (
+    <ToggleRow
+      checked={enabled}
+      description={description}
+      id={settingElementId(ids.recentChats)}
+      label={title}
+      onChange={checked => {
+        triggerHaptic('selection')
+        $portalRecentSectionEnabled.set(checked)
+      }}
+    />
+  )
+}
+
 function SessionDensityRow() {
   const { t } = useI18n()
   const a = t.settings.appearance
@@ -1374,6 +1395,7 @@ function ThreadTimelineRow({ copy }: RowProps) {
 
 function AppearanceBehaviorSettings({ subpage }: AppearanceSettingsProps) {
   const show = (id: AppearanceSubpageId) => subpage === undefined || subpage === id
+  const portal = usePortalShell()
 
   return (
     <>
@@ -1384,6 +1406,7 @@ function AppearanceBehaviorSettings({ subpage }: AppearanceSettingsProps) {
       {show('general') && <ResumeLastSessionSetting />}
       {show('chat-display') && <ComposerAutopredictRow />}
       {show('chat-display') && <ReactionsRow />}
+      {show('chat-display') && portal && <RecentChatsRow />}
       {show('general') && <TipsRow />}
       {show('general') && <ToursRow />}
       {show('chat-display') && <AppearanceChatInteractionSettings />}
@@ -1430,6 +1453,7 @@ export function AppearanceAdvancedSettings() {
         <CollapseThinkingRow copy={copy.collapseThinking} />
         <LinkPreviewsRow copy={copy.linkPreviews} />
         <ReactionsRow copy={copy.reactions} />
+        {portal && <RecentChatsRow />}
         {!portal && <VibeHeartsRow copy={copy.vibeHearts} />}
         <BubbleRow copy={copy.bubble} />
       </AdvancedGroup>
