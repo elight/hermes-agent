@@ -350,7 +350,8 @@ def _allow_sha_want(repo: Path) -> None:
 
 def _has_object(repo: Path, sha: str) -> bool:
     proc = subprocess.run(["git", "cat-file", "-e", f"{sha}^{{commit}}"],
-                          cwd=str(repo), capture_output=True, text=True, check=False)
+                          cwd=str(repo), capture_output=True,
+                          text=True, encoding="utf-8", errors="replace", check=False)
     return proc.returncode == 0
 
 

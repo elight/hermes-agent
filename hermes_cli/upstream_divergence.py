@@ -257,9 +257,10 @@ def _git_result(
     """Run git and hand back the result. Raises LedgerError only when git could
     not run at all; the caller judges the return code."""
     try:
-        return subprocess.run(argv, cwd=str(root), capture_output=True, text=True,
-                              encoding="utf-8", errors="replace", timeout=timeout,
-                              check=False)
+        return subprocess.run(
+            argv, cwd=str(root), capture_output=True,
+            text=True, encoding="utf-8", errors="replace",
+            timeout=timeout, check=False)
     except (OSError, subprocess.SubprocessError) as exc:
         raise LedgerError(f"{argv[1]} failed: {exc}") from exc
 
