@@ -136,13 +136,18 @@ class TestRenderers:
 
 
 @pytest.fixture
-def isolated_home(tmp_path, monkeypatch):
+def isolated_home(tmp_path, monkeypatch, request):
     home = tmp_path / ".hermes"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
     import hermes_constants
-    importlib.reload(hermes_constants)
     from cron import jobs
+    from tests._fixtures.module_state import snapshot_for_restore
+
+    # Undo the reload on teardown so later tests keep their import-time
+    # module identities (see tests/_fixtures/module_state).
+    request.addfinalizer(snapshot_for_restore(hermes_constants, jobs))
+    importlib.reload(hermes_constants)
     importlib.reload(jobs)
     return jobs
 

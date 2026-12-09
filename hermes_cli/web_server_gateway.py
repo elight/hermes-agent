@@ -247,9 +247,17 @@ def _collect_profile_gateway_topology() -> dict[str, Any]:
 # gets gateway.ready. A short TTL cache with a collapse lock keeps the scan to one per window.
 # The cache remembers which collector produced the entry: tests monkeypatch
 # _collect_profile_gateway_topology per case, and a swapped collector is a miss (no reset hook).
+#
+# A TTL alone still lands ONE walk's entire cost on whichever poll crosses the boundary — and the
+# walk itself was the 14-16s hold (t_bfb4e0b8: median /api/status 3154ms at load 3.5/28, 35 blown
+# 30s send deadlines in 12h). Past the TTL the cached value is served and the refresh runs on a
+# single-flight background thread; the answer is at most TTL+stale-window old, and a wedged
+# refresher degrades back to the old inline behaviour once the stale window is exceeded.
 _TOPOLOGY_CACHE: dict[str, Any] = {"ts": 0.0, "data": None, "fn": None}
 _TOPOLOGY_CACHE_LOCK = threading.Lock()
 _TOPOLOGY_CACHE_TTL = 10.0
+_TOPOLOGY_STALE_TTL = 60.0
+_TOPOLOGY_REFRESH_FLIGHT = threading.Lock()
 
 
 def _topology_cache_get(fn: Any) -> Optional[dict[str, Any]]:
@@ -258,11 +266,51 @@ def _topology_cache_get(fn: Any) -> Optional[dict[str, Any]]:
     return c["data"] if fresh and c["data"] is not None else None
 
 
+def _topology_stale_value(fn: Any) -> Optional[dict[str, Any]]:
+    """The cached value when it is past the TTL but inside the stale window — safe to serve
+    while it is refreshed off the request path."""
+    c = _TOPOLOGY_CACHE
+    if c["fn"] is not fn or c["data"] is None:
+        return None
+    if time.monotonic() - c["ts"] >= _TOPOLOGY_STALE_TTL:
+        return None
+    return c["data"]
+
+
+def _topology_schedule_background_refresh(fn: Any) -> None:
+    """Start at most one refresh at a time; pollers keep serving the stale value meanwhile."""
+    from agent.memory_provider import spawn_context_thread  # lazy: keep the dashboard module import-light
+    if not _TOPOLOGY_REFRESH_FLIGHT.acquire(blocking=False):
+        return
+
+    def _refresh() -> None:
+        try:
+            data = fn()
+            with _TOPOLOGY_CACHE_LOCK:
+                _TOPOLOGY_CACHE.update(data=data, fn=fn, ts=time.monotonic())
+        except Exception:  # health: allow BLE001 -- daemon-thread boundary: log the traceback; letting it raise would strand the flight slot holder with no joiner
+            _log.exception("background profile-gateway topology refresh failed")
+        finally:
+            _TOPOLOGY_REFRESH_FLIGHT.release()
+
+    try:
+        thread = spawn_context_thread(_refresh, name="hermes-topology-refresh")
+        _TOPOLOGY_CACHE["refresher"] = thread  # tests join the in-flight refresh at teardown
+        thread.start()
+    except Exception:  # health: allow BLE001 -- thread-spawn budget exhausted is the whole catch: release the flight slot and log (t_bfb4e0b8 poll path must never raise at the caller)
+        _TOPOLOGY_REFRESH_FLIGHT.release()
+        _log.exception("could not spawn background topology refresh")
+
+
 def _collect_profile_gateway_topology_cached() -> dict[str, Any]:
     fn = _collect_profile_gateway_topology
     cached = _topology_cache_get(fn)
     if cached is not None:
         return cached
+    stale = _topology_stale_value(fn)
+    if stale is not None:
+        _topology_schedule_background_refresh(fn)
+        return stale
     with _TOPOLOGY_CACHE_LOCK:
         cached = _topology_cache_get(fn)
         if cached is not None:
@@ -278,6 +326,40 @@ def _load_configured_gateway_platforms() -> set[str]:
     runs this in Starlette's worker pool."""
     from gateway.config import load_gateway_config
     return {platform.value for platform in load_gateway_config().get_connected_platforms()}
+
+
+# The set is pure config, but computing it runs the full ``load_gateway_config()``: YAML
+# overlay, a global-env transaction, typed construction and validation — measured ~100 ms
+# warm, seconds cold. ``/api/status`` called it on EVERY poll, which (a) burned AnyIO worker
+# GIL directly and (b) worse: each call's env transaction invalidated the process-wide config
+# cache, so concurrent readers (the plugin-consent gate runs on the event loop for every
+# plugin request) rebuilt the merged config with a full YAML re-parse. Both measured in the
+# busy-fleet GIL capture behind t_faaafaf3 (load_gateway_config ~2.4 % of busy GIL under the
+# workers; ~4 % MainThread config rebuilds under the plugin gate at 1 poll/s). A short TTL
+# collapses concurrent pollers to one load per window; a platform add/remove surfaces within
+# the TTL — the set only filters which platform keys are projected, and liveness/state come
+# from gateway_state.json independently.
+_CONFIGURED_PLATFORMS_CACHE_TTL = 2.0
+_CONFIGURED_PLATFORMS_CACHE: dict[str, Any] = {"key": None, "ts": 0.0, "data": None}
+
+
+def _configured_gateway_platforms_cached() -> set[str]:
+    from hermes_cli.config import get_config_path
+    # The loader is config-profile-scope sensitive (a ``?profile=`` poll computes under a
+    # different contextvar scope than a plain poll), so the scoped config path is part of
+    # the key — a warm default-scope entry must never answer a profile-scoped poll. The
+    # producer identity rides in the key so per-case monkeypatching of the loader is a
+    # cache miss (the topology cache's pattern). Concurrent misses recompute harmlessly
+    # instead of taking a lock on the hot path; a loader that raises propagates without
+    # polluting the cache.
+    key = (_load_configured_gateway_platforms, str(get_config_path()))
+    cache = _CONFIGURED_PLATFORMS_CACHE
+    if cache["key"] == key and cache["data"] is not None \
+            and time.monotonic() - cache["ts"] < _CONFIGURED_PLATFORMS_CACHE_TTL:
+        return cache["data"]
+    data = _load_configured_gateway_platforms()
+    _CONFIGURED_PLATFORMS_CACHE.update(key=key, data=data, ts=time.monotonic())
+    return data
 
 
 _WINDOWS_11_MIN_BUILD = 22000
@@ -638,16 +720,18 @@ def _has_own_gateway(profile_dir: Path) -> bool:
     serves it. Gateway liveness reports a served profile as running on the multiplexer's PID (#97120),
     so reading liveness alone made every served profile look self-hosted and the refusal below never
     fired while a multiplexer was live, which is the only time it is needed."""
-    from gateway.status import get_running_pid, multiplexer_liveness_for_profile, resolve_gateway_liveness
+    from gateway.status import get_running_pid_cached, multiplexer_liveness_for_profile, resolve_gateway_liveness
     from hermes_cli.profiles import _check_gateway_running
     if not _check_gateway_running(profile_dir):
         return False
     served = multiplexer_liveness_for_profile(profile_dir)
     if served is None:
         return True
+    # Cached PID helper, same as _check_gateway_running: this runs per profile row per dashboard
+    # poll, and the uncached /proc walk is the GIL storm that flapped the desktop WS (t_bfb4e0b8).
     liveness = resolve_gateway_liveness(
         profile_dir=profile_dir, use_cache=False,
-        pid_probe=lambda path: get_running_pid(path, cleanup_stale=False))
+        pid_probe=lambda path: get_running_pid_cached(path, cleanup_stale=False))
     return liveness.running and liveness.pid != served[0]
 
 

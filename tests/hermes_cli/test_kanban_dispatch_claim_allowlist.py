@@ -223,5 +223,17 @@ def test_diagnostics_reports_resolved_allowlist(kanban_home, capsys, config, exp
     assert f"kanban.dispatch_profiles: {expected}" in text
     assert kanban_cli._cmd_diagnostics(argparse.Namespace(task=None, severity=None, json=True)) == 0
     payload = json.loads(capsys.readouterr().out)
-    assert payload == [{"task_id": None, "dispatch_profiles": payload[-1]["dispatch_profiles"], "diagnostics": []}]
+    assert payload == [{
+        "task_id": None,
+        "dispatch_profiles": payload[-1]["dispatch_profiles"],
+        "dispatch_caps": payload[-1]["dispatch_caps"],
+        "diagnostics": [],
+    }]
     assert payload[-1]["dispatch_profiles"].startswith(expected)
+    # t_69607cbc: home scope must also state the effective per-profile cap
+    # and its source — the embedded dispatcher reads HOME config only for
+    # kanban.max_in_progress*, and per-profile kanban blocks are never read.
+    caps = payload[-1]["dispatch_caps"]
+    assert len(caps) >= 2
+    assert all(line.startswith("kanban.dispatch_caps: ") for line in caps)
+    assert any("HOME profile config only" in line for line in caps)
