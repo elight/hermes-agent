@@ -1101,26 +1101,25 @@ def _cmd_reclaim_reasoning(args, *, persistence=None):
 
     Read-only without ``--apply``: the apply IS the operator's approval, so a plain run only
     prices the reclaim. Batched writes resume cleanly; committed batches stand after an interrupt."""
-    from persistence.sqlite.housekeeping.reasoning_reclaim import (
-        estimate_reasoning_duplicates, reclaim_reasoning_duplicates)
     admin, db_path = _store_admin(persistence)
     if admin is None or db_path is None:
         print("This storage backend does not expose the session store file.")
         return 1
-    estimate = estimate_reasoning_duplicates(db_path)
-    if estimate.rows == 0:
+    estimate = admin.estimate_reasoning_duplicates()
+    rows = int(estimate["rows"])
+    if rows == 0:
         print("✓ No duplicate reasoning_content copies — this store is already on the one-copy encoding.")
         return 0
-    mb = estimate.bytes / (1024 * 1024)
+    mb = int(estimate["bytes"]) / (1024 * 1024)
     if not getattr(args, "apply", False):
-        print(f"Found {estimate.rows:,} duplicate reasoning_content copies ({mb:.1f} MB) in {db_path}.")
+        print(f"Found {rows:,} duplicate reasoning_content copies ({mb:.1f} MB) in {db_path}.")
         print("Nothing written. Re-run with --apply to NULL the duplicate column (lossless: readers "
               "re-derive it on load), then `hermes sessions optimize` with all writers stopped to "
               "return the space to the disk.")
         return 0
     if not getattr(args, "yes", False):
         refused = _confirm_or_exit_code(
-            f"Rewrite {estimate.rows:,} rows (~{mb:.1f} MB reclaimed at the next VACUUM). Proceed? [y/N] ")
+            f"Rewrite {rows:,} rows (~{mb:.1f} MB reclaimed at the next VACUUM). Proceed? [y/N] ")
         if refused is not None:
             return refused
     if not getattr(args, "force", False):
@@ -1130,15 +1129,14 @@ def _cmd_reclaim_reasoning(args, *, persistence=None):
         if refusal:
             print(refusal)
             return 1
-    print(f"Reclaiming {estimate.rows:,} duplicate reasoning_content copies…")
+    print(f"Reclaiming {rows:,} duplicate reasoning_content copies…")
     try:
-        result = reclaim_reasoning_duplicates(db_path, dry_run=False,
-                                              batch_rows=getattr(args, "batch_rows", 5000))
-    except sqlite3.OperationalError as e:
+        result = admin.reclaim_reasoning_duplicates(batch_rows=getattr(args, "batch_rows", 5000))
+    except (sqlite3.Error, OSError) as e:
         print(f"Error: reclaim did not complete ({e}). Committed batches stand; re-run to resume.")
         return 1
-    print(f"✓ NULLed {result.rows_reclaimed:,} duplicate copies "
-          f"(~{result.bytes_reclaimed / (1024 * 1024):.1f} MB) in {result.batches} batch(es).")
+    print(f"✓ NULLed {int(result['rows_reclaimed']):,} duplicate copies "
+          f"(~{int(result['bytes_reclaimed']) / (1024 * 1024):.1f} MB) in {result['batches']} batch(es).")
     print("  Run `hermes sessions optimize` (VACUUM) with every Hermes writer stopped to return the space.")
     return 0
 

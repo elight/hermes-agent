@@ -14,6 +14,7 @@ import sqlite3
 import pytest
 
 from persistence.sqlite._holder import StoreHolder
+from persistence.sqlite.admin import SQLiteStoreAdmin
 from persistence.sqlite.conversation._store.messages import (
     append_message,
     get_messages,
@@ -187,3 +188,22 @@ def test_transcript_revision_bumps_notify_caches(seeded):
         after = dict(conn.execute("SELECT id, transcript_revision FROM sessions"))
     assert after["s2"] > before["s2"], "session holding the reclaimed row must bump"
     assert after["s1"] == before["s1"], "sessions with nothing to reclaim must not churn"
+
+
+# --------------------------------------------------------------------------- StoreAdmin surface
+
+def test_admin_verbs_carry_the_reclaim_on_the_contract(seeded):
+    """``hermes sessions reclaim-reasoning`` drives these StoreAdmin verbs (the CLI never reaches
+    into persistence.sqlite): dict results keyed for the print, the same predicate as the module
+    functions, and a finished store that reclaims 0 rows on the next pass."""
+    path, rows = seeded
+    admin = SQLiteStoreAdmin(path)
+    blob_bytes = len(BLOB.encode("utf-8"))
+    estimate = admin.estimate_reasoning_duplicates()
+    assert estimate == {"rows": 1, "bytes": blob_bytes,
+                        "min_id": rows["legacy_equal"], "max_id": rows["legacy_equal"]}
+    result = admin.reclaim_reasoning_duplicates(batch_rows=1)
+    assert result == {"rows_reclaimed": 1, "bytes_reclaimed": blob_bytes, "batches": 1}
+    assert admin.estimate_reasoning_duplicates() == {"rows": 0, "bytes": 0, "min_id": None, "max_id": None}
+    assert _columns(path, rows["legacy_equal"]) == (BLOB, None)
+    assert _columns(path, rows["non_equal"]) == (BLOB, OTHER), "the contract must share the predicate"
