@@ -61,7 +61,18 @@ def worker_env(monkeypatch, tmp_path):
     kb.init_db()
     conn = kbc.connect()
     try:
-        tid = kb.create_task(conn, title="worker-test", assignee="test-worker")
+        # The deliverable gate refuses complete/request_review on a card whose
+        # run left nothing durable (Evan's ruling 2026-11-28). This fixture card
+        # intentionally produces nothing shareable, so it carries the sanctioned
+        # escape hatch — a standalone `deliverable: none` line, same as commit
+        # 2719cc052f did for the direct-kernel fixtures. Body rather than a
+        # sentinel comment, so test_worker_lifecycle_through_tools' comment
+        # count assertion stays intact.
+        tid = kb.create_task(
+            conn, title="worker-test", assignee="test-worker",
+            body="synthetic tool-suite fixture card\n"
+                 "deliverable: none\n",
+        )
         kb.claim_task(conn, tid)
         run_id = kb._current_run_id(conn, tid)
     finally:
@@ -192,7 +203,9 @@ def test_complete_happy_path(worker_env):
         run = kb.latest_run(conn, worker_env)
         assert run.outcome == "completed"
         assert run.summary == "got the thing done"
-        assert run.metadata == {"files": 2}
+        # The deliverable gate stamps every manifest-less pass with
+        # deliverables_warning (kernel contract, kanban_deliverable_gate).
+        assert run.metadata == {"files": 2, "deliverables_warning": "no manifest"}
     finally:
         conn.close()
 
@@ -901,7 +914,12 @@ def test_worker_lifecycle_through_tools(worker_env):
         assert parent.current_run_id is None
         run = kb.latest_run(conn, worker_env)
         assert run.outcome == "completed"
-        assert run.metadata == {"child_task": child_out["task_id"]}
+        # Floor pass without a fenced deliverables: manifest gets the kernel's
+        # deliverables_warning stamp (kanban_deliverable_gate contract).
+        assert run.metadata == {
+            "child_task": child_out["task_id"],
+            "deliverables_warning": "no manifest",
+        }
         # Child is todo (parent just finished, but recompute_ready may
         # have promoted it — complete_task runs recompute internally).
         child = kb.get_task(conn, child_out["task_id"])
@@ -1050,7 +1068,15 @@ def test_orchestrator_complete_any_task_allowed(monkeypatch, tmp_path):
     kb.init_db()
     conn = kbc.connect()
     try:
-        tid = kb.create_task(conn, title="child to close out")
+        # The child is a decision-only card closed on the worker's behalf, so
+        # it carries the deliverable gate's standalone `deliverable: none`
+        # sentinel (an orchestrator may route, but not mint durable proof the
+        # child never produced).
+        tid = kb.create_task(
+            conn, title="child to close out",
+            body="decision-only child\n"
+                 "deliverable: none\n",
+        )
         conn.execute("UPDATE tasks SET status='ready' WHERE id=?", (tid,))
         conn.commit()
     finally:
