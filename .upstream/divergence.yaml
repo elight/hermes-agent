@@ -114,6 +114,16 @@ entries:
     intent: spawns deferred while the assignee profile is parked (no doomed worker burns)
     area: kanban-dispatch
     date: 2026-12-06
+  - path: hermes_cli/kanban_db_dispatch/pr_hold.py
+    card: t_08f15124
+    intent: active_pr hold lifts on merged/closed PRs; a green orphaned PR is auto-routed to review, a stuck one escalates visibly
+    area: kanban-dispatch
+    date: 2026-12-09
+  - path: tests/hermes_cli/test_kanban_pr_hold.py
+    card: t_08f15124
+    intent: regression suite for the PR-hold release/route/escalate policy (the t_c5701324 ready-forever family)
+    area: kanban-dispatch
+    date: 2026-12-09
   - path: hermes_cli/kanban_db_respawn_guard.py
     card: t_fce58510
     intent: an owner-wire loss is infrastructure, not a worker failure — respawn, do not block
