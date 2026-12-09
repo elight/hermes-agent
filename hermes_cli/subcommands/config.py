@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Callable
 
+from hermes_cli.agent_lane import guarded_install_verb, mutates_config
 from hermes_cli.subcommands._shared import add_json_flag
 
 
@@ -41,4 +42,4 @@ def build_config_parser(subparsers, *, cmd_config: Callable) -> None:
     config_subparsers.add_parser("check", help="Check for missing/outdated config")
     config_subparsers.add_parser("migrate", help="Update config with new options")
 
-    config_parser.set_defaults(func=cmd_config)
+    config_parser.set_defaults(func=guarded_install_verb("hermes config set|unset", mutates_config)(cmd_config))

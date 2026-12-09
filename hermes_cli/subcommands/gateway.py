@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from typing import Callable
 
+from hermes_cli.agent_lane import guarded_install_verb, mutates_gateway_migrate
 from hermes_cli.subcommands._shared import add_accept_hooks_flag
 
 
@@ -330,4 +331,5 @@ def build_gateway_parser(
     proxy_subparsers.add_parser("status", help="Show which proxy upstreams are ready")
     proxy_subparsers.add_parser("providers", help="List available proxy upstream providers")
     proxy_parser.set_defaults(func=cmd_proxy)
-    gateway_parser.set_defaults(func=cmd_gateway)
+    gateway_parser.set_defaults(
+        func=guarded_install_verb("hermes gateway migrate", mutates_gateway_migrate)(cmd_gateway))

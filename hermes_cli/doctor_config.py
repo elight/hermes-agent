@@ -631,3 +631,155 @@ def _check_retired_session_reset(should_fix: bool, f: Finding) -> None:
     else:
         check_warn(format_notice(*found))
         f.manual_issues.append(format_notice(*found))
+
+
+# ── live-checkout drift (R3, card t_5f8a6102) ────────────────────────────────
+# Report-don't-delete, same posture as _check_channel_record_hygiene: doctor
+# names the drift class and the user/ops decides. NEVER fetches, resets, or
+# removes anything. Report the CLASS (nested repo, size), never a specific
+# directory name — measured live drift changed instances within days while the
+# class persisted (333 MB of nested untracked clones at the time of writing).
+
+#: Untracked entries at or above this many megabytes get a line.
+_CHECKOUT_DRIFT_SIZE_MB = 100.0
+#: Scan bound: past this many untracked entries, report the overflow, not a stall.
+_CHECKOUT_DRIFT_MAX_ENTRIES = 5000
+_GIT_TIMEOUT_S = 15
+
+
+def _checkout_drift_probe():
+    """The live checkout doctor inspects: the tree the running code lives in."""
+    from hermes_cli.doctor import PROJECT_ROOT
+    return PROJECT_ROOT
+
+
+def _drift_git(checkout, *args):
+    import subprocess
+
+    return subprocess.run(
+        ["git", "-c", "color.ui=false", "-c", "core.quotePath=false", "-C", str(checkout), *args],
+        capture_output=True, text=True, encoding="utf-8-sig", errors="replace",
+        check=False, timeout=_GIT_TIMEOUT_S,
+    )
+
+
+def _drift_upstream_lines(checkout) -> list[str]:
+    """Behind/ahead vs the upstream tracking ref; detached/untracked branches get their own line."""
+    branch = _drift_git(checkout, "rev-parse", "--abbrev-ref", "HEAD")
+    if branch.returncode != 0:  # not a git repo (docker/nix install) or empty repo: nothing to say
+        return []
+    name = branch.stdout.strip()
+    if name == "HEAD":
+        return ["checkout HEAD is detached — update status against the remote is not evaluable"]
+    upstream = _drift_git(checkout, "rev-parse", "--abbrev-ref", "@{upstream}")
+    if upstream.returncode != 0:
+        return [f"checkout branch {name} tracks no upstream — drift against the remote is invisible"]
+    up_name = upstream.stdout.strip()
+    counts = _drift_git(checkout, "rev-list", "--left-right", "--count", "@{upstream}...HEAD")
+    if counts.returncode != 0:
+        return [f"behind/ahead vs {up_name} unreadable ({counts.stderr.strip().splitlines()[-1:] or ['git failed']})"]
+    behind, _, ahead = counts.stdout.strip().partition("\t")
+    lines = []
+    if int(behind or 0) > 0:
+        lines.append(
+            f"checkout is {behind} commit(s) behind {up_name} — the live install trails its remote "
+            "(hermes update autostashes dirt, so drift accumulates silently)")
+    if int(ahead or 0) > 0:
+        lines.append(
+            f"checkout is {ahead} commit(s) ahead of {up_name} — the live checkout carries "
+            "commits that were never pushed")
+    return lines
+
+
+def _drift_scan_dir(path) -> tuple[int, list[str]]:
+    """Total file bytes under *path* plus any ``.git`` dirs inside it (repo roots)."""
+    import os as _os
+
+    total, roots = 0, []
+    for root, dirs, files in _os.walk(path, followlinks=False):
+        if ".git" in dirs:
+            roots.append(root)
+        for fn in files:
+            try:
+                total += _os.lstat(_os.path.join(root, fn)).st_size
+            except OSError:
+                pass
+    return total, roots
+
+
+def _drift_size_text(size_bytes: int) -> str:
+    if size_bytes >= 1_000_000:
+        return f"{size_bytes / 1_000_000:.0f} MB"
+    return f"{size_bytes / 1000:.0f} KB"
+
+
+def _drift_entry_lines(name: str, path, checkout, threshold_bytes: int) -> list[str]:
+    """Lines for one untracked directory entry: nested repos AND size can both fire."""
+    from pathlib import Path
+
+    size_bytes, repo_roots = _drift_scan_dir(path)
+    lines = [
+        f"nested git repository inside the checkout: {Path(root).relative_to(checkout)} "
+        "(has its own .git — a stray clone/worktree; hermes update will not manage it)"
+        for root in repo_roots[:3]
+    ]
+    if len(repo_roots) > 3:
+        lines.append(f"... and {len(repo_roots) - 3} more nested git repositories under {name}")
+    if size_bytes >= threshold_bytes:
+        lines.append(f"large untracked entry: {name} ({_drift_size_text(size_bytes)})")
+    return lines
+
+
+def _checkout_drift_lines(checkout, *, size_threshold_mb: float = _CHECKOUT_DRIFT_SIZE_MB) -> list[str]:
+    """Drift lines for one checkout; empty list = healthy or not a git checkout. Report-only.
+
+    Behind/ahead is measured against the LAST FETCHED remote-tracking ref: doctor
+    never fetches, never deletes, never resets.
+    """
+    from pathlib import Path
+
+    checkout = Path(checkout)
+    lines = _drift_upstream_lines(checkout)
+    listing = _drift_git(checkout, "ls-files", "--others", "--exclude-standard", "--directory", "-z")
+    if listing.returncode != 0:
+        return lines  # not a repo (already reported) or unreadable index: upstream lines carry the signal
+    entries = [e for e in listing.stdout.split("\0") if e]
+    threshold_bytes = max(1, int(size_threshold_mb * 1_000_000))
+    for entry in entries[:_CHECKOUT_DRIFT_MAX_ENTRIES]:
+        lines.extend(_drift_entry_for(entry, checkout, threshold_bytes))
+    if len(entries) > _CHECKOUT_DRIFT_MAX_ENTRIES:
+        lines.append(f"untracked entry list truncated at {_CHECKOUT_DRIFT_MAX_ENTRIES}: "
+                     f"{len(entries) - _CHECKOUT_DRIFT_MAX_ENTRIES} more entries not sized")
+    return lines
+
+
+def _drift_entry_for(entry: str, checkout, threshold_bytes: int) -> list[str]:
+    import os
+
+    path = checkout / entry
+    display = entry.rstrip("/")
+    if path.is_dir() and not path.is_symlink():
+        return _drift_entry_lines(display, path, checkout, threshold_bytes)
+    try:
+        size = os.lstat(path).st_size
+    except OSError:
+        return []
+    if size >= threshold_bytes:
+        return [f"large untracked entry: {display} ({_drift_size_text(size)})"]
+    return []
+
+
+@doctor_check()
+def _check_checkout_drift(should_fix: bool, f: Finding) -> None:
+    """Live-checkout drift: behind/ahead vs upstream, nested repos, large untracked dirt."""
+    import subprocess
+
+    try:
+        lines = _checkout_drift_lines(_checkout_drift_probe())
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError) as exc:
+        check_warn("Checkout drift scan unreadable", f"({exc})")
+        return
+    for line in lines:
+        check_warn("Checkout drift", f"— {line}")
+        f.manual_issues.append(
+            f"Live checkout drift: {line} (review it yourself; doctor does not delete, fetch, or reset)")
