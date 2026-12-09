@@ -19,16 +19,20 @@ readers. These pins hold the three seams:
 from __future__ import annotations
 
 import asyncio
+import collections
+import ipaddress
 import json
+import re
 import threading
 import types
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
 from uuid import UUID
 
 import pytest
+from pydantic import BaseModel, SecretBytes, SecretStr
 from starlette.responses import Response
 
 import hermes_cli.web_routers.status as status_router
@@ -83,6 +87,10 @@ def _stub_route_graph(monkeypatch):
 
 class _Color(Enum):
     TEAL = "teal"
+
+
+class _Level(Enum):
+    ONE = 1
 
 
 @pytest.mark.asyncio
@@ -164,6 +172,123 @@ def test_new_value_types_degrade_to_strings_never_to_a_500():
     parsed = json.loads(body)
     assert parsed["thing"] == {"label": "fresh"}
     assert isinstance(parsed["raw"], str)
+
+
+# --------------------------------------------------------------------------------
+# Encoder-mirror parity matrix (round-1 review, D1 + D2). The differential harness
+# the reviewer attached (review-harness-t_faaafaf3.tar.gz) compares shape x position
+# cells against the installed fastapi 0.133.1 pipeline; these pins hold every cell
+# that is fixable, and pin as DOCUMENTED the ones that are not:
+#   * binary bytes / range / slots-only objects -> the old pipeline raises (500),
+#     this one degrades (base64 / str) — review-ordered degradations.
+#   * tuple keys -> SAME-RAISE: jsonable_encoder encodes them to a list and dies on
+#     unhashability; we leave them to json.dumps' own TypeError.
+#   * the harness's shared one-shot generator "gen/top" cell is a harness artifact
+#     (its old-side call consumes the generator before the new side sees it); fresh
+#     generators vs fresh generators are pinned equal below instead.
+# --------------------------------------------------------------------------------
+
+_KEY_PARITY_SHAPES = {
+    "native-str": "k", "native-int": 7, "native-float": 1.5, "native-bool": True,
+    "native-none": None,
+    "datetime": datetime(2026, 12, 9), "date": date(2026, 1, 1),
+    "timedelta": timedelta(seconds=90), "Path": Path("/k"), "enum": _Color.TEAL,
+    "intenum": _Level.ONE, "uuid": UUID("12345678-1234-5678-1234-567812345678"),
+    "bytes": b"k", "Decimal": Decimal("1.25"), "pattern": re.compile("a+"),
+    "secret": SecretStr("s"), "ip": ipaddress.IPv4Address("1.2.3.4"),
+}
+
+
+def test_non_native_dict_keys_match_fastapis_pipeline():
+    """json.dumps never consults default= for keys; the seam must encode them the way
+    FastAPI's recursive jsonable_encoder key walk did — byte-identically, or not at all."""
+    from fastapi.encoders import jsonable_encoder
+    from starlette.responses import JSONResponse
+
+    for name, key in _KEY_PARITY_SHAPES.items():
+        for payload in ({key: {"v": 1}}, {"outer": {key: 1}}):
+            mine = status_router._status_json_bytes(payload)
+            theirs = JSONResponse(content=jsonable_encoder(payload)).body
+            assert mine == theirs, f"key shape {name}: {mine!r} != {theirs!r}"
+
+
+def test_tuple_keys_raise_exactly_where_fastapis_pipeline_raises():
+    from fastapi.encoders import jsonable_encoder
+    with pytest.raises(TypeError):
+        jsonable_encoder({("a", "b"): 1})
+    with pytest.raises(TypeError):
+        status_router._status_json_bytes({("a", "b"): 1})
+
+
+def test_exotic_keys_never_take_the_liveness_probe_to_a_500():
+    """The D1 shape: a stray Path/datetime-keyed dict inside the status tree must
+    render, not propagate TypeError out of the render seam."""
+    body = status_router._status_json_bytes(
+        {"paths": {Path("/k"): [datetime(2026, 1, 1)]}, "ok": True})
+    assert json.loads(body) == {"paths": {"/k": ["2026-01-01T00:00:00"]}, "ok": True}
+
+
+def test_key_retry_rebuilds_a_copy_and_leaves_the_shared_payload_untouched():
+    """Status values come out of shared TTL caches: normalization must not rewrite
+    the caller's tree in place or the next consumer sees stringified keys."""
+    payload = {Path("/k"): [{"nested": {datetime(2026, 1, 1): 1}}]}
+    status_router._status_json_bytes(payload)
+    assert list(payload) == [Path("/k")]
+    assert list(payload[Path("/k")][0]["nested"]) == [datetime(2026, 1, 1)]
+
+
+def test_fresh_iterables_and_pydantic_values_match_fastapis_pipeline():
+    from fastapi.encoders import jsonable_encoder
+    from starlette.responses import JSONResponse
+
+    class _Model(BaseModel):
+        when: datetime
+        amt: Decimal
+        token: SecretStr
+
+    model = _Model(when=datetime(2026, 1, 2, 3, 4, 5), amt=Decimal("1.5"),
+                   token=SecretStr("hunter2"))
+
+    def payload():  # fresh generator each call — a generator is one-shot
+        return {"gen": (i for i in range(2)), "queue": collections.deque([1, 2]),
+                "model": model, "secret": SecretStr("hunter2"),
+                "secret_bytes": SecretBytes(b"hunter2"), "whole": model}
+
+    mine = status_router._status_json_bytes(payload())
+    theirs = JSONResponse(content=jsonable_encoder(payload())).body
+    assert mine == theirs
+    assert b"hunter2" not in mine, "the plaintext secret must never reach the wire"
+
+
+def test_decimal_int_rule_matches_the_encoder():
+    """decimal_encoder renders exponent>=0 Decimals as int (2 not 2.0)."""
+    from fastapi.encoders import jsonable_encoder
+    from starlette.responses import JSONResponse
+    for payload in ({"d": Decimal(2)}, [Decimal(2)], Decimal("1.25")):
+        assert status_router._status_json_bytes(payload) == \
+            JSONResponse(content=jsonable_encoder(payload)).body
+
+
+def test_documented_degradations_where_the_old_pipeline_would_500():
+    """Review-ordered degradations (D2): pin them so a future "fix" toward a raise is
+    caught. The old pipeline raises on each; this seam renders a documented value."""
+    from fastapi.encoders import jsonable_encoder
+
+    class _Slotted:
+        __slots__ = ("k",)
+
+        def __init__(self):
+            self.k = 1
+
+    with pytest.raises(UnicodeDecodeError):
+        jsonable_encoder(b"\xff\xfe")
+    with pytest.raises(ValueError):
+        jsonable_encoder(range(2))
+    with pytest.raises(ValueError):
+        jsonable_encoder(_Slotted())
+    assert status_router._status_json_bytes(b"\xff\xfe") == b'"//4="'
+    assert status_router._status_json_bytes({"k": range(2)}) == b'{"k":"range(0, 2)"}'
+    assert json.loads(status_router._status_json_bytes(_Slotted()))  # str(obj) degrade
 
 
 @pytest.mark.asyncio

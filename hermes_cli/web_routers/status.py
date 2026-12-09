@@ -16,11 +16,13 @@ import asyncio
 import os
 import sys
 import time
+from collections import deque
 from collections.abc import Mapping
 from dataclasses import asdict, is_dataclass
 from datetime import date, datetime, time as _time_type, timedelta
 from decimal import Decimal
 from enum import Enum
+from types import GeneratorType
 from uuid import UUID
 from fastapi import APIRouter
 from hermes_cli.web_deps import LateState, late
@@ -28,6 +30,7 @@ from hermes_cli.web_server_gateway import _display_system_platform
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import Response
 from fastapi import HTTPException, Request
+from pydantic import BaseModel, SecretBytes, SecretStr
 from gateway.status import (
     derive_gateway_busy, derive_gateway_drainable, normalize_updated_at, parse_active_agents,
     profile_platforms_from_multiplexer, resolve_gateway_liveness,
@@ -624,37 +627,51 @@ def _webapp_caller_signed_out(request: Request, verified: bool) -> bool:
 def _status_json_default(obj: Any) -> Any:
     """``json.dumps(default=)`` hook replacing FastAPI's ``jsonable_encoder`` walk.
 
-    Mirrors the installed encoder's ladder for the value types the status tree can carry
-    (dates from runtime records, config enums, path strays; ``bytes`` decodes utf-8 the way
-    ``ENCODERS_BY_TYPE`` does), then its own fallback order — ``dict(obj)`` for Mappings, then
-    ``vars(obj)`` — and finally ``str(obj)``, where the encoder would raise ``ValueError`` and
-    500 the request. A public liveness probe that uptime checks and login gates poll must
-    degrade to a string on a value type nobody thought of, never answer 500.
+    Branch order mirrors the installed encoder's ladder (fastapi 0.133.1
+    ``encoders.py``: BaseModel ``model_dump(mode="json")`` -> dataclass -> Enum ->
+    dates -> PurePath -> Mapping -> list-likes incl. ``deque``/generators ->
+    ``ENCODERS_BY_TYPE`` incl. ``SecretStr``/``SecretBytes`` masked via ``str()`` ->
+    ``dict(obj)``/``vars``), so shared shapes serialize byte-identically. Where the
+    encoder would raise and 500 a public liveness probe this hook degrades instead:
+    binary ``bytes`` go base64 (the encoder's ``bytes.decode()`` raises), and
+    ``range``/slots-only objects fall to ``str(obj)`` (the encoder raises
+    ``ValueError``). Dict keys never reach this hook — ``json.dumps`` does not
+    consult ``default`` for keys — see ``_status_json_key``.
     """
+    if isinstance(obj, BaseModel):
+        try:
+            return obj.model_dump(mode="json", by_alias=True)
+        except ValueError:
+            pass  # unserializable field value: degrade like any other stray type
+    if is_dataclass(obj) and not isinstance(obj, type):
+        return asdict(obj)
     if isinstance(obj, Enum):
         return obj.value
     if isinstance(obj, (datetime, date, _time_type)):
         return obj.isoformat()
     if isinstance(obj, timedelta):
         return obj.total_seconds()
-    if isinstance(obj, Decimal):
-        return float(obj)
     if isinstance(obj, (PurePath, UUID)):
         return str(obj)
+    if isinstance(obj, (SecretStr, SecretBytes)):
+        # str() yields the mask ("**********"); the vars() fallback would leak the value.
+        return str(obj)
+    if isinstance(obj, Decimal):
+        # decimal_encoder's rule: int when there is no fractional part, else float.
+        exponent = obj.as_tuple().exponent
+        return int(obj) if isinstance(exponent, int) and exponent >= 0 else float(obj)
     if isinstance(obj, re.Pattern):
         return obj.pattern
     if isinstance(obj, (ipaddress.IPv4Address, ipaddress.IPv6Address,
                         ipaddress.IPv4Network, ipaddress.IPv6Network)):
         return str(obj)
-    if isinstance(obj, (set, frozenset)):
+    if isinstance(obj, (set, frozenset, deque, GeneratorType)):
         return list(obj)
     if isinstance(obj, bytes):
         try:
             return obj.decode()
         except UnicodeDecodeError:
             return base64.b64encode(obj).decode("ascii")
-    if is_dataclass(obj) and not isinstance(obj, type):
-        return asdict(obj)
     if isinstance(obj, Mapping):  # the encoder's dict(obj) probe, done without an exception
         return dict(obj)
     dict_attrs = getattr(obj, "__dict__", None)
@@ -663,11 +680,69 @@ def _status_json_default(obj: Any) -> Any:
     return str(obj)
 
 
+# str/int/float/bool/None are the only objects json.dumps accepts as dict keys.
+_JSON_NATIVE_KEYS = (str, int, float, bool)
+
+
+def _status_json_key(key: Any) -> Any:
+    """Encode one dict key through the ladder's typed branches.
+
+    ``json.dumps`` never consults ``default=`` for keys, so the encoder's recursive
+    key walk has to be reproduced here for the slow path in ``_status_json_bytes``.
+    A key the old pipeline could not turn into a JSON-native scalar either (e.g. a
+    tuple key: the encoder encodes it to a list, then dies on unhashability) is
+    returned unchanged, so ``json.dumps`` raises the same ``TypeError`` the old
+    pipeline raised instead of inventing bytes it never produced.
+    """
+    if isinstance(key, _JSON_NATIVE_KEYS) or key is None:
+        return key
+    if isinstance(key, (Enum, datetime, date, _time_type, timedelta, PurePath, UUID,
+                        Decimal, re.Pattern, SecretStr, SecretBytes,
+                        ipaddress.IPv4Address, ipaddress.IPv6Address,
+                        ipaddress.IPv4Network, ipaddress.IPv6Network)):
+        encoded = _status_json_default(key)
+    elif isinstance(key, bytes):
+        try:
+            encoded = key.decode()
+        except UnicodeDecodeError:
+            return key
+    else:
+        return key
+    if isinstance(encoded, _JSON_NATIVE_KEYS) or encoded is None:
+        return encoded
+    return key
+
+
+def _status_json_encode_keys(node: Any) -> Any:
+    """Copy-on-write key normalization (slow path only — a tree without exotic keys
+    never pays for it). Rebuilds containers instead of mutating them: status values
+    come out of shared TTL caches and must not be rewritten in place."""
+    if isinstance(node, dict):
+        return {_status_json_key(k): _status_json_encode_keys(v) for k, v in node.items()}
+    if isinstance(node, (list, tuple, deque)):
+        return [_status_json_encode_keys(v) for v in node]
+    return node
+
+
 def _status_json_bytes(payload: Any) -> bytes:
     """Serialize exactly as Starlette's ``JSONResponse.render`` does (same flags), but
-    through ``_status_json_default`` instead of the ``jsonable_encoder`` pre-pass."""
-    return json.dumps(payload, default=_status_json_default, ensure_ascii=False,
-                      allow_nan=False, indent=None, separators=(",", ":")).encode("utf-8")
+    through ``_status_json_default`` instead of the ``jsonable_encoder`` pre-pass.
+
+    Hot path is a single ``json.dumps`` with the hook — no Python walk, and the hook
+    is consulted only for the exotic values the C encoder refuses. The one failure
+    mode the hook cannot cover is a non-native dict key: it raises ``TypeError``
+    before a byte is written, so the threadpool-only retry encodes every key through
+    the same ladder and re-renders. Keys even that leaves non-native (tuple) raise
+    again — exactly where FastAPI's own pipeline raised too.
+    """
+    try:
+        text = json.dumps(payload, default=_status_json_default, ensure_ascii=False,
+                          allow_nan=False, indent=None, separators=(",", ":"))
+    except TypeError:
+        text = json.dumps(_status_json_encode_keys(payload), default=_status_json_default,
+                          ensure_ascii=False, allow_nan=False, indent=None,
+                          separators=(",", ":"))
+    return text.encode("utf-8")
 
 
 def _render_status_response(payload: Any) -> Response:
