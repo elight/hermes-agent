@@ -13,6 +13,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+from pathlib import Path
 
 import psutil
 import pytest
@@ -30,9 +31,24 @@ def _reset_scope(monkeypatch):
 
 
 @pytest.fixture
-def homes(monkeypatch, _isolate_hermes_home):
+def homes(monkeypatch, tmp_path, _isolate_hermes_home):
+    """Temp homes for the default profile plus one named profile.
+
+    ``Path.home`` is redirected to ``tmp_path`` alongside HERMES_HOME: with a
+    named profile live, the listing path reverse-scans the alias wrapper dir
+    (``~/.local/bin``, derived from ``Path.home()`` because wrappers must sit
+    on PATH). With the real home that scan reads the developer's
+    ``~/.local/bin`` — and any file there whose realpath lands under
+    ``~/.hermes`` (e.g. a Hermes-managed ``node`` symlink) trips the
+    hermetic-home guard, emptying the mention list and poisoning the
+    ``profiles.list`` envelope. ``Path.home`` (not the HOME env) is the repo's
+    isolation seam here: the state-db live-system guard resolves the REAL root
+    via ``expanduser`` and treats a patched HOME's tmpdir as production (see
+    persistence/sqlite/_state/guard.py). Same seam as PR #121.
+    """
     from hermes_constants import get_hermes_home
 
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
     root = get_hermes_home()
     worker = root / "profiles" / "worker"
     for home in (root, worker):

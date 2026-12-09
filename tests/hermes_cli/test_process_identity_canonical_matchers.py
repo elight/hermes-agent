@@ -49,7 +49,11 @@ def test_desktop_local_serve_spares_fixed_port_and_remote_hosts():
 
 def test_profile_liveness_is_the_shared_ladder(tmp_path, monkeypatch):
     """``_check_gateway_running`` is ``resolve_gateway_liveness`` scoped to the profile dir, with the
-    PID rung reading (never cleaning) THAT profile's ``gateway.pid``."""
+    PID rung reading (never cleaning) THAT profile's ``gateway.pid`` THROUGH THE TTL-CACHED HELPER.
+    The raw ``get_running_pid`` re-walks ``/proc`` and re-runs the command-line matchers on every
+    call; the dashboard polls every profile every second, and that uncached walk held the GIL long
+    enough to starve the serve loop (t_bfb4e0b8). The cache respects the PID/lock file signatures,
+    so a real start/stop still changes the answer; ``cleanup_stale=False`` still never unlinks."""
     import gateway.status as gw_status
     from hermes_cli.profiles import _check_gateway_running
 
@@ -61,8 +65,10 @@ def test_profile_liveness_is_the_shared_ladder(tmp_path, monkeypatch):
 
     monkeypatch.setattr(gw_status, "resolve_gateway_liveness", fake_resolve)
     calls: list = []
-    monkeypatch.setattr(gw_status, "get_running_pid",
+    monkeypatch.setattr(gw_status, "get_running_pid_cached",
                         lambda path, cleanup_stale=True: calls.append((path, cleanup_stale)))
+    monkeypatch.setattr(gw_status, "get_running_pid",
+                        lambda *a, **k: pytest.fail("uncached get_running_pid must not back the poll probe"))
     assert _check_gateway_running(tmp_path) is True
     assert seen["profile_dir"] == tmp_path
     seen["pid_probe"](tmp_path / "gateway.pid")

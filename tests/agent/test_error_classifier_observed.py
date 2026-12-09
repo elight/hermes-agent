@@ -32,6 +32,23 @@ AFFORD_402 = {"error": {"message": (
 NOT_MULTIMODAL_400 = {"error": {"message": "glm-5.2-fp8 is not a multimodal model", "type": "BadRequestError",
                                 "param": None, "code": 400}}
 
+# claude-sub plan walls that arrived as prose inside a 502 (the relay could not parse
+# upstream's answer, so the refusal — "first upstream attempt: status 429" plus the plan
+# window — rode in the sentence itself). Bodies verbatim from errors.log, 2026-11-17 and
+# 2026-12-02; the storm this routes to fallback instead of retry is documented in
+# tests/agent/test_error_classifier_nested_status.py.
+_CLAUDE_SUB_5H_WALL = {"error": {"message": (
+    "Incomplete upstream response (first upstream attempt: status 429, capture incomplete, "
+    "native retries denied: 0, upstream said: This request would exceed your account's rate "
+    "limit. Please try again later.): You've hit your 5-hour limit · resets 12:10pm "
+    "(America/New_York)"), "type": "claude_error"}}
+_CLAUDE_SUB_MONTH_WALL = {"error": {"message": (
+    "Incomplete upstream response (first upstream attempt: status 429, capture incomplete, "
+    "native retries denied: 0, upstream said: This request would exceed your account's rate "
+    "limit. Please try again later.): You've hit your monthly spend limit · raise it at "
+    "https://claude.ai/settings/usage?from=cc_cli_limit_message · your 5-hour limit resets "
+    "3:20am (America/New_York)"), "type": "claude_error"}}
+
 # (id, provider, exception, expected reason, retryable, should_fallback)
 OBSERVED = [
     ("connection-error", "custom", openai.APIConnectionError(request=_REQUEST), FailoverReason.timeout, True, False),
@@ -62,6 +79,15 @@ OBSERVED = [
     ("router-no-workers", "custom", _status(openai.InternalServerError, 500, {"error": {
         "message": "No available workers (all circuits open or unhealthy)"}}),
      FailoverReason.server_error, True, False),
+    # Prose-wrapped plan walls: the 502 envelope names no nested status field, only the
+    # sentence "first upstream attempt: status 429" + the plan window. Pre-fix these read
+    # server_error and re-entered the retry loop against a shut window for hours.
+    ("claude-sub-prose-5-hour-wall", "claude-sub",
+     _status(openai.InternalServerError, 502, _CLAUDE_SUB_5H_WALL),
+     FailoverReason.rate_limit, True, True),
+    ("claude-sub-prose-month-wall", "claude-sub",
+     _status(openai.InternalServerError, 502, _CLAUDE_SUB_MONTH_WALL),
+     FailoverReason.rate_limit, True, True),
 ]
 
 
