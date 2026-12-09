@@ -65,7 +65,9 @@ EPOCH="$(date +%s)"
 STARTED="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 RUN_ID="$(date -u +%Y-%m-%dT%H%M%SZ)-$(git rev-parse --short=10 HEAD)"
 CLIENT_RUN_ID="${REF}-${SHA}-${EPOCH}"
-OUT="$(mktemp -d /tmp/smoke-run.XXXXXX)"
+# no-tmp: the run dir lives in the VM's own state dir (real disk, per-VM,
+# removed by the EXIT trap), never on the system tmpfs.
+OUT="$(mktemp -d -p "$HOME_DIR/.hermes/run" 'smoke-run.XXXXXX')"
 trap 'rm -rf "$OUT"' EXIT
 
 # Hermes tool store (uv/node/pnpm) + browser libs extracted userland.
@@ -84,15 +86,51 @@ fi
 
 log "track=${SMOKE_TRACK:-?} ref=$REF sha=$(git rev-parse --short HEAD) out=$OUT"
 
-SMOKE_RUN=1 SMOKE_RUN_ID="$RUN_ID" \
-  "$VENV/bin/python" -m pytest "$REPO_DIR/tests/smoke" \
-    --confcutdir "$REPO_DIR/tests/smoke" \
-    --base-url "${DASHBOARD_URL:-http://127.0.0.1:9119}" \
-    --junitxml="$OUT/junit.xml" \
-    --output="$OUT/pw-results" \
-    --tracing retain-on-failure \
-    -q 2>&1 | tee "$OUT/pytest.log"
-RC=${PIPESTATUS[0]}
+# Serving-bytes gate (round-1 review, blocker 2): this suite must never run
+# against — above all never report GREEN for — a process we did not deploy.
+# The :PORT listener owner must BE the staging dashboard unit's MainPID, with
+# that unit named in its cgroup. Before ops cleared the squatter (t_83f6baa3)
+# two GREEN rows archived against stale bytes; the nightly has no deploy to
+# gate it, so the gate lives here. Refused: report a named RED synthetic test
+# (doctrine: never absence) and exit 1.
+SMOKE_UNIT="${SMOKE_UNIT:-staging-dashboard}"
+SRV_PORT="$(printf '%s' "${DASHBOARD_URL:-http://127.0.0.1:9119}" \
+  | sed -n 's~^http://[A-Za-z0-9._-]*:\([0-9][0-9]*\).*~\1~p')"
+[ -n "$SRV_PORT" ] || SRV_PORT=9119
+SRV_PID="$(ss -tlnp 2>/dev/null | awk -v p=":$SRV_PORT" '$4 ~ p"$" \
+  { match($0, /pid=[0-9]+/); if (RSTART) print substr($0, RSTART+4, RLENGTH-4) }' | sort -u | head -1)"
+SRV_MAIN="$(systemctl --user show "$SMOKE_UNIT" --property=MainPID --value 2>/dev/null || echo 0)"
+SRV_CG="$(sed -n 's|^0::/\(.*\)$|\1|p' "/proc/${SRV_PID:-0}/cgroup" 2>/dev/null)"
+SERVE_GATE=ok
+GATE_DETAIL=""
+if [ -z "$SRV_PID" ]; then
+  SERVE_GATE=refused
+  GATE_DETAIL="no visible listener owner on :$SRV_PORT (a holder outside this account is invisible to ss)"
+elif [ "$SRV_PID" != "$SRV_MAIN" ] || [ "${SRV_CG##*/}" != "$SMOKE_UNIT.service" ]; then
+  SERVE_GATE=refused
+  GATE_DETAIL=":$SRV_PORT owner pid $SRV_PID cgroup ${SRV_CG:-unreadable} is not $SMOKE_UNIT MainPID $SRV_MAIN"
+fi
+log "serving gate=$SERVE_GATE (port=$SRV_PORT owner=${SRV_PID:-none} unit=$SMOKE_UNIT MainPID=${SRV_MAIN:-0})"
+if [ "$SERVE_GATE" != ok ]; then
+  cat > "$OUT/junit.xml" <<XML
+<?xml version="1.0" encoding="utf-8"?>
+<testsuites><testsuite name="staging-smoke" tests="1" failures="1">
+<testcase classname="staging_smoke" name="serving-bytes-gate" time="0.0">
+<failure message="$SMOKE_UNIT does not own :$SRV_PORT">refusing to smoke bytes we did not deploy: $GATE_DETAIL</failure>
+</testcase></testsuite></testsuites>
+XML
+  RC=1
+else
+  SMOKE_RUN=1 SMOKE_RUN_ID="$RUN_ID" \
+    "$VENV/bin/python" -m pytest "$REPO_DIR/tests/smoke" \
+      --confcutdir "$REPO_DIR/tests/smoke" \
+      --base-url "${DASHBOARD_URL:-http://127.0.0.1:9119}" \
+      --junitxml="$OUT/junit.xml" \
+      --output="$OUT/pw-results" \
+      --tracing retain-on-failure \
+      -q 2>&1 | tee "$OUT/pytest.log"
+  RC=${PIPESTATUS[0]}
+fi
 FINISHED="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
 # Server-side evidence for the run window (amendment: every run ships logs).
@@ -113,6 +151,8 @@ meta = {
     "host": socket.gethostname(),
     "dashboard_url": os.environ.get("DASHBOARD_URL", ""),
     "pytest_rc": $RC,
+    "serving_gate": "$SERVE_GATE", "served_pid": "${SRV_PID:-}",
+    "gate_detail": "$GATE_DETAIL",
 }
 try:
     meta["hermes_version"] = subprocess.run(

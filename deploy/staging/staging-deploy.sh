@@ -128,33 +128,77 @@ else
   [ -f "$UNIT_DST" ] || fail "no $UNIT_SRC at this ref and no installed unit; bootstrap with deploy/staging/staging-setup.sh first"
 fi
 
-# --- 5. adopt-or-replace, then restart via the unit ---------------------------
-# Provisioning left a hand-started dashboard (PPID 1, not a unit) on :9119.
-# After stopping the unit, anything still holding the port is exactly such a
-# stray; a unit-managed MainPID is not. Kill strays, then start clean.
+# --- 5. unit-owns-port, fail closed -------------------------------------------
+# Round-1 review (blocker 2): the old adopt assumed anyone still holding
+# :9119 after the unit stop was a hand-started non-unit stray, and killed it
+# fail-open (`kill || true`, five tries, no post-condition). The premise was
+# false: a SYSTEM-scope hermes-dashboard.service squatted the port and
+# systemd respawned it after every kill, so the user unit crash-looped on
+# BACKEND_PORT_IN_USE while both GREEN smokes tested the squatter's stale
+# bytes. Corrected contract (this block):
+#   * a holder whose cgroup names a systemd service is NEVER fought (killing
+#     one is a respawn race) — abort fail-closed, printing the unit name, so
+#     ops can disable it (root lane, cf. t_83f6baa3);
+#   * an unsupervised stray is killed and the port is then VERIFIED free;
+#   * the deploy completes only after proving the process that owns :$PORT is
+#     the $UNIT user unit's MainPID (cgroup and pid both checked);
+#   * anything else exits nonzero — before the stamp, before smoke.
+port_holders() {
+  ss -tlnp 2>/dev/null | awk -v p=":$PORT" '$4 ~ p"$" \
+    { match($0, /pid=[0-9]+/); if (RSTART) print substr($0, RSTART+4, RLENGTH-4) }' | sort -u
+}
+holder_service() { # deepest *.service in the pid's cgroup v2 path; empty otherwise
+  sed -n 's|^0::/\(.*\)$|\1|p' "/proc/$1/cgroup" 2>/dev/null \
+    | awk -F/ '{print $NF}' | grep '\.service$' || true
+}
+
 systemctl --user stop "$UNIT" 2>/dev/null || true
-UNIT_PID="$(systemctl --user show "$UNIT" --property=MainPID --value 2>/dev/null || echo 0)"
-for _ in 1 2 3 4 5; do
-  STRAY="$(ss -tlnp 2>/dev/null | awk -v p=":$PORT " '$4 ~ p"$" { match($0, /pid=[0-9]+/); if (RSTART) print substr($0, RSTART+4, RLENGTH-4) }' | sort -u)"
-  [ -z "$STRAY" ] && break
-  for pid in $STRAY; do
-    [ "$pid" = "$UNIT_PID" ] && continue
-    log "killing stray :$PORT listener pid $pid (pre-unit hand start)"
-    kill "$pid" 2>/dev/null || true
-  done
+for _ in 1 2 3 4 5; do                       # let the unit's own listener drain
+  [ -z "$(port_holders)" ] && break
   sleep 1
 done
-log "restarting $UNIT"
+for pid in $(port_holders); do
+  svc="$(holder_service "$pid")"
+  if [ "$svc" = "$UNIT.service" ]; then      # our own unit mid-shutdown: give it more time
+    sleep 5
+    continue
+  fi
+  if [ -n "$svc" ]; then
+    fail ":$PORT is held by pid $pid under systemd unit '$svc'. Refusing to fight a supervised process — systemd respawns it (exactly the t_83f6baa3 squatter class). Have ops disable '$svc', then redeploy."
+  fi
+  log "killing unsupervised stray :$PORT listener pid $pid (cgroup names no service unit)"
+  kill "$pid" 2>/dev/null || true
+done
+for _ in 1 2 3 4 5; do                       # VERIFY the port actually freed (was the fail-open hole)
+  [ -z "$(port_holders)" ] && break
+  sleep 1
+done
+[ -z "$(port_holders)" ] \
+  || fail ":$PORT did not free after stray kills (holders: $(port_holders | tr '\n' ' ')); refusing to start $UNIT onto a busy port"
+log ":$PORT free; restarting $UNIT"
 systemctl --user restart "$UNIT" || fail "systemctl --user restart $UNIT failed"
 
 DEADLINE=$(( SECONDS + HEALTH_TIMEOUT ))
 while :; do
   code="$(curl -s -o /dev/null -m 5 -w '%{http_code}' "http://127.0.0.1:$PORT/api/health" || true)"
   [ "$code" = "200" ] && break
-  [ "$SECONDS" -ge "$DEADLINE" ] && fail "/api/health never returned 200 (last: $code after ${HEALTH_TIMEOUT}s)"
+  if [ "$SECONDS" -ge "$DEADLINE" ]; then
+    NRS="$(systemctl --user show "$UNIT" --property=NRestarts --value 2>/dev/null || echo '?')"
+    fail "/api/health never returned 200 (last: $code after ${HEALTH_TIMEOUT}s; NRestarts=$NRS). If the unit is crash-looping on BACKEND_PORT_IN_USE, a holder outside this account owns :$PORT (ss -tlnp only shows same-uid pids) — check the system scope."
+  fi
   sleep 2
 done
-log "/api/health = 200"
+MAIN_PID="$(systemctl --user show "$UNIT" --property=MainPID --value)"
+NREST="$(systemctl --user show "$UNIT" --property=NRestarts --value)"
+case " $(port_holders | tr '\n' ' ') " in
+  *" $MAIN_PID "*) ;;
+  *) fail "unit-owns-port NOT achieved: :$PORT holders [$(port_holders | tr '\n' ' ')] do not include $UNIT MainPID ${MAIN_PID:-0}";;
+esac
+case "$(sed -n 's|^0::/\(.*\)$|\1|p' "/proc/$MAIN_PID/cgroup" 2>/dev/null)" in
+  */"$UNIT".service) ;;
+  *) fail "unit-owns-port NOT achieved: MainPID $MAIN_PID does not live in $UNIT.service";;
+esac
+log "/api/health = 200; unit-owns-port: $UNIT MainPID=$MAIN_PID owns :$PORT (NRestarts=$NREST)"
 
 # --- 6. deploy stamp: what this VM is holding (smoke runner reads the ref) ---
 SHA="$(git rev-parse HEAD)"
