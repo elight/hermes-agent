@@ -609,6 +609,50 @@ def _kb_poll_board(_kb, slug: str, session_key: str, stray: tuple = (), unreclai
     return texts
 
 
+#: Upper bound on how long the poller board enumeration may serve stale (t_61cb279e).
+#: Every live session carries one ``tui-notif-poller`` thread; a busy-fleet ``py-spy record
+#: --gil`` capture attributed ~40% of the family's GIL-held time to each thread re-running the
+#: identical ``list_boards`` + per-board ``Path.resolve`` sweep on its own tick, the family to
+#: ~1/3 of the interpreter's busy GIL, and ``/api/status`` p95 to the 5 s client wall. The
+#: sweep result depends only on (boards root, ``HERMES_KANBAN_DB`` pin), so one refresh per
+#: TTL window is shared process-wide. New boards surface within TTL + one poll cycle; the
+#: per-board subscription poll and cursor claim stay per-tick, so events on known boards are
+#: never delayed by this cache.
+_KANBAN_BOARD_ENUM_TTL_S = 2.0
+#: Single-slot shared cache, same shape as ``hermes_constants.get_default_hermes_root``'s
+#: one-entry cache: ``((boards_root, db_pin), monotonic deadline, {resolved_db_identity:
+#: slug})``. A benign race lets two pollers both refresh (same result); no torn write.
+_notif_board_enum_cache: tuple | None = None
+
+
+def _clear_notif_board_enum_cache() -> None:
+    global _notif_board_enum_cache
+    _notif_board_enum_cache = None
+
+
+def _notif_poller_board_slugs(_kb) -> dict:
+    """``{resolved_db_identity: slug}`` for every non-archived board, shared across pollers.
+
+    First slug per DB wins (a pinned ``HERMES_KANBAN_DB`` aliases slugs). The identity sweep
+    (``list_boards`` + ``_kb_board_key`` realpath) is the expensive part and is cached for
+    ``_KANBAN_BOARD_ENUM_TTL_S``; the returned dict is read-only by contract.
+    """
+    global _notif_board_enum_cache
+    key = (str(_kb.boards_root()), str(os.environ.get("HERMES_KANBAN_DB") or ""))
+    now = time.monotonic()
+    entry = _notif_board_enum_cache
+    if entry is not None and entry[0] == key and entry[1] > now:
+        return entry[2]
+    unique: dict = {}
+    for slug, resolved in (
+        _kb_board_key(_kb, board_meta)
+        for board_meta in _kb.list_boards(include_archived=False)
+    ):
+        unique.setdefault(resolved, slug)
+    _notif_board_enum_cache = (key, now + _KANBAN_BOARD_ENUM_TTL_S, unique)
+    return unique
+
+
 def _collect_kanban_notifications(session: dict) -> list:
     """Claim unseen terminal kanban events for this session's ``platform="tui"`` subscriptions (``kanban_create``
     auto-subscribes with ``chat_id=HERMES_SESSION_KEY``; no "tui" messaging adapter exists, so this poller is the
@@ -624,16 +668,17 @@ def _collect_kanban_notifications(session: dict) -> list:
     except Exception:
         return []
     try:
-        boards = _kb.list_boards(include_archived=False)
+        unique = _notif_poller_board_slugs(_kb)
     except Exception:
         try:
-            boards = [_kb.read_board_metadata(_kb.DEFAULT_BOARD)]
+            unique = {}
+            for slug, resolved in (
+                _kb_board_key(_kb, meta)
+                for meta in [_kb.read_board_metadata(_kb.DEFAULT_BOARD)]
+            ):
+                unique.setdefault(resolved, slug)
         except Exception:
             return []
-    # dict keyed by resolved DB identity: first slug per DB wins (a pinned HERMES_KANBAN_DB aliases slugs).
-    unique = {}
-    for slug, resolved in (_kb_board_key(_kb, board_meta) for board_meta in boards):
-        unique.setdefault(resolved, slug)
     stray, unreclaimed = _kb_stray_delegate_keys(session, session_key), []
     texts = [t for slug in unique.values() for t in _kb_poll_board(_kb, slug, session_key, stray, unreclaimed)]
     if stray and not unreclaimed:
