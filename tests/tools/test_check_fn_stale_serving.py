@@ -64,6 +64,22 @@ class _Probe:
         return self.value
 
 
+class _PoisonousProbe:
+    """Counts calls; once armed raises ``SystemExit`` — a non-``Exception`` BaseException that
+    ``_call_check_fn`` deliberately re-raises to its caller, which on the background path means
+    onto the refresh drainer's own thread."""
+
+    def __init__(self):
+        self.calls = 0
+        self.armed = False
+
+    def __call__(self):
+        self.calls += 1
+        if self.armed:
+            raise SystemExit("poisoned probe")
+        return False
+
+
 @pytest.fixture
 def clock(monkeypatch):
     fake = _Clock()
@@ -252,3 +268,32 @@ def test_no_cache_probes_never_serve_stale(clock):
     clock.advance(registry_module._CHECK_FN_STALE_MAX_SECONDS * 2)
     assert registry_module._check_fn_cached(probe) is True
     assert probe.calls == 2 and not registry_module._check_fn_cache
+
+
+def test_poison_probe_cannot_wedge_the_refresh_drainer(clock):
+    """Review round 1 (measured): with only a bare ``finally`` around the drainer's probe call,
+    one ``SystemExit``-raising check_fn killed the drainer thread while the alive flag stayed
+    True — every later refresh enqueued forever and the 17-probe sweep silently returned
+    process-wide. The drainer must outlive its task content."""
+    poison, good = _PoisonousProbe(), _Probe(value=False)
+    assert registry_module._check_fn_cached(poison) is False  # cold path: truth recorded
+    assert registry_module._check_fn_cached(good) is False
+
+    poison.armed = True           # the background re-probe raises SystemExit on the drainer
+    good.arm(True, gated=False)   # the healthy key's refresh must still land afterwards
+    clock.advance(registry_module._CHECK_FN_TTL_SECONDS + 1)
+
+    # Poison is queued FIRST (FIFO, serialized drainer): it is the item that used to be fatal.
+    assert registry_module._check_fn_cached(poison) is False  # stale serve, schedules the poison
+    assert registry_module._check_fn_cached(good) is False    # stale serve, schedules the healthy
+
+    wait_until(lambda: _recorded_verdict(good, False) is True,
+               what="healthy refresh landed after the poison event — pre-fix: 0 calls in 4 s")
+    assert _recorded_verdict(poison, True) is False, \
+        "the poisoned refresh must leave the recorded verdict untouched, not corrupt it"
+    wait_until(lambda: _key(poison) not in registry_module._check_fn_refreshing,
+               what="poison key released its single-flight claim (finally leg runs on the raise)")
+    # The alive flag must flip on EVERY thread-exit path: the drainer retired over an empty
+    # queue after the poison, it did not die with the flag wedged True.
+    wait_until(lambda: not registry_module._refresh_worker_alive,
+               what="drainer retired cleanly and flipped its liveness flag")

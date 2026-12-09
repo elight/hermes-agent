@@ -162,6 +162,11 @@ def test_true_to_false_respects_ttl_then_failure_grace(mail_state, clock):
 
     clock.now = start + ttl + 1
     assert MAIL in _names(get_tool_definitions(**kwargs))  # failure inside the grace window: a flake
+    # Stale-while-revalidate: the refresh re-probes off the caller's path, so its probe count
+    # is awaited before the reuse bound is pinned (inline counting here raced the drainer
+    # thread under CPU oversubscription — measured flake on the Hermes box).
+    wait_until(lambda: mail_state["probes"] == 2,
+               what="the one grace-window background refresh")
     clock.now += 1
     assert MAIL in _names(get_tool_definitions(**kwargs))
     assert mail_state["probes"] == 2  # a list built on the grace verdict is reused for a few seconds

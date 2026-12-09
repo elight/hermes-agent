@@ -525,7 +525,10 @@ def _drain_check_fn_refreshes() -> None:
     """Run queued re-probes one at a time, then retire so idle processes hold no thread. Items
     are taken under ``_refresh_worker_lock`` — the same lock every producer holds while
     enqueueing — so a put that races this drainer's exit always sees (and is seen by) the
-    liveness flip."""
+    liveness flip. The drainer must not be killable by its task content: ``_call_check_fn``
+    re-raises BaseException from the probe on purpose (sync callers must see it), and
+    ``_probe_and_record_check_fn`` only absorbs ``Exception``, so the per-item catch below is
+    what keeps ONE poison probe from wedging every later refresh for the process lifetime."""
     global _refresh_worker_alive
     while True:
         with _refresh_worker_lock:
@@ -536,6 +539,10 @@ def _drain_check_fn_refreshes() -> None:
                 return
         try:
             ctx.run(_probe_and_record_check_fn, fn, cache_key, True)
+        except BaseException:  # health: allow BLE001 -- backstop for BaseException re-raises; the drainer outlives any single probe
+            logger.exception(
+                "check_fn %s broke its background refresh; verdict unchanged, later stale "
+                "reads keep re-scheduling", _fn_label(fn))
         finally:
             with _check_fn_cache_lock:
                 _check_fn_refreshing.discard(cache_key)
