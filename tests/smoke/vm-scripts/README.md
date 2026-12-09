@@ -52,7 +52,9 @@ closed): a runner that guesses its track launders a green across tracks, and
 
 1. Node 22 tarball → `~/.local/lib/nodejs/node-current` (scripts export
    their own PATH; `~/.bashrc` is never touched).
-2. `npm ci` once in `~/.hermes/hermes-agent/tests/smoke` — the runner then
+2. `npm install --no-package-lock` once in
+   `~/.hermes/hermes-agent/tests/smoke` (no lockfile is tracked yet —
+   `npm ci` becomes correct when t_2da7da36 lands one) — the runner then
    auto-switches `SMOKE_DIR` to the repo copy (falls back to `$SMOKE_DIR`
    working copy if `node_modules` is missing).
 3. `npx playwright install chromium` (shared `~/.cache/ms-playwright`).
