@@ -12,6 +12,7 @@ The plugin router is attached to a bare FastAPI app — same approach as
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import sys
 from pathlib import Path
@@ -214,21 +215,28 @@ def test_upload_list_download_delete_roundtrip(client):
     att = r.json()["attachment"]
     assert att["filename"] == "notes.txt"
     assert att["size"] == len(content)
+    # t_c02edf6e: dashboard uploads must carry the sha256 of the stored bytes
+    # — a NULL here would keep the corruption class invisible on the human
+    # surface and muddy the NULL-equals-out-of-band signal.
+    expected_sha = hashlib.sha256(content).hexdigest()
+    assert att["content_hash"] == expected_sha
     att_id = att["id"]
 
     # List (drawer also embeds it in GET /tasks/:id)
     r = client.get(f"/api/plugins/kanban/tasks/{task_id}/attachments")
     assert r.status_code == 200
     assert [a["filename"] for a in r.json()["attachments"]] == ["notes.txt"]
+    assert [a["content_hash"] for a in r.json()["attachments"]] == [expected_sha]
 
     detail = client.get(f"/api/plugins/kanban/tasks/{task_id}").json()
     assert "attachments" in detail
     assert len(detail["attachments"]) == 1
 
-    # Download streams the exact bytes back
+    # Download streams the exact bytes back, and they match the recorded digest
     r = client.get(f"/api/plugins/kanban/attachments/{att_id}")
     assert r.status_code == 200
     assert r.content == content
+    assert hashlib.sha256(r.content).hexdigest() == expected_sha
 
     # Delete removes the row and the file
     r = client.delete(f"/api/plugins/kanban/attachments/{att_id}")
