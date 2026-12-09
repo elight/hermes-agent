@@ -309,6 +309,11 @@ def _register_failure_notice(authority, row, event, route, home, native, is_api)
     """
     if is_api:
         return  # an API caller's failure receipt is the error payload, never a chat send
+    from gateway.bot_peer_notices import automatic_notices_allowed
+    if not automatic_notices_allowed(event.source):
+        # #137027: a notice to a bot peer starts a turn there whose reply starts one here.
+        # The failure stays in gateway.log and the error card, never in that chat.
+        return
     adapter = authority.runner._adapter_for_source(event.source)
     if adapter is None:
         return  # cron/CLI turns have no chat to notice; their ledgers already account for them
