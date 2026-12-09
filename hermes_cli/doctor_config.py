@@ -692,12 +692,17 @@ def _drift_upstream_lines(checkout) -> list[str]:
 
 
 def _drift_scan_dir(path) -> tuple[int, list[str]]:
-    """Total file bytes under *path* plus any ``.git`` dirs inside it (repo roots)."""
+    """Total file bytes under *path* plus repo roots inside it.
+
+    A repo root is ``.git`` as a directory OR as a file — a git worktree's
+    ``.git`` is a ``gitdir:`` pointer file, the shape of every live instance
+    this check was motivated by.
+    """
     import os as _os
 
     total, roots = 0, []
     for root, dirs, files in _os.walk(path, followlinks=False):
-        if ".git" in dirs:
+        if ".git" in dirs or ".git" in files:
             roots.append(root)
         for fn in files:
             try:

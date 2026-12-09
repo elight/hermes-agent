@@ -59,6 +59,9 @@ def _push_upstream_commit(checkout, tmp_path):
     """Land one commit on origin/main via a second clone (checkout stays behind)."""
     pusher = tmp_path / "pusher"
     _git(tmp_path, "clone", str(tmp_path / "origin.git"), str(pusher))
+    # Hermetic to host git identity: the pusher clone must not read ~/.gitconfig.
+    _git(pusher, "config", "user.email", "t@example.invalid")
+    _git(pusher, "config", "user.name", "Test")
     (pusher / "g.txt").write_text("upstream\n")
     _git(pusher, "add", ".")
     _git(pusher, "commit", "-m", "upstream work")
@@ -120,6 +123,21 @@ def test_nested_repo_is_reported_by_class_not_name(checkout):
     assert any(
         "nested git repository" in line and "vt-cceda7b89db9" in line for line in lines
     ), lines
+
+
+def test_nested_worktree_gitdir_pointer_file_is_reported(checkout):
+    # A git WORKTREE's .git is a `gitdir:` pointer FILE, not a directory —
+    # the exact shape of the nested worktrees under the live checkout. It
+    # must fire the nested-repo line even far below the size threshold.
+    nested = checkout / "vt-worktree"
+    nested.mkdir()
+    (nested / ".git").write_text("gitdir: /x/.git/worktrees/vt-worktree\n")
+    (nested / "small.txt").write_text("a few bytes\n")
+    lines = _checkout_drift_lines(checkout)  # default 100 MB threshold
+    assert any(
+        "nested git repository" in line and "vt-worktree" in line for line in lines
+    ), lines
+    assert not any("large untracked entry" in line for line in lines), lines
 
 
 def test_deeply_nested_repo_inside_untracked_dir_is_reported(checkout):
