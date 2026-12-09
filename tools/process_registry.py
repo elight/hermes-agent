@@ -12,7 +12,6 @@ import os
 import platform
 import shlex
 import signal
-import shutil
 import subprocess
 import tempfile
 import threading

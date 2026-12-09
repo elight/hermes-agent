@@ -114,12 +114,8 @@ def describe_suppression(results: Iterable) -> str:
             counts["skipped_locked"] = counts.get("skipped_locked", 0) + 1
         if getattr(res, "board", None) and res.respawn_guarded:
             guard_boards.add(res.board)
-        memory_pressure = getattr(res, "memory_pressure", None)
-        if memory_pressure:
-            pressure = memory_pressure
-        cpu_pressure = getattr(res, "cpu_pressure", None)
-        if cpu_pressure:
-            cpu = cpu_pressure
+        pressure = getattr(res, "memory_pressure", None) or pressure
+        cpu = getattr(res, "cpu_pressure", None) or cpu
         for task_id, assignee, current in res.skipped_per_profile_capped or []:
             capped += 1
             capped_by[assignee or "(unassigned)"] = capped_by.get(assignee or "(unassigned)", 0) + 1

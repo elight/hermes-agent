@@ -114,6 +114,37 @@ def _pre_dispatch_housekeeping(_sched, headless: bool) -> None:
     _sched._maybe_reap_dead_owners()
 
 
+def _cpu_hold_critical(_sched, pressure: str) -> bool:
+    """True when critical host load must hold this whole tick (t_bf3a5f0f).
+
+    The 2026-12-09 voice-path incident was a worker-scope launch convoy (34
+    scopes/10 min -> load1 82 on 28 cores); cron owned 70% of it. The hold
+    runs BEFORE the next_run advance — exactly the drain-hold shape: recurring
+    jobs stay due (the at-most-once advance hasn't run), one-shots keep their
+    grace because ``note_held`` stamps the hold file. Fail-open: only an exact
+    ``critical`` holds; ``unknown``/unreadable /proc never stops a tick.
+    """
+    if pressure != "critical":
+        return False
+    from cron.dispatch_hold import note_held
+    note_held()
+    _sched.logger.info(
+        "Cron tick held: host CPU load is critical (due jobs stay due; "
+        "disable with HERMES_CPU_GUARD_CRITICAL=99)")
+    return True
+
+
+def _cpu_clamp_max_workers(_sched, pressure: str, max_workers):
+    """Elevated load serializes this tick's pool to 1 (the convoy fired three
+    workers in the SAME second); an explicit config at/below 1 wins untouched
+    (min semantics). Never widens."""
+    if pressure == "elevated" and (max_workers is None or max_workers > 1):
+        _sched.logger.info(
+            "Cron dispatch: host CPU load elevated; running due jobs one at a time")
+        return 1
+    return max_workers
+
+
 def _tick_admitted(
     verbose: bool = True, adapters=None, loop=None, sync: bool = True, *, can_dispatch=None,
     headless: bool = False):
@@ -147,19 +178,9 @@ def _tick_admitted(
             _sched.logger.debug("Cron dispatch paused while gateway drains existing work")
             return 0
 
-        # Host CPU-load guard (t_bf3a5f0f): the 2026-12-09 voice-path incident was a
-        # worker-scope launch convoy (34 scopes/10 min -> load1 82 on 28 cores); cron
-        # owned 70% of it. Critical load holds the WHOLE tick before the next_run
-        # advance — exactly the drain-hold shape: recurring jobs stay due (at-most-once
-        # advance hasn't run), one-shots keep their grace because note_held stamps the
-        # hold file. Fail-open: unknown/unreadable /proc never stops a tick.
+        # Host CPU-load guard (t_bf3a5f0f): see _cpu_hold_critical / _cpu_clamp_max_workers.
         _cpu_pressure = _cpu_pressure_level()
-        if _cpu_pressure == "critical":
-            from cron.dispatch_hold import note_held
-            note_held()
-            _sched.logger.info(
-                "Cron tick held: host CPU load is critical (due jobs stay due; "
-                "disable with HERMES_CPU_GUARD_CRITICAL=99)")
+        if _cpu_hold_critical(_sched, _cpu_pressure):
             return 0
 
         _pre_dispatch_housekeeping(_sched, headless)
@@ -205,13 +226,8 @@ def _tick_admitted(
             _sched._sweep_mcp_orphans()
             return 0
 
-        _max_workers = _sched._resolve_max_parallel_workers()
-        if _cpu_pressure == "elevated" and (_max_workers is None or _max_workers > 1):
-            # Serialize this tick's convoy (the incident shape); an explicit
-            # config already at/below 1 wins untouched (min semantics).
-            _sched.logger.info(
-                "Cron dispatch: host CPU load elevated; running due jobs one at a time")
-            _max_workers = 1
+        _max_workers = _cpu_clamp_max_workers(
+            _sched, _cpu_pressure, _sched._resolve_max_parallel_workers())
         if verbose:
             _sched.logger.info(
                 "Running %d job(s) in parallel (max_workers=%s)",
