@@ -1420,6 +1420,50 @@ def test_active_cooldown_defers_a_due_retry(conn, monkeypatch) -> None:
     assert [r["task_id"] for r in res.retried] == [t]
 
 
+def test_attach_backoff_defers_a_due_retry(conn, monkeypatch) -> None:
+    """The healer must not release a card into an active attach backoff (t_3ed53b2b).
+
+    This is the component that keeps handing a crash-parked card whose owner cannot attach back
+    to the dispatcher, and each release inside the window spends a bounded ladder rung on a
+    worker that never even reaches its owner.
+    """
+    t = new_task(conn, title="attach-backoff race")
+    crash_park(conn, t, ERR_WORKER_LOST)
+    t0 = 1_700_000_000
+    heal.heal_board(conn, board=_BOARD, now=t0)
+    live_kbd = _live("hermes_cli.kanban_db_dispatch")
+    monkeypatch.setattr(live_kbd, "check_respawn_guard",
+                        lambda *_a, **_k: "attach_backoff")
+
+    res = heal.heal_board(conn, board=_BOARD, now=t0 + 180)
+    assert res.retried == []
+    assert [q["task_id"] for q in res.quota] == [t]
+    assert kb.get_task(conn, t).status == "blocked"
+
+    monkeypatch.setattr(live_kbd, "check_respawn_guard", lambda *_a, **_k: None)
+    res = heal.heal_board(conn, board=_BOARD, now=t0 + 181)
+    assert [r["task_id"] for r in res.retried] == [t]
+
+
+def test_a_non_cooldown_guard_reason_still_releases(conn, monkeypatch) -> None:
+    """Control for the defer list: only the cooldown family holds the ladder.
+
+    ``recent_success`` holds a *spawn*, not a wall — releasing into it is the healer doing its
+    job, so it must not be swept into the deferral set.
+    """
+    t = new_task(conn, title="recent success is not a wall")
+    crash_park(conn, t, ERR_WORKER_LOST)
+    t0 = 1_700_000_000
+    heal.heal_board(conn, board=_BOARD, now=t0)
+    live_kbd = _live("hermes_cli.kanban_db_dispatch")
+    monkeypatch.setattr(live_kbd, "check_respawn_guard",
+                        lambda *_a, **_k: "recent_success")
+
+    res = heal.heal_board(conn, board=_BOARD, now=t0 + 180)
+    assert res.quota == []
+    assert [r["task_id"] for r in res.retried] == [t]
+
+
 def test_archived_parent_blocks_release_forever(conn, caplog) -> None:
     """Evan's rule: never unblock a card whose parent is archived (it would
     strand the child). Log it and leave it blocked."""
