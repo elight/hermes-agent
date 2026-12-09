@@ -49,7 +49,8 @@ def spawn(tmp_path):
 
 @pytest.mark.platforms("linux")
 @pytest.mark.spawns_gateway_lookalike  # stub children that sleep; the fixture reaps them
-def test_an_equal_argv_gateway_of_another_home_never_retires_the_unmapped_debt(spawn):
+def test_an_equal_argv_gateway_of_another_home_never_retires_the_unmapped_debt(
+        spawn, indeterminate_updater_checkout):
     spawn, argv = spawn
     root = os.environ["HERMES_HOME"]  # the sandboxed home this update owns, with two profiles
     home_a, home_b = (os.path.join(root, "profiles", name) for name in ("a", "b"))

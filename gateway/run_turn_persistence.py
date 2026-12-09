@@ -192,7 +192,7 @@ class GatewayTurnPersistenceMixin:
                 session_entry.session_id = agent_result["session_id"]
                 # The held turn lease follows the rotation (persistence writes to the NEW id).
                 self._rebind_turn_lease(_quick_key, run_generation, session_entry.session_id)
-                await self.async_session_store._save()
+                await self.async_session_store._save_entries()  # off-lock persist (t_7c5ed02d)
                 await self.async_session_store._record_gateway_session_peer(
                     session_entry.session_id, session_key, source,
                 )

@@ -37,10 +37,16 @@ from hermes_cli.kanban_skill_guard import (
 )
 from hermes_cli.kanban_db.task_skills import KNOWN_TOOLSET_NAMES, _normalize_task_skills
 from hermes_cli.kanban_db.microhelpers import (  # facade surface: callers use kb._row_get etc.
-    _env_int, _git_out, _json_dict, _json_or, _lossy_text, _row_get,
+    _env_int, _git_out, _head_sha_pair, _json_dict, _json_or, _lossy_text, _row_get,
 )
 from hermes_cli.kanban_db.self_closed import (
     CLOSE_CAS_CLAUSE, amend_blocked_reason, owns_self_closed_block,
+)
+from hermes_cli.kanban_db.deployer_seat import (  # facade surface: callers use kb.DeployerSeatVerdictError
+    DeployerSeatVerdictError, try_decider_handoff,
+)
+from hermes_cli.kanban_db.live_claims import (  # facade surface: callers use kb.LiveClaimError etc.
+    LiveClaimError, _claim_is_live, _prefence_live_claim,
 )
 from hermes_cli.worker_exit_codes import (  # facade surface: callers import these from this package
     KANBAN_OWNER_WIRE_LOSS_EXIT_CODE, KANBAN_RATE_LIMIT_EXIT_CODE, KANBAN_TERMINAL_PROVIDER_EXIT_CODE,
@@ -179,10 +185,10 @@ def notify_task_updated(
 
 # DispatchResult counters whose non-zero value means the tick did something.
 _TICK_ACTIVITY_FIELDS = (
-    "spawned", "reclaimed", "promoted", "reconciled_orphans", "reaped_terminal_workers", "crashed", "stale",
+    "spawned", "reclaimed", "promoted", "reconciled_orphans", "reaped_terminal_workers", "reaped_run_jobs", "crashed", "stale",
     "timed_out", "auto_blocked", "rate_limited", "auto_assigned_default",
     "respawn_guarded", "skipped_per_profile_capped", "skipped_unassigned",
-    "skipped_nonspawnable", "skipped_parked_profile",
+    "skipped_nonspawnable", "skipped_parked_profile", "parked_review_rows", "escalated_review_deadlocks",
 )
 
 
@@ -392,13 +398,12 @@ def get_current_board() -> str:
         if f.exists():
             # utf-8-sig read fix (ours): tolerate BOM-persisted current-board files.
             val = f.read_text(encoding="utf-8-sig").strip()
-            if val:
-                try:
-                    normed = _normalize_board_slug(val)
-                    if normed and board_exists(normed):
-                        return normed
-                except ValueError:
-                    pass
+            # Same policy as the env candidates via _existing: a tombstoned
+            # slug must not be current (`boards switch <archived>` passes
+            # board_exists; stale pointer = all-is_current, t_c83bbe1e).
+            found = _existing(val)
+            if found:
+                return found
     except OSError:
         pass
     return DEFAULT_BOARD
@@ -2461,42 +2466,6 @@ class ArtifactPreservationError(RuntimeError):
     """Raised when a declared scratch deliverable cannot be preserved."""
 
 
-def _prefence_live_claim(conn: sqlite3.Connection, task_id: str) -> bool:
-    """Cheap pre-read of the live-claim fence; the authoritative check re-runs
-    inside each write txn. Ownership outranks deliverable evidence ordering."""
-    row = conn.execute("SELECT status, claim_lock, worker_pid, worker_started_at FROM tasks WHERE id = ?", (task_id,)).fetchone()
-    return bool(row and _claim_is_live(row))
-
-
-class LiveClaimError(ValueError):
-    """``complete_task`` refused: the task is ``running`` under a live claim and
-    the caller neither owns its run (``expected_run_id``) nor passed ``force``.
-    Completing anyway would close the worker's run row underneath a process
-    that is still executing. A ``ValueError`` so tool error handlers treat it
-    as recoverable."""
-
-    def __init__(self, task_id: str):
-        super().__init__(
-            f"{task_id} is running under a live worker claim; pass expected_run_id "
-            "(worker ownership) or force=True (explicit operator override) instead "
-            "of closing the live run"
-        )
-
-
-def _claim_is_live(trow) -> bool:
-    """True when a ``running`` task's claim still protects a run: the worker process
-    it spawned exists (PID + start-time fingerprint). A claim whose worker is gone,
-    or a library/CLI claim that never spawned one, has no run to protect. TTL expiry
-    is deliberately not consulted: ``reclaim_stale_tasks`` extends, not reclaims, the
-    claim of a live worker, so the process is the liveness authority here too."""
-    return bool(
-        trow["status"] == "running"
-        and trow["claim_lock"] is not None
-        and trow["worker_pid"]
-        and _worker_alive(trow["worker_pid"], trow["worker_started_at"])
-    )
-
-
 def complete_task(
     conn: sqlite3.Connection, task_id: str, *, result: Optional[str] = None,
     summary: Optional[str] = None, metadata: Optional[dict] = None,
@@ -2530,6 +2499,14 @@ def complete_task(
     # answers "may you touch this?"; the gate answers "anything to hand off?".
     if expected_run_id is None and not force and _prefence_live_claim(conn, task_id):
         raise LiveClaimError(task_id)
+    # Decider-seat hand-off: on a board with a live reviewer_roles table the
+    # decider's review-lane complete is a hand-off to the deployer, not a
+    # close (hermes_cli.kanban_db.deployer_seat; docs/ops/deploy-runbook.md).
+    handoff = try_decider_handoff(
+        conn, task_id, expected_run_id, force=force, summary=handoff_summary,
+        result=result, metadata=metadata)
+    if handoff is not None:
+        return handoff
     metadata = gate_deliverable(conn, task_id, "complete", prose=(handoff_summary, result), metadata=metadata, force=force, verified_cards=verified_cards)
     acceptance = prepare_acceptance(conn, task_id, expected_run_id, metadata)
     if acceptance is False:
@@ -3258,7 +3235,7 @@ def request_review(
                              "implementer": implementer, "reviewer": reviewer}
             if staged := _cleaned_artifact_paths(metadata):
                 payload["artifacts"] = staged
-            _append_event(conn, task_id, "review_requested", payload, run_id=run_id)
+            _append_event(conn, task_id, "review_requested", {**payload, **_head_sha_pair(metadata)}, run_id=run_id)
     except Exception:
         if staged_copies:
             _discard_staged_copies(staged_copies, staged_copies[0].parent)
@@ -3807,8 +3784,8 @@ def build_worker_context(conn: sqlite3.Connection, task_id: str) -> str:
     if not task:
         raise ValueError(f"unknown task {task_id}")
     from hermes_cli.kanban_db_context import (
-        _ctx_attachments, _ctx_comments, _ctx_header, _ctx_parent_results, _ctx_prior_attempts,
-        _ctx_role_history,
+        _ctx_attachments, _ctx_comments, _ctx_deployer_seat, _ctx_header, _ctx_parent_results,
+        _ctx_prior_attempts, _ctx_role_history,
     )
     # One clock reading so every relative age in this rendering agrees.
     now = int(time.time())
@@ -3818,6 +3795,7 @@ def build_worker_context(conn: sqlite3.Connection, task_id: str) -> str:
     _ctx_prior_attempts(lines, conn, task_id, now)
     _ctx_parent_results(lines, conn, task_id, now)
     _ctx_role_history(lines, conn, task, now)
+    _ctx_deployer_seat(lines, conn, task)
     _ctx_comments(lines, list_comments(conn, task_id), now)
     return "\n".join(lines).rstrip() + "\n"
 
@@ -4104,6 +4082,7 @@ from hermes_cli.kanban_db_boards import (
     _default_board_display_name,
     _dir_holds_board,
     board_metadata_path,
+    canonical_kanban_db_path,
     create_board,
     list_boards,
     read_board_metadata,

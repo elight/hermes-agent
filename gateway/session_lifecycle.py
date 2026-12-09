@@ -162,18 +162,26 @@ class SessionLifecycleMixin:
         return "suspended" if entry.suspended else None
 
     def _update_entry(self, session_key: str, mutate) -> bool:
-        """Apply ``mutate(entry)`` under ``_lock`` and full-save; False when the entry is missing
-        or *mutate* returned False (nothing to persist)."""
+        """Apply *mutate(entry)* under ``_lock``; full-save AFTER releasing the lock.
+        False = entry gone or *mutate* returned False (nothing to persist).
+
+        t_7c5ed02d: the save used to run inside the lock. A turn thread sitting in
+        the whole-index SQLite rewrite then held ``_lock`` for the duration, the
+        owner loop blocked taking it in ``publish_local_session``, and the liveness
+        watchdog restarted the gateway."""
         with self._lock:
             entry = self._entry_locked(session_key)
             if entry is None or mutate(entry) is False:
                 return False
-            self._save()
-            return True
+            data, generation = self._snapshot_routing_locked()
+        self._persist_routing_data(data, generation)
+        return True
 
     def _update_all_entries_locked(self, mutate) -> int:
         """Apply ``mutate(entry) -> bool`` to every entry under ``_lock``; save once if any
-        returned True. Returns the count that did."""
+        returned True. Returns the count that did. The save runs after ``_lock`` is
+        released (t_7c5ed02d — no disk I/O under the routing lock)."""
+        payload = generation = None
         with self._lock:
             self._ensure_loaded_locked()
             changed = sum(1 for entry in self._entries.values() if mutate(entry))
@@ -183,7 +191,9 @@ class SessionLifecycleMixin:
                 if updated is not None:
                     held[key], changed = updated, changed + 1
             if changed:
-                self._save()
+                payload, generation = self._snapshot_routing_locked()
+        if payload is not None:
+            self._persist_routing_data(payload, generation)
         return changed
 
     def suspend_session(self, session_key: str) -> bool:
@@ -193,46 +203,66 @@ class SessionLifecycleMixin:
         """
         return self._update_entry(session_key, lambda e: setattr(e, "suspended", True))
 
-    def _set_turn_marker_locked(self, session_key: str, entry: SessionEntry, token, started_at) -> None:
-        """Persist the active-turn pair BEFORE publishing it in memory, so a failed write can
-        neither leak an unowned token nor drop a live one. Lock held."""
-        candidate = entry.to_dict()
-        candidate["active_turn_token"] = token
-        candidate["active_turn_started_at"] = _iso(started_at)
-        touched = _now() if started_at is not None else None
-        if touched is not None:
-            # Keeps the legacy 120s startup heuristic working for an older binary during a rolling
-            # downgrade/upgrade window.
-            candidate["updated_at"] = touched.isoformat()
-        self._save_entry(session_key, entry_data=candidate, lock_held=True)
-        entry.active_turn_token = token
-        entry.active_turn_started_at = started_at
-        if touched is not None:
-            entry.updated_at = touched
+    _UNCHANGED = object()  # sentinel: "no expected pre-image for the fenced publish"
+
+    def _set_turn_marker(self, session_key: str, token, started_at, expected=_UNCHANGED):
+        """Candidate-before-publish write of the active-turn pair, OFF ``_lock``.
+
+        ``None`` when the key is gone; ``False`` when the CAS expectation failed
+        or a concurrent reset/marker change fenced the publish out. The gate
+        write is durable before the memory publish, but runs after releasing
+        ``_lock`` — the single-row UPSERT queues behind the state.db writer
+        mutex and must not hold the loop's lock (protocol:
+        ``SessionPersistenceMixin._persist_entry_save``, t_29986836).
+        """
+        with self._lock:
+            entry = self._entry_locked(session_key)
+            if entry is None:
+                return None
+            before = entry.active_turn_token
+            if expected is not self._UNCHANGED and before != expected:
+                return False
+            candidate = entry.to_dict()
+            candidate["active_turn_token"] = token
+            candidate["active_turn_started_at"] = _iso(started_at)
+            touched = _now() if started_at is not None else None
+            if touched is not None:
+                # Keeps the legacy 120s startup heuristic working for an older binary during a rolling
+                # downgrade/upgrade window.
+                candidate["updated_at"] = touched.isoformat()
+            staged = self._stage_entry_save_locked(session_key, candidate)
+        self._persist_entry_save(session_key, staged, candidate)
+        revision = staged[1] if staged is not None else -1
+        published = False
+        with self._lock:
+            if (self._entries.get(session_key) is entry
+                    and entry.active_turn_token == before):
+                entry.active_turn_token = token
+                entry.active_turn_started_at = started_at
+                if touched is not None:
+                    entry.updated_at = touched
+                published = True
+        if published and self._routing_generation != revision:
+            # A newer snapshot was allocated inside the window; its data cannot
+            # contain this marker, so converge the DB on the live entry.
+            self._save_entry(session_key)
+        return published
 
     def mark_turn_active(self, session_key: str) -> Optional[str]:
         """Persist exact ownership of the running agent turn; returns the opaque token for
         :meth:`clear_turn_active`. Re-marking replaces the previous token so a stale asynchronous
         unwind cannot clear a newer turn."""
         token = uuid.uuid4().hex
-        with self._lock:
-            entry = self._entry_locked(session_key)
-            if entry is None:
-                return None
-            # Aware UTC, unlike the local wall clock elsewhere: the next process compares it with
-            # epoch transcript timestamps and may run in another zone (DST, container vs unit TZ).
-            self._set_turn_marker_locked(session_key, entry, token, datetime.now(UTC))
+        # Aware UTC, unlike the local wall clock elsewhere: the next process compares it with
+        # epoch transcript timestamps and may run in another zone (DST, container vs unit TZ).
+        if self._set_turn_marker(session_key, token, datetime.now(UTC)) is None:
+            return None
         return token
 
     def clear_turn_active(self, session_key: str, token: str) -> bool:
         """Compare-and-swap clear an active-turn marker; ``False`` when the entry disappeared or a
         newer turn owns it."""
-        with self._lock:
-            entry = self._entry_locked(session_key)
-            if entry is None or entry.active_turn_token != token:
-                return False
-            self._set_turn_marker_locked(session_key, entry, None, None)
-        return True
+        return self._set_turn_marker(session_key, None, None, expected=token) is True
 
     def recover_interrupted_turns(self, max_age_seconds: int = 60 * 60) -> int:
         """Promote crash-left turn markers into ``resume_pending`` (unclean startup only).
@@ -310,6 +340,7 @@ class SessionLifecycleMixin:
             return (not entry.suspended and entry.updated_at < cutoff
                     and not self._has_active_processes_safe(key, context="prune"))
 
+        payload = generation = None
         with self._lock:
             self._ensure_loaded_locked()
             held = getattr(self, "_unparsed_routes", None) or {}
@@ -319,8 +350,9 @@ class SessionLifecycleMixin:
                              if key not in self._entries and _idle(key, _held_row_entry(data))]
             self._drop_routes_locked(removed_keys)
             if removed_keys:
-                self._save()
-        if removed_keys:
+                payload, generation = self._snapshot_routing_locked()
+        if payload is not None:
+            self._persist_routing_data(payload, generation)  # off the lock (t_7c5ed02d)
             logger.info("SessionStore pruned %d entries older than %d days",
                         len(removed_keys), max_age_days)
         return len(removed_keys)
