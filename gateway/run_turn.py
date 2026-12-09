@@ -1284,6 +1284,10 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         starve the loop that runs the normal timeout poll."""
         from gateway.run import _float_env, _watch_gateway_turn_inactivity
         from tools.process_registry import process_registry
+        # ADR-293: gateway-local turn round trip (-z / gateway-hosted turns never reach
+        # tui_gateway prompt_turn; this is their one aggregate). None when the knob is off.
+        import perf_telemetry
+        turn_ctx.perf_t0 = perf_telemetry.now()
         agent_holder, session_key, run_generation = turn_ctx.agent_holder, turn_ctx.session_key, turn_ctx.run_generation
         _agent_timeout, _agent_warning = (
             v if v > 0 else None
@@ -1433,7 +1437,9 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             if done:
                 # Prefer the real result even if the watchdog fired in the same window (the run already
                 # persisted its reply).
-                return worker.executor_task.result()
+                result = worker.executor_task.result()
+                self._perf_note_gateway_turn(turn_ctx, result)  # ADR-293
+                return result
             if worker.agent_timeout is not None:
                 if worker.timeout_fired.is_set():
                     break
@@ -1449,7 +1455,32 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                     ).start()
                     break
             await self._run_agent_backup_interrupt_check(turn_ctx, _interrupt_detected, interrupt_monitor)
+        self._perf_note_gateway_turn(turn_ctx, {"failed": True})  # ADR-293: timed-out/abandoned settle
         return self._run_agent_timeout_result(worker, turn_ctx)
+
+    def _perf_note_gateway_turn(self, turn_ctx: TurnContext, result: Any) -> None:
+        """ADR-293 aggregate for one gateway-local turn (no-op when the knob is off).
+
+        Gateway-hosted turns (-z single-query, platform turns) never pass through
+        tui_gateway.prompt_turn, so this is their only record. The pipeline here sees the
+        settled result, not token frames, hence kind=request with no ttfb/frames — honest
+        about what this seam can observe. Messaging-platform origins are excluded: their
+        wall time is provider transport, not the server-side hotspot this study serves."""
+        t0 = turn_ctx.perf_t0
+        if t0 is None:
+            return
+        import perf_telemetry
+        src = turn_ctx.source
+        # MessageEvent.source carries a Platform enum ("Platform.LOCAL"); normalize to the bare name.
+        platform = str(getattr(src, "platform", "") or "").rsplit(".", 1)[-1].lower() if src is not None else ""
+        if platform and platform not in {"tui", "ws", "desktop", "webui", "cli", "local"}:
+            return  # messaging turn: latency belongs to the provider, not this study
+        ok = not (isinstance(result, dict) and result.get("failed"))
+        perf_telemetry.emit(
+            proto="ws", surface="gateway.turn", op="turn",
+            ms=(time.monotonic() - t0) * 1000.0,
+            conn=f"{platform or 'local'}/{turn_ctx.session_key or turn_ctx.session_id or 'gateway'}",
+            kind="request", status="ok" if ok else "error")
 
     def _run_agent_evict_on_fallback(self, turn_ctx: TurnContext) -> None:
         """Evict the cached agent when a fallback model activated on a SUCCESSFUL run (so /model shows

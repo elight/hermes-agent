@@ -22,6 +22,8 @@ import threading
 import time
 import urllib.parse
 
+import perf_telemetry
+
 from hermes_cli.install_identity import get_install_id as _shared_get_install_id
 from hermes_cli.process_identity import is_desktop_owned_backend
 from hermes_cli.pty_session import run_reaper
@@ -569,6 +571,34 @@ async def _dashboard_health_middleware(request: Request, call_next):
     from hermes_cli.dashboard_auth.peer_pass import is_peer_path
     if response.status_code >= 500 and not is_peer_path(request.url.path):
         DASHBOARD_HEALTH.record_error(f"http_{response.status_code}", request.url.path)
+    return response
+
+
+@app.middleware("http")
+async def _perf_telemetry_middleware(request: Request, call_next):
+    """ADR-293: one round-trip record per HTTP exchange, outermost non-CORS so the ms covers
+    auth + routing + handler. ``@app.middleware("http")`` never sees WS scopes (see the note by
+    PluginApiWebSocketGate) — websocket messages are timed at the tui_gateway RPC seam instead.
+    Overlap is deliberate, not hidden: the dashboard proxies some HTTP into internal gateway
+    RPC (hermes_cli/gateway_connection.py), so that work also appears as a ws/stdio RPC record;
+    the two records measure different legs. SSE push lanes count as ``kind=event-count`` —
+    their header time says nothing about the stream's duration.
+    """
+    t0 = perf_telemetry.now()
+    if t0 is None:
+        return await call_next(request)
+    conn = request.client.host if request.client else "unknown"
+    path = request.url.path
+    route = getattr(request.scope.get("route"), "path", None)
+    try:
+        response = await call_next(request)
+    except Exception:
+        perf_telemetry.finish_http(t0, surface="dashboard", path=path, route=route,
+                                   conn=conn, status="error")
+        raise
+    perf_telemetry.finish_http(t0, surface="dashboard", path=path, route=route, conn=conn,
+                               status=response.status_code,
+                               streaming=(getattr(response, "media_type", "") == "text/event-stream"))
     return response
 
 
