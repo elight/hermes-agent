@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import shutil
 from collections.abc import Iterable, Mapping, Sequence
@@ -40,6 +41,8 @@ def _member_ignored(directory, names):
 # runner streams uv output from a pre-3.11 system python where this module's tomllib import
 # cannot load. Workspace callers keep reaching it from here.
 from pm.environment import ResolutionConflict, classify_uv_failure  # noqa: TID251
+
+LOG = logging.getLogger(__name__)
 
 
 def member_sources(plugin_dirs) -> dict[Path, Path]:
@@ -511,6 +514,95 @@ def build_member_dirs(extras: Iterable[str], python: Path | None = None) -> list
     if len(kept) == len(members):
         return kept
     return select_workspace_members(kept, python=python, target_env=target)
+
+
+def _member_relpath(plugin_dir: Path) -> Optional[str]:
+    """The workspace-relative member directory :func:`_workspace_member` builds for
+    *plugin_dir*, or None when it joins no graph (installs nothing, unreadable declaration).
+    The branches mirror ``_workspace_member`` exactly; only its verdicts, never its copies."""
+    try:
+        declaration = read_python_declaration(plugin_dir)
+    except ValueError:
+        return None  # discovery would leave this tree out of the graph too
+    if not declaration.installs_packages:
+        return None
+    identity = plugin_dir.resolve()
+    if declaration.pyproject is not None:
+        shared = _shared_member_inputs(declaration)
+        key = _shared_member_key(identity, shared) if shared is not None else _member_key(identity)
+        return f"plugin-sources/{key}"
+    return f"plugin-deps/{_shared_member_key(identity, _requirements_inputs(declaration))}"
+
+
+def _recorded_workspace_members(workspace: Path) -> Optional[set[str]]:
+    """Member directories the published workspace records (``[tool.uv].workspace.members``),
+    or None when that record cannot be read (then preservation cannot be trusted).
+
+    tomllib is 3.11+; PM may run under an older bootstrap python (see ``pm.environment``),
+    so the array this module's own generator wrote falls back to a table-scoped regex.
+    """
+    try:
+        text = (workspace / "pyproject.toml").read_text(encoding="utf-8-sig")
+    except OSError:
+        return None
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        import re
+
+        table = re.search(r"(?ms)^\[tool\.uv\.workspace\]\s*$(.*?)(?=^\[|\Z)", text + "\n[")
+        if table is None:
+            return set()
+        return {item for pair in re.findall(r'"([^"]*)"|\'([^\']*)\'', table.group(1))
+                for item in pair if item}
+    try:
+        document = tomllib.loads(text)
+    except ValueError:
+        return None
+    members = document.get("tool", {}).get("uv", {}).get("workspace", {}).get("members", [])
+    return {str(member) for member in members} if isinstance(members, list) else set()
+
+
+def preserved_broken_members(members: list[Path] | Mapping[Path, Path],
+                             broken_homes: Iterable[Path], *, workspace: Path) -> list[Path] | Mapping[Path, Path]:
+    """Union back the recorded members of homes whose config could not be read.
+
+    A publish that skips a broken secondary profile must not silently evict what that profile
+    contributed to the CURRENT environment. Its selection is unreadable, but its installed
+    plugin trees are not, and a recorded member key naming one of those trees attributes the
+    member to that home without parsing its config. A tree that is gone — or whose current
+    contents no longer build to a recorded key — cannot be preserved; the caller's per-home
+    warning already named the home. This is NOT a re-enablement: the member rejoins only if
+    the prior graph already carried it, and its own stamp (which skips the unreadable home)
+    owns it from here, so a fixed or removed profile sheds it on the next honest build."""
+    recorded = _recorded_workspace_members(workspace)
+    broken_homes = list(broken_homes)
+    homes = [str(home) for home in broken_homes]
+    if recorded is None:
+        LOG.warning("Cannot read the published workspace %s: the plugins of %s cannot be "
+                    "preserved in the new environment", workspace, ", ".join(homes))
+        return members
+    present = {Path(path).resolve() for path in members}
+    additions: list[Path] = []
+    for home in broken_homes:
+        plugins = home / "plugins"
+        try:
+            trees = sorted((child for child in plugins.iterdir() if child.is_dir()), key=str)
+        except OSError:
+            trees = []  # unreadable dir: the caller's warning already named the home
+        for tree in trees:
+            resolved = tree.resolve()
+            relpath = _member_relpath(tree)
+            if relpath is not None and relpath in recorded and resolved not in present:
+                present.add(resolved)
+                additions.append(resolved)
+    if not additions:
+        return members
+    LOG.warning("Preserved the recorded plugins of unreadable secondary profiles in the new "
+                "environment: %s", ", ".join(str(path) for path in additions))
+    if isinstance(members, Mapping):
+        return {**members, **{path: path for path in additions}}
+    return [*members, *additions]
 
 
 def _member_key(identity: Path) -> str:

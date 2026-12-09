@@ -271,8 +271,13 @@ def test_conflicting_candidate_refused_unenabled_and_unimported(admission_env):
 
 
 @pytest.mark.skipif(not _uv_available(), reason="uv not on PATH")
-def test_malformed_secondary_cannot_evict_recorded_member(admission_env, monkeypatch, caplog):
-    """A→B→A: passive inspection survives bad config; A's recorded graph does not shrink."""
+def test_malformed_secondary_cannot_evict_recorded_member(admission_env, caplog):
+    """A broken secondary profile never blocks a publish, and never silently evicts.
+
+    The pre-commit sync skips the unreadable profile with a loud warning and keeps its
+    recorded member in the replacement graph; the refusal rule survives only for a broken
+    DEFAULT home — one corrupt sibling config must not freeze the fleet's bootstraps.
+    """
     from pm.environments import runtime_facts_path, selected_venv
     from pm.install import sync_venv, venv_is_current
     from pm.lock import Facts
@@ -281,6 +286,7 @@ def test_malformed_secondary_cannot_evict_recorded_member(admission_env, monkeyp
     core = tmp_path / "core"
     profile = home_a / "profiles" / "work"
     profile.mkdir(parents=True)
+    (profile / "SOUL.md").write_text("live profile\n", encoding="utf-8")  # identity marker
     _write_enabled(profile, ["profile-dep"])
     _fixtures.installing_member(profile / "plugins" / "profile-dep", "profile-dep", tmp_path / "wheels")
     sync_venv(explicit=True)
@@ -289,38 +295,74 @@ def test_malformed_secondary_cannot_evict_recorded_member(admission_env, monkeyp
     assert recorded["stamp"] and selected.is_dir()
     assert "profile-dep" in (Path(recorded["resolved_lock"]).parent / "pyproject.toml").read_text()
 
+    # The incident's exact damage: a literal ``{}`` line before a block mapping.
     bad = profile / "config.yaml"
-    bad.write_text("plugins: [broken]\n", encoding="utf-8")
+    bad.write_text("{}\nplugins:\n  enabled:\n  - profile-dep\n", encoding="utf-8")
+    assert venv_is_current(project_root=core) is False
+    assert str(bad) in caplog.text  # passive inspection already names the damage
+
+    # The publish skips it loudly and preserves its recorded member while adding the new one.
+    caplog.clear()
     _fixtures.installing_member(home_a / "plugins" / "new-dep", "new-dep", tmp_path / "wheels")
     _write_enabled(home_a, ["new-dep"])
-    assert venv_is_current(project_root=core) is False
-    assert str(bad) in caplog.text
-    with pytest.raises(ValueError, match="config.yaml"):
-        sync_venv(explicit=True)
-    assert Facts(runtime_facts_path(core), strict=True).get("venv") == recorded
-    assert selected_venv(core) == selected
-    # Even a precomputed member list cannot bypass a newly broken profile.
-    with pytest.raises(ValueError, match="config.yaml"):
-        sync_venv(explicit=True, plugins=Members([]))
-    assert Facts(runtime_facts_path(core), strict=True).get("venv") == recorded
-
-    home_b = tmp_path / "home-b"
-    _write_enabled(home_b, [])
-    monkeypatch.setenv("HERMES_HOME", str(home_b))
     sync_venv(explicit=True)
-    assert selected_venv(core).is_dir()
-    assert Facts(runtime_facts_path(core), strict=True).get("venv")["stamp"] != recorded["stamp"]
+    assert "Skipping broken secondary profile" in caplog.text
+    assert str(profile) in caplog.text and str(bad) in caplog.text
+    published = Facts(runtime_facts_path(core), strict=True).get("venv")
+    assert published["stamp"] != recorded["stamp"] and selected_venv(core) != selected
+    workspace = (Path(published["resolved_lock"]).parent / "pyproject.toml").read_text()
+    assert "new-dep" in workspace, "the default home's own selection still applies"
+    assert "profile-dep" in workspace, "the skipped home's recorded member must not be evicted"
+    assert venv_is_current(project_root=core) is True  # the skip is stable, not a rebuild loop
 
-    monkeypatch.setenv("HERMES_HOME", str(home_a))
+    # Even a precomputed member list publishes; the recorded member survives it too.
+    sync_venv(explicit=True, plugins=Members([]))
+    kept = Facts(runtime_facts_path(core), strict=True).get("venv")
+    assert "profile-dep" in (Path(kept["resolved_lock"]).parent / "pyproject.toml").read_text()
+
+    # A broken DEFAULT home still refuses: publishing on an unreadable own selection is not it.
+    default_bad = home_a / "config.yaml"
+    default_bad.write_text("{}\nplugins:\n  enabled:\n  - new-dep\n", encoding="utf-8")
     with pytest.raises(ValueError, match="config.yaml"):
         sync_venv(explicit=True)
-    assert selected_venv(core) == selected
+    assert Facts(runtime_facts_path(core), strict=True).get("venv") == kept
+    assert selected_venv(core) != selected
+
+    # Repairing both configs re-joins the profile's member honestly (its stamp owns it again).
+    caplog.clear()
+    _write_enabled(home_a, ["new-dep"])
     _write_enabled(profile, ["profile-dep"])
     sync_venv(explicit=True)
     restored = Facts(runtime_facts_path(core), strict=True).get("venv")
     assert selected_venv(core).is_dir()
-    assert restored["stamp"] != recorded["stamp"]
+    assert restored["stamp"] not in (recorded["stamp"], kept["stamp"])
     assert "profile-dep" in (Path(restored["resolved_lock"]).parent / "pyproject.toml").read_text()
+    assert "Skipping broken secondary profile" not in caplog.text
+
+
+@pytest.mark.skipif(not _uv_available(), reason="uv not on PATH")
+def test_broken_secondary_skips_a_fresh_environment_without_refusing(admission_env, caplog):
+    """No prior graph means nothing recorded to evict: skip + warn alone must bootstrap."""
+    from pm.environments import runtime_facts_path, selected_venv
+    from pm.install import sync_venv
+    from pm.lock import Facts
+
+    tmp_path, home = admission_env
+    core = tmp_path / "core"
+    profile = home / "profiles" / "work"
+    profile.mkdir(parents=True)
+    (profile / "SOUL.md").write_text("live profile\n", encoding="utf-8")  # identity marker
+    _fixtures.installing_member(profile / "plugins" / "profile-dep", "profile-dep", tmp_path / "wheels")
+    (profile / "config.yaml").write_text("{}\nplugins:\n  enabled:\n  - profile-dep\n", encoding="utf-8")
+
+    sync_venv(explicit=True)  # before the fix: ValueError refused the environment bootstrap
+
+    assert "Skipping broken secondary profile" in caplog.text
+    assert str(profile) in caplog.text
+    fact = Facts(runtime_facts_path(core), strict=True).get("venv")
+    assert fact and fact["stamp"] and selected_venv(core).is_dir()
+    # Fresh: nothing was ever recorded, so the unreadable home contributes nothing.
+    assert "profile-dep" not in (Path(fact["resolved_lock"]).parent / "pyproject.toml").read_text()
 
 
 @pytest.mark.skipif(not _uv_available(), reason="uv not on PATH")
@@ -534,7 +576,7 @@ def test_update_sync_disables_later_plugin_of_unresolvable_union(admission_env):
 
 
 @pytest.mark.skipif(not _uv_available(), reason="uv not on PATH")
-def test_update_sync_survives_unreadable_secondary_profile(admission_env):
+def test_update_sync_survives_unreadable_secondary_profile(admission_env, caplog):
     """A secondary profile's broken config.yaml cannot fail an update: its plugins sit out
     (reported), the rest build, and the next boot sees a current venv."""
     from pm.environments import runtime_facts_path
@@ -549,8 +591,8 @@ def test_update_sync_survives_unreadable_secondary_profile(admission_env):
     broken.parent.mkdir(parents=True)
     broken.write_text("plugins: [broken]\n", encoding="utf-8")
 
-    with pytest.raises(ValueError, match="config.yaml"):
-        sync_venv(explicit=True)  # an ordinary sync still refuses to shrink the graph
+    sync_venv(explicit=True)  # a pre-commit publish skips the broken profile: never refuses
+    assert "Skipping broken secondary profile" in caplog.text
 
     sync_venv(explicit=True, evict_incompatible_plugins=True)
 
