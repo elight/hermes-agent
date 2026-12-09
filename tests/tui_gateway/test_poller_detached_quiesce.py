@@ -93,8 +93,8 @@ def test_running_detached_session_keeps_its_poller(monkeypatch):
     server._sessions["q_running"] = rec
     try:
         stop, _thread = _start_poller("q_running", rec)
-        # health: allow HX013 — absence of the stop across >5x bridge IS the behaviour under test.
-        time.sleep(0.3)
+        # health: allow HX013 -- absence of the stop IS the behaviour; sleep >= 2 loop strides (take_ready 0.5s) so a stripped gate cannot hide in the window.
+        time.sleep(1.2)
         assert not stop.is_set(), "a running detached session must keep its poller"
         assert "_notif_poller_parked" not in rec
         rec["running"] = False  # the turn settles
@@ -113,8 +113,8 @@ def test_live_wakeup_schedule_blocks_quiescence(monkeypatch):
     server._sessions["q_sched"] = rec
     try:
         stop, _thread = _start_poller("q_sched", rec)
-        # health: allow HX013 — absence of the stop IS the behaviour under test.
-        time.sleep(0.3)
+        # health: allow HX013 -- absence of the stop IS the behaviour; >= 2 loop strides (take_ready 0.5s) so a stripped predicate cannot hide in the window.
+        time.sleep(1.2)
         assert not stop.is_set(), "a live /loop|/heartbeat schedule must keep the poller alive"
         assert "_notif_poller_parked" not in rec
     finally:
