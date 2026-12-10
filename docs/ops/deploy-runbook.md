@@ -150,3 +150,5 @@ PR must say so in the Rollback section.
   reviewer, who is the only seat allowed to change them.
 - Touch production data (migrations, row edits, credential changes) beyond what the
   card's deploy steps literally say.
+
+This runbook was rehearsed end-to-end (merge, deploy, rollback, restore) by the docs-only drill on card `t_39b03e8b` on 2026-12-10; this very sentence is that drill's change under test.
