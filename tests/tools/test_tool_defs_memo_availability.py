@@ -115,12 +115,16 @@ def test_false_to_true_recovers_on_natural_ttl_expiry(mail_state, clock):
     # Stale-while-revalidate: the expired False verdict answers at once (conservatively: it only
     # still hides the tool) and ONE background refresh re-probes; the flip lands on the next
     # catalog read, once the stale-served list has aged out.
+    before = mail_state["probes"]
     assert _names(get_tool_definitions(**kwargs)) == {ANCHOR}
-    assert mail_state["probes"] == 1  # the caller paid nothing; the refresh is what re-probes
     wait_until(lambda: registry_mod.get_cached_check_fn_result(mail_state["check_fn"]) is True,
                what="background refresh to land the recovered verdict")
     clock.now += registry_mod._CHECK_FN_GRACE_REUSE_SECONDS + 1
     assert _names(get_tool_definitions(**kwargs)) == {ANCHOR, MAIL}
+    # The caller paid nothing at the scheduling-point read and exactly ONE background refresh
+    # re-probed. Counted after the awaited landing: an inline count at the scheduling point read
+    # the drainer thread's increment without synchronizing (measured flake at -P 6).
+    assert mail_state["probes"] - before == 1
 
 
 def test_memo_hits_within_verdict_ttl(mail_state, clock, monkeypatch):
@@ -345,7 +349,14 @@ def test_grace_verdict_reuse_bounds_failing_probes_and_ends_with_the_grace(mail_
     for _ in range(15):  # 15 reads over 7.5 s, all inside the grace window
         assert MAIL in _names(get_tool_definitions(**kwargs))
         clock.now += 0.5
-    assert mail_state["probes"] - before == 2  # one probe per 5 s, not one per read
+    # Awaited bound, not an inline exact count. The first background probe always lands (awaited);
+    # at most ONE more can schedule inside the window: an early-landing re-stamp lets a later read
+    # go stale again, a late-landing one covers the rest of the window itself (measured: delta 1
+    # and delta 2 both occur legitimately at -P 6, so exact-2 would await a count that never
+    # fires). The regression this pins is one probe per read, which would count 15 here.
+    wait_until(lambda: mail_state["probes"] - before >= 1,
+               what="the first grace-window background refresh")
+    assert mail_state["probes"] - before <= 2  # one probe per ~5 s reuse window, not one per read
 
     clock.now = start + grace - 1
     assert MAIL in _names(get_tool_definitions(**kwargs))
