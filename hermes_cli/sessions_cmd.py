@@ -1096,6 +1096,51 @@ def _cmd_clean_markers(args, *, persistence=None):
         print(f"✓ Cleared {report.rows_affected} row(s).")
 
 
+def _cmd_reclaim_reasoning(args, *, persistence=None):
+    """Report or reclaim the duplicate reasoning_content column copies (t_3e2947b0).
+
+    Read-only without ``--apply``: the apply IS the operator's approval, so a plain run only
+    prices the reclaim. Batched writes resume cleanly; committed batches stand after an interrupt."""
+    admin, db_path = _store_admin(persistence)
+    if admin is None or db_path is None:
+        print("This storage backend does not expose the session store file.")
+        return 1
+    estimate = admin.estimate_reasoning_duplicates()
+    rows = int(estimate["rows"])
+    if rows == 0:
+        print("✓ No duplicate reasoning_content copies — this store is already on the one-copy encoding.")
+        return 0
+    mb = int(estimate["bytes"]) / (1024 * 1024)
+    if not getattr(args, "apply", False):
+        print(f"Found {rows:,} duplicate reasoning_content copies ({mb:.1f} MB) in {db_path}.")
+        print("Nothing written. Re-run with --apply to NULL the duplicate column (lossless: readers "
+              "re-derive it on load), then `hermes sessions optimize` with all writers stopped to "
+              "return the space to the disk.")
+        return 0
+    if not getattr(args, "yes", False):
+        refused = _confirm_or_exit_code(
+            f"Rewrite {rows:,} rows (~{mb:.1f} MB reclaimed at the next VACUUM). Proceed? [y/N] ")
+        if refused is not None:
+            return refused
+    if not getattr(args, "force", False):
+        # Same holder scan the other store-rewriting verbs run: resumed sessions in a live writer
+        # hold CAS digests over the pre-reclaim row and would adopt their rows once.
+        refusal = admin.held_refusal(command="reclaim-reasoning")
+        if refusal:
+            print(refusal)
+            return 1
+    print(f"Reclaiming {rows:,} duplicate reasoning_content copies…")
+    try:
+        result = admin.reclaim_reasoning_duplicates(batch_rows=getattr(args, "batch_rows", 5000))
+    except (sqlite3.Error, OSError) as e:
+        print(f"Error: reclaim did not complete ({e}). Committed batches stand; re-run to resume.")
+        return 1
+    print(f"✓ NULLed {int(result['rows_reclaimed']):,} duplicate copies "
+          f"(~{int(result['bytes_reclaimed']) / (1024 * 1024):.1f} MB) in {result['batches']} batch(es).")
+    print("  Run `hermes sessions optimize` (VACUUM) with every Hermes writer stopped to return the space.")
+    return 0
+
+
 _BACKFILL_LABELS = {"backfill": "Rebuilding index"}
 _COUNTED_PHASES = frozenset({*_BACKFILL_LABELS, "teardown"})
 
@@ -1468,6 +1513,7 @@ _DB_HANDLERS = {
     "archive": partial(_cmd_prune_or_archive, action="archive"), "unpin": partial(_cmd_pin, pinning=False),
     "retitle-skills": _cmd_retitle_skills, "browse": _cmd_browse, "optimize": _cmd_optimize,
     "clean-markers": _cmd_clean_markers, "optimize-storage": _cmd_optimize_storage,
+    "reclaim-reasoning": _cmd_reclaim_reasoning,
     "repair-routing": _cmd_repair_routing, "repair-prompts": _cmd_repair_prompts, "stats": _cmd_stats,
     "refresh-prompts": _cmd_refresh_prompts,
 }

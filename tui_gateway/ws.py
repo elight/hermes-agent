@@ -16,6 +16,8 @@ import threading
 import time
 from typing import Any, Callable
 
+import perf_telemetry
+
 from tui_gateway import server
 from agent import loop_stall
 from agent.message_sanitization import _sanitize_surrogates
@@ -171,6 +173,8 @@ class WSTransport:
     """Per-connection WS transport. ``write`` is safe from any thread *other than* the loop thread owning the
     socket (pool workers marshal onto the loop and block on the future); from the loop thread itself it would
     deadlock, so it detects that and fires-and-forgets. Loop-thread callers needing completion use ``write_async``."""
+
+    perf_proto = "ws"  # ADR-293 record tag; conn falls back to this transport's peer label
 
     def __init__(self, ws: Any, loop: asyncio.AbstractEventLoop, *, peer: str = "unknown",
                  auth_identity: dict | None = None) -> None:
@@ -574,6 +578,7 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
         nonlocal dispatch_crashes
         req_id = req.get("id") if isinstance(req, dict) else None
         req_method = req.get("method") if isinstance(req, dict) else None
+        _t_perf = perf_telemetry.now()  # ADR-293: covers queue + handler + reply write (None = gate off)
         # dispatch() may schedule long handlers on the pool; it returns None then and the worker
         # writes the response itself via transport.write (a separate thread, so that is the safe
         # path). Inline handlers return the response dict, written here from the loop.
@@ -585,10 +590,12 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
             _log.exception("ws dispatch crash peer=%s id=%s method=%s", peer, req_id, req_method)
             await _reply(_error(-32603, "internal error", req_id), "send_failed_after_dispatch_crash",
                          "ws dispatch-crash reply send failed peer=%s id=%s method=%s", peer, req_id, req_method)
+            perf_telemetry.finish_ws(_t_perf, req, {"error": {"code": -32603}}, transport)
             return
         if resp is not None:
             await _reply(resp, "send_failed_after_response",
                          "ws response send failed peer=%s id=%s method=%s", peer, req_id, req_method)
+        perf_telemetry.finish_ws(_t_perf, req, resp, transport)
 
     async def _dispatch_concurrent_read(req: Any) -> None:
         async with concurrent_read_slots:

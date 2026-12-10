@@ -5,19 +5,32 @@ Extracted from ``hermes_cli.web_server``; app state and helpers are late-bound t
 :mod:`hermes_cli.web_deps` (cycle-safe, monkeypatch-friendly).
 """
 
+import base64
 import concurrent.futures
 import importlib
+import ipaddress
+import json
 import logging
 import re
 import asyncio
 import os
 import sys
 import time
+from collections import deque
+from collections.abc import Mapping
+from dataclasses import asdict, is_dataclass
+from datetime import date, datetime, time as _time_type, timedelta
+from decimal import Decimal
+from enum import Enum
+from types import GeneratorType
+from uuid import UUID
 from fastapi import APIRouter
 from hermes_cli.web_deps import LateState, late
 from hermes_cli.web_server_gateway import _display_system_platform
 from starlette.concurrency import run_in_threadpool
+from starlette.responses import Response
 from fastapi import HTTPException, Request
+from pydantic import BaseModel, SecretBytes, SecretStr
 from gateway.status import (
     derive_gateway_busy, derive_gateway_drainable, normalize_updated_at, parse_active_agents,
     profile_platforms_from_multiplexer, resolve_gateway_liveness,
@@ -32,7 +45,7 @@ from hermes_constants import get_process_hermes_home, profile_name_for_home
 from hermes_cli.web_models import CuratorPause, LearningNodeRef, LearningNodeEdit, DebugShareRequest
 from hermes_cli.web_routers._common import config_scoped_to_thread, destructive_profile, scoped_to_thread
 from hermes_cli.web_routers.status_public import redact_status_for_unverified
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Any, Dict, Optional
 
 _log = logging.getLogger("hermes_cli.web_server")
@@ -46,6 +59,7 @@ _config_profile_scope = late("_config_profile_scope", "hermes_cli.web_server_pro
 _dashboard_local_update_managed_externally = late("_dashboard_local_update_managed_externally", "hermes_cli.web_server_files")
 _default_hermes_root_is_opt_data = late("_default_hermes_root_is_opt_data", "hermes_cli.web_server_files")
 _load_configured_gateway_platforms = late("_load_configured_gateway_platforms", "hermes_cli.web_server_gateway")
+_configured_gateway_platforms_cached = late("_configured_gateway_platforms_cached", "hermes_cli.web_server_gateway")
 _probe_gateway_health = late("_probe_gateway_health", "hermes_cli.web_server_gateway")
 _require_token = late("_require_token")
 _resolve_profile_dir = late("_resolve_profile_dir", "hermes_cli.web_server_profiles")
@@ -67,6 +81,14 @@ _session_db_path_for_profile = late("_session_db_path_for_profile", "hermes_cli.
 
 
 _STATUS_ACTIVE_SESSIONS_TIMEOUT = 0.75
+#: Collapse window for the per-poll session-list read. Every surface (dashboard, portal
+#: probes, connection checks) polls ``/api/status``, and each poll used to open the session
+#: DB and re-run the window query in an AnyIO worker (t_faaafaf3 GIL capture: rich-list row
+#: rebuild under the workers measured ~3.6 % of busy GIL at poll rate). A count at most this
+#: old is the same class of staleness the 0.75 s timeout already tolerates — the value was
+#: 0-or-real per request, now it is 0-or-at-most-one-window-old-real.
+_ACTIVE_SESSIONS_CACHE_TTL = 2.0
+_ACTIVE_SESSIONS_CACHE: dict[str, Any] = {"key": None, "ts": 0.0, "value": None}
 _GATEWAY_HEALTH_ROUTE_TIMEOUT = 1.0
 _HEALTHY_PLATFORM_STATES = {"connected", "running", "ok"}
 
@@ -99,16 +121,30 @@ def _count_status_active_sessions() -> int:
 
 
 async def _status_active_sessions() -> int:
+    fn = _count_status_active_sessions
+    # The counter reads the ACTIVE profile scope's store (a ``?profile=`` poll counts a
+    # different DB than a plain poll), so the scoped store path rides in the key and a
+    # warm entry can never answer another scope's poll. Producer identity in the key
+    # keeps per-case monkeypatching of the counter a cache miss (the topology cache's
+    # pattern).
+    key = (fn, str(_session_db_path_for_profile(None)))
+    cache = _ACTIVE_SESSIONS_CACHE
+    if cache["key"] == key and cache["value"] is not None \
+            and time.monotonic() - cache["ts"] < _ACTIVE_SESSIONS_CACHE_TTL:
+        return cache["value"]
     try:
-        return await asyncio.wait_for(
-            run_in_threadpool(_count_status_active_sessions),
+        value = await asyncio.wait_for(
+            run_in_threadpool(fn),
             timeout=_STATUS_ACTIVE_SESSIONS_TIMEOUT)
     except TimeoutError:
         _log.debug("/api/status active session count exceeded %.2fs; returning 0",
                    _STATUS_ACTIVE_SESSIONS_TIMEOUT)
+        return 0  # a failure stays per-request: never pin 0 for a whole window
     except Exception as exc:
         _log.debug("/api/status active session count unavailable: %s", exc)
-    return 0
+        return 0
+    cache.update(key=key, value=value, ts=time.monotonic())
+    return value
 
 
 @router.get("/api/ssh/ownership")
@@ -327,7 +363,7 @@ async def _resolve_gateway_status(profile_dir: Optional[Path], health_url) -> di
     remote_health_body: dict | None = liveness.health_body
 
     try:
-        configured = await run_in_threadpool(_load_configured_gateway_platforms)
+        configured = await run_in_threadpool(_configured_gateway_platforms_cached)
     except Exception:
         configured = None
 
@@ -588,6 +624,139 @@ def _webapp_caller_signed_out(request: Request, verified: bool) -> bool:
             and bool(getattr(request.app.state, "auth_required", False)))
 
 
+def _status_json_default(obj: Any) -> Any:
+    """``json.dumps(default=)`` hook replacing FastAPI's ``jsonable_encoder`` walk.
+
+    Branch order mirrors the installed encoder's ladder (fastapi 0.133.1
+    ``encoders.py``: BaseModel ``model_dump(mode="json")`` -> dataclass -> Enum ->
+    dates -> PurePath -> Mapping -> list-likes incl. ``deque``/generators ->
+    ``ENCODERS_BY_TYPE`` incl. ``SecretStr``/``SecretBytes`` masked via ``str()`` ->
+    ``dict(obj)``/``vars``), so shared shapes serialize byte-identically. Where the
+    encoder would raise and 500 a public liveness probe this hook degrades instead:
+    binary ``bytes`` go base64 (the encoder's ``bytes.decode()`` raises), and
+    ``range``/slots-only objects fall to ``str(obj)`` (the encoder raises
+    ``ValueError``). Dict keys never reach this hook — ``json.dumps`` does not
+    consult ``default`` for keys — see ``_status_json_key``.
+    """
+    if isinstance(obj, BaseModel):
+        try:
+            return obj.model_dump(mode="json", by_alias=True)
+        except ValueError:
+            pass  # unserializable field value: degrade like any other stray type
+    if is_dataclass(obj) and not isinstance(obj, type):
+        return asdict(obj)
+    if isinstance(obj, Enum):
+        return obj.value
+    if isinstance(obj, (datetime, date, _time_type)):
+        return obj.isoformat()
+    if isinstance(obj, timedelta):
+        return obj.total_seconds()
+    if isinstance(obj, (PurePath, UUID)):
+        return str(obj)
+    if isinstance(obj, (SecretStr, SecretBytes)):
+        # str() yields the mask ("**********"); the vars() fallback would leak the value.
+        return str(obj)
+    if isinstance(obj, Decimal):
+        # decimal_encoder's rule: int when there is no fractional part, else float.
+        exponent = obj.as_tuple().exponent
+        return int(obj) if isinstance(exponent, int) and exponent >= 0 else float(obj)
+    if isinstance(obj, re.Pattern):
+        return obj.pattern
+    if isinstance(obj, (ipaddress.IPv4Address, ipaddress.IPv6Address,
+                        ipaddress.IPv4Network, ipaddress.IPv6Network)):
+        return str(obj)
+    if isinstance(obj, (set, frozenset, deque, GeneratorType)):
+        return list(obj)
+    if isinstance(obj, bytes):
+        try:
+            return obj.decode()
+        except UnicodeDecodeError:
+            return base64.b64encode(obj).decode("ascii")
+    if isinstance(obj, Mapping):  # the encoder's dict(obj) probe, done without an exception
+        return dict(obj)
+    dict_attrs = getattr(obj, "__dict__", None)
+    if isinstance(dict_attrs, dict):
+        return dict_attrs
+    return str(obj)
+
+
+# str/int/float/bool/None are the only objects json.dumps accepts as dict keys.
+_JSON_NATIVE_KEYS = (str, int, float, bool)
+
+
+def _status_json_key(key: Any) -> Any:
+    """Encode one dict key through the ladder's typed branches.
+
+    ``json.dumps`` never consults ``default=`` for keys, so the encoder's recursive
+    key walk has to be reproduced here for the slow path in ``_status_json_bytes``.
+    A key the old pipeline could not turn into a JSON-native scalar either (e.g. a
+    tuple key: the encoder encodes it to a list, then dies on unhashability) is
+    returned unchanged, so ``json.dumps`` raises the same ``TypeError`` the old
+    pipeline raised instead of inventing bytes it never produced.
+    """
+    if isinstance(key, _JSON_NATIVE_KEYS) or key is None:
+        return key
+    if isinstance(key, (Enum, datetime, date, _time_type, timedelta, PurePath, UUID,
+                        Decimal, re.Pattern, SecretStr, SecretBytes,
+                        ipaddress.IPv4Address, ipaddress.IPv6Address,
+                        ipaddress.IPv4Network, ipaddress.IPv6Network)):
+        encoded = _status_json_default(key)
+    elif isinstance(key, bytes):
+        try:
+            encoded = key.decode()
+        except UnicodeDecodeError:
+            return key
+    else:
+        return key
+    if isinstance(encoded, _JSON_NATIVE_KEYS) or encoded is None:
+        return encoded
+    return key
+
+
+def _status_json_encode_keys(node: Any) -> Any:
+    """Copy-on-write key normalization (slow path only — a tree without exotic keys
+    never pays for it). Rebuilds containers instead of mutating them: status values
+    come out of shared TTL caches and must not be rewritten in place."""
+    if isinstance(node, dict):
+        return {_status_json_key(k): _status_json_encode_keys(v) for k, v in node.items()}
+    if isinstance(node, (list, tuple, deque)):
+        return [_status_json_encode_keys(v) for v in node]
+    return node
+
+
+def _status_json_bytes(payload: Any) -> bytes:
+    """Serialize exactly as Starlette's ``JSONResponse.render`` does (same flags), but
+    through ``_status_json_default`` instead of the ``jsonable_encoder`` pre-pass.
+
+    Hot path is a single ``json.dumps`` with the hook — no Python walk, and the hook
+    is consulted only for the exotic values the C encoder refuses. The one failure
+    mode the hook cannot cover is a non-native dict key: it raises ``TypeError``
+    before a byte is written, so the threadpool-only retry encodes every key through
+    the same ladder and re-renders. Keys even that leaves non-native (tuple) raise
+    again — exactly where FastAPI's own pipeline raised too.
+    """
+    try:
+        text = json.dumps(payload, default=_status_json_default, ensure_ascii=False,
+                          allow_nan=False, indent=None, separators=(",", ":"))
+    except TypeError:
+        text = json.dumps(_status_json_encode_keys(payload), default=_status_json_default,
+                          ensure_ascii=False, allow_nan=False, indent=None,
+                          separators=(",", ":"))
+    return text.encode("utf-8")
+
+
+def _render_status_response(payload: Any) -> Response:
+    """Build the HTTP answer for ``/api/status`` — called via ``run_in_threadpool``.
+
+    Returning a finished ``Response`` makes FastAPI skip ``serialize_response`` for the
+    route: the ``jsonable_encoder`` recursion over the dict tree and the ``json.dumps``
+    used to run on the event loop, which the RCA for the busy-fleet ``/api/status``
+    timeouts measured holding a multi-second slice of the busy GIL on MainThread — the
+    same loop that serves the desktop session WebSocket.
+    """
+    return Response(content=_status_json_bytes(payload), media_type="application/json")
+
+
 @router.get("/api/status")
 async def get_status(profile: Optional[str] = None,
                      request: Request = None):  # type: ignore[assignment]  # None when awaited in-process
@@ -710,8 +879,12 @@ async def get_status(profile: Optional[str] = None,
         if not verified:
             redact_status_for_unverified(status)
         if signed_out:
-            return {key: value for key, value in status.items() if key in _WEBAPP_SIGNED_OUT_STATUS_KEYS}
-        return status
+            status = {key: value for key, value in status.items() if key in _WEBAPP_SIGNED_OUT_STATUS_KEYS}
+        if request is None:
+            # In-process callers (awaited directly, no ASGI request) never passed through
+            # serialize_response in the first place — keep handing them the dict.
+            return status
+        return await run_in_threadpool(_render_status_response, status)
     finally:
         if status_scope is not None:
             status_scope.__exit__(*sys.exc_info())
