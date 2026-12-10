@@ -537,6 +537,7 @@ These are set automatically by the Docker terminal backend when `proxy.enabled: 
 | `MATRIX_SESSION_SCOPE` | Matrix session scope for project rooms: `auto`, `room`, or `thread` (default: `auto`) |
 | `MATRIX_ALLOW_ROOM_MENTIONS` | Allow outbound `@room` mentions to notify all room members (default: `false`) |
 | `MATRIX_ROOM_MENTION_WAKE` | Count an inbound room-wide `@room` (`m.mentions.room`) as a mention of the bot (default: `true`) |
+| `MATRIX_STRICT_MENTIONS` | Additionally treat a plain `@name` / `@name:domain` token as an address (bare-word prose never wakes in either mode; MSC3952 `m.mentions.user_ids` and matrix.to pills always address the bot; default: `false`) |
 | `MATRIX_AUTO_THREAD` | Auto-create threads for room messages (default: `true`). Does not apply to rooms auto-classified as DMs (2 or fewer joined members) — those follow `MATRIX_DM_AUTO_THREAD` instead. |
 | `MATRIX_DM_AUTO_THREAD` | Auto-create threads for DM messages in Matrix (default: `false`) |
 | `MATRIX_DM_MENTION_THREADS` | Create a thread when bot is `@mentioned` in a DM (default: `false`) |

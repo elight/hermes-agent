@@ -182,6 +182,20 @@ def _normalize_matrix_bang_command(text: str) -> str:
 # Reply fallback prefix: "> <@alice:example.org> quoted\n> more\n\nactual reply".
 _MATRIX_REPLY_FALLBACK_PILL_RE = re.compile(r"^>\s*<(@[^>]+)>\s*(.*)$")
 
+# strict_mentions (t_f63f2201): the opt-in @localpart address needs an @sigil, never the
+# bare word. The token is ``@localpart`` optionally followed by a ``:domain`` (any non-space
+# run, per the card's ``@localpart(:domain)?``); the trailing lookahead rejects longer
+# localparts (@hermes-agent / @hermes2 are not @hermes). The leading lookbehind rejects an
+# @ embedded in a larger token — ``user@hermes`` (host addressing in ops prose) and
+# ``https://ex.com/@hermes/page`` are not addresses of us (review r1, 2026-12-10). URL
+# separators join the blocked class (review r2): ``?a=@hermes``/``#frag=@hermes``/``%``
+# in a pasted link is prose, not an address. ``+`` stays deliberately open so
+# ``hello+@hermes`` (URL-encoded space) still addresses us.
+# A full-MXID body match has its own leg.
+_MATRIX_STRICT_SIGIL_HEAD = r"(?<![\w./=&?#%])"
+_MATRIX_STRICT_SIGIL_TAIL = r"(?![\w-])"
+_MATRIX_STRICT_SIGIL_CACHE: dict[str, re.Pattern] = {}  # per-localpart compiles (bounded by fleet size)
+
 
 def _extract_reply_fallback(body: str) -> tuple[Optional[str], Optional[str]]:
     """Return (quoted_text, author_mxid) from the inline reply fallback; author from the first-line pill."""
@@ -766,6 +780,10 @@ class MatrixAdapter(BasePlatformAdapter):
         # every room-wide ping into N simultaneous answers, so it is switchable per profile.
         self._room_mention_wake: bool = self._extra_truthy(
             config, "room_mention_wake", "MATRIX_ROOM_MENTION_WAKE", "true")
+        # strict_mentions (t_f63f2201): drop the bare-word localpart wake; only explicit
+        # mentions (m.mentions pills / @sigil tokens) count. Default off = legacy behavior.
+        self._strict_mentions: bool = self._extra_truthy(
+            config, "strict_mentions", "MATRIX_STRICT_MENTIONS", "false")
         # Bare-handle mention resolution: per-room member cache (MSC3952 mentions need full MXIDs).
         self._bare_mention_members: dict[str, dict[str, float | dict[str, list[str]]]] = {}
         self._bare_mention_members_ttl_seconds = _env_number(
@@ -3035,18 +3053,45 @@ class MatrixAdapter(BasePlatformAdapter):
     def _is_bot_mentioned(
         self, body: str, formatted_body: Optional[str] = None, mention_user_ids: Optional[list] = None) -> bool:
         """True if the bot is mentioned; ``m.mentions.user_ids`` (MSC3952) is authoritative
-        even when the body has no ``@bot`` text (pills may live only in formatted_body)."""
+        even when the body has no ``@bot`` text (pills may live only in formatted_body).
+        Default (fleet contract 2026-12-09): full MXID, m.mentions, or a matrix.to pill.
+        ``strict_mentions=true`` additionally accepts an explicit ``@localpart(:domain)?``
+        sigil token in body or formatted_body, left/right bounded so an ``@`` embedded in
+        an e-mail or URL is not an address; the bare-word localpart clause is gone in BOTH
+        modes (t_f63f2201). ``@room`` is decided by ``room_mention_wake`` in
+        ``_content_mentions_bot``."""
         if mention_user_ids and self._user_id and self._user_id in mention_user_ids:
             return True
         if not body and not formatted_body:
             return False
         if self._user_id and self._user_id in body:
             return True
+        if self._strict_mentions:
+            localpart = self._user_localpart()
+            if localpart:
+                sigil = self._strict_sigil_re(localpart)
+                if sigil.search(body) or (formatted_body and sigil.search(formatted_body)):
+                    return True
+            return bool(formatted_body and self._user_id and f"matrix.to/#/{self._user_id}" in formatted_body)
         # Fleet contract (Evan, 2026-12-09, ALL-room storm): the only addresses that wake a
         # seat are the full MXID in the body, an MSC3952 m.mentions.user_ids entry, a
         # matrix.to pill (below), and @room (room_mention_wake, the sole broadcast).
         # Bare localpart words ("pm", "ops") and bare @name tokens are not addresses.
+        # strict_mentions=true opts back into the bare @localpart token (never the bare word).
         return bool(formatted_body and self._user_id and f"matrix.to/#/{self._user_id}" in formatted_body)
+
+    @staticmethod
+    def _strict_sigil_re(localpart: str) -> re.Pattern:
+        """Compiled bounded ``@localpart(:domain)?`` matcher for ``strict_mentions``
+        (cached per localpart); an ``@`` preceded by a word char or token punctuation
+        (``. / = & ? # %``) is embedded in a larger token and does not match."""
+        compiled = _MATRIX_STRICT_SIGIL_CACHE.get(localpart)
+        if compiled is None:
+            compiled = re.compile(
+                _MATRIX_STRICT_SIGIL_HEAD + "@" + re.escape(localpart)
+                + r"(?::\S+)?" + _MATRIX_STRICT_SIGIL_TAIL, re.IGNORECASE)
+            _MATRIX_STRICT_SIGIL_CACHE[localpart] = compiled
+        return compiled
 
     def _is_requests_authority(self, sender: str) -> bool:
         """Case-insensitive authority check. A full MXID entry matches exactly; a bare localpart
@@ -3371,6 +3416,7 @@ def interactive_setup() -> None:
 _YAML_BRIDGE = (  # (yaml key, env var, kind) for apply_yaml_bridge
     ("require_mention", "MATRIX_REQUIRE_MENTION", "lower"), ("process_notices", "MATRIX_PROCESS_NOTICES", "lower"),
     ("room_mention_wake", "MATRIX_ROOM_MENTION_WAKE", "lower"),
+    ("strict_mentions", "MATRIX_STRICT_MENTIONS", "lower"),
     ("session_scope", "MATRIX_SESSION_SCOPE", "lower"), ("auto_thread", "MATRIX_AUTO_THREAD", "lower"),
     ("dm_mention_threads", "MATRIX_DM_MENTION_THREADS", "lower"),
     ("allowed_users", "MATRIX_ALLOWED_USERS", "csv"), ("free_response_rooms", "MATRIX_FREE_RESPONSE_ROOMS", "csv"),
