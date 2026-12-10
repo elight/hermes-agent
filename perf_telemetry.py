@@ -1,0 +1,361 @@
+"""Per-request perf telemetry (ADR-293): knob-gated round-trip records on a dedicated log file.
+
+Evan asked for round-trip logging of every API operation and websocket message so server-side
+hotspots can be found after the fact ("a fuckton of small requests can tip the scales" — the
+per-caller frequency attribution is why raw records exist and why ``conn`` is required). The
+contract lives in elight/llmbox ``docs/adr/ADR-293-perf-telemetry-two-artefacts-knob-gated-log-always-on-metrics.md``;
+this module implements the raw-log half (Decisions 1-6). The always-on metrics half (Decision 7)
+hangs off the same completion points: every record funnels through :func:`emit`, which is where a
+metrics increment would join — do not widen the call sites.
+
+Gate (Decision 1, final ruling 2026-12-09): the env knob ``HERMES_PERF_TELEMETRY`` (truthy) is the
+SOLE trigger, parsed at import like ``HERMES_RPC_SLOW_MS``. ``logging.level`` plays no role in
+either direction. With the gate off the hot path costs one boolean: hooks call :func:`now` (returns
+``None`` when disabled, no clock read, no field work) and every ``finish_*`` helper no-ops on a
+``None`` stamp.
+
+Emission (Decision 3): single logfmt lines on the dedicated ``hermes.telemetry`` logger, routed
+through the existing hermes_logging queue listener into its OWN capped rotating file
+``perf-telemetry.log`` — never stdout (it is the stdio-TUI JSON-RPC channel), never sharing
+agent.log's rotation budget. Every line starts with ``ts=<RFC3339Nano UTC>Z``; the house
+``%(asctime)s`` prefix is not that field, so the handler gets its own formatter, and the line
+passes through the house ``agent.redact`` redaction so secrets are covered on every field value.
+
+Granularity (Decision 2): one record per request/response pair; a stream contributes ONE aggregate
+at close (``ttfb_ms``/``ms``/``frames``), never a record per frame.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+import threading
+import time
+from typing import Any
+
+from utils.env import env_var_enabled
+
+# Parsed at import (same convention as rpc_metrics' _SLOW_MS); tests monkeypatch this attribute.
+ENABLED = env_var_enabled("HERMES_PERF_TELEMETRY")
+
+TELEMETRY_LOGGER_NAME = "hermes.telemetry"
+LOG_FILENAME = "perf-telemetry.log"
+# Independent rotation budget (Decision 3): sized like gui.log, never shared with agent.log.
+_MAX_BYTES = 10 * 1024 * 1024
+_BACKUPS = 5
+
+_LOGGER = logging.getLogger(TELEMETRY_LOGGER_NAME)
+_INSTALL_LOCK = threading.Lock()
+_installed = False
+# Counts swallowed emit failures (never logged: see emit's last-resort except). Read by tests/diagnostics.
+_EMIT_FAILED = 0
+
+# ── op normalization (part of the contract) ─────────────────────────────────
+# Query strings never ride (auth/session tokens live in them); high-cardinality path segments
+# fold to "*" so route cardinality cannot eat the file's cap.
+_QUERY_SPLIT = re.compile(r"[?#]")
+_PROFILE_PREFIX_RE = re.compile(r"^/p/[^/]+(?=/|$)")
+_MODEL_SLUG_RE = re.compile(r"^(/v1/models)/[^/]+")
+# Numeric ids, hex/uuid-ish tokens (>=16 chars of hex/dash), minted session keys
+# (``\d{8}_\d{6}_[0-9a-f]{6}``), and opaque relay/turn hex ids all read as dynamic.
+_DYNAMIC_SEGMENT_RE = re.compile(r"^(?:\d+|[0-9a-fA-F][0-9a-fA-F-]{15,}|\d{8}_\d{6}_[0-9a-f]{6})$")
+
+
+def normalize_op(path: str) -> str:
+    """``path`` as an ``op`` value: no query string, dynamic segments folded to ``*``."""
+    path = _QUERY_SPLIT.split(path, 1)[0] or "/"
+    path = _PROFILE_PREFIX_RE.sub("/p/*", path)
+    path = _MODEL_SLUG_RE.sub(r"\1/*", path)
+    segments = path.split("/")
+    folded = ["*" if seg and _DYNAMIC_SEGMENT_RE.match(seg) else seg for seg in segments]
+    out = "/".join(folded)
+    return out if out.startswith("/") else "/" + out
+
+
+def ts_utc(created: float) -> str:
+    """``time.time()`` value as the Decision 3 ``ts`` field (RFC3339Nano UTC, Z suffix)."""
+    from datetime import UTC, datetime
+
+    seconds = int(created)
+    micro = round((created - seconds) * 1_000_000)
+    if micro >= 1_000_000:  # a float round can spill into the next second; carry, don't emit 6 digits of 9s+1
+        seconds, micro = seconds + 1, micro - 1_000_000
+    stamp = datetime.fromtimestamp(seconds, UTC).strftime("%Y-%m-%dT%H:%M:%S")
+    return f"{stamp}.{micro:06d}Z"
+
+
+class TelemetryLogfmtFormatter(logging.Formatter):
+    """Line: ``ts=<producer time> `` + the redacted logfmt message. No ``%(asctime)s`` prefix.
+
+    Applies the house ``agent.redact`` secret redaction and control-char (record-forgery)
+    scrubbing to every field value; the ADR calls out that the plain
+    ``RedactingFormatter(_LOG_FORMAT)`` line does NOT satisfy the ts-keyed contract.
+    """
+
+    def format(self, record: logging.LogRecord) -> str:
+        # Control chars (record-forgery guard) on the message, then house redaction on the
+        # composed line; the ts key matches no secret pattern and is kept verbatim.
+        from agent.redact import _LOG_UNSAFE_CHARS  # lazy: circular at module load
+
+        safe = _LOG_UNSAFE_CHARS.sub(" ", record.getMessage())
+        return f"ts={ts_utc(record.created)} {_redact_line(safe)}"
+
+
+def _redact_line(line: str) -> str:
+    from agent.redact import redact_log_urls, redact_sensitive_text  # lazy: circular at module load
+
+    return redact_log_urls(redact_sensitive_text(line))
+
+
+def install(log_dir: Any = None) -> bool:
+    """Attach the capped rotating file handler to ``hermes.telemetry`` (idempotent).
+
+    Runs on the first emit, not at import: importing the module in a test or CLI must not create
+    log files. Uses ``hermes_logging._add_rotating_handler`` so the record rides the existing
+    queue listener (emitting threads never block on the rotation lock) and keeps its own rotation
+    budget. Returns False when the log dir cannot be prepared — telemetry then stays silent
+    rather than falling back to stdout, which on the stdio sidecar is the JSON-RPC channel.
+    """
+    global _installed
+    if _installed:
+        return True
+    with _INSTALL_LOCK:
+        if _installed:
+            return True
+        try:
+            from pathlib import Path
+
+            import hermes_logging
+
+            if log_dir is not None:
+                directory = Path(log_dir)
+                directory.mkdir(parents=True, exist_ok=True)
+            else:
+                directory = hermes_logging.mkdir_under_hermes_home(
+                    hermes_logging.get_hermes_home() / "logs")
+            hermes_logging._add_rotating_handler(  # house seam (ADR-293 card): shared queue listener
+                directory / LOG_FILENAME,
+                level=logging.INFO,
+                max_bytes=_MAX_BYTES,
+                backup_count=_BACKUPS,
+                formatter=TelemetryLogfmtFormatter(),
+                log_filter=hermes_logging._ComponentFilter((TELEMETRY_LOGGER_NAME,)),
+            )
+            # Records must reach the queue without walking root's other handlers: on the stdio
+            # sidecar a root StreamHandler (--verbose) would print telemetry into the JSON-RPC
+            # channel. The shared QueueHandler (installed by _add_rotating_handler above) is
+            # attached directly and propagation is cut.
+            qh = next((h for h in logging.getLogger().handlers
+                       if getattr(h, "_hermes_queue", False)), None)
+            if qh is not None:
+                _LOGGER.propagate = False
+                _LOGGER.addHandler(qh)
+            # Own effective level so the knob works regardless of the global level (Decision 1):
+            # this changes the TELEMETRY logger only, never the root logger.
+            _LOGGER.setLevel(logging.INFO)
+        except Exception:  # health: allow BLE001 -- install is best-effort; a missing log dir must silence telemetry, never crash the server
+            return False
+        _installed = True
+        return True
+
+
+def now() -> float | None:
+    """Monotonic stamp for a starting exchange, or ``None`` when the gate is off.
+
+    ``None`` must be threaded to the matching ``finish_*`` call; every helper no-ops on it, so a
+    disabled gate costs one attribute read plus a function call on the hot path.
+    """
+    return time.monotonic() if ENABLED else None
+
+
+def emit(*, proto: str, surface: str, op: str, conn: str, kind: str = "request",
+         ms: float | None = None, status: Any = None, **extra: Any) -> None:
+    """Write one Decision-3 record. Never raises: telemetry must not break the reply it measures."""
+    if not ENABLED:
+        return
+    try:
+        if not _installed and not install():
+            return
+        parts = [f"proto={proto}", f"surface={surface}", f"op={_value(op)}"]
+        if ms is not None:
+            parts.append(f"ms={ms:.2f}")
+        parts.append(f"conn={_value(conn)}")
+        parts.append(f"kind={kind}")
+        if status is not None:
+            parts.append(f"status={_value(status)}")
+        for key, val in extra.items():
+            if val is not None:
+                parts.append(f"{key}={_value(val)}")
+        _LOGGER.info(" ".join(parts))
+    except Exception:  # health: allow BLE001 -- last-resort boundary (rpc_metrics doctrine): accounting must never fail the reply it measures
+        global _EMIT_FAILED
+        _EMIT_FAILED += 1  # counted, not logged: a failing emit must not spawn a log-write loop
+
+
+def _value(val: Any) -> str:
+    """logfmt value: whitespace-safe (quoted), never empty."""
+    text = str(val)
+    if not text:
+        return '"empty"'
+    if " " in text or "=" in text:
+        return '"' + text.replace('"', "'") + '"'
+    return text
+
+
+# ── transport identity (proto + conn tags) ──────────────────────────────────
+
+
+def _proto_of(transport: Any) -> str:
+    return getattr(transport, "perf_proto", None) or "stdio"
+
+
+def _conn_of(transport: Any) -> str:
+    conn = getattr(transport, "perf_conn", None)
+    if conn is None:
+        conn = getattr(transport, "_peer", None) or f"pid{os.getpid()}"
+    return str(conn)
+
+
+def _peers_of(transport: Any) -> int | None:
+    """FanoutTransport peer count (mirror trap: one response, N peers — record once, note N)."""
+    peers = getattr(transport, "_peers", None)
+    if peers is None or getattr(transport, "perf_proto", None) != "fanout":
+        return None
+    return len(peers)
+
+
+def _rpc_status(resp: Any) -> str:
+    return "error" if isinstance(resp, dict) and "error" in resp else "ok"
+
+
+def _method_of(req: Any) -> str:
+    if isinstance(req, dict):
+        method = req.get("method")
+        if isinstance(method, str) and method:
+            return method[:200]
+        return "<invalid-request>"
+    return "<invalid-request>"
+
+
+# ── completion helpers (one per hook; all no-op on a None stamp) ────────────
+
+
+def emit_error(*, proto: str, surface: str, op: str, conn: str,
+               ms: float | None = None, status: Any = "error") -> None:
+    """A malformed/pre-method failure (JSON-RPC parse error): kind=error, never kind=request."""
+    emit(proto=proto, surface=surface, op=op, conn=conn, kind="error", ms=ms, status=status)
+
+
+def finish_stdio(t0: float | None, req: Any, resp: Any) -> None:
+    """Stdio JSON-RPC exchange closed (entry.py wrote the response, or it was a notification)."""
+    if t0 is None:
+        return
+    if resp is None:
+        if isinstance(req, dict) and req.get("id") is None:
+            emit(proto="stdio", surface="tui_gateway.rpc", op=_method_of(req),
+                 conn=f"pid{os.getpid()}", kind="event-count")
+        return
+    emit(proto="stdio", surface="tui_gateway.rpc", op=_method_of(req),
+         conn=f"pid{os.getpid()}", ms=(time.monotonic() - t0) * 1000.0,
+         status=_rpc_status(resp))
+
+
+def finish_ws(t0: float | None, req: Any, resp: Any, transport: Any) -> None:
+    """WS JSON-RPC inline lane: the reply was written by ``handle_ws`` after ``dispatch`` returned.
+
+    A ``None`` resp with an id means the pool lane owns this exchange — nothing is recorded here;
+    :func:`finish_pool` fires when the worker writes the reply (which for a long handler is
+    minutes later: closing at dispatch return would report ~0 ms for exactly the slowest methods).
+    """
+    if t0 is None:
+        return
+    if resp is None:
+        if isinstance(req, dict) and req.get("id") is None:
+            emit(proto=_proto_of(transport), surface="tui_gateway.rpc", op=_method_of(req),
+                 conn=_conn_of(transport), kind="event-count")
+        return
+    peers = _peers_of(transport)
+    emit(proto=_proto_of(transport), surface="tui_gateway.rpc", op=_method_of(req),
+         conn=_conn_of(transport), ms=(time.monotonic() - t0) * 1000.0,
+         status=_rpc_status(resp), peers=peers)
+
+
+def finish_pool(t0_submit: float | None, method: str, transport: Any, resp: Any) -> None:
+    """Pool-lane RPC closed AT THE RESPONSE WRITE (rpc_dispatch ``run()``, after ``t.write``).
+
+    ``t0_submit`` is the dispatch-time stamp, so ``ms`` covers queue + handler + write — the
+    full round trip for exchanges whose reply arrives long after dispatch returned.
+    """
+    if t0_submit is None:
+        return
+    peers = _peers_of(transport)
+    emit(proto=_proto_of(transport), surface="tui_gateway.rpc", op=_method_of({"method": method}),
+         conn=_conn_of(transport), ms=(time.monotonic() - t0_submit) * 1000.0,
+         status=_rpc_status(resp), peers=peers)
+
+
+def finish_http(t0: float | None, *, surface: str, path: str, route: str | None,
+                conn: str, status: Any, streaming: bool = False,
+                proto: str = "http") -> None:
+    """ASGI (dashboard/uvicorn) request closed. Streaming responses (SSE push lanes) are counted,
+    never timed at header time — an SSE response returning fast says nothing about the stream."""
+    if t0 is None:
+        return
+    op = route if route else normalize_op(path)
+    if streaming:
+        emit(proto=proto, surface=surface, op=op, conn=conn, kind="event-count", status=status)
+        return
+    emit(proto=proto, surface=surface, op=op, conn=conn,
+         ms=(time.monotonic() - t0) * 1000.0, status=status)
+
+
+def finish_relay(t0: float | None, transport: Any, action: Any, status: str) -> None:
+    """Relay outbound round trip settled (send stamp → future resolve / timeout / failure).
+
+    Takes the raw ``action``/transport so a disabled gate does no field work at all (Decision 1):
+    op extraction and the conn tag happen strictly after the ``t0 is None`` check.
+    """
+    if t0 is None:
+        return
+    op = str(action.get("op") or "<no-op>") if isinstance(action, dict) else "<no-op>"
+    conn = f"{getattr(transport, '_platform', '?')}:{getattr(transport, '_bot_id', '?')}"
+    emit(proto="relay", surface="relay", op=op, conn=conn,
+         ms=(time.monotonic() - t0) * 1000.0, status=status)
+
+
+def finish_stream(t0: float | None, *, proto: str, surface: str, op: str, conn: str,
+                  first_byte_s: float | None, frames: int, status: Any = "ok") -> None:
+    """One aggregate record per stream (Decision 2): never per frame."""
+    if t0 is None:
+        return
+    now_s = time.monotonic()
+    emit(proto=proto, surface=surface, op=op, conn=conn, kind="stream",
+         ms=(now_s - t0) * 1000.0, status=status,
+         ttfb_ms=None if first_byte_s is None else first_byte_s * 1000.0,
+         frames=frames)
+
+
+def note_turn_stream_closed(segments: Any, sid: str, session: dict, *,
+                            error_retained: bool = False) -> None:
+    """Stream aggregate for one tui_gateway prompt turn, from its :class:`TurnSegments` cursor.
+
+    Called where the turn's cursor is popped (prompt_turn finally). ``segments`` may already have
+    been superseded by a newer turn's cursor — the caller only invokes this for the cursor it
+    popped, so a stale cursor never reports.
+    """
+    if not ENABLED:
+        return
+    transport = session.get("transport")
+    t0_s = getattr(segments, "t0_s", None)
+    first_delta_s = getattr(segments, "first_delta_s", None)
+    finish_stream(
+        t0_s,
+        proto=_proto_of(transport), surface="tui_gateway.turn", op="turn",
+        conn=sid or _conn_of(transport),
+        # TurnSegments stores absolute monotonic stamps; finish_stream takes elapsed-seconds.
+        first_byte_s=None if (t0_s is None or first_delta_s is None)
+        else max(0.0, first_delta_s - t0_s),
+        frames=int(getattr(segments, "deltas", 0)),
+        status="error" if error_retained else "ok",
+    )
