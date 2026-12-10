@@ -393,6 +393,21 @@ class _ComponentFilter(logging.Filter):
         return canonical_logger_name(record.name).startswith(self._prefixes)
 
 
+class _NotTelemetryFilter(logging.Filter):
+    """Rejects ADR-293 perf-telemetry records on the unfiltered general logs.
+
+    The shared QueueListener hands every enqueued record to every handler, and agent.log/errors
+    log carry no component filter — per-request telemetry lines would otherwise eat agent.log's
+    rotation budget. ``perf_telemetry.install`` attaches the matching accept-side filter to the
+    dedicated perf-telemetry.log handler; together the two keep the stream's budget separate."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return canonical_logger_name(record.name) != "hermes.telemetry"
+
+
+_EXCLUDE_TELEMETRY = _NotTelemetryFilter()
+
+
 # Logger name prefixes per component; used by _ComponentFilter and ``hermes logs --component``.
 COMPONENT_PREFIXES = {
     # ``plugins.platforms``: messaging adapters that migrated out of
@@ -499,7 +514,8 @@ def setup_logging(
         _add_rotating_handler(
             log_dir / filename, level=lvl, max_bytes=size, backup_count=count,
             formatter=RedactingFormatter(_LOG_FORMAT),
-            log_filter=_ComponentFilter(COMPONENT_PREFIXES[component]) if component else None,
+            log_filter=_ComponentFilter(COMPONENT_PREFIXES[component]) if component
+            else _EXCLUDE_TELEMETRY,
         )
 
     if _WINDOWS_CLH_FALLBACK and not _fallback_warned:

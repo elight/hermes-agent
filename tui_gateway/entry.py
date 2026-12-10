@@ -19,6 +19,7 @@ from tui_gateway._env import env_float
 from tui_gateway._stdin_recovery import handle_spurious_eof
 
 from tui_gateway import server
+import perf_telemetry
 from tui_gateway.event_replay import replay_epoch
 from tui_gateway.server import _CRASH_LOG, _err, dispatch, resolve_skin, write_json
 from tui_gateway.transport import TeeTransport
@@ -395,12 +396,16 @@ def _serve():
         line = raw.strip()
         if not line:
             continue
+        _t_perf = perf_telemetry.now()  # ADR-293: per-exchange round trip (None = knob off)
         try:
             req = json.loads(line)
         except json.JSONDecodeError:
             _write_or_exit(
                 {"jsonrpc": "2.0", "error": {"code": -32700, "message": "parse error"}, "id": None},
                 "parse-error-response write failed (broken stdout pipe)")
+            perf_telemetry.emit_error(proto="stdio", surface="tui_gateway.rpc",
+                                      op="<parse-error>", conn=f"pid{os.getpid()}",
+                                      ms=None if _t_perf is None else (time.monotonic() - _t_perf) * 1000.0)
             continue
 
         method = req.get("method") if isinstance(req, dict) else None
@@ -420,6 +425,7 @@ def _serve():
         if resp is not None:
             _write_or_exit(
                 resp, f"response write failed for method={method!r} (broken stdout pipe)")
+        perf_telemetry.finish_stdio(_t_perf, req, resp)
 
 
 if __name__ == "__main__":
