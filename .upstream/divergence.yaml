@@ -68,6 +68,11 @@ entries:
     intent: divergence-guard step lives in the house gate; an upstream edit could delete the step
     area: upstream-guard
     date: 2026-12-07
+  - path: .woodpecker/gate.yaml
+    card: t_d1ee6fe9
+    intent: check step judges nmm-targeted PRs against nmm (fork-sync PRs false-red against main)
+    area: deploy-gates
+    date: 2026-12-08
   - path: hermes_cli/deploy_gate.py
     card: t_c5701324
     intent: pre-merge deploy gate refuses merges without a go verdict + green CI at head
@@ -114,11 +119,26 @@ entries:
     intent: spawns deferred while the assignee profile is parked (no doomed worker burns)
     area: kanban-dispatch
     date: 2026-12-06
+  - path: hermes_cli/kanban_db_dispatch/pr_hold.py
+    card: t_08f15124
+    intent: active_pr hold lifts on merged/closed PRs; a green orphaned PR is auto-routed to review, a stuck one escalates visibly
+    area: kanban-dispatch
+    date: 2026-12-09
+  - path: tests/hermes_cli/test_kanban_pr_hold.py
+    card: t_08f15124
+    intent: regression suite for the PR-hold release/route/escalate policy (the t_c5701324 ready-forever family)
+    area: kanban-dispatch
+    date: 2026-12-09
   - path: hermes_cli/kanban_db_respawn_guard.py
     card: t_fce58510
     intent: an owner-wire loss is infrastructure, not a worker failure — respawn, do not block
     area: kanban-dispatch
     date: 2026-12-05
+  - path: hermes_cli/kanban_db_respawn_guard.py
+    card: t_3ed53b2b
+    intent: repeated owner-attach deaths on one card are spaced by one short per-card backoff window
+    area: kanban-dispatch
+    date: 2026-12-08
   - path: hermes_cli/kanban_worker_client.py
     card: t_fce58510
     intent: worker exits 79 on owner-wire loss so kanban books it as infrastructure (t_fce58510)

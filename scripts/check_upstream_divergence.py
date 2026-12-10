@@ -120,10 +120,21 @@ def _ci(root: Path, args: argparse.Namespace, ledger: list[ud.Entry]) -> int:
     if not base_sha:
         print("✗ divergence gate: PR record carries no base sha — cannot measure the diff")
         return 1
+    # The CI clone has the PR ref and its history, not main's newer tip (card
+    # t_97702c9c): fetch the base first, or every behind-main branch dies at the
+    # diff with `Invalid revision range` before this gate states a verdict.
     try:
-        touched = ud.changed_files(root, base_sha, sha)
+        ud.ensure_revision(root, base_sha)
     except ud.LedgerError as exc:
-        print(f"✗ divergence gate: cannot diff PR head against its base: {exc}")
+        print(f"✗ divergence gate: {exc}")
+        return 1
+    note = ud.base_position_note(root, base_sha, sha)
+    if note:
+        print(note)
+    try:
+        touched = ud.pr_changed_files(root, base_sha, sha)
+    except ud.LedgerError as exc:
+        print(f"✗ divergence gate: cannot diff the PR against its merge base: {exc}")
         return 1
     hits = ud.intersect(ledger, touched)
     if not hits:

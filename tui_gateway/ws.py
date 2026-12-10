@@ -16,6 +16,8 @@ import threading
 import time
 from typing import Any, Callable
 
+import perf_telemetry
+
 from tui_gateway import server
 from agent import loop_stall
 from agent.message_sanitization import _sanitize_surrogates
@@ -127,6 +129,25 @@ _WS_ANSWER_METHODS = frozenset({"clarify.lock"})
 # alias is one row here, and a second `if` in the read loop is how the two drift apart. ``ping``'s
 # payload mirrors the registered handler in tui_gateway/methods_voice.py.
 _WS_READER_HEARTBEAT_RESULTS: dict[str, dict] = {"gateway.ping": {"ok": True}, "ping": {"pong": True}}
+# Server-side dead-peer backstop for the legs PROTOCOL keepalives cannot prove dead. Three layers of
+# liveness exist and the outer two lied on 2026-12-06: the KERNEL leg stayed ESTAB for hours
+# (SO_KEEPALIVE/_disable_nagle, and kernel TCP_USER_TIMEOUT from #178, only speak to the kernel —
+# over the overlay the local daemon ACKs on the far side's behalf), and the WEBSOCKET-PROTOCOL layer
+# was healthy too: uvicorn's own ping ran at its 20/20 default (the event loop sat idle-in-epoll in
+# 191/243 sampled dumps, so pings fired on cadence) across ~500 cycles with zero keepalive closes —
+# every ping was ANSWERED. A pong is emitted by the peer's transport stack, not its app: the far
+# clients' stacks were alive and auto-ponging while the far APPS had abandoned those legs in a
+# reconnect storm (one desktop: ~17 open abandoned legs; serve_threads 109→213 in 3h as every leg
+# pinned a session + notification poller and no teardown ever ran). Only app-level silence proves
+# the PEER GONE. Every client shape covered by the heartbeat table pings on a healthy leg
+# (gateway.ping ~15s desktop/web, bare ping 3-20s Vory), so a transport that has proven it pings
+# (``ping_seen``) and then receives NOTHING for this long is app-plane dead: close it and let the
+# existing teardown/detach/reattach machinery run. Clients that never ping are never closed by this
+# (pre-fix behaviour preserved). ``dashboard.ws_ping_idle_s``, config-only — no HERMES_* env for
+# non-secret behaviour (AGENTS.md); 0 disables (the kill switch).
+_WS_PING_IDLE_S = server._ws_dashboard_setting("ws_ping_idle_s", 120.0)
+# Watchdog wake cadence; worst-case detection is _WS_PING_IDLE_S + this.
+_WS_PING_IDLE_CHECK_S = 5.0
 
 
 def _answers_open_request(req: Any) -> bool:
@@ -153,6 +174,8 @@ class WSTransport:
     socket (pool workers marshal onto the loop and block on the future); from the loop thread itself it would
     deadlock, so it detects that and fires-and-forgets. Loop-thread callers needing completion use ``write_async``."""
 
+    perf_proto = "ws"  # ADR-293 record tag; conn falls back to this transport's peer label
+
     def __init__(self, ws: Any, loop: asyncio.AbstractEventLoop, *, peer: str = "unknown",
                  auth_identity: dict | None = None) -> None:
         self._ws = ws
@@ -163,6 +186,12 @@ class WSTransport:
         #: and for the ``user_id`` the agent is built with (``server._session_auth_user_id``).
         self.auth_identity = auth_identity
         self.desktop_local = False
+        #: Heartbeat-idle watchdog (``_heartbeat_idle_watchdog``): instant of the last inbound frame on
+        #: this leg, and whether a heartbeat (``gateway.ping`` or Vory's bare ``ping``,
+        #: ``_WS_READER_HEARTBEAT_RESULTS``) ever arrived. Only a proven-pinging client can be closed
+        #: for silence; a healthy one refreshes ``last_inbound`` at least every ~20s.
+        self.last_inbound = time.monotonic()
+        self.ping_seen = False
         #: The client label this peer announced (``client.capabilities`` ``client``, unknown kind removed);
         #: None until it does. Self-declared, attribution only.
         self.client_identity: dict | None = None
@@ -183,6 +212,12 @@ class WSTransport:
         # One socket close per transport: the send-deadline path and abort() both reach for a 1011,
         # and under load both fire — latched on the loop thread so the peer gets a single close frame.
         self._close_scheduled = False
+
+    def note_inbound(self, *, ping: bool = False) -> None:
+        """Stamp the read lane's receive: any inbound frame proves the far app is alive and sending."""
+        self.last_inbound = time.monotonic()
+        if ping:
+            self.ping_seen = True
 
     def _on_loop(self) -> bool:
         try:
@@ -394,6 +429,42 @@ def _disable_nagle(ws: Any) -> None:
         _log.debug("ws TCP_NODELAY skip: %s", exc)
 
 
+def _start_ping_watchdog(transport: WSTransport) -> asyncio.Task | None:
+    """Spawn the heartbeat-idle watchdog unless disabled (``dashboard.ws_ping_idle_s`` = 0)."""
+    if _WS_PING_IDLE_S <= 0:
+        return None
+    return asyncio.create_task(_heartbeat_idle_watchdog(transport))
+
+
+def _cancel_ping_watchdog(watchdog: asyncio.Task | None) -> None:
+    if watchdog is not None:
+        watchdog.cancel()
+
+
+async def _heartbeat_idle_watchdog(transport: WSTransport) -> None:
+    """Close a proven-pinging transport whose inbound traffic died (see ``_WS_PING_IDLE_S``).
+
+    A healthy pinging client refreshes ``last_inbound`` on its heartbeat cadence (``gateway.ping``
+    ~15s, Vory ``ping`` <=20s); an app-abandoned leg — transport stack alive and auto-ponging
+    uvicorn's protocol pings, app gone — never sends an APP frame again. Non-ping clients are never
+    reaped here. If the loop itself
+    stalled past the deadline, a healthy client has already hit its own 45s silence deadline and
+    reconnected, so closing the stale leg is still the right move (resume re-binds + cancels the orphan
+    reap under the existing grace machinery)."""
+    while not transport._closed:
+        await asyncio.sleep(_WS_PING_IDLE_CHECK_S)
+        if transport._closed or not transport.ping_seen:
+            continue
+        silent_s = time.monotonic() - transport.last_inbound
+        if silent_s >= _WS_PING_IDLE_S:
+            _log.warning("ws heartbeat idle peer=%s silent=%.0fs idle_s=%.0fs — closing leg",
+                         transport._peer, silent_s, _WS_PING_IDLE_S)
+            # 1011 as with a uvicorn protocol-ping keepalive timeout; the reason lands in the log
+            # (_close_socket passes only the code on the wire, as everywhere in this module).
+            await transport._close_socket(1011, "heartbeat idle")
+            return
+
+
 def _authority_connection(ws: Any, transport: WSTransport, auth_identity: dict | None, operator: bool):
     """The session-authority connection for this socket (route scope, else app state), or None
     when this backend has no authority and requests go to the legacy ``server.dispatch``."""
@@ -473,6 +544,7 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
 
     pending: asyncio.Queue = asyncio.Queue(maxsize=_WS_DISPATCH_QUEUE_MAX)
     dispatcher: asyncio.Task | None = None
+    ping_watchdog: asyncio.Task | None = None
     concurrent_reads: set[asyncio.Task] = set()
     started_reads: set[asyncio.Task] = set()
     concurrent_read_slots = asyncio.Semaphore(_WS_CONCURRENT_READ_LIMIT)
@@ -506,6 +578,7 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
         nonlocal dispatch_crashes
         req_id = req.get("id") if isinstance(req, dict) else None
         req_method = req.get("method") if isinstance(req, dict) else None
+        _t_perf = perf_telemetry.now()  # ADR-293: covers queue + handler + reply write (None = gate off)
         # dispatch() may schedule long handlers on the pool; it returns None then and the worker
         # writes the response itself via transport.write (a separate thread, so that is the safe
         # path). Inline handlers return the response dict, written here from the loop.
@@ -517,10 +590,12 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
             _log.exception("ws dispatch crash peer=%s id=%s method=%s", peer, req_id, req_method)
             await _reply(_error(-32603, "internal error", req_id), "send_failed_after_dispatch_crash",
                          "ws dispatch-crash reply send failed peer=%s id=%s method=%s", peer, req_id, req_method)
+            perf_telemetry.finish_ws(_t_perf, req, {"error": {"code": -32603}}, transport)
             return
         if resp is not None:
             await _reply(resp, "send_failed_after_response",
                          "ws response send failed peer=%s id=%s method=%s", peer, req_id, req_method)
+        perf_telemetry.finish_ws(_t_perf, req, resp, transport)
 
     async def _dispatch_concurrent_read(req: Any) -> None:
         async with concurrent_read_slots:
@@ -701,10 +776,12 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
             return
 
         dispatcher = asyncio.create_task(_dispatch_loop())
+        ping_watchdog = _start_ping_watchdog(transport)
         while True:
             try:
                 raw = await _unless_dispatch_failed(ws.receive_text())
                 _note_dashboard_client_activity()
+                transport.note_inbound()
             except _SendFailed:
                 raise
             except _WebSocketDisconnect as exc:
@@ -727,6 +804,7 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
                              "ws parse-error reply send failed peer=%s", peer)
                 continue
             if isinstance(req, dict) and req.get("method") in _WS_READER_HEARTBEAT_RESULTS:
+                transport.note_inbound(ping=True)  # any heartbeat shape stamps + arms the idle watchdog
                 req_id = req.get("id")
                 await _reply({"jsonrpc": "2.0", "result": dict(_WS_READER_HEARTBEAT_RESULTS[req["method"]]),
                               "id": req_id}, "send_failed_after_heartbeat",
@@ -737,6 +815,7 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
         pass
     finally:
         _client_left()
+        _cancel_ping_watchdog(ping_watchdog)
         if dispatcher is not None:
             # Finish the in-flight handler and the frames read before the disconnect (as the serial read loop
             # did) before the teardown below parks this transport's sessions. A cancelled connection (server

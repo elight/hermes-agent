@@ -196,6 +196,61 @@ _KANBAN_NOTIFY_KINDS = ("completed", "blocked", "gave_up", "crashed", "timed_out
 # every 0.5s queue timeout cost ~a core at 11 sessions (#108005).
 _KANBAN_POLL_SECONDS = _LOOP_POLL_SECONDS = 5.0
 
+# Poller quiescence while detached (t_ff797608 review round 1, finding 1). Production runs
+# ``dashboard.ws_orphan_reap_grace_s: 0``: detached sessions park for resume forever, the WS-orphan
+# reap returns without scheduling (session_lifecycle ``_schedule_ws_orphan_reap``) and the sweep/TTL
+# reapers are not even armed (session_reaper), so ``_finalize_session`` — the only setter of
+# ``_notif_stop`` — never runs: every disconnect permanently pinned its ``tui-notif-poller`` thread.
+# A detached session whose turn settled and which holds no background work has nothing left for the
+# poller to do — it is exactly the pop-now class the reap path finalizes outright when grace > 0 —
+# so the poller retires itself after a reconnect bridge, and the first live re-attach restarts one
+# (_attach_session_transport → _restart_quiesced_poller). The park itself survives: the session
+# record stays registered and instantly resumable; only the thread stops.
+_POLLER_QUIESCE_DEFAULT_S = 20.0   # bridge when grace=0: survive a client flap without churn
+_POLLER_QUIESCE_CHECK_S = 5.0      # background-work predicate is not free; sample it, not each tick
+
+
+def _poller_quiesce_grace_s() -> float:
+    """Reconnect bridge for poller quiescence: mirrors the WS-orphan reap grace when it is armed, so
+    a session that resumes within the same window never churns a thread pair; grace=0 (park forever)
+    still needs a bridge — the flap cadence, not the reap policy — hence the default."""
+    return _WS_ORPHAN_REAP_GRACE_S if _WS_ORPHAN_REAP_GRACE_S > 0 else _POLLER_QUIESCE_DEFAULT_S
+
+
+def _poller_detached_idle(stop_event: threading.Event, sid: str, session: dict, now: float) -> bool:
+    """True once this session has sat detached-and-idle past the quiesce bridge; arms the stop event
+    and marks the record so the next live attach revives a fresh poller.
+
+    The gate replicates the WS-orphan reap's pop predicate (session_lifecycle ``_reap``): not
+    running, no active delegations, no /loop|/heartbeat schedule to fire, no process notification
+    owed. Anything else must keep its poller — that thread IS the detached session's wake-up and
+    completion-delivery machinery. Checked against re-attach races under ``_sessions_lock`` +
+    ``_session_transport_lock`` (the leaf lock ``_close_sessions_for_transport`` documents)."""
+    if not _ws_session_is_detached(session) or session.get("running"):
+        session.pop("_notif_detached_since", None)
+        return False
+    if _session_has_active_delegations(sid, session) \
+            or _session_owns_live_wakeup_schedule(session) \
+            or _session_owns_pending_process_notification(session):
+        session.pop("_notif_detached_since", None)
+        return False
+    since = session.get("_notif_detached_since")
+    if since is None:
+        session["_notif_detached_since"] = now
+        return False
+    if now - since < _poller_quiesce_grace_s():
+        return False
+    with _sessions_lock, _session_transport_lock:
+        if not _ws_session_is_detached(session):
+            # A resume re-attached inside the bridge window: this poller is serving again.
+            session.pop("_notif_detached_since", None)
+            return False
+        session["_notif_poller_parked"] = True
+    stop_event.set()
+    logger.debug("notif poller quiesced sid=%s (detached-idle past %.0fs bridge)",
+                 sid, _poller_quiesce_grace_s())
+    return True
+
 
 def _notif_release_turn(session: dict) -> None:
     with session["history_lock"]:
@@ -609,6 +664,50 @@ def _kb_poll_board(_kb, slug: str, session_key: str, stray: tuple = (), unreclai
     return texts
 
 
+#: Upper bound on how long the poller board enumeration may serve stale (t_61cb279e).
+#: Every live session carries one ``tui-notif-poller`` thread; a busy-fleet ``py-spy record
+#: --gil`` capture attributed ~40% of the family's GIL-held time to each thread re-running the
+#: identical ``list_boards`` + per-board ``Path.resolve`` sweep on its own tick, the family to
+#: ~1/3 of the interpreter's busy GIL, and ``/api/status`` p95 to the 5 s client wall. The
+#: sweep result depends only on (boards root, ``HERMES_KANBAN_DB`` pin), so one refresh per
+#: TTL window is shared process-wide. New boards surface within TTL + one poll cycle; the
+#: per-board subscription poll and cursor claim stay per-tick, so events on known boards are
+#: never delayed by this cache.
+_KANBAN_BOARD_ENUM_TTL_S = 2.0
+#: Single-slot shared cache, same shape as ``hermes_constants.get_default_hermes_root``'s
+#: one-entry cache: ``((boards_root, db_pin), monotonic deadline, {resolved_db_identity:
+#: slug})``. A benign race lets two pollers both refresh (same result); no torn write.
+_notif_board_enum_cache: tuple | None = None
+
+
+def _clear_notif_board_enum_cache() -> None:
+    global _notif_board_enum_cache
+    _notif_board_enum_cache = None
+
+
+def _notif_poller_board_slugs(_kb) -> dict:
+    """``{resolved_db_identity: slug}`` for every non-archived board, shared across pollers.
+
+    First slug per DB wins (a pinned ``HERMES_KANBAN_DB`` aliases slugs). The identity sweep
+    (``list_boards`` + ``_kb_board_key`` realpath) is the expensive part and is cached for
+    ``_KANBAN_BOARD_ENUM_TTL_S``; the returned dict is read-only by contract.
+    """
+    global _notif_board_enum_cache
+    key = (str(_kb.boards_root()), str(os.environ.get("HERMES_KANBAN_DB") or ""))
+    now = time.monotonic()
+    entry = _notif_board_enum_cache
+    if entry is not None and entry[0] == key and entry[1] > now:
+        return entry[2]
+    unique: dict = {}
+    for slug, resolved in (
+        _kb_board_key(_kb, board_meta)
+        for board_meta in _kb.list_boards(include_archived=False)
+    ):
+        unique.setdefault(resolved, slug)
+    _notif_board_enum_cache = (key, now + _KANBAN_BOARD_ENUM_TTL_S, unique)
+    return unique
+
+
 def _collect_kanban_notifications(session: dict) -> list:
     """Claim unseen terminal kanban events for this session's ``platform="tui"`` subscriptions (``kanban_create``
     auto-subscribes with ``chat_id=HERMES_SESSION_KEY``; no "tui" messaging adapter exists, so this poller is the
@@ -624,16 +723,17 @@ def _collect_kanban_notifications(session: dict) -> list:
     except Exception:
         return []
     try:
-        boards = _kb.list_boards(include_archived=False)
+        unique = _notif_poller_board_slugs(_kb)
     except Exception:
         try:
-            boards = [_kb.read_board_metadata(_kb.DEFAULT_BOARD)]
+            unique = {}
+            for slug, resolved in (
+                _kb_board_key(_kb, meta)
+                for meta in [_kb.read_board_metadata(_kb.DEFAULT_BOARD)]
+            ):
+                unique.setdefault(resolved, slug)
         except Exception:
             return []
-    # dict keyed by resolved DB identity: first slug per DB wins (a pinned HERMES_KANBAN_DB aliases slugs).
-    unique = {}
-    for slug, resolved in (_kb_board_key(_kb, board_meta) for board_meta in boards):
-        unique.setdefault(resolved, slug)
     stray, unreclaimed = _kb_stray_delegate_keys(session, session_key), []
     texts = [t for slug in unique.values() for t in _kb_poll_board(_kb, slug, session_key, stray, unreclaimed)]
     if stray and not unreclaimed:
@@ -886,9 +986,15 @@ def _notification_poller_scoped_loop(stop_event: threading.Event, sid: str, sess
     emitted = session.setdefault("_notification_emitted", set())
     handle = lambda events, deferred: _notif_handle_ready(
         sid, session, events, emitted, process_registry, format_process_notification, deferred)
-    last_kanban_poll = last_loop_poll = 0.0
+    last_kanban_poll = last_loop_poll = last_quiesce_check = 0.0
     while not stop_event.is_set() and not session.get("_finalized"):
         now = time.monotonic()
+        # Detached-idle quiescence (t_ff797608 finding 1): under ws_orphan_reap_grace_s=0 nothing
+        # else will ever stop this thread, and a settled detached session has no work for it.
+        if now - last_quiesce_check >= _POLLER_QUIESCE_CHECK_S:
+            last_quiesce_check = now
+            if _poller_detached_idle(stop_event, sid, session, now):
+                break
         # Completions whose owner process died after this one started (#97202); throttled per profile home.
         async_delegation.maybe_sweep_orphaned_completions(queue)
         # /loop and /heartbeat wakeup drivers: fire a due tick for THIS session while idle (same claim-under-lock
@@ -991,6 +1097,20 @@ def _start_notification_poller(sid: str, session: dict) -> threading.Event:
     _notification_pollers[:] = [(s, th) for (s, th) in _notification_pollers if th.is_alive()] + [(stop, t)]
     t.start()
     return stop
+
+
+def _restart_quiesced_poller(session: dict) -> None:
+    """Revive the poller that ``_poller_detached_idle`` retired while the session sat detached
+    (t_ff797608 finding 1); called by ``_attach_session_transport`` after any successful live
+    attach. No-op unless the park marker is present — fresh sessions and never-quiesced ones are
+    untouched, so exactly one thread pair exists per live session. The retiring thread may still
+    be draining its take_ready tail: both loops dequeue atomically off the same shared queue, so a
+    few-millisecond overlap can double-handle nothing; the old stop event is already set and its
+    loop exits on its next pass."""
+    if not session.pop("_notif_poller_parked", None):
+        return
+    session.pop("_notif_detached_since", None)
+    session["_notif_stop"] = _start_notification_poller(_lifecycle_own_sid(session), session)
 
 
 def _hud_surface_note(session: dict) -> str:

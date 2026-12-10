@@ -106,6 +106,14 @@ class TestCheapKillFirst:
         (PYTEST_CMDLINE, False),  # `tests/gateway/` is a path component, never a bare token
         ("/usr/bin/python -m pytest gateway/test_cache.py", False),
         ("node dist/tui-gateway.js", False),  # tui-gateway is not the gateway runtime
+        # Bare-`gateway` shapes the canonical matcher reads as live runtime ("bare
+        # `gateway` runs"): a false KILL here SIGKILLs a legacy unit's gateway.
+        ("hermes gateway", True),
+        ("hermes -p ops gateway", True),  # -p selector before the verb
+        ("hermes gateway --profile ops", True),  # --profile selector after the verb
+        ("hermes gateway --replace", True),  # flags-only tail
+        ("/usr/bin/python3 -m hermes_cli.main gateway", True),  # module spelling, no `run`
+        ("docker compose up gateway", False),  # bare `gateway` with NO Hermes entrypoint
     ])
     def test_suspect_predicate_over_holds_runtimes_only(self, cmdline, suspect):
         assert cgroup_cleanup._maybe_gateway_runtime(cmdline) is suspect

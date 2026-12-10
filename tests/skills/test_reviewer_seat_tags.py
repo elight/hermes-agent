@@ -130,10 +130,8 @@ def _skill_body(skill: str) -> str:
     ).read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize("skill", sorted(SKILL_BODY_SEATS))
-def test_skill_body_signed_tags_match_the_loading_profile(skill: str) -> None:
-    profile = SKILL_BODY_SEATS[skill]
-    text = _skill_body(skill)
+def _signed_tag_claims(text: str) -> list[tuple[str, str]]:
+    """Every (convention, tag) pair a body or mirror asserts about signed tags."""
     claims: list[tuple[str, str]] = [
         ("author-arg", m["tag"]) for m in AUTHOR_RE.finditer(text)
     ]
@@ -142,6 +140,26 @@ def test_skill_body_signed_tags_match_the_loading_profile(skill: str) -> None:
         m = EXAMPLE_TAG_RE.match(first_line)
         if m:
             claims.append(("example", m["tag"]))
+    return claims
+
+
+def _assert_no_retired_signed_tags(text: str, where: str) -> None:
+    for retired in RETIRED_REVIEWER_TAGS:
+        assert f"[{retired}]" not in text, (
+            f"{where}: signed tag [{retired}] is retired — principal-engineer is "
+            "the decider seat only and the architect seats live as "
+            "architect-a / architect-b (Evan ruling 2026-12-04)"
+        )
+        assert f"--author {retired}" not in text, (
+            f"{where}: checker example still passes --author {retired}"
+        )
+
+
+@pytest.mark.parametrize("skill", sorted(SKILL_BODY_SEATS))
+def test_skill_body_signed_tags_match_the_loading_profile(skill: str) -> None:
+    profile = SKILL_BODY_SEATS[skill]
+    text = _skill_body(skill)
+    claims = _signed_tag_claims(text)
     assert claims, f"{skill}: body carries no checkable signed-tag convention"
     wrong = [(c, t) for c, t in claims if t != profile]
     assert not wrong, (
@@ -153,13 +171,47 @@ def test_skill_body_signed_tags_match_the_loading_profile(skill: str) -> None:
 
 @pytest.mark.parametrize("skill", sorted(SKILL_BODY_SEATS))
 def test_skill_bodies_never_sign_retired_tags(skill: str) -> None:
-    text = _skill_body(skill)
-    for retired in RETIRED_REVIEWER_TAGS:
-        assert f"[{retired}]" not in text, (
-            f"{skill}: signed tag [{retired}] is retired — principal-engineer is "
-            "the decider seat only and the architect seats live as "
-            "architect-a / architect-b (Evan ruling 2026-12-04)"
-        )
-        assert f"--author {retired}" not in text, (
-            f"{skill}: checker example still passes --author {retired}"
-        )
+    _assert_no_retired_signed_tags(_skill_body(skill), skill)
+
+
+# --- generated website mirrors (card t_9adfb7c7) ------------------------------
+# website/scripts/generate-skill-docs.py mirrors each SKILL.md into
+# website/docs/user-guide/skills/optional/review/. The mirrors are byte-lagged:
+# PR #208 retagged the bodies while the committed pages still taught
+# `[principal-engineer]` / `[architect2]` signatures — the exact E_AUTHOR-killing
+# tags this guard exists to eliminate. test_skill_pages_match_shipped_skills.py
+# compares PATHS only, never content, and the docs drift leg
+# (just docs-check-generated) lives in GitHub Actions lanes this fork leaves
+# queued forever — Woodpecker's ci/woodpecker/manual/gate is the enforced gate.
+# So the body rule runs again HERE, against the mirror text: a page that lags
+# its retagged body reddens both checks, because the mirror embeds the body
+# verbatim.
+
+WEBSITE_MIRROR_DIR = (
+    ROOT / "website" / "docs" / "user-guide" / "skills" / "optional" / "review"
+)
+
+
+def _website_mirror(skill: str) -> str:
+    page = WEBSITE_MIRROR_DIR / f"review-{skill}.md"
+    assert page.is_file(), f"website mirror page missing for {skill}: {page}"
+    return page.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("skill", sorted(SKILL_BODY_SEATS))
+def test_website_mirror_signed_tags_match_the_loading_profile(skill: str) -> None:
+    profile = SKILL_BODY_SEATS[skill]
+    text = _website_mirror(skill)
+    claims = _signed_tag_claims(text)
+    assert claims, f"review-{skill}.md: mirror carries no checkable signed-tag convention"
+    wrong = [(c, t) for c, t in claims if t != profile]
+    assert not wrong, (
+        f"review-{skill}.md: mirror signs as {sorted({t for _, t in claims if t != profile})} "
+        f"at {wrong}, but its skill body loads on profile '{profile}' — the page is a "
+        "stale mirror; re-run website/scripts/generate-skill-docs.py and commit"
+    )
+
+
+@pytest.mark.parametrize("skill", sorted(SKILL_BODY_SEATS))
+def test_website_mirrors_never_sign_retired_tags(skill: str) -> None:
+    _assert_no_retired_signed_tags(_website_mirror(skill), f"review-{skill}.md")

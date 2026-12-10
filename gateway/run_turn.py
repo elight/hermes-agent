@@ -79,89 +79,17 @@ def _tool_call_logger() -> logging.Logger:
 
 
 
-_CONTEXT_OVERFLOW_ERROR_PHRASES = (
-    "context length", "context size", "context window",
-    "maximum context", "token limit", "too many tokens",
-    "reduce the length", "exceeds the limit",
-    "request entity too large", "prompt is too long",
-    "payload too large", "input is too long",
-)
-
 def _unexpected_silence_reply() -> str:
     """Reply when the model returned only a silence marker for a message that needed an answer."""
     return t("gateway.errors.unexpected_silence")
 
 
-def is_context_overflow_failure_result(agent_result: dict, history_len: int) -> bool:
-    """One verdict for "this failed turn is a context overflow", shared by transcript persistence
-    (#1630 skip) and the user-facing reply so the two can never disagree.
-
-    Multi-word phrases (not bare "exceed"/"token") avoid matching "rate limit exceeded" or
-    "invalid authentication token"; a bare 400 only counts on a long session."""
-    if not agent_result.get("failed"):
-        return False
-    if agent_result.get("compression_exhausted"):
-        return True
-    err = str(agent_result.get("error") or "").lower()
-    return any(p in err for p in _CONTEXT_OVERFLOW_ERROR_PHRASES) or ("400" in err and history_len > 50)
-
-
-# Setup/prefix rows rather than conversation: the agent rebuilds its own system prompt, and a
-# transcript meta row is logging-only — neither reaches the model, but both are the head a
-# fail-closed payload keeps.
-_HYGIENE_SETUP_ROLES = ("system", "session_meta")
-
-
-def bound_model_input_without_hygiene(history: list[Any], limit: int) -> list[Any]:
-    """Fail-closed in-context bound for a turn where hygiene has not landed (#111988).
-
-    Keeps the leading ``system``/``session_meta`` setup rows plus the newest tail, total <= ``limit``.
-    Deterministic (the same transcript always yields the same cut) and payload-only: the stored
-    transcript is never touched, so the agent's durable-prefix slice (``history_offset``) is
-    unaffected. Returns ``history`` unchanged — same object — when nothing needs dropping, so the
-    landed-compression and below-the-limit paths stay byte-identical.
-    """
-    if len(history) <= limit:
-        return history
-    head_end = 0
-    while (head_end < len(history) and isinstance(history[head_end], dict)
-           and history[head_end].get("role") in _HYGIENE_SETUP_ROLES):
-        head_end += 1
-    # Always leave room for the newest row: a setup-only payload would answer nothing.
-    head_end = min(head_end, limit - 1)
-    tail_start = len(history) - (limit - head_end)
-    # Never start the kept tail on a tool result: its parent assistant(tool_calls) row is dropped
-    # with it, and an orphaned tool result is an invalid sequence for every provider.
-    while (tail_start < len(history) and isinstance(history[tail_start], dict)
-           and history[tail_start].get("role") == "tool"):
-        tail_start += 1
-    return history[:head_end] + history[tail_start:]
-
-
-def hygiene_no_commit_reason(agent) -> str:
-    """Name WHY a hygiene compression left the session id unchanged with no in-place commit.
-    The terminal ``else`` used to blame "no session_db on the hygiene agent" for every route into it,
-    but that is one of several causes (#71097): an attempt that ABORTED before any commit boundary
-    (lock skip, transient cooldown, summary timeout, codex thread interrupted) leaves
-    ``_last_compression_attempt_in_place`` at ``None``; a DB-less agent is only the case when
-    ``_session_db`` really is missing. Read the per-attempt signals the compressor sets, in that order."""
-    if not bool(getattr(agent, "_last_compression_attempt_recorded", False)):
-        return "compression did not run"
-    lock_skip = getattr(agent, "_compression_skipped_due_to_lock", None)
-    if lock_skip is True or isinstance(lock_skip, str):
-        return "attempt skipped: compression lease held by another process"
-    blocked = getattr(agent, "_compression_blocked_transient", None)
-    if blocked:
-        return f"attempt blocked: {blocked}"
-    if getattr(agent, "_last_compression_attempt_in_place", None) is None:
-        detail = "summary timed out" if getattr(agent, "_last_compression_timed_out", False) else "aborted before commit"
-        warning = getattr(agent, "_last_compression_summary_warning", None)
-        return f"attempt {detail}" + (f": {warning}" if warning else "")
-    if getattr(agent, "_session_db", None) is None:
-        return "no session_db on the hygiene agent"
-    return "in-place commit did not complete"
-
-
+# Re-exported for existing `from gateway.run_turn import ...` callers; the definitions
+# moved to gateway/run_turn_hygiene.py for this file's FILE_LINES ratchet (ADR-293 PR).
+from gateway.run_turn_hygiene import (
+    bound_model_input_without_hygiene, hygiene_no_commit_reason,
+    is_context_overflow_failure_result,
+)
 from gateway.run_turn_prepare import GatewayTurnPrepareMixin
 from gateway.run_background import GatewayBackgroundMixin
 from gateway.run_turn_hygiene import GatewayTurnHygieneMixin
@@ -1284,6 +1212,10 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         starve the loop that runs the normal timeout poll."""
         from gateway.run import _float_env, _watch_gateway_turn_inactivity
         from tools.process_registry import process_registry
+        # ADR-293: gateway-local turn round trip (-z / gateway-hosted turns never reach
+        # tui_gateway prompt_turn; this is their one aggregate). None when the knob is off.
+        import perf_telemetry
+        turn_ctx.perf_t0 = perf_telemetry.now()
         agent_holder, session_key, run_generation = turn_ctx.agent_holder, turn_ctx.session_key, turn_ctx.run_generation
         _agent_timeout, _agent_warning = (
             v if v > 0 else None
@@ -1433,7 +1365,9 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             if done:
                 # Prefer the real result even if the watchdog fired in the same window (the run already
                 # persisted its reply).
-                return worker.executor_task.result()
+                result = worker.executor_task.result()
+                self._perf_note_gateway_turn(turn_ctx, result)  # ADR-293
+                return result
             if worker.agent_timeout is not None:
                 if worker.timeout_fired.is_set():
                     break
@@ -1449,7 +1383,32 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                     ).start()
                     break
             await self._run_agent_backup_interrupt_check(turn_ctx, _interrupt_detected, interrupt_monitor)
+        self._perf_note_gateway_turn(turn_ctx, {"failed": True})  # ADR-293: timed-out/abandoned settle
         return self._run_agent_timeout_result(worker, turn_ctx)
+
+    def _perf_note_gateway_turn(self, turn_ctx: TurnContext, result: Any) -> None:
+        """ADR-293 aggregate for one gateway-local turn (no-op when the knob is off).
+
+        Gateway-hosted turns (-z single-query, platform turns) never pass through
+        tui_gateway.prompt_turn, so this is their only record. The pipeline here sees the
+        settled result, not token frames, hence kind=request with no ttfb/frames — honest
+        about what this seam can observe. Messaging-platform origins are excluded: their
+        wall time is provider transport, not the server-side hotspot this study serves."""
+        t0 = turn_ctx.perf_t0
+        if t0 is None:
+            return
+        import perf_telemetry
+        src = turn_ctx.source
+        # MessageEvent.source carries a Platform enum ("Platform.LOCAL"); normalize to the bare name.
+        platform = str(getattr(src, "platform", "") or "").rsplit(".", 1)[-1].lower() if src is not None else ""
+        if platform and platform not in {"tui", "ws", "desktop", "webui", "cli", "local"}:
+            return  # messaging turn: latency belongs to the provider, not this study
+        ok = not (isinstance(result, dict) and result.get("failed"))
+        perf_telemetry.emit(
+            proto="ws", surface="gateway.turn", op="turn",
+            ms=(time.monotonic() - t0) * 1000.0,
+            conn=f"{platform or 'local'}/{turn_ctx.session_key or turn_ctx.session_id or 'gateway'}",
+            kind="request", status="ok" if ok else "error")
 
     def _run_agent_evict_on_fallback(self, turn_ctx: TurnContext) -> None:
         """Evict the cached agent when a fallback model activated on a SUCCESSFUL run (so /model shows
