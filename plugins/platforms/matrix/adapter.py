@@ -185,7 +185,11 @@ _MATRIX_REPLY_FALLBACK_PILL_RE = re.compile(r"^>\s*<(@[^>]+)>\s*(.*)$")
 # strict_mentions (t_f63f2201): the opt-in @localpart address needs an @sigil, never the
 # bare word. The token is ``@localpart`` optionally followed by a ``:domain`` (any non-space
 # run, per the card's ``@localpart(:domain)?``); the trailing lookahead rejects longer
-# localparts (@hermes-agent / @hermes2 are not @hermes). A full-MXID body match has its own leg.
+# localparts (@hermes-agent / @hermes2 are not @hermes). The leading lookbehind rejects an
+# @ embedded in a larger token — ``user@hermes`` (host addressing in ops prose) and
+# ``https://ex.com/@hermes/page`` are not addresses of us (review r1, 2026-12-10).
+# A full-MXID body match has its own leg.
+_MATRIX_STRICT_SIGIL_HEAD = r"(?<![\w./])"
 _MATRIX_STRICT_SIGIL_TAIL = r"(?![\w-])"
 _MATRIX_STRICT_SIGIL_CACHE: dict[str, re.Pattern] = {}  # per-localpart compiles (bounded by fleet size)
 
@@ -3049,8 +3053,10 @@ class MatrixAdapter(BasePlatformAdapter):
         even when the body has no ``@bot`` text (pills may live only in formatted_body).
         Default (fleet contract 2026-12-09): full MXID, m.mentions, or a matrix.to pill.
         ``strict_mentions=true`` additionally accepts an explicit ``@localpart(:domain)?``
-        sigil token; the bare-word localpart clause is gone in BOTH modes (t_f63f2201).
-        ``@room`` is decided by ``room_mention_wake`` in ``_content_mentions_bot``."""
+        sigil token in body or formatted_body, left/right bounded so an ``@`` embedded in
+        an e-mail or URL is not an address; the bare-word localpart clause is gone in BOTH
+        modes (t_f63f2201). ``@room`` is decided by ``room_mention_wake`` in
+        ``_content_mentions_bot``."""
         if mention_user_ids and self._user_id and self._user_id in mention_user_ids:
             return True
         if not body and not formatted_body:
@@ -3059,8 +3065,11 @@ class MatrixAdapter(BasePlatformAdapter):
             return True
         if self._strict_mentions:
             localpart = self._user_localpart()
-            return bool(localpart and self._strict_sigil_re(localpart).search(body)) or bool(
-                formatted_body and self._user_id and f"matrix.to/#/{self._user_id}" in formatted_body)
+            if localpart:
+                sigil = self._strict_sigil_re(localpart)
+                if sigil.search(body) or (formatted_body and sigil.search(formatted_body)):
+                    return True
+            return bool(formatted_body and self._user_id and f"matrix.to/#/{self._user_id}" in formatted_body)
         # Fleet contract (Evan, 2026-12-09, ALL-room storm): the only addresses that wake a
         # seat are the full MXID in the body, an MSC3952 m.mentions.user_ids entry, a
         # matrix.to pill (below), and @room (room_mention_wake, the sole broadcast).
@@ -3070,11 +3079,14 @@ class MatrixAdapter(BasePlatformAdapter):
 
     @staticmethod
     def _strict_sigil_re(localpart: str) -> re.Pattern:
-        """Compiled ``@localpart(:domain)?`` matcher for ``strict_mentions`` (cached per localpart)."""
+        """Compiled bounded ``@localpart(:domain)?`` matcher for ``strict_mentions``
+        (cached per localpart); an ``@`` preceded by a word char, ``.`` or ``/`` is
+        embedded in a larger token and does not match."""
         compiled = _MATRIX_STRICT_SIGIL_CACHE.get(localpart)
         if compiled is None:
             compiled = re.compile(
-                "@" + re.escape(localpart) + r"(?::\S+)?" + _MATRIX_STRICT_SIGIL_TAIL, re.IGNORECASE)
+                _MATRIX_STRICT_SIGIL_HEAD + "@" + re.escape(localpart)
+                + r"(?::\S+)?" + _MATRIX_STRICT_SIGIL_TAIL, re.IGNORECASE)
             _MATRIX_STRICT_SIGIL_CACHE[localpart] = compiled
         return compiled
 

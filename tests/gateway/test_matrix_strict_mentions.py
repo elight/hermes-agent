@@ -34,6 +34,18 @@ _MENTION_CORPUS = [
     pytest.param("ping @hermes-agent now", None, None, False, False, id="longer-localpart-hyphen-not-us"),
     pytest.param("ping @hermes2 now", None, None, False, False, id="longer-localpart-alnum-not-us"),
     pytest.param("ops@hermes:example.org forwarded this", None, None, True, True, id="sigil-after-punct"),
+    # Embedded sigils (review r1, 2026-12-10): host/e-mail/URL addressing is prose, not an
+    # address to the bot. The full-MXID substring leg (main's hotfix behavior) stays as-is.
+    pytest.param("see x@hermes docs", None, None, False, False, id="embedded-sigil-mid-word"),
+    pytest.param("ssh user@hermes help", None, None, False, False, id="embedded-sigil-ssh-host"),
+    pytest.param("rsync user@hermes:/srv/x now", None, None, False, False, id="embedded-sigil-rsync-path"),
+    pytest.param("see https://ex.com/@hermes/page", None, None, False, False, id="embedded-sigil-url-path"),
+    # Sigil lives only in the HTML (card: body/formatted_body). Spec clients mirror the
+    # mention into body too; this leg covers HTML-only senders. Default mode unchanged.
+    pytest.param("please look", "<em>@hermes</em> take a look", None, True, False,
+                 id="sigil-in-formatted-body"),
+    pytest.param("contact us", '<a href="mailto:ops@hermes.com">email the ops alias</a>', None, False, False,
+                 id="mailto-only-in-formatted-body"),
 ]
 
 
