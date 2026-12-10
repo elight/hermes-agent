@@ -21,8 +21,10 @@ Env vars (config.yaml ``matrix:`` keys alias several — env wins):
   true), MATRIX_APPROVAL_TIMEOUT_SECONDS (default 300), MATRIX_APPROVAL_MENTION_HANDLES /
   approval_mention_handles (comma-separated handles an approval prompt names when the turn
   itself has no requester; default empty); MATRIX_DELIVER_NON_CONVERSATIONAL (default false —
-  gateway lifecycle status like "💾 Self-improvement review:" is dropped at send time; true
-  delivers it as ordinary chat).
+  gateway lifecycle status ("💾" review summaries, "✅/❌" update results, "♻️" restart/online
+  bumps) is dropped at send time; true delivers it as ordinary chat. The "⏳ Working" heartbeat,
+  tool-progress bubbles, interim assistant text, and watcher completions are never dropped here —
+  their display.* knobs keep governing them).
 
 Note: any room with <=2 joined members is auto-classified as a DM (see
 ``_resolve_room_identity``), regardless of ``m.direct`` account data or an explicit room name —
@@ -373,17 +375,16 @@ _BARE_OUTBOUND_MENTION_RE = re.compile(r"(?<![\w/:#])@([0-9A-Za-z._=-]+?)(?![\w/
 _BARE_MENTION_MEMBERS_TTL_SECONDS = 300.0
 
 # Non-conversational status family: gateway lifecycle bumps ("💾 Self-improvement review: …",
-# update results, restart notices), not conversation. Matrix drops these at send time by
+# update results, restart/online notices), not conversation. Matrix drops these at send time by
 # default because shared rooms were receiving machine chatter no display.* knob could
-# silence (t_01d82e41); platforms.matrix.extra.deliver_non_conversational opts back in. The
-# metadata flag is the carrier; the regexes are an upgrade-bridge for traffic predating
-# metadata["non_conversational"]. Deliberately narrower than Discord's history list: the
-# "⏳ Working" heartbeat and "[Background process …]" bumps have their own display knobs, and
-# a send-time drop would silently override them. New emitters must set the metadata flag,
-# not add regexes.
-_MATRIX_NONCONVERSATIONAL_METADATA_KEYS = frozenset({
-    "non_conversational", "non_conversational_history",
-})
+# silence (t_01d82e41); platforms.matrix.extra.deliver_non_conversational opts back in.
+# The carrier is the FAMILY key that gateway.run._non_conversational_metadata sets only for
+# lifecycle sends. A bare ``non_conversational`` tag is deliberately NOT a drop trigger: the
+# gateway composes it around knob-governed lanes too (⏳ "Working" heartbeat, tool-progress
+# bubbles, interim assistant text, "[Background process …]" completions), whose display.* knobs
+# must keep governing delivery. The regexes are an upgrade-bridge for family-shaped traffic
+# predating the family key. New emitters must set the family, not add regexes.
+_MATRIX_NONCONVERSATIONAL_DROP_FAMILIES = frozenset({"lifecycle"})
 _MATRIX_NONCONVERSATIONAL_MESSAGE_PATTERNS = (
     re.compile(r"^\s*💾\s*Self-improvement review:\s+\S[\s\S]*$", re.IGNORECASE),
     # Shorter legacy form still used by background-review test doubles.
@@ -400,11 +401,15 @@ _MATRIX_NONCONVERSATIONAL_MESSAGE_PATTERNS = (
 )
 
 
-def _metadata_marks_nonconversational(metadata: Optional[dict[str, Any]]) -> bool:
-    """True when the gateway explicitly marked this outbound send as lifecycle status."""
+def _metadata_marks_dropped_status_family(metadata: Optional[dict[str, Any]]) -> bool:
+    """True when the gateway marked this send as a status family Matrix drops (``lifecycle``).
+
+    Keyed on the family, never on a bare ``non_conversational`` flag: knob-governed lanes
+    carry that flag too on other platforms, and they must stay under their knobs' control."""
     if not isinstance(metadata, dict):
         return False
-    return any(bool(metadata.get(key)) for key in _MATRIX_NONCONVERSATIONAL_METADATA_KEYS)
+    family = metadata.get("non_conversational_family")
+    return isinstance(family, str) and family in _MATRIX_NONCONVERSATIONAL_DROP_FAMILIES
 
 
 def _looks_like_nonconversational_status(content: str) -> bool:
@@ -1338,16 +1343,17 @@ class MatrixAdapter(BasePlatformAdapter):
         logger.info("Matrix: disconnected")
 
     def _drops_non_conversational_send(self, content: str, metadata: Optional[dict[str, Any]]) -> bool:
-        """True when this outbound send is gateway status chatter and the profile did not opt in.
+        """True when this outbound send is gateway lifecycle status and the profile did not opt in.
 
         A turn-final send (``metadata["notify"]``) is never dropped: the answer always
-        outranks the shape heuristic, even when its text mimics the family. Tagged sends drop
-        by flag; untagged family texts drop only through the upgrade-bridge regexes."""
+        outranks the shape heuristic, even when its text mimics the family. Lifecycle-family
+        sends drop by the family key; untagged family texts drop only through the
+        upgrade-bridge regexes; knob-governed lanes are never dropped here."""
         if self._deliver_non_conversational:
             return False
         if metadata and metadata.get("notify"):
             return False
-        return _metadata_marks_nonconversational(metadata) or _looks_like_nonconversational_status(content)
+        return _metadata_marks_dropped_status_family(metadata) or _looks_like_nonconversational_status(content)
 
     async def send(
         self, chat_id: str, content: str, reply_to: Optional[str] = None,
