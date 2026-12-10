@@ -50,9 +50,13 @@ def _api(endpoint: str, *, query: str | None = None, paginate: bool = False,
     except subprocess.CalledProcessError as exc:
         # 401/403/404 = the login cannot see this repository (wrong profile identity
         # or missing grant), not a transient API failure. Persist only the status
-        # code + endpoint, never gh's stderr (credentials/host details).
+        # code + endpoint, never gh's stderr (credentials/host details). One
+        # exception: the plan-locked rules read below is FEATURE_UNAVAILABLE, not auth.
         denied = re.search(r"HTTP (40[134])", exc.stderr or "")
         if denied:
+            if _plan_locked_rules(endpoint, exc.stderr or ""):
+                raise _GateFeatureUnavailable(
+                    f"HTTP 403 (plan-locked) on {endpoint.split('?')[0]}") from None
             raise _GateAuthError(f"HTTP {denied[1]} on {endpoint.split('?')[0]}") from None
         if exc.returncode == 4:  # gh's authentication-required exit: this profile has no login
             raise _GateAuthError(f"gh has no login for {endpoint.split('?')[0]}") from None
@@ -71,6 +75,29 @@ class _GateAuthError(RuntimeError):
     """gh was refused at HTTP 401/403/404 (or GraphQL returned no repository):
     this profile's login cannot see the repo — an identity problem to fix, not
     an infrastructure blip to retry."""
+
+
+class _GateFeatureUnavailable(RuntimeError):
+    """GitHub refused a read because the *feature* does not exist at the
+    repository's plan tier, not because the login lacks access. The one known
+    case: the branch-rules REST read on a GitHub Free-plan private repo answers
+    403 + 'Upgrade to GitHub Pro …' even for an admin (t_36018e10)."""
+
+
+# The REST branch-rules read, and the exact body GitHub shows when the ruleset
+# feature is plan-locked on a private Free repo.
+_RULES_BRANCH_ENDPOINT = re.compile(r"repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/rules/branches/.+$")
+_PLAN_LOCKED_MARKER = "Upgrade to GitHub Pro"
+
+
+def _plan_locked_rules(endpoint: str, stderr: str) -> bool:
+    """True when gh was refused on the branch-rules endpoint by the Upgrade-to-Pro
+    message — FEATURE_UNAVAILABLE, not auth. Scoped to that endpoint on purpose:
+    the same body anywhere else stays an auth signal, and a repo the login truly
+    cannot read resolves to null in the initial GraphQL fetch and is classified
+    ``auth`` long before this read is attempted."""
+    return (bool(_RULES_BRANCH_ENDPOINT.fullmatch(endpoint.split("?")[0]))
+            and _PLAN_LOCKED_MARKER in stderr)
 
 
 class _GateQueryError(RuntimeError):
@@ -223,6 +250,32 @@ def _collect_pr_merged(receipt: dict, published_pr: str | None, profile_home: st
     return receipt
 
 
+def _rest_required_checks(repo: str, branch: str,
+                          profile_home: str | None) -> tuple[set, bool]:
+    """Repository-required checks from the REST ruleset source, and whether that
+    source was plan-locked.
+
+    A GitHub Free-plan private repo has no ruleset feature at all: the read
+    answers 403 + Upgrade-to-Pro for an admin too (t_36018e10). That is a
+    missing feature, not a missing identity — skip this source and let the
+    GraphQL ``baseRef.branchProtectionRule`` feed the required set alone. Any
+    other refusal propagates unchanged: fail-closed, a repo the login cannot
+    read stays ``auth``.
+    """
+    try:
+        pages = _api(f"repos/{repo}/rules/branches/{quote(branch, safe='')}?per_page=100",
+                     paginate=True, profile_home=profile_home)
+    except _GateFeatureUnavailable:
+        return set(), True
+    required: set = set()
+    for page in pages:
+        for rule in page:
+            if rule["type"] == "required_status_checks":
+                required.update((r["context"], r.get("integration_id"))
+                                for r in rule["parameters"]["required_status_checks"])
+    return required, False
+
+
 def collect_acceptance(contract: str, published_pr: str | None,
                        assignee: str | None = None) -> dict:
     receipt = {"ok": False, "classification": "missing", "head_sha": None,
@@ -254,13 +307,10 @@ def collect_acceptance(contract: str, published_pr: str | None,
             raise ValueError("PR is closed or current head is unavailable")
         protection = (pr.get("baseRef") or {}).get("branchProtectionRule") or {}
         required = {(r["context"], (r.get("app") or {}).get("databaseId")) for r in protection.get("requiredStatusChecks", [])}
-        rules = _api(f"repos/{repo}/rules/branches/{quote(branch, safe='')}?per_page=100",
-                     paginate=True, profile_home=profile_home)
-        for page in rules:
-            for rule in page:
-                if rule["type"] == "required_status_checks":
-                    required.update((r["context"], r.get("integration_id"))
-                                    for r in rule["parameters"]["required_status_checks"])
+        rest_required, plan_locked = _rest_required_checks(repo, branch, profile_home)
+        required.update(rest_required)
+        if plan_locked:
+            receipt["rest_rules_source"] = "plan-locked-skipped"
         receipt["required"] = [{"context": c, "app_id": a} for c, a in sorted(required, key=str)]
         if not required:
             receipt["detail"] = "No repository-required checks are configured; explicitly use a local-only contract for non-CI tasks."

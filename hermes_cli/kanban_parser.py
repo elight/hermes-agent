@@ -311,6 +311,10 @@ _SPECS = [
         _arg("--body", help="Replace the task body"),
         _arg("--priority", type=int, help="Replace the task priority"),
         _arg("--result", help="Backfilled task result text for a done task"),
+        _arg("--completion-contract",
+             help="Rebind the completion contract (operator escape hatch for a "
+                  "contract stuck on an unusable GitHub arm; validated: "
+                  "local-only, pr-merged, OWNER/REPO, or an exact PR URL)"),
         *_STEP_HANDOFF,
     ], help="Edit task fields or recovery fields on an already-completed task"),
     _cmd("block", [

@@ -92,6 +92,34 @@ runbook carries the fleet-specific steps around it.
    shells are fenced from CLI board mutations — plus a comment saying what failed). Do
    not "fix forward" on a failed deploy without a fresh review.
 
+## PR-completion contracts and GitHub plan tiers
+
+A card's completion contract decides what `kanban_complete` proves against GitHub
+(`hermes_cli/kanban_pr_acceptance.py`). Pick the spelling by what the target repo can
+actually prove — the repository-required check set is read from the branch-rules API,
+which GitHub **Free-plan private repos** do not have: even a repo admin gets
+`403 "Upgrade to GitHub Pro or make this repository public to enable this feature."`
+That response is treated as FEATURE_UNAVAILABLE (the GraphQL `branchProtectionRule`
+source keeps feeding required checks), but with no protection configured either, the
+zero-required fail-closed refusal stands and the URL arm can never go green.
+
+| Repo shape | Spell the contract as | Why |
+| --- | --- | --- |
+| Public or paid-plan repo with required checks (`elight/hermes-agent`) | `OWNER/REPO` (binds to the PR URL on first publication) | Exact-head acceptance verifies the repository-required set |
+| Free-plan private repo (`elight/llmbox`, `elight/ops-scripts`) | `pr-merged` | No ruleset/branch-protection feature exists; completion gates on the PR's `mergedAt` alone |
+| No GitHub deliverable | `local-only` | No GitHub gate at all |
+
+A card already bound to a PR URL on a plan-locked repo is not a dead end: from an
+**operator shell** (worker shells are fenced from CLI board mutations) re-spell it:
+
+```bash
+hermes kanban edit <task-id> --completion-contract pr-merged
+```
+
+The value validates through the same `validate_contract` as creation; the rewrite is
+recorded as an `edited` task event, and the next completion attempt follows the new
+arm.
+
 ## The Rollback rule (CI-enforced)
 
 Every PR body carries a `## Rollback` heading with **concrete steps** — at least one
