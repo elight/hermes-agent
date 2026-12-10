@@ -182,10 +182,10 @@ def _normalize_matrix_bang_command(text: str) -> str:
 # Reply fallback prefix: "> <@alice:example.org> quoted\n> more\n\nactual reply".
 _MATRIX_REPLY_FALLBACK_PILL_RE = re.compile(r"^>\s*<(@[^>]+)>\s*(.*)$")
 
-# strict_mentions (t_f63f2201): wakes need an @sigil, never the bare word. The token is
-# ``@localpart`` optionally followed by a ``:domain`` (any non-space run, per the card's
-# ``@localpart(:domain)?``); the trailing lookahead rejects longer localparts
-# (@hermes-agent / @hermes2 are not @hermes). A full-MXID body match has its own leg.
+# strict_mentions (t_f63f2201): the opt-in @localpart address needs an @sigil, never the
+# bare word. The token is ``@localpart`` optionally followed by a ``:domain`` (any non-space
+# run, per the card's ``@localpart(:domain)?``); the trailing lookahead rejects longer
+# localparts (@hermes-agent / @hermes2 are not @hermes). A full-MXID body match has its own leg.
 _MATRIX_STRICT_SIGIL_TAIL = r"(?![\w-])"
 _MATRIX_STRICT_SIGIL_CACHE: dict[str, re.Pattern] = {}  # per-localpart compiles (bounded by fleet size)
 
@@ -3047,10 +3047,10 @@ class MatrixAdapter(BasePlatformAdapter):
         self, body: str, formatted_body: Optional[str] = None, mention_user_ids: Optional[list] = None) -> bool:
         """True if the bot is mentioned; ``m.mentions.user_ids`` (MSC3952) is authoritative
         even when the body has no ``@bot`` text (pills may live only in formatted_body).
-        With ``strict_mentions`` on, ONLY explicit addressing counts: that user-ID list, a
-        full-MXID/``@localpart(:domain)?`` sigil token, or a matrix.to pill — the bare-word
-        localpart clause is dropped (t_f63f2201). ``@room`` is decided by ``room_mention_wake``
-        in ``_content_mentions_bot`` and is untouched here."""
+        Default (fleet contract 2026-12-09): full MXID, m.mentions, or a matrix.to pill.
+        ``strict_mentions=true`` additionally accepts an explicit ``@localpart(:domain)?``
+        sigil token; the bare-word localpart clause is gone in BOTH modes (t_f63f2201).
+        ``@room`` is decided by ``room_mention_wake`` in ``_content_mentions_bot``."""
         if mention_user_ids and self._user_id and self._user_id in mention_user_ids:
             return True
         if not body and not formatted_body:
@@ -3061,9 +3061,11 @@ class MatrixAdapter(BasePlatformAdapter):
             localpart = self._user_localpart()
             return bool(localpart and self._strict_sigil_re(localpart).search(body)) or bool(
                 formatted_body and self._user_id and f"matrix.to/#/{self._user_id}" in formatted_body)
-        localpart = self._user_localpart()
-        if localpart and re.search(r"\b" + re.escape(localpart) + r"\b", body, re.IGNORECASE):
-            return True
+        # Fleet contract (Evan, 2026-12-09, ALL-room storm): the only addresses that wake a
+        # seat are the full MXID in the body, an MSC3952 m.mentions.user_ids entry, a
+        # matrix.to pill (below), and @room (room_mention_wake, the sole broadcast).
+        # Bare localpart words ("pm", "ops") and bare @name tokens are not addresses.
+        # strict_mentions=true opts back into the bare @localpart token (never the bare word).
         return bool(formatted_body and self._user_id and f"matrix.to/#/{self._user_id}" in formatted_body)
 
     @staticmethod

@@ -94,8 +94,9 @@ class TestIsBotMentioned:
     def test_full_user_id_in_body(self):
         assert self.adapter._is_bot_mentioned("hey @hermes:example.org help")
 
-    def test_localpart_in_body(self):
-        assert self.adapter._is_bot_mentioned("hermes can you help?")
+    def test_bare_localpart_no_longer_wakes(self):
+        """Fleet contract (946b982013): prose containing the localpart is not an address."""
+        assert not self.adapter._is_bot_mentioned("hermes can you help?")
 
 
     def test_matrix_pill_in_formatted_body(self):

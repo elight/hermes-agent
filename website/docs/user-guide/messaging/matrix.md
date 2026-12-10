@@ -99,7 +99,7 @@ matrix:
     - "^@telegram_"
     - "^@whatsapp_"
   process_notices: false          # Ignore m.notice by default
-  strict_mentions: false          # Wake only on explicit @mentions, never bare localpart words (default: false)
+  strict_mentions: false          # Also accept bare "@name" as an address; bare words never wake (default: false)
   session_scope: room             # auto|room|thread; room is recommended for project rooms
   auto_thread: true               # Auto-create threads for responses (default: true)
   dm_mention_threads: false       # Create thread when @mentioned in DM (default: false)
@@ -120,7 +120,7 @@ MATRIX_AUTO_THREAD=true
 MATRIX_DM_MENTION_THREADS=false
 MATRIX_REACTIONS=true          # default: true — emoji reactions during processing
 MATRIX_ALLOW_ROOM_MENTIONS=false
-MATRIX_STRICT_MENTIONS=false     # default: false — when true, bare-word localpart never wakes the bot
+MATRIX_STRICT_MENTIONS=false     # default: false — when true, bare "@name" (never bare words) also addresses the bot
 ```
 
 :::tip Disabling reactions
@@ -132,7 +132,7 @@ Hermes sends structured Matrix user mentions for explicit Matrix IDs such as `@a
 :::
 
 :::tip Strict mention addressing
-By default the bot also wakes when its username appears anywhere in a message as a bare word (for example `hermes` in "the hermes deploy looks fine"). In shared multi-bot rooms that wakes bots on unrelated prose. Set `MATRIX_STRICT_MENTIONS=true` (YAML `strict_mentions: true`) to require explicit addressing: an `@name` / `@name:domain` mention token, a real mention pill, or MSC3952 `m.mentions.user_ids`. `@room` broadcasts are unaffected — they stay governed by `MATRIX_ROOM_MENTION_WAKE`.
+Since 2026-12-09 a bare username in prose ("the hermes deploy looks fine") never wakes the bot. By default only a full Matrix ID (`@name:server`), a real mention pill, or MSC3952 `m.mentions.user_ids` address it. Set `MATRIX_STRICT_MENTIONS=true` (YAML `strict_mentions: true`) if a plain `@name` token should count as an address too; bare words stay non-addresses either way. `@room` broadcasts are unaffected — they stay governed by `MATRIX_ROOM_MENTION_WAKE`.
 :::
 
 :::note
