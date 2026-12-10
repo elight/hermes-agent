@@ -660,7 +660,7 @@ class TestGhCliTokenFallback:
     """
 
     @staticmethod
-    def _stub_gh(monkeypatch, *, which: "str | None" = "/usr/bin/gh",
+    def _stub_gh(monkeypatch, *, which: str | None = "/usr/bin/gh",
                  stdout="gho_ambient\n", rc=0, raises=None):
         calls = []
 

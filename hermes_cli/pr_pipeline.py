@@ -228,6 +228,7 @@ def _gh_cli_token() -> Optional[str]:
                 done = subprocess.run(
                     [exe, "auth", "token"], capture_output=True, text=True,
                     timeout=_GH_CLI_TOKEN_TIMEOUT_S, stdin=subprocess.DEVNULL,
+                    check=False,
                 )
                 out = (done.stdout or "").strip()
                 if done.returncode == 0 and out:
