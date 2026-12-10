@@ -68,11 +68,15 @@ runbook carries the fleet-specific steps around it.
    refusing correctly with no verdict on the card.
 
    It checks, against the live board and GitHub: latest reviewer verdict is `go`;
-   GitHub's combined status is `success` at the PR's **current** head; the PR body has
-   `## Rollback` with concrete steps. Exit 0 only when all three hold. Exit 2 refuses
-   with reasons; exit 3 (GitHub or board unreadable) is treated exactly like a refusal —
-   a gate that skips on trouble gates nothing. Paste the `[gate]` evidence lines in a
-   card comment either way.
+   CI is `success` at the PR's **current** head over the union of BOTH GitHub CI
+   sources — legacy commit statuses (where Woodpecker/llmbox posts) and Actions
+   check-runs — worse source wins, and silence in both sources is pending, not
+   green; the PR body has `## Rollback` with concrete steps. Exit 0 only when all
+   three hold. Exit 2 refuses with reasons; exit 3 (GitHub or board unreadable) is
+   treated exactly like a refusal — a gate that skips on trouble gates nothing.
+   Paste the `[gate]` evidence lines in a card comment either way; the CI line
+   names what each source contributed, e.g.
+   `[gate] CI at 5f2e0b5f...: success [statuses: none; check-runs: 2 green (pytest (3.11), pytest (3.12))]`.
 2. **Merge** the reviewed head to `main` (a normal merge — never force-push, never
    rewrite the reviewed branch). Record the merge commit on the card.
 3. **Deploy** following the card's `## Deploy steps`. If the card carries none, stop
