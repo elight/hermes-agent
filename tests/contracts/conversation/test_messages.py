@@ -160,7 +160,10 @@ def test_read_conversation_projection_policy(backend, scope_a):
     assert (wire[1]["api_content"], wire[1]["message_id"], wire[1]["display_metadata"]) == (
         "first ask [exact api bytes]", "tg-1", {"gateway_input_owner": "peer-A"})
     assert wire[0]["reasoning_details"] == [{"type": "text", "text": "r"}] and wire[0]["codex_message_items"] == [{"id": "m1"}]
-    assert wire[6]["reasoning_content"] == "" and "reasoning_content" not in wire[0]
+    # Reasoning storage encoding (t_3e2947b0): on assistant rows an empty (NULL) reasoning_content
+    # beside non-empty reasoning is the stored-once fold marker, so the read model restores the
+    # carrier (wire[0] gains reasoning_content == its reasoning). A STORED "" carrier stays "" (wire[6]).
+    assert wire[6]["reasoning_content"] == "" and wire[0]["reasoning_content"] == "why"
     # Serialized sidecars replay decoded; a stored "[]" is present as []; an empty string is absent (stored NULL).
     assert (wire[6]["reasoning_details"], wire[6]["codex_reasoning_items"]) == ([], [{"id": "r1"}])
     assert "codex_message_items" not in wire[6]

@@ -221,8 +221,29 @@ def intersect(ledger: list[Entry], files: list[str]) -> dict[str, list[Entry]]:
 def changed_files(
     root: Path | str, base: str, head: str, *, git_cmd: Sequence[str] = ("git",)
 ) -> list[str]:
-    """Paths changed between two revisions (``base..head`` two-dot)."""
+    """Paths changed between two revisions (``base..head`` two-dot).
+
+    Only honest when ``base`` is an ancestor of ``head``; otherwise the reversed
+    commits that ``base`` carries appear as if ``head`` had made them. That is the
+    wrong view for a PR verdict — see ``pr_changed_files``.
+    """
     return _git_lines([*git_cmd, "diff", "--name-only", f"{base}..{head}"], root)
+
+
+def pr_changed_files(
+    root: Path | str, base: str, head: str, *, git_cmd: Sequence[str] = ("git",)
+) -> list[str]:
+    """Paths the PR ITSELF changed: ``base...head`` three-dot — since the merge base,
+    exactly GitHub's own "Files changed" view (card t_327591bb).
+
+    A parked PR keeps its merge-base with main while main moves on; two-dot
+    ``base..head`` then reports main's newer commits reversed, and an untouched PR
+    inherits main's ledger-path touches — the ratchet that parked PRs #180 #189 #206
+    #237 #37. With merge-base semantics an additive merge fold (head contains main)
+    passes by construction — the fold commit adds no files of its own — and only a
+    head that rewrites a ledger path in its own diff still trips the annotation gate.
+    """
+    return _git_lines([*git_cmd, "diff", "--name-only", f"{base}...{head}"], root)
 
 
 def merge_side_files(

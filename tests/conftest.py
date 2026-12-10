@@ -263,7 +263,11 @@ if not HOST_LOCK_DIR_AT_CONFTEST_IMPORT:
 # conftest (that is the repo root), and pytest fails a run that loads a
 # non-root conftest carrying ``pytest_plugins`` after startup (e.g. ``pytest .``).
 # Fixtures imported here register exactly as if they were defined here.
-from tests._fixtures.env_filter import _HERMES_BEHAVIORAL_VARS, _looks_like_credential
+from tests._fixtures.env_filter import (
+    _HERMES_BEHAVIORAL_VARS,
+    _SUPERVISOR_UNIT_VARS,
+    _looks_like_credential,
+)
 from tests._fixtures.live_system_guard import (
     _GATEWAY_LOOKALIKE_MARK,
     _LIVE_SYSTEM_GUARD_BYPASS_MARK,
@@ -290,6 +294,16 @@ def _hermetic_environment(tmp_path, tmp_path_factory, monkeypatch):
 
     # 2. Blank behavioral HERMES_* vars that could change test semantics.
     for name in _HERMES_BEHAVIORAL_VARS:
+        monkeypatch.delenv(name, raising=False)
+
+    # 2b. Blank supervisor unit-membership markers (systemd's INVOCATION_ID
+    #     et al.). A test run hosted by a service unit -- dispatcher-spawned
+    #     workers, cron units, systemd CI runners -- would otherwise inherit
+    #     "this process lives in a managed unit" and flip production spawn
+    #     topology (restart_safe_gateway_child_argv refuses in-process Kanban
+    #     children there). Tests that need a systemd host setenv these
+    #     themselves; this fixture runs first, so they still win.
+    for name in _SUPERVISOR_UNIT_VARS:
         monkeypatch.delenv(name, raising=False)
 
     # Honcho's fallback host/config resolution legitimately reads the user's
@@ -517,6 +531,33 @@ def _neutralize_kanban_memory_guard(request, monkeypatch):
     except Exception:
         return
     monkeypatch.setattr(_kbd_mod, "_system_memory_sample", dict, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _neutralize_gateway_guard_spawn(request, monkeypatch):
+    """Never let a test spawn the gateway's machine-singleton guard unit.
+
+    ``start_gateway`` boots ``gateway.memory_guard.start_memory_guard``, which
+    runs ``systemd-run --user`` for real and hands the unit
+    ``Restart=always``/``RestartSec=5``. Any test that drives the real bootstrap
+    with a capped cgroup (the ``start_gateway`` startup-order suites do) leaves
+    a transient ``hermes-memory-guard.service`` in the developer's user manager,
+    pointed at a pytest tmp home: a kill-rung guard whose gateway is long dead,
+    that systemd restarts forever. Card t_aebdf250 found one ACTIVE on a real
+    box, with its home directory already deleted.
+
+    Pinning the seam to ``None`` reproduces the no-systemd case every existing
+    test was already written against. A test that genuinely wants the unit opts
+    in with ``@pytest.mark.real_memory_guard_unit`` and owns verified teardown
+    (see ``tests/gateway/test_memory_guard_e2e.py``).
+    """
+    if request.node.get_closest_marker("real_memory_guard_unit"):
+        return
+    try:
+        from gateway import memory_guard as _gm
+    except ImportError:
+        return
+    monkeypatch.setattr(_gm, "start_memory_guard", lambda *a, **k: None, raising=False)
 
 
 @pytest.fixture(autouse=True)
@@ -1372,6 +1413,13 @@ def pytest_configure(config):
         "real_memory_guard: bypass the autouse fixture that pins the kanban "
         "dispatcher's memory guard to 'no data' — only for tests that "
         "exercise the guard itself with their own patched samples.",
+    )
+    config.addinivalue_line(
+        "markers",
+        "real_memory_guard_unit: bypass the autouse fixture that keeps the "
+        "gateway boot leg from spawning hermes-memory-guard.service — only for "
+        "the e2e that spawns a guard unit of its own NAME and verifies its "
+        "teardown removed it.",
     )
     config.addinivalue_line(
         "markers",

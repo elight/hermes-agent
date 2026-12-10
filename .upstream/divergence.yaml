@@ -68,6 +68,11 @@ entries:
     intent: divergence-guard step lives in the house gate; an upstream edit could delete the step
     area: upstream-guard
     date: 2026-12-07
+  - path: .woodpecker/gate.yaml
+    card: t_d1ee6fe9
+    intent: check step judges nmm-targeted PRs against nmm (fork-sync PRs false-red against main)
+    area: deploy-gates
+    date: 2026-12-08
   - path: hermes_cli/deploy_gate.py
     card: t_c5701324
     intent: pre-merge deploy gate refuses merges without a go verdict + green CI at head
@@ -129,6 +134,11 @@ entries:
     intent: an owner-wire loss is infrastructure, not a worker failure — respawn, do not block
     area: kanban-dispatch
     date: 2026-12-05
+  - path: hermes_cli/kanban_db_respawn_guard.py
+    card: t_3ed53b2b
+    intent: repeated owner-attach deaths on one card are spaced by one short per-card backoff window
+    area: kanban-dispatch
+    date: 2026-12-08
   - path: hermes_cli/kanban_worker_client.py
     card: t_fce58510
     intent: worker exits 79 on owner-wire loss so kanban books it as infrastructure (t_fce58510)

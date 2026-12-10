@@ -1,0 +1,12 @@
+{
+  "name": "hermes-staging-smoke",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Scripted browser smoke suite for Hermes staging VMs. No LLM in the runner.",
+  "scripts": {
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.2"
+  }
+}
