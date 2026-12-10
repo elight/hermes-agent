@@ -274,7 +274,7 @@ def _route_to_review(conn, task_id, age, settings: _Settings, board) -> bool:
         summary = (f"auto-routed: implementer never requested review. PR {url} "
                    f"state=open head={head} ci={ci[0]}.")
         try:
-            # t_9dbdf1af: this route is the dispatcher's act — book the
+            # house: t_9dbdf1af — this route is the dispatcher's act — book the
             # synthesized run dispatcher-origin, never under the assignee's
             # name (the deployer-seat fabrication, runs 2709/2755).
             ret = _kb.request_review(conn, task_id, summary=summary,

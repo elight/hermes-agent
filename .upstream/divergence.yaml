@@ -130,6 +130,21 @@ entries:
     area: kanban-dispatch
     date: 2026-12-09
   - path: hermes_cli/kanban_db_respawn_guard.py
+    card: t_9dbdf1af
+    intent: a card in the deployer seat is not held by the implementer-seat duplicate-work guards — its open PR is the seat's work item
+    area: kanban-dispatch
+    date: 2026-12-10
+  - path: hermes_cli/kanban_db/deployer_seat.py
+    card: t_9dbdf1af
+    intent: dispatcher-synthesized ship-chain runs book dispatcher-origin with a synthetic flag, never under a profile that never executed
+    area: kanban-dispatch
+    date: 2026-12-10
+  - path: hermes_cli/kanban_db_dispatch/pr_hold.py
+    card: t_9dbdf1af
+    intent: the auto-route names itself dispatcher-origin when it synthesizes the review hand-off
+    area: kanban-dispatch
+    date: 2026-12-10
+  - path: hermes_cli/kanban_db_respawn_guard.py
     card: t_fce58510
     intent: an owner-wire loss is infrastructure, not a worker failure — respawn, do not block
     area: kanban-dispatch
