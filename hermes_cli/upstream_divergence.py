@@ -47,7 +47,12 @@ ANNOTATION_BODY_RE = re.compile(
     rf"^\s*(?:annotation\s*:\s*)?{re.escape(ANNOTATION)}\s*$", re.IGNORECASE | re.MULTILINE
 )
 
+#: Local git is sub-second on every call this module makes; a fetch negotiates
+#: with the remote and can legitimately take minutes on a large pack. The fetch
+#: budget is separate because a timed-out fetch fails the gate CLOSED, so the
+#: timer must not be armed too tight (card t_97702c9c).
 GIT_TIMEOUT_S = 120
+GIT_FETCH_TIMEOUT_S = 300
 
 
 class LedgerError(ValueError):
@@ -244,6 +249,92 @@ def pr_changed_files(
     head that rewrites a ledger path in its own diff still trips the annotation gate.
     """
     return _git_lines([*git_cmd, "diff", "--name-only", f"{base}...{head}"], root)
+
+
+def _git_result(
+    argv: list[str], root: Path | str, *, timeout: int = GIT_TIMEOUT_S
+) -> subprocess.CompletedProcess[str]:
+    """Run git and hand back the result. Raises LedgerError only when git could
+    not run at all; the caller judges the return code."""
+    try:
+        return subprocess.run(
+            argv, cwd=str(root), capture_output=True,
+            text=True, encoding="utf-8", errors="replace",
+            timeout=timeout, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise LedgerError(f"{argv[1]} failed: {exc}") from exc
+
+
+def has_revision(root: Path | str, revision: str, *, git_cmd: Sequence[str] = ("git",)) -> bool:
+    """Is ``revision`` resolvable to a commit object in this checkout?"""
+    proc = _git_result([*git_cmd, "cat-file", "-e", f"{revision}^{{commit}}"], root)
+    if proc.returncode == 0:
+        return True
+    if proc.returncode in (1, 128):  # the honest "not a valid object name" answers
+        return False
+    raise LedgerError(f"cat-file failed: {proc.stderr.strip()}")
+
+
+def ensure_revision(
+    root: Path | str, revision: str, *, remote: str = "origin",
+    git_cmd: Sequence[str] = ("git",),
+) -> None:
+    """Make ``revision`` resolvable in this checkout, fetching it when absent.
+
+    Why this exists (card t_97702c9c): the CI clone carries the PR ref plus its
+    history and never main's newer tip, yet GitHub's PR record reports that tip
+    as the base. Any ``git diff base...head`` then died ``fatal: Invalid revision
+    range`` and the guard failed closed on clean PRs — every open PR went red at
+    once when main merged (pipelines 480/481/482, PR #252 in 513/532). The base is
+    fetchable: GitHub serves fetch-by-sha for commits reachable from a ref
+    (``uploadpack.allowReachableSHA1InWant``), and hosts that refuse sha-want are
+    covered by fetching main's ref, which carries the tip whenever GitHub has
+    re-synced ``base.sha``. When neither route brings the object, raise: a
+    measurement that cannot be made stays fail closed.
+    """
+    if has_revision(root, revision, git_cmd=git_cmd):
+        return
+    detail = ""
+    for argv in (
+        [*git_cmd, "fetch", "--no-tags", remote, revision],
+        [*git_cmd, "fetch", "--no-tags", remote,
+         "+refs/heads/main:refs/remotes/origin/main"],
+    ):
+        proc = _git_result(argv, root, timeout=GIT_FETCH_TIMEOUT_S)
+        if has_revision(root, revision, git_cmd=git_cmd):
+            return
+        detail = proc.stderr.strip() or detail
+    raise LedgerError(
+        f"cannot resolve base {revision[:10]} in this clone: it is not part of the "
+        f"PR branch history and `git fetch {remote} {revision[:10]}` did not bring "
+        f"it ({detail or 'the fetch produced no error text'}). A branch behind "
+        f"main is normal (the diff is judged from the merge base); a base that "
+        f"cannot be fetched is not — check CI network/credentials, or update the "
+        f"branch (gh pr update-branch) so the PR contains the base"
+    )
+
+
+def base_position_note(
+    root: Path | str, base: str, head: str, *, git_cmd: Sequence[str] = ("git",)
+) -> str:
+    """Advisory one-liner when the PR branch does not contain ``base``.
+
+    Never a verdict — it cannot change the exit code. ``pr_changed_files`` answers
+    the ledger question from the merge base regardless, which is exactly GitHub's
+    own "Files changed" view for the PR. The note exists because devs could not
+    reproduce CI locally: their full clone has the base object, CI's single-ref
+    clone did not (card t_97702c9c) — silence would hide that the branch is
+    behind. Measurement trouble returns ``""``: an advisory line must never
+    create a red.
+    """
+    proc = _git_result([*git_cmd, "merge-base", "--is-ancestor", base, head], root)
+    if proc.returncode == 1:  # 0 = contained; 1 = resolved but not an ancestor; >1 = cannot say
+        return (
+            f"note: PR branch does not contain base {base[:10]} (behind main); "
+            f"judging the PR's own changes since the merge base (GitHub's Files "
+            f"changed view). Clear this with a branch update: gh pr update-branch"
+        )
+    return ""
 
 
 def merge_side_files(
