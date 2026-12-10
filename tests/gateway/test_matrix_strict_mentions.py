@@ -46,6 +46,13 @@ _MENTION_CORPUS = [
                  id="sigil-in-formatted-body"),
     pytest.param("contact us", '<a href="mailto:ops@hermes.com">email the ops alias</a>', None, False, False,
                  id="mailto-only-in-formatted-body"),
+    # URL separators before the @ (review r2, 2026-12-10): query/fragment/percent runs in a
+    # pasted link are prose. '+' is the ONE priced-open prefix (hello+@hermes = encoded space).
+    pytest.param("go https://ex.com/x?a=@hermes now", None, None, False, False, id="url-param-eq-sigil"),
+    pytest.param("link https://ex.com/x?b=1&user=@hermes ok", None, None, False, False, id="url-param-amp-sigil"),
+    pytest.param("url https://ex.com/?q=@hermes", None, None, False, False, id="url-param-tail-sigil"),
+    pytest.param("url https://ex.com/x#frag=@hermes", None, None, False, False, id="url-fragment-sigil"),
+    pytest.param("enc https://ex.com/?t=%@hermes", None, None, False, False, id="url-percent-sigil"),
 ]
 
 
