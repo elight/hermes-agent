@@ -92,6 +92,28 @@ runbook carries the fleet-specific steps around it.
    shells are fenced from CLI board mutations — plus a comment saying what failed). Do
    not "fix forward" on a failed deploy without a fresh review.
 
+## After a merge to main: update the stale branches (deployer + authors)
+
+Every merge to `main` moves the base out from under every other open PR. The
+Woodpecker clone holds only the PR's own ref, so an open PR whose branch predates
+the merge is **behind**: its `divergence-guard` step prints
+`note: PR branch does not contain base <sha> (behind main)` and — since card
+t_97702c9c — judges the PR's own merge-base diff instead of dying, but the branch
+still needs an update to gate against current main (the health ratchet measures
+against pins main may have moved). Deployer/author step after any main merge, for
+each open PR that must ship next:
+
+```bash
+gh pr update-branch --repo elight/hermes-agent <n>   # GitHub-side merge of main into the PR branch
+# or, from the author's worktree (never a rebase of a reviewed head):
+git merge origin/main && git push
+```
+
+Landing a guard/gate fix on `main` does NOT unstick older open PRs by itself: each
+PR runs the CI steps from **its own tree**, so the update above is what moves a
+stale PR onto the fixed bytes. The branch update moves the head, so the poller
+re-gates it on its own — no nudge needed.
+
 ## The Rollback rule (CI-enforced)
 
 Every PR body carries a `## Rollback` heading with **concrete steps** — at least one
