@@ -39,6 +39,8 @@ class TurnContext:
     agent_holder: list = field(default_factory=lambda: [None])
     # Turn-scoped so the poll loop and stale-agent eviction both discount host sleep from idle.
     awake_idle: AwakeIdleMeter = field(default_factory=AwakeIdleMeter)
+    # ADR-293: monotonic schedule stamp for the perf record (None = knob off at schedule time).
+    perf_t0: Optional[float] = None
     _LONG_TOOL_THRESHOLD_S: float = 30.0
     _cleanup_progress: bool = False
     _cleanup_adapter: Any = None
