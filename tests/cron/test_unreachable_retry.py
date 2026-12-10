@@ -195,3 +195,144 @@ def test_ladder_reruns_do_not_spend_extra_repeat_budget(tmp_cron_home, monkeypat
     assert held == [True, True, True, False]
     # But a rung whose limit was edited down to the count does retire the job: send its notice.
     assert not ur.will_retry(dict(runs[1], repeat={"times": 1, "completed": 1}))
+
+
+# --------------------------------------------------------------------------- #
+# A parked rung must survive every re-anchor path, not just the stale-lattice one.
+#
+# ``_reanchor_stale_cron`` already accepts a planner's parked instant as an authorized
+# off-lattice fire (3e3cfec49d). The missed-slot fast-forward in
+# ``cron.missed_runs.fast_forward_missed_recurring`` is the second re-anchor on the same
+# instant: a machine asleep past the rung + its grace window used to re-anchor the rung to
+# the natural lattice and skip the fire — silently cancelling the automatic re-run the
+# failure path had just promised.
+# --------------------------------------------------------------------------- #
+
+_T0 = datetime(2026, 3, 10, 9, 0, 0, tzinfo=UTC)
+
+
+@pytest.fixture
+def pinned_clock(tmp_path, monkeypatch):
+    """Temp HERMES_HOME with one clock shared by the store and the ladder module."""
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    box = {"now": _T0}
+    monkeypatch.setattr("cron.jobs._hermes_now", lambda: box["now"])
+    monkeypatch.setattr(ur, "_hermes_now", lambda: box["now"])
+    return box
+
+
+def _fail_unreachable(**job_kw) -> tuple[str, str]:
+    """Create a job, fail its occurrence as never-reached-the-model; (id, parked rung)."""
+    jid = create_job("nightly report", "every 24h", **job_kw)["id"]
+    assert mark_job_run(jid, False, "ConnectError: dns", model_unreachable=True)
+    return jid, get_job(jid)[ur.STATE_KEY]["at"]
+
+
+@pytest.mark.parametrize("policy", ["catch_up_false", "grace_minutes", "config_off"])
+def test_late_rung_survives_the_missed_slot_fast_forward(pinned_clock, monkeypatch, policy):
+    """A rung scanned past its grace window with catch-up off is still due: the rung is not a
+    schedule slot, so the missed-slot policy has nothing to fast-forward past. Every policy
+    that switches catch-up off reaches this — the job's own ``catch_up: false``, a per-job
+    ``grace_minutes`` (``job_catches_up`` returns False whenever it is set), or the global
+    ``cron.catch_up_missed: false``."""
+    from cron.occurrences import get_catch_up_occurrence_count
+
+    if policy == "catch_up_false":
+        jid, rung = _fail_unreachable(catch_up=False)
+    elif policy == "grace_minutes":
+        # ``grace_minutes`` is cron-only, so this arm carries a wall clock; same outcome.
+        jid = create_job("nightly report", "0 9 * * *", grace_minutes=5)["id"]
+        assert mark_job_run(jid, False, "ConnectError: dns", model_unreachable=True)
+        rung = get_job(jid)[ur.STATE_KEY]["at"]
+    else:
+        from hermes_cli import config as config_mod
+        monkeypatch.setattr(config_mod, "load_config",
+                            lambda *a, **k: {"cron": {"catch_up_missed": False}})
+        jid, rung = _fail_unreachable()
+
+    # Asleep 3h: past the rung AND past the 2h grace window a daily cadence computes.
+    pinned_clock["now"] = datetime.fromisoformat(rung) + timedelta(hours=3)
+    due = get_due_jobs()
+
+    assert jid in {j["id"] for j in due}, (
+        f"{policy}: rung {rung} re-anchored without firing -> {get_job(jid)['next_run_at']}")
+    job = get_job(jid)
+    assert job["next_run_at"] == rung, "the due scan must not rewrite the parked rung"
+    assert job[ur.STATE_KEY]["at"] == rung
+    # A rung is not a missed occurrence: book nothing on its account.
+    assert get_catch_up_occurrence_count() == 0
+
+
+def test_expr_edit_drops_the_rung_and_retires_its_ladder_state(pinned_clock):
+    """An edited expression drops the parked rung (its expr fingerprint no longer matches —
+    by design, as in ``quota_hold.is_recovery_fire``), so the ladder state must be retired in
+    the same write: a record naming an instant that can never fire is a phantom, and a stale
+    ``attempt`` would start the next ladder one rung late."""
+    jid = create_job("weekly digest", "0 12 * * 5")["id"]
+    assert mark_job_run(jid, False, "ConnectError: dns", model_unreachable=True)
+    rung = get_job(jid)[ur.STATE_KEY]["at"]
+    jobs = load_jobs()
+    next(j for j in jobs if j["id"] == jid)["schedule"]["expr"] = "0 9 * * 1"
+    save_jobs(jobs)
+
+    pinned_clock["now"] = datetime.fromisoformat(rung) + timedelta(seconds=1)
+    assert jid not in {j["id"] for j in get_due_jobs()}, "edited rung must not fire"
+    job = get_job(jid)
+    assert job["next_run_at"] != rung
+    assert job.get(ur.STATE_KEY) is None, f"phantom ladder state: {job.get(ur.STATE_KEY)}"
+
+
+def test_ticker_claims_the_rung_at_its_rewound_instant(pinned_clock, monkeypatch):
+    """Tick-level proof: with the fire path stubbed (no gateway), ``tick()`` dispatches the
+    rung AT the rewound instant carrying that instant's identity, and a second unreachable
+    failure arms rung 2 rather than the natural schedule."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    jid, rung = _fail_unreachable()
+    assert get_job(jid)["next_run_at"] == rung, "arm persists the rewound instant"
+
+    for name in ("_maybe_run_worktree_maintenance", "_sweep_mcp_orphans",
+                 "_maybe_reap_dead_owners", "_sweep_mcp_orphans_when_all_done",
+                 "mark_execution_running", "finish_execution",
+                 "_should_yield_tick_to_fresh_gateway", "_deliver_crash_failure"):
+        monkeypatch.setattr(sched, name, lambda *a, **k: None)
+    monkeypatch.setattr("cron.scheduler_authority.reconcile_pending", lambda **k: None)
+    pool = ThreadPoolExecutor(max_workers=1)
+    monkeypatch.setattr(sched, "_get_parallel_pool", lambda *a: pool)
+    monkeypatch.setattr(sched, "_resolve_max_parallel_workers", lambda: 1)
+    fired: list[dict] = []
+
+    def _process(job, adapters=None, loop=None, verbose=False):
+        """Claim for real, then settle the run as another never-reached-the-model failure."""
+        claimed = sched.claim_job_for_fire(job["id"], return_job=True)
+        snap = dict(claimed)
+        snap["execution_id"] = job.get("execution_id")
+        snap["_scheduled_instant"] = job.get("_scheduled_instant")
+        fired.append(dict(snap))
+        snap["_model_unreachable"] = True
+        finish_completed_run(
+            sched._RunDelivery(job=snap, success=False, error="ConnectError: dns"),
+            snap["fire_claim"]["by"], job.get("execution_id"))
+        return True
+
+    monkeypatch.setattr(sched, "_process_due_job", _process)
+
+    # A tick while the rung is still future must leave it byte-identical.
+    pinned_clock["now"] = _T0 + timedelta(seconds=61)
+    assert sched.tick(verbose=False, sync=True) == 0
+    assert get_job(jid)["next_run_at"] == rung, "a pre-rung tick re-anchored the rung"
+
+    pinned_clock["now"] = datetime.fromisoformat(rung) + timedelta(seconds=1)
+    assert sched.tick(verbose=False, sync=True) == 1
+    from cron.occurrences import scheduled_instant
+    assert len(fired) == 1 and fired[0]["_scheduled_instant"] == scheduled_instant(rung), (
+        f"rung fired without its identity: {[f['_scheduled_instant'] for f in fired]}")
+
+    job = get_job(jid)
+    assert job[ur.STATE_KEY]["attempt"] == 2
+    gap = (datetime.fromisoformat(job["next_run_at"]) - pinned_clock["now"]).total_seconds()
+    assert ur.RETRY_DELAYS_SECONDS[1] - 10 < gap < ur.RETRY_DELAYS_SECONDS[1] + 10, (
+        f"rung 2 not armed from the rung: next={job['next_run_at']}")
+    pool.shutdown(wait=True)

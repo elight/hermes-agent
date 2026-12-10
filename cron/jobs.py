@@ -3054,7 +3054,7 @@ def _reanchor_stale_cron(d: _DueJob) -> bool:
     stale_class = _classify_stale_cron_next_run(d.schedule, d.raw_next_run_dt, d.next_run_dt)
     if stale_class == STALE_CRON_EXPR_EDIT:
         from cron.quota_hold import is_recovery_fire
-        from cron.unreachable_retry import is_retry_fire
+        from cron.unreachable_retry import is_retry_fire, retire_rung
         if is_recovery_fire(d.job, d.next_run) or is_retry_fire(d.job, d.next_run):
             logger.info(
                 "cron.off_lattice_fire job='%s' id=%s expr=%r at=%s",
@@ -3065,8 +3065,8 @@ def _reanchor_stale_cron(d: _DueJob) -> bool:
             "Job '%s' next_run_at %s does not match its current "
             "cron expression %r (direct jobs.json edit?); re-anchoring to %s without firing.",
             d.label, d.next_run, d.schedule.get("expr"), new_next)
-        if new_next:
-            d.scan.persist(d.job["id"], next_run_at=new_next)
+        if new_next:  # the rung is gone: retire its ladder in the same write
+            d.scan.persist(d.job["id"], **retire_rung(d.job, next_run_at=new_next))
         return True
     if stale_class == STALE_CRON_TIMEZONE_MIGRATION:
         logger.warning(
