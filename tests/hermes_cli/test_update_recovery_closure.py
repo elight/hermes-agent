@@ -249,3 +249,29 @@ def test_the_closure_is_pres_committed_bytes_read_in_one_cat_file_spawn(tmp_path
     for rel in RECOVERY_CLOSURE:
         assert (closure / rel).read_bytes() == f"# {rel} at pre\n".encode()
     assert spawns == ["ls-tree", "cat-file"]
+
+
+@pytest.mark.platforms("posix")
+def test_a_missing_early_recovery_never_boots_the_interpreters_own_checkout(tmp_path):
+    """``--print-runtime-command`` resolves its imports by name too: the store interpreter may
+    itself carry hermes in its site-packages (an editable install), and a checkout the merge left
+    without ``hermes_cli/_early_recovery.py`` must not answer the import with the interpreter's own
+    tree. With no closure and no git to rebuild from, the launcher prints no runtime command at all
+    — it reports the checkout's damage and boots nothing."""
+    root = tmp_path / "checkout"
+    (root / "hermes_cli").mkdir(parents=True)
+    (root / "hermes_cli/main.py").write_text("def main():\n    print('APP_REACHED')\n    return 0\n", encoding="utf-8")
+    home = tmp_path / "home"
+    (root / ".git").mkdir()
+    (root / ".git/hermes-update-pull").write_text(
+        f"pid={os.getpid()}\npre={'0' * 40}\ntarget={'1' * 40}\nstash=\nindex_lock=\n", encoding="utf-8")
+    no_git = tmp_path / "no-git"  # no published closure and no git on PATH: the repair has no source
+    no_git.mkdir()
+    (tmp_path / "bin").mkdir()
+    env = {"HOME": str(home), "HERMES_HOME": str(home / ".hermes"), "PATH": str(no_git), "LANG": "C.UTF-8"}
+    launcher = _launchers._mint_shell_launcher("hermes", tmp_path / "bin", Path(sys.executable),
+                                               _launchers._launcher_script("hermes", root, None))
+    launch = subprocess.run([str(launcher), "--print-runtime-command"], cwd=tmp_path, env=env,
+                            capture_output=True, text=True, errors="replace", timeout=60, check=False)
+    assert launch.returncode != 0 and "missing from the checkout" in launch.stderr, (launch.stdout, launch.stderr)
+    assert not launch.stdout.strip() and not (root / "hermes_cli" / "_early_recovery.py").exists()
