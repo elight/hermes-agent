@@ -20,7 +20,9 @@ Env vars (config.yaml ``matrix:`` keys alias several — env wins):
   MATRIX_MAX_MEDIA_BYTES, MATRIX_ROOM_IDENTITY_TTL_SECONDS; MATRIX_APPROVAL_REQUIRE_SENDER (default
   true), MATRIX_APPROVAL_TIMEOUT_SECONDS (default 300), MATRIX_APPROVAL_MENTION_HANDLES /
   approval_mention_handles (comma-separated handles an approval prompt names when the turn
-  itself has no requester; default empty).
+  itself has no requester; default empty); MATRIX_DELIVER_NON_CONVERSATIONAL (default false —
+  gateway lifecycle status like "💾 Self-improvement review:" is dropped at send time; true
+  delivers it as ordinary chat).
 
 Note: any room with <=2 joined members is auto-classified as a DM (see
 ``_resolve_room_identity``), regardless of ``m.direct`` account data or an explicit room name —
@@ -369,6 +371,46 @@ _OUTBOUND_MENTION_RE = re.compile(r"(?<![\w/])(@[0-9A-Za-z._=/-]+:[0-9A-Za-z.-]+
 # on punctuation (``thanks @evan.`` resolves ``evan``, not ``evan.``).
 _BARE_OUTBOUND_MENTION_RE = re.compile(r"(?<![\w/:#])@([0-9A-Za-z._=-]+?)(?![\w/-]|[:.][\w.-])")
 _BARE_MENTION_MEMBERS_TTL_SECONDS = 300.0
+
+# Non-conversational status family: gateway lifecycle bumps ("💾 Self-improvement review: …",
+# update results, restart notices), not conversation. Matrix drops these at send time by
+# default because shared rooms were receiving machine chatter no display.* knob could
+# silence (t_01d82e41); platforms.matrix.extra.deliver_non_conversational opts back in. The
+# metadata flag is the carrier; the regexes are an upgrade-bridge for traffic predating
+# metadata["non_conversational"]. Deliberately narrower than Discord's history list: the
+# "⏳ Working" heartbeat and "[Background process …]" bumps have their own display knobs, and
+# a send-time drop would silently override them. New emitters must set the metadata flag,
+# not add regexes.
+_MATRIX_NONCONVERSATIONAL_METADATA_KEYS = frozenset({
+    "non_conversational", "non_conversational_history",
+})
+_MATRIX_NONCONVERSATIONAL_MESSAGE_PATTERNS = (
+    re.compile(r"^\s*💾\s*Self-improvement review:\s+\S[\s\S]*$", re.IGNORECASE),
+    # Shorter legacy form still used by background-review test doubles.
+    re.compile(
+        r"^\s*💾\s+Skill\s+['\"].+?['\"]\s+(?:created|updated|improved|patched)\.?\s*$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^\s*(?:✅|❌)\s+Hermes update\s+"
+        r"(?:finished|failed|timed out)[\s\S]*$",
+        re.IGNORECASE,
+    ),
+    re.compile(r"^\s*♻️?\s+Gateway\s+(?:restarted successfully|online\b)[\s\S]*$", re.IGNORECASE),
+)
+
+
+def _metadata_marks_nonconversational(metadata: Optional[dict[str, Any]]) -> bool:
+    """True when the gateway explicitly marked this outbound send as lifecycle status."""
+    if not isinstance(metadata, dict):
+        return False
+    return any(bool(metadata.get(key)) for key in _MATRIX_NONCONVERSATIONAL_METADATA_KEYS)
+
+
+def _looks_like_nonconversational_status(content: str) -> bool:
+    """Shape fallback for status bumps sent without the metadata flag (upgrade bridge)."""
+    text = content or ""
+    return any(pattern.match(text) for pattern in _MATRIX_NONCONVERSATIONAL_MESSAGE_PATTERNS)
 
 _E2EE_INSTALL_HINT = "Install with: pip install 'mautrix[encryption]' asyncpg aiosqlite  (requires libolm C library)"
 
@@ -766,6 +808,10 @@ class MatrixAdapter(BasePlatformAdapter):
         # every room-wide ping into N simultaneous answers, so it is switchable per profile.
         self._room_mention_wake: bool = self._extra_truthy(
             config, "room_mention_wake", "MATRIX_ROOM_MENTION_WAKE", "true")
+        # Opt-in to receive gateway lifecycle status chatter ("💾 review summaries", update
+        # results, restart bumps) as real chat; default false = the send-path gate drops it.
+        self._deliver_non_conversational: bool = self._extra_truthy(
+            config, "deliver_non_conversational", "MATRIX_DELIVER_NON_CONVERSATIONAL", "false")
         # Bare-handle mention resolution: per-room member cache (MSC3952 mentions need full MXIDs).
         self._bare_mention_members: dict[str, dict[str, float | dict[str, list[str]]]] = {}
         self._bare_mention_members_ttl_seconds = _env_number(
@@ -1291,10 +1337,27 @@ class MatrixAdapter(BasePlatformAdapter):
             self._client = None
         logger.info("Matrix: disconnected")
 
+    def _drops_non_conversational_send(self, content: str, metadata: Optional[dict[str, Any]]) -> bool:
+        """True when this outbound send is gateway status chatter and the profile did not opt in.
+
+        A turn-final send (``metadata["notify"]``) is never dropped: the answer always
+        outranks the shape heuristic, even when its text mimics the family. Tagged sends drop
+        by flag; untagged family texts drop only through the upgrade-bridge regexes."""
+        if self._deliver_non_conversational:
+            return False
+        if metadata and metadata.get("notify"):
+            return False
+        return _metadata_marks_nonconversational(metadata) or _looks_like_nonconversational_status(content)
+
     async def send(
         self, chat_id: str, content: str, reply_to: Optional[str] = None,
         metadata: Optional[dict[str, Any]] = None) -> SendResult:
         if not content:
+            return SendResult(success=True)
+        if self._drops_non_conversational_send(content, metadata):
+            logger.info("Matrix: suppressed non-conversational status send to %s: %s (%d chars)",
+                        chat_id, hash_for_log(content), len(content))
+            logger.debug("Matrix: suppressed send content: %.160s", content)
             return SendResult(success=True)
         last_event_id = None
         for chunk in self.truncate_message(
@@ -3370,6 +3433,7 @@ def interactive_setup() -> None:
 _YAML_BRIDGE = (  # (yaml key, env var, kind) for apply_yaml_bridge
     ("require_mention", "MATRIX_REQUIRE_MENTION", "lower"), ("process_notices", "MATRIX_PROCESS_NOTICES", "lower"),
     ("room_mention_wake", "MATRIX_ROOM_MENTION_WAKE", "lower"),
+    ("deliver_non_conversational", "MATRIX_DELIVER_NON_CONVERSATIONAL", "lower"),
     ("session_scope", "MATRIX_SESSION_SCOPE", "lower"), ("auto_thread", "MATRIX_AUTO_THREAD", "lower"),
     ("dm_mention_threads", "MATRIX_DM_MENTION_THREADS", "lower"),
     ("allowed_users", "MATRIX_ALLOWED_USERS", "csv"), ("free_response_rooms", "MATRIX_FREE_RESPONSE_ROOMS", "csv"),
