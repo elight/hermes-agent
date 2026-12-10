@@ -6,8 +6,10 @@ The board hand-off (reviewer posts ``[<profile>] VERDICT: go`` then reassigns th
 this command, which refuses — in writing, with evidence — unless all three hold:
 
 1. the card's latest verdict line, authored by the reviewer profile, is ``go``;
-2. GitHub's combined status at the PR's CURRENT head commit is ``success`` (Evan's standing
-   rule: green CI on the PR's final head; a stale green does not survive a pushed fix);
+2. CI is green at the PR's CURRENT head commit — both GitHub CI sources are read
+   and the worse wins: commit statuses (Woodpecker) AND Actions check-runs
+   (Evan's standing rule: green CI on the PR's final head; a stale green does not
+   survive a pushed fix; silence in both sources is never green);
 3. the PR body carries a ``## Rollback`` section with concrete steps — or, for an irreversible
    data migration, the ``IRREVERSIBLE DATA MIGRATION`` marker plus the four labelled fields
    (data store, backup command, backup lands, restore command).
@@ -92,14 +94,15 @@ def evaluate(
         return _finalize(report)
 
     try:
-        ci_state, non_green = gh.ci_state_at_head(repo, head)
+        ci_state, non_green, ci_sources = gh.ci_state_at_head(repo, head)
     except pr_pipeline.PipelineError as exc:
         report.undecided = True
         report.reasons.append(f"cannot read CI status at {head[:10]}: {exc}")
         return report
     report.evidence.append(
-        f"combined status at {head}: {ci_state}"
-        + (f" (non-green contexts: {', '.join(non_green)})" if non_green else "")
+        f"CI at {head}: {ci_state}"
+        + (f" [{'; '.join(ci_sources)}]" if ci_sources else "")
+        + (f" (non-green: {', '.join(non_green)})" if non_green else "")
     )
     if ci_state != "success":
         report.reasons.append(
