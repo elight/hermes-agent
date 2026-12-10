@@ -43,6 +43,7 @@ from cron.worker_bootstrap import WORKER_MARKER, finish_worker_boot
 from hermes_constants import get_hermes_home, hermes_home_key
 from hermes_cli.observability.shared_metrics_gateway import note_cron_execution, note_cron_skipped
 from cron.env_settings import cron_env_setting
+from cron.pending_resume import resume_after_pending_tool_result
 from hermes_cli._subprocess_compat import windows_hide_flags
 from hermes_cli.config import (
     load_config, load_config_readonly)
@@ -2169,11 +2170,10 @@ def _run_with_engine_wake_retry(
         return engine_wake_retry_enabled(cfg if isinstance(cfg, dict) else {})
 
     def _run_once():
-        result = _run_agent_with_watchdog(
-            agent, prompt, job, job_id, job_name, task_id, cancel_event,
-            worker_state=worker_state,
-        )
-        return result, _final_response_from_result(result, job_id, job_name, AIAgent)
+        result = _run_agent_with_watchdog(agent, prompt, job, job_id, job_name, task_id,
+                                          cancel_event, worker_state=worker_state)
+        return resume_after_pending_tool_result(agent, result, job, job_id, job_name, task_id,
+                                                cancel_event, worker_state, AIAgent)
 
     # A cancel observed between attempts must not sit out another backoff.
     stop = cancel_event.is_set if cancel_event is not None else None
