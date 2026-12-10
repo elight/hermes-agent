@@ -13,6 +13,7 @@ on ``GatewayTurnProgressMixin`` (reached through ``TurnRunner``).
 
 import asyncio
 import time
+from contextlib import suppress
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -23,11 +24,19 @@ from gateway.run_turn_runner import TurnRunner
 from gateway.turn_context import TurnContext
 
 
-def _make_runner(adapter, *, agent=None, heartbeat_mode="off", threshold=0.15):
+def _make_runner(adapter, *, agent=None, heartbeat_mode="off", threshold=0.15, bind_agent=True):
     """Partial runner + turn context wired for the silence watcher.
 
     ``heartbeat_mode`` mirrors ``_display_surface_mode("long_running_notifications")``:
     "off" disarms the periodic heartbeat, which is what arms the floor.
+
+    ``bind_agent=False`` reproduces the PRODUCTION spawn state: ``agent_holder[0]`` is still
+    None when the watcher task is created (``run_turn.py`` spawns the liveness lanes one line
+    before ``run_sync`` binds the agent at ``run_turn_runner.py:610``), and the session's slot
+    only publishes ``turn.agent`` after that bind (``run_turn.py:1083`` waits for the holder,
+    ``:1094`` publishes). The slot stand-in below stays consistent with the holder for exactly
+    that reason — a fixture that pre-binds what production leaves empty certifies nothing about
+    spawn-time ordering (review round 1, finding 1).
     """
     runner = object.__new__(GatewayRunner)
     runner._running_agents = {}
@@ -36,15 +45,22 @@ def _make_runner(adapter, *, agent=None, heartbeat_mode="off", threshold=0.15):
     runner._agent_activity_summary = staticmethod(lambda agent: None)
 
     agent = agent if agent is not None else MagicMock(name="agent")
-    runner._peek_session_state = lambda sk: SimpleNamespace(
-        turn=SimpleNamespace(agent=agent))
 
     ctx = TurnContext(
         source=SimpleNamespace(chat_id="chat-1", platform="matrix"),
         session_key="***",
         _run_still_current=lambda: True,
     )
-    ctx.agent_holder[0] = agent
+
+    def _peek(sk):
+        # Slot state mirrors production ordering: the turn's agent appears only once the
+        # holder is bound (run_turn.py:1083-1094), never before.
+        _a = ctx.agent_holder[0]
+        return SimpleNamespace(turn=SimpleNamespace(agent=_a)) if _a is not None else None
+
+    runner._peek_session_state = _peek
+    if bind_agent:
+        ctx.agent_holder[0] = agent
     ctx._status_adapter_pinned = adapter
 
     turn_runner = object.__new__(TurnRunner)
@@ -197,6 +213,60 @@ class TestVisibleSilenceFloor:
 
         assert "floor-9" in ctx._cleanup_msg_ids
 
+    @pytest.mark.asyncio
+    async def test_agent_bound_after_spawn_still_fires(self):
+        """Production ordering (review round 1, finding 1): the watcher task is created at
+        ``run_turn.py:2077`` while ``agent_holder[0]`` stays None until ``run_sync`` binds it a
+        line later (``run_turn_runner.py:610``). An unbound agent is a WAIT, not a stop — the
+        floor must ride out the bind and still fire exactly once for the injected stall.
+        Dead at head: the guard ran before the first sleep, so the watcher returned at t≈0."""
+        adapter = MagicMock()
+        adapter.send = AsyncMock(return_value=SimpleNamespace(success=True, message_id="floor-1"))
+        agent = MagicMock(name="agent")
+        _runner, turn_runner, ctx, disp = _make_runner(
+            adapter, agent=agent, threshold=0.15, bind_agent=False)
+
+        async def _bind_later():
+            await asyncio.sleep(0.05)  # health: allow HX013 -- the bind-after-spawn delay IS the production ordering under test
+            ctx.agent_holder[0] = agent  # mirrors _wire_turn_agent_callbacks
+
+        worker = asyncio.create_task(_stalled_executor())
+        binder = asyncio.create_task(_bind_later())
+        try:
+            await asyncio.wait_for(turn_runner._watch_visible_silence(disp, ctx, [worker]), 5)
+        finally:
+            worker.cancel()
+            binder.cancel()
+
+        assert adapter.send.await_count == 1, (
+            "FLOOR DEAD: with the production agent-binding ordering the watcher returned on its "
+            f"first tick (guard False while agent_holder[0] is None); send_count="
+            f"{adapter.send.await_count}")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stop_shape", ["executor_done", "draining", "restart_requested"])
+    async def test_unbound_wait_stops_on_dead_turn_shapes(self, stop_shape):
+        """The wait-while-unbound branch must keep every stop verdict the guard owns: while no
+        agent is bound, a finished executor or drain/restart (#10990) still ends the floor. The
+        binding race must never turn into a bubble for a turn that already ended."""
+        adapter = MagicMock()
+        adapter.send = AsyncMock(return_value=SimpleNamespace(success=True, message_id="x"))
+        runner, turn_runner, ctx, disp = _make_runner(
+            adapter, threshold=0.1, bind_agent=False)
+
+        if stop_shape == "executor_done":
+            worker = asyncio.create_task(asyncio.sleep(0))
+            await worker
+        else:
+            worker = asyncio.create_task(_stalled_executor())
+            setattr(runner, f"_{stop_shape}", True)
+        try:
+            await asyncio.wait_for(turn_runner._watch_visible_silence(disp, ctx, [worker]), 5)
+        finally:
+            worker.cancel()
+
+        adapter.send.assert_not_awaited()
+
 
 class TestLivenessSpawnGate:
     @pytest.mark.asyncio
@@ -304,3 +374,35 @@ class TestVisibleTextTouchPoints:
         fut.set_result(SimpleNamespace(success=False, message_id=None))
         turn_runner._touch_from_future(fut)
         assert ctx.visible_text_at[0] is None
+
+    @pytest.mark.asyncio
+    async def test_interim_status_send_failure_does_not_reset_the_clock(self):
+        """Wiring pin (review round 1, finding 2): ``_send_status_text`` (interim-assistant /
+        background-review lane) must key the floor reset on DELIVERY, not on the send attempt —
+        the sibling lane at ``_status_callback_sync`` already does. Dead at head: the seam
+        touched before scheduling, so a failed send delivered nothing yet pushed the one floor
+        signal out by a full threshold (fail-open in the backstop)."""
+        _runner, turn_runner, ctx, _disp = _make_runner(MagicMock())
+        futs = []
+
+        def _capture(coro, log_message, loop=None):  # capture the scheduled sends; close the stand-ins
+            with suppress(AttributeError):
+                coro.close()
+            fut = asyncio.Future()
+            futs.append(fut)
+            return fut
+
+        turn_runner._schedule = _capture
+
+        turn_runner._send_status_text("checking the registry", None, "interim send")
+        assert len(futs) == 1
+        assert ctx.visible_text_at[0] is None  # scheduled, not yet delivered
+
+        futs[0].set_result(SimpleNamespace(success=False, message_id=None))
+        await asyncio.sleep(0)  # done-callbacks run on the loop
+        assert ctx.visible_text_at[0] is None  # failed delivery: no reset
+
+        turn_runner._send_status_text("landed at last", None, "interim send 2")
+        futs[1].set_result(SimpleNamespace(success=True, message_id="s-3"))
+        await asyncio.sleep(0)
+        assert ctx.visible_text_at[0] is not None  # delivered: resets the floor clock

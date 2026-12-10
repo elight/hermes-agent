@@ -1147,8 +1147,9 @@ class GatewayTurnProgressMixin:
         ctx = self._ctx
         if not automatic_notices_allowed(ctx.source):
             return
-        self._touch_visible_text()  # interim/status text lands in the chat: resets the silence floor
-        self._schedule(ctx._status_adapter.send(ctx._status_chat_id, text, metadata=metadata), log_message)
+        fut = self._schedule(ctx._status_adapter.send(ctx._status_chat_id, text, metadata=metadata), log_message)
+        if fut is not None:
+            fut.add_done_callback(self._touch_from_future)  # delivered — not attempted — resets the silence floor
 
     def _attach_session_title_callback(self, agent, ctx) -> None:
         """Wire the platform thread-rename lane onto the agent as `_on_session_title`.
@@ -1293,8 +1294,22 @@ class GatewayTurnProgressMixin:
             return  # the periodic heartbeat lane owns this chat's silence cadence
         started_mono, started_wall = time.monotonic(), time.time()
         while True:
-            if not self._runner._should_emit_long_running_notification(
-                    turn_ctx.session_key, turn_ctx.agent_holder[0], executor_holder[0]):
+            _agent = turn_ctx.agent_holder[0]
+            if _agent is None:
+                # Binding lag: this task is created at spawn, but run_sync binds the agent a
+                # moment later (run_turn.py:2077 spawns, run_turn_runner.py:610 binds). An
+                # unbound agent is a WAIT, not a stop — the heartbeat can sleep through the
+                # lag (first tick is 180 s in) but this threshold is configurable and shorter.
+                # Verdicts valid pre-bind still stop the floor: executor finished, or the
+                # drain/restart notice already told the chat (#10990). The full guard below
+                # owns everything agent-bound, /new rebinds included.
+                _exec = executor_holder[0]
+                if ((_exec is not None and _exec.done())
+                        or getattr(self._runner, "_draining", False)
+                        or getattr(self._runner, "_restart_requested", False)):
+                    return
+            elif not self._runner._should_emit_long_running_notification(
+                    turn_ctx.session_key, _agent, executor_holder[0]):
                 return
             anchor = turn_ctx.visible_text_at[0] or started_mono
             remaining = anchor + threshold - time.monotonic()
