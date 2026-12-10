@@ -83,7 +83,7 @@ from hermes_cli.kanban_review_staleness import warn_stale_reviews
 # Crash-text grammar lives in its own module (t_d63d98a8; FILE_LINES: dispatch may only shrink).
 from hermes_cli.kanban_worker_error import WORKER_OUTPUT_SEP, error_fingerprint as _error_fingerprint
 # Review-lane fan-out (t_1f2a243c): mode resolution + auditor tick (facade pattern, no cycle).
-from hermes_cli.kanban_db_dispatch import review_fanout_lane
+from hermes_cli.kanban_db_dispatch import pr_hold, review_fanout_lane
 
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import Task
@@ -1853,7 +1853,7 @@ def _dispatch_lane_task(
         if current >= per_profile_cap:
             result.skipped_per_profile_capped.append((task_id, assignee, current))
             return False
-    guard_reason = check_respawn_guard(conn, task_id, lane=lane)
+    guard_reason = pr_hold.guard_and_resolve_pr_hold(conn, task_id, lane=lane, dry_run=dry_run, board=board)
     if guard_reason is not None:
         result.respawn_guarded.append((task_id, guard_reason))
         # Event so ``hermes kanban tail`` shows why the task looks stuck.
