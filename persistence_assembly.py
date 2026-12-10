@@ -33,6 +33,7 @@ __all__ = [
     "close_browse_readers_for",
     "close_browse_readers_under",
     "close_stores_under",
+    "declared_schema_drift_gaps",
     "live_stores",
     "open_browse_reader",
     "open_persistence",
@@ -412,7 +413,8 @@ def _browse_acquire(scope: ProfileScope, key: str, store_path: Path,
 
 
 @contextmanager
-def open_browse_reader(target: str | Path, *, patience_s: Optional[float] = None) -> Iterator[Persistence]:
+def open_browse_reader(target: str | Path, *, patience_s: Optional[float] = None,
+                       check_drift: bool = True) -> Iterator[Persistence]:
     """A read-only handle over one store, drawn from this module's browse pool.
 
     Same targets and same typed open errors as ``open_persistence_reader(..., check_drift=True)``,
@@ -424,13 +426,22 @@ def open_browse_reader(target: str | Path, *, patience_s: Optional[float] = None
     closes on idle TTL, replacement, schema change, pool overflow or process teardown. A borrow
     that outlives its entry's eviction keeps reading: an in-use entry is retired but never yanked,
     and closes when the last borrow returns. Use this for read-only browse surfaces that re-open
-    the same store at request rate; anything that writes or administers keeps its own door."""
+    the same store at request rate; anything that writes or administers keeps its own door.
+
+    ``check_drift=False`` (for a caller that has already classified the store's drift) bypasses
+    the pool entirely and returns a plain uncached ``open_persistence_reader`` borrow: a pooled
+    handle is keyed to a schema-verified open and must never be shared with a drift-skipped
+    read."""
     path = target if isinstance(target, Path) and (target.name == "state.db" or target.is_file()) else None
     if isinstance(target, Path):
         scope = profile_scope(home=path.parent if path is not None else target)
     else:
         scope = profile_scope(target)
     store_path = path.expanduser().resolve(strict=False) if path is not None else _state_db(scope)
+    if not check_drift:
+        with open_persistence_reader(store_path, patience_s=patience_s, check_drift=False) as handle:
+            yield handle
+        return
     key = scope.hermes_home_key
     _register_browse_evacuation()  # before any pooled connection can exist (outside the pool lock)
     entry = _browse_acquire(scope, key, store_path, patience_s)
@@ -574,6 +585,18 @@ def storage_health(scope: ProfileScope) -> StorageHealth:
 def store_exists(scope: ProfileScope) -> bool:
     """Whether ``scope`` has a store yet, answered by its readiness probe without opening, creating or migrating it."""
     return storage_health(scope).probe().detail != "not initialized"
+
+
+def declared_schema_drift_gaps(target: str | Path) -> Optional[frozenset[str]]:
+    """Every declared table the read probe says is missing from the store file at ``target``, or
+    ``None`` when the store is current or the probe cannot classify it (a store with a real fault
+    reports no gaps, so callers keep treating it as plain drift). A classification only: it opens
+    its own read-only connection, takes no lock, writes nothing and initializes nothing, so a
+    caller that must not repair a store can decide which drift it may serve. Reaches the probe
+    through this door so callers never name the backend."""
+    from persistence.sqlite._schema import declared_schema_drift_gaps as _probe
+
+    return _probe(Path(target).expanduser().resolve(strict=False))
 
 
 @contextmanager
