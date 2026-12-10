@@ -38,7 +38,13 @@ completion call; the kernel turns it into the durable comment and the reassign:
    deployer profile at `ready`, which spawns the deployer worker. Comment, run close
    and reassign land in one write transaction, so the ops gate can never observe a
    reassign without its verdict comment (the gate re-reads the board and refuses
-   without it). A review-seat complete whose first line is not the verdict is refused
+   without it). The hand-off applies only to cards whose `completion_contract` is
+   PR-shaped (`pr-merged`, `OWNER/REPO`, or an exact PR URL) — the deployer seat
+   merges PRs, and a `local-only` card (or a legacy row with no contract) has none,
+   so its review completion closes the card in place with ordinary prose, verdict
+   line or not; an explicit `VERDICT: no-go` first line still refuses everywhere and
+   goes back through `kanban_request_changes` (t_d182d502). A review-seat complete
+   whose first line is not the verdict is refused
    in place — the run stays open and the reviewer retries with a corrected summary;
    prose that merely mentions a verdict does not count. A no-go goes through
    `kanban_request_changes` (back to the author), never through complete. Without the
