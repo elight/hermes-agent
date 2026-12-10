@@ -277,6 +277,27 @@ class TestVisibleTextTouchPoints:
         turn_runner._touch_from_future(fut)
         assert ctx.visible_text_at[0] is not None
 
+    @pytest.mark.asyncio
+    async def test_status_callback_wires_the_touch_on_delivery(self):
+        """Wiring pin: ``_status_callback_sync`` registers the touch on its scheduled send, so a
+        delivered status update (the 💭 lane) resets the silence-floor clock."""
+        _runner, turn_runner, ctx, _disp = _make_runner(MagicMock())
+        ctx.user_config = {}
+        fut = asyncio.Future()
+
+        def _capture(coro, msg, loop=None):  # capture the scheduled status send; close the stand-in coro
+            coro.close()
+            return fut
+
+        turn_runner._schedule = _capture
+
+        turn_runner._status_callback_sync("status", "checking the registry")
+        assert ctx.visible_text_at[0] is None  # scheduled, not yet delivered
+
+        fut.set_result(SimpleNamespace(success=True, message_id="s-2"))
+        await asyncio.sleep(0)  # done-callbacks run on the loop
+        assert ctx.visible_text_at[0] is not None  # delivered → touched
+
     def test_status_lane_failure_future_does_not_touch(self):
         _runner, turn_runner, ctx, _disp = _make_runner(MagicMock())
         fut = asyncio.Future()
