@@ -49,6 +49,15 @@ _RESPAWN_GUARD_PR_URL_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Event kinds that lift the step-4 ``active_pr`` hold when stamped at or after
+# the newest PR comment. ``changes_requested`` / ``review_reopened`` /
+# ``deployer_handoff`` all write their PR-quoting comment in the same second as
+# the event and lift on a tie; a cross-profile ``assigned`` must strictly
+# postdate it (#111910). SQL fragment consumed by step 4 below; the payload
+# trust rules live in :func:`_is_handoff_event` (``deployer_handoff`` lifts on
+# its ``go`` verdict only — the same fail-closed read ``pr_hold`` applies).
+_ACTIVE_PR_LIFT_EVENT_KINDS = " ('assigned', 'changes_requested', 'review_reopened', 'deployer_handoff')"
+
 # house: t_3ed53b2b — repeated owner-attach deaths get one short per-card backoff.
 #
 # The measured amplifier (hermes-agent board DB, 2026-12-08): 461 runs died at owner attach and
@@ -125,7 +134,7 @@ def check_respawn_guard(
     re-queue event arrived after it — a deliberate re-run) and ``"active_pr"``
     (PR URL in a recent comment; re-spawning risks a duplicate PR — unless a
     handoff event at or after the comment names the profile that must work on
-    that PR; review handoffs count on a same-second tie). The review lane skips
+    that PR; review/deployer handoffs count on a same-second tie). The review lane skips
     the last two: they are the *inputs* to a review handoff. Finally, on BOTH
     lanes, ``"attach_backoff"`` — two consecutive runs that ended ``crashed``
     without ever receiving their owner's ``owner_admitted`` receipt, inside one
@@ -218,18 +227,18 @@ def check_respawn_guard(
         return "recent_success"
 
     # 4. GitHub PR URL in a recent comment — prior worker already opened a PR.
-    #    Exception: a handoff AFTER the newest PR comment (operator reassign,
-    #    reviewer changes_requested, review reopen) names the profile that must
-    #    now work on THAT PR — a closer or the implementer finishing it, not a
-    #    duplicate implementation (#111910). A crash/reclaim is not a handoff,
-    #    so the worker that opened the PR is still not re-spawned against it.
-    #    ``changes_requested`` / ``review_reopened`` write their PR-quoting
-    #    reason comment in the SAME second as their event, and stamps are
-    #    second-granularity: strict-after could never order the two, so those
-    #    handoffs lift on a tie — the fail-closed tie deadlocked the whole
-    #    review loop (t_b13a4839: 6/6 island cards + gpud t_50117016 held for
-    #    1000+ ticks). An operator ``assigned`` is not causally linked to the
-    #    comment, so it must still POSTDATE it, exactly as #111910 requires.
+    #    Exception: a handoff AT/AFTER the newest PR comment (operator reassign, reviewer
+    #    changes_requested, review reopen, ship-chain deployer_handoff) names the profile that
+    #    must now work on THAT PR — a closer or the implementer finishing it, not a
+    #    duplicate implementation (#111910). The deployer seat IS that closer: its verdict
+    #    names the profile whose job is merging the PR (t_624b33f2: ops was held for
+    #    hours by the hold its own hand-off releases). A crash/reclaim is not a handoff,
+    #    so the worker that opened the PR is still not re-spawned. PR-quoting
+    #    handoffs (``changes_requested`` / ``review_reopened`` / ``deployer_handoff``)
+    #    write their reason comment in the SAME second as their event; stamps are
+    #    second-granularity and strict-after could never order the two, so those
+    #    lift on a tie (fail-closed tie deadlock, t_b13a4839). An operator ``assigned``
+    #    is not causally linked to the comment, so it must still POSTDATE it (#111910).
     pr_times = [t for t, c in _rows_since(conn, "task_comments", task_id, now - _RESPAWN_GUARD_PR_WINDOW,
                                           cols=", body", unreadable=now)  # duplicate-PR risk: fail closed
                 if _RESPAWN_GUARD_PR_URL_RE.search(_kb._lossy_text(c["body"]) or "")]
@@ -239,7 +248,7 @@ def check_respawn_guard(
                and (t > newest or e["kind"] != "assigned")
                for t, e in _rows_since(
                    conn, "task_events", task_id, newest,
-                   "AND kind IN ('assigned', 'changes_requested', 'review_reopened')", cols=", kind, payload")):
+                   "AND kind IN" + _ACTIVE_PR_LIFT_EVENT_KINDS, cols=", kind, payload")):
             return None
         return "active_pr"
 
@@ -306,15 +315,26 @@ def _rows_since(conn: sqlite3.Connection, table: str, task_id: str, since: int, 
             yield t, row
 
 
+def _names_the_closer(payload: Optional[str]) -> bool:
+    """A ``deployer_handoff`` lifts ``active_pr`` only when its payload verdict
+    is ``go``: anything else names no closer and must read exactly like no
+    event at all. Fail-closed toward the hold, mirroring the missing-``from``
+    rule for ``assigned`` below — and while the kernel stamps only ``go`` into
+    this kind (a refusal books ``deployer_handoff_refused``), ``pr_hold``
+    applies this same read handler-side, so the two cannot disagree."""
+    data = _kb._json_or(payload, {})
+    return isinstance(data, dict) and data.get("verdict") == "go"
+
+
 def _is_handoff_event(kind: str, payload: Optional[str]) -> bool:
-    """Only an ``assigned`` event that moves the card to a DIFFERENT profile is
-    a handoff. A no-op re-assign (dev→dev via CLI/dashboard/``reassign
-    --reclaim``), an unassign, or the dispatcher's own
-    ``kanban.default_assignee`` write would otherwise lift ``active_pr`` for
-    the very implementer that opened the PR. Events without ``from`` (written
-    before it was recorded) are not trusted as handoffs — fail closed."""
+    """Two handoffs ``active_pr`` trusts: a ``deployer_handoff`` with a ``go``
+    verdict (:func:`_names_the_closer`), and an ``assigned`` moving the card to
+    a DIFFERENT profile. A no-op re-assign (dev→dev via the CLI), an
+    unassign, or the dispatcher's own ``kanban.default_assignee`` write would
+    lift for the very implementer that opened the PR; events without ``from``
+    (written before it was recorded) are not trusted — fail closed."""
     if kind != "assigned":
-        return True
+        return kind != "deployer_handoff" or _names_the_closer(payload)
     data = _kb._json_or(payload, {})
     if not isinstance(data, dict) or data.get("source") == "kanban.default_assignee":
         return False
