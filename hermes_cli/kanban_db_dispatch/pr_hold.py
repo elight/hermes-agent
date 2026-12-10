@@ -17,7 +17,16 @@ C — PR-state awareness. Read the PR's live state through the fail-closed clien
 B — Route an orphaned PR to review. Hold older than ``route_after_s`` with the
     PR open and CI green at head: hand the card to review through the normal
     ``request_review`` kernel path, synthesized, with a hand-off comment naming
-    the PR URL, the head sha and the CI state.
+    the PR (``owner/repo#N``), the head sha and the CI state. Lane-aware
+    (t_624b33f2): a ``deployer_handoff`` with verdict ``go`` at/after the
+    newest PR comment means this is NOT an orphaned implementer — the ship
+    chain named a closer (the deployer seat) whose whole job is merging that
+    PR, and the hold's release condition (the merge) is the very event the
+    hold prevents. That card LIFTS so the dispatcher spawns the deployer.
+    Dispatcher hand-off prose carries no raw ``github.com/.../pull/`` URL,
+    ever: a URL in a comment re-arms the 24 h hold trigger, which is how the
+    original B comment re-held the card it had just resolved (the rule
+    ``_escalate`` already followed; B now follows it too).
 D — Escalate when routing cannot happen. Hold older than ``escalate_after_s``
     with B's preconditions unmet (PR unreadable, CI red or pending):
     ``block_task(kind="needs_input")`` naming the PR, plus one ``heal_pr_hold``
@@ -256,7 +265,45 @@ def _hold_age_s(conn, task_id: str, since: int) -> int:
     return 0
 
 
+def _deployer_lane_lift(conn, task_id: str, since: int) -> bool:
+    """True when a ``deployer_handoff`` with verdict ``go`` is stamped at/after
+    ``since`` (the newest PR comment): the board's own lane record — the ship
+    chain named a closer (the deployer seat) whose whole job is merging that
+    PR — so this is no orphaned implementer.
+
+    Pure board read, no GitHub: it mirrors the guard's step-4 handoff
+    exception (the guard lifts the ready lane before this handler usually
+    ever runs; this is the same rule handler-side so a hand-off that lands
+    between the two reads, or a future direct caller, cannot misroute the
+    card). The payload verdict is re-read fail-closed toward the hold: only
+    ``go`` names a closer, and while the kernel stamps no other verdict into
+    this kind (refusals book ``deployer_handoff_refused``), a poison row must
+    read exactly like no row at all.
+    """
+    from hermes_cli import kanban_db as _kb
+    from hermes_cli.kanban_db_respawn_guard import _rows_since
+
+    for _t, row in _rows_since(conn, "task_events", task_id, since,
+                               "AND kind = 'deployer_handoff'", cols=", payload"):
+        data = _kb._json_or(row["payload"], {})
+        if isinstance(data, dict) and data.get("verdict") == "go":
+            return True
+    return False
+
+
 # --- actions ------------------------------------------------------------------
+
+def _digest_lifted(board: Optional[str], task_id: str, urls: list,
+                   deployer_go: bool) -> None:
+    """One ``action=lifted`` digest line per released hold: the deployer
+    verdict released it (``reason=deployer_handoff``), or no PR can duplicate
+    the respawn any more (C — list each PR's settled state)."""
+    detail = ("reason=deployer_handoff" if deployer_go else
+              "prs=" + ";".join(f"{r}#{n}={(_pr_state(r, n) or {}).get('status', 'gone')}"
+                                for r, n, _ in urls))
+    _DIGEST.warning("heal_pr_hold board=%s task=%s action=lifted %s",
+                    board or "default", task_id, detail)
+
 
 def _route_to_review(conn, task_id, age, settings: _Settings, board) -> bool:
     """B: first open PR with CI green at head routes the card to review.
@@ -266,12 +313,12 @@ def _route_to_review(conn, task_id, age, settings: _Settings, board) -> bool:
     logger — D catches it on a later tick."""
     from hermes_cli import kanban_db as _kb
 
-    for repo, number, url, state in _open_with_head(conn, task_id):
+    for repo, number, _url, state in _open_with_head(conn, task_id):
         ci = _ci_for(repo, state["head"])
         if ci is None or ci[0] != "success":
             continue
         head = state["head"]
-        summary = (f"auto-routed: implementer never requested review. PR {url} "
+        summary = (f"auto-routed: implementer never requested review. PR {repo}#{number} "
                    f"state=open head={head} ci={ci[0]}.")
         try:
             ret = _kb.request_review(conn, task_id, summary=summary,
@@ -289,10 +336,10 @@ def _route_to_review(conn, task_id, age, settings: _Settings, board) -> bool:
         tail = f" (non-green: {', '.join(ci[1])})" if ci[1] else ""
         _kb.add_comment(conn, task_id, "dispatcher", (
             "auto-routed: implementer never requested review. The dispatcher "
-            f"moved this card to review because the active_pr guard held it "
+            "moved this card to review because the active_pr guard held it "
             f"~{age}s with a finished, green PR. The hand-off is synthesized "
             "— work from the PR itself; the implementer left no summary.\n\n"
-            f"- PR: {url}\n- Head: {head}\n- CI at head: {ci[0]}{tail}\n"))
+            f"- PR: {repo}#{number}\n- Head: {head}\n- CI at head: {ci[0]}{tail}\n"))
         _DIGEST.warning(
             "heal_pr_hold board=%s task=%s action=routed pr=%s head=%s ci=%s age_s=%d",
             board or "default", task_id, f"{repo}#{number}", head, ci[0], age)
@@ -374,6 +421,10 @@ def resolve_pr_hold(conn, task_id, *, dry_run: bool, board: Optional[str] = None
     if refs is None:
         return "active_pr"  # fail closed: the guard saw a PR we cannot re-derive
     newest_ts, urls = refs
+    # Lane check first: a pure board read, and a deployer verdict outranks a
+    # PR state we cannot even read — the closer re-gates against GitHub
+    # itself when it works (t_624b33f2; :func:`_deployer_lane_lift`).
+    deployer_go = _deployer_lane_lift(conn, task_id, newest_ts)
     open_seen = False
     for repo, number, _url in urls:
         state = _pr_state(repo, number)
@@ -382,12 +433,8 @@ def resolve_pr_hold(conn, task_id, *, dry_run: bool, board: Optional[str] = None
         if state is None or state.get("status") == "open":
             open_seen = True
             break
-    if not open_seen:
-        _DIGEST.warning(
-            "heal_pr_hold board=%s task=%s action=lifted prs=%s",
-            board or "default", task_id,
-            ";".join(f"{r}#{n}={(_pr_state(r, n) or {}).get('status', 'gone')}"
-                     for r, n, _ in urls))
+    if deployer_go or not open_seen:
+        _digest_lifted(board, task_id, urls, deployer_go)
         return None
     age = _hold_age_s(conn, task_id, newest_ts)
     if dry_run:

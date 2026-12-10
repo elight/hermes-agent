@@ -660,6 +660,150 @@ def test_active_pr_guard_lifts_on_same_second_review_reopened(
         assert kbd.check_respawn_guard(conn, tid) is None
 
 
+# ---------------------------------------------------------------------------
+# active_pr vs the ship-chain deployer lane (t_624b33f2 / card D1)
+# ---------------------------------------------------------------------------
+
+_SHIP_SEAT_YAML = """\
+kanban:
+  reviewer_roles:
+    version: 2
+    roles:
+      decider:
+        profile: principal-engineer
+        prompt_file: docs/pipeline-prompts/decider.md
+      deployer:
+        profile: ops
+        prompt_file: docs/pipeline-prompts/deployer.md
+"""
+
+
+def _backdate_runs(conn, tid, seconds=3700):
+    """Age every run out of the 1 h ``recent_success`` window so step 4
+    decides — mirroring the incident, where ``active_pr`` first armed hours
+    after the deployer_handoff landed, once the hand-off's completed-run
+    stamp had aged out."""
+    with kb.write_txn(conn):
+        conn.execute(
+            "UPDATE task_runs SET ended_at = ended_at - ? WHERE task_id = ?",
+            (seconds, tid),
+        )
+
+
+def _ready_for_verdict(conn, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, pr_body: str):
+    """Real ship-chain seats (decider=principal-engineer, deployer=ops): dev
+    implements, opens the PR, requests review; the decider has claimed the
+    review run. Returns ``(task_id, decider run id)`` — the caller completes
+    with a VERDICT line and the kernel performs its own hand-off."""
+    import hermes_cli.reviewer_roles as rr
+
+    seat = tmp_path / "seat-config.yaml"
+    seat.write_text(_SHIP_SEAT_YAML, encoding="utf-8")
+    monkeypatch.setattr(rr, "base_home_config_path", lambda: seat)
+    tid = kb.create_task(conn, title="ship chain", assignee="dev")
+    kb.add_comment(conn, tid, "fixture", "deliverable: none")
+    claim = kb.claim_task(conn, tid)
+    assert claim is not None
+    kb.add_comment(conn, tid, author="dev", body=pr_body)
+    assert kb.request_review(
+        conn, tid, summary="PR up", reviewer="principal-engineer",
+        expected_run_id=claim.current_run_id,
+    )
+    review = kb.claim_review_task(conn, tid)
+    assert review is not None
+    return tid, review.current_run_id
+
+
+def _newest_stamps(conn, tid):
+    """``(deployer_handoff ts, newest comment ts)``. The tie is a kernel
+    property, not a test convenience: ``_apply_deployer_handoff`` writes the
+    PR-quoting verdict comment and the event in ONE write_txn with
+    second-granularity stamps. Asserted as a premise so production drift
+    away from same-second flips these tests red instead of silently turning
+    the tie test into a strict-after test."""
+    ev = conn.execute(
+        "SELECT created_at FROM task_events WHERE task_id = ? "
+        "AND kind = 'deployer_handoff' ORDER BY id DESC LIMIT 1", (tid,)).fetchone()
+    assert ev is not None, "premise: the seat hand-off booked its event"
+    cm = conn.execute(
+        "SELECT created_at FROM task_comments WHERE task_id = ? ORDER BY id DESC LIMIT 1",
+        (tid,)).fetchone()
+    return ev["created_at"], cm["created_at"]
+
+
+def _stub_dispatch_profile(monkeypatch: pytest.MonkeyPatch) -> None:
+    import hermes_cli.config as cfgmod
+    import hermes_cli.profiles as profmod
+
+    monkeypatch.setattr(profmod, "profile_exists", lambda name: True)
+    monkeypatch.setattr(
+        cfgmod, "load_config", lambda *a, **k: {"kanban": {"review_dispatch": True}},
+    )
+
+
+def test_active_pr_guard_lifts_on_same_second_deployer_handoff(
+    kanban_home: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """The ship-chain verdict comment and its ``deployer_handoff`` event land
+    the SAME second (one write_txn). t_624b33f2, measured: that PR-quoting
+    verdict comment re-armed ``active_pr`` against the card the verdict had
+    just handed to ops — the profile whose entire job is merging the open
+    PR — 20 held ticks over 4 h plus two 0 s synthetic review runs at an
+    unchanged head. The deployer seat IS the closer the #111910 note names;
+    its handoff lifts on a tie, exactly like ``changes_requested`` did after
+    t_b13a4839."""
+    _stub_dispatch_profile(monkeypatch)
+    with kbc.connect() as conn:
+        tid, run_id = _ready_for_verdict(
+            conn, monkeypatch, tmp_path,
+            "Opened https://github.com/example/repo/pull/88 for review.")
+        assert kb.complete_task(
+            conn, tid,
+            summary="[principal-engineer] VERDICT: go\nMerge "
+                    "https://github.com/example/repo/pull/88 as is.",
+            expected_run_id=run_id) is True
+        task = kb.get_task(conn, tid)
+        assert (task.status, task.assignee) == ("ready", "ops")
+        ev_t, cm_t = _newest_stamps(conn, tid)
+        assert ev_t == cm_t, "premise: verdict comment and event share a second"
+        _backdate_runs(conn, tid)
+
+        assert kbd.check_respawn_guard(conn, tid) is None
+        res = kbd.dispatch_once(conn, dry_run=True)
+        assert tid in [s[0] for s in res.spawned]
+        assert dict(res.respawn_guarded).get(tid) is None
+
+
+def test_active_pr_guard_lifts_for_deployer_after_newest_pr_comment(
+    kanban_home: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Strict-after leg: a verdict that names no URL leaves the implementer's
+    PR comment as the newest PR comment, and the ``deployer_handoff`` event
+    strictly postdates it — the same handoff exception, no tie involved
+    (D1 demanded both cases; the incident's own timeline rode the tie)."""
+    _stub_dispatch_profile(monkeypatch)
+    with kbc.connect() as conn:
+        tid, run_id = _ready_for_verdict(
+            conn, monkeypatch, tmp_path,
+            "Opened https://github.com/example/repo/pull/89 for review.")
+        _backdate_comments(conn, tid)
+        assert kb.complete_task(
+            conn, tid,
+            summary="[principal-engineer] VERDICT: go\nAll criteria green; "
+                    "merge the open PR.",
+            expected_run_id=run_id) is True
+        ev_t, _cm_t = _newest_stamps(conn, tid)
+        pr_t = conn.execute(
+            "SELECT created_at FROM task_comments WHERE task_id = ? "
+            "AND body LIKE '%pull/89%' ORDER BY id DESC LIMIT 1", (tid,)).fetchone()
+        assert ev_t > pr_t["created_at"], "premise: event strictly postdates the PR comment"
+        _backdate_runs(conn, tid)
+
+        assert kbd.check_respawn_guard(conn, tid) is None
+        res = kbd.dispatch_once(conn, dry_run=True)
+        assert tid in [s[0] for s in res.spawned]
+
+
 def test_describe_suppression_names_guarded_task_ids() -> None:
     """The stuck-dispatcher warn must name the guarded cards, not just count
     them. t_b13a4839: the ready queue sat non-empty for 1000+ ticks while the
