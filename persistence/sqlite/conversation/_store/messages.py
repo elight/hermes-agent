@@ -29,7 +29,8 @@ from persistence.sqlite.conversation._store.messages_sql import (
     _DISPLAY_ACTIVE_CLAUSE, _DISPLAY_INDEX_MISSING_SQL, _DISPLAY_META_ROW_SQL, _INSERT_MESSAGE_SQL, _INVALID,
     _LIVE_IDENTITY_SQL, _MESSAGE_SCHEMA_KEYS, _MESSAGE_WRITE_COLUMNS, _RESET_COUNTERS_SQL, _SET_CODEX_REASONING_SQL,
     _SET_COUNTERS_SQL, _SET_DISPLAY_META_SQL, _SHADOWED_CHECKPOINT_ROWS_SQL, _TURN_LEASE_ROW_SQL, _coerce_timestamp,
-    _parse_tool_calls, _scrub_surrogates, _stale_holder, _tool_calls_count, _tool_calls_len, logger,
+    _parse_tool_calls, _scrub_surrogates, _stale_holder, _tool_calls_count, _tool_calls_len,
+    derive_reasoning_content, encode_reasoning_content_columns, logger,
 )
 from persistence.sqlite.conversation._store.rules import (
     CANONICAL_ROW, DATA_USE, DB_ROW_SNAPSHOT, TOOL_CALL_UID, _is_checkpoint_item, _newest_checkpoint_carrier,
@@ -205,10 +206,18 @@ def _message_row_params(holder: StoreHolder, session_id: str, role: str, msg: di
         "tool_name": encoded_tool_name, "display_kind": msg.get("display_kind"),
         "display_metadata": display_metadata,
     }
+    # One stored copy of an identical reasoning pair (t_3e2947b0): the reasoning_content column
+    # carries only text the reasoning column does not already hold; hydrators re-derive the rest.
+    # Assistant-only, symmetric with the restore: nothing re-derives a non-assistant carrier, so
+    # NULLing one would destroy its only copy.
+    _reasoning_pair = (_scrub_surrogates(_reasoning("reasoning")),
+                       _scrub_surrogates(_reasoning("reasoning_content")))
+    reasoning_pair = (encode_reasoning_content_columns(*_reasoning_pair) if role == "assistant"
+                      else _reasoning_pair)
     return (session_id, role, encoded_content, msg.get("tool_call_id"),
         encoded_tool_calls, encoded_tool_name,
         msg.get("effect_disposition"), message_timestamp, msg.get("token_count"), msg.get("finish_reason"),
-        _scrub_surrogates(_reasoning("reasoning")), _scrub_surrogates(_reasoning("reasoning_content")),
+        *reasoning_pair,
         *(_reasoning_json_text(_reasoning(k))
           for k in ("reasoning_details", "codex_reasoning_items", "codex_message_items")),
         msg.get("platform_message_id") or msg.get("message_id"),
@@ -292,6 +301,7 @@ def _decoded_repair_row(holder: StoreHolder, row) -> dict[str, Any]:
         for column in ("reasoning", "reasoning_content"):
             if row[column] is not None:
                 msg[column] = row[column]
+        derive_reasoning_content(msg)  # one-copy encoding: restore the adopted dict's carrier key
         for column in ("reasoning_details", "codex_reasoning_items", "codex_message_items"):
             if row[column]:
                 msg[column] = _json_or(
@@ -1268,6 +1278,7 @@ def _row_to_message_dict(holder: StoreHolder, row, *, warn_context: str, summary
     if summary_flag and msg.pop("_compressed_summary", 0):
         msg["_compressed_summary"] = True
     msg["content"] = _decode_content(msg["content"])
+    derive_reasoning_content(msg)  # one-copy encoding: browse/export dicts carry the full pair
     if msg.get("tool_calls"):
         msg["tool_calls"] = _json_or(
             msg["tool_calls"], [], f"Failed to deserialize tool_calls in {warn_context}, falling back to []")
@@ -1619,6 +1630,7 @@ def _rows_to_conversation(holder: StoreHolder, rows, *, session_id: str, include
             msg.update((col, row[col]) for col in ("finish_reason", "reasoning") if row[col])
             if row["reasoning_content"] is not None:
                 msg["reasoning_content"] = row["reasoning_content"]
+            derive_reasoning_content(msg)  # one-copy encoding: restore the replay carrier key
             msg.update(
                 (col, _json_or(row[col], None, f"Failed to deserialize {col}, falling back to None"))
                 for col in ("reasoning_details", "codex_reasoning_items", "codex_message_items") if row[col])

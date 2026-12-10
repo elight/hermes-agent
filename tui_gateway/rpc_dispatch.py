@@ -90,6 +90,7 @@ def dispatch(req: dict, transport: Optional[Transport] = None) -> dict | None:
 
             def run():
                 from tui_gateway import rpc_metrics
+                import perf_telemetry  # function-local like rpc_metrics: bind_module drops module imports
                 _t_start = time.monotonic()
                 try:
                     try:
@@ -99,6 +100,10 @@ def dispatch(req: dict, transport: Optional[Transport] = None) -> dict | None:
                         resp = _err(req.get("id"), -32000, f"handler error: {exc}")
                     if resp is not None:
                         t.write(resp)
+                        # ADR-293: the perf record closes at the response WRITE, not at dispatch
+                        # return — long handlers reply minutes later from this pool, and stamping
+                        # at dispatch would report ~0 ms for exactly the slowest methods.
+                        perf_telemetry.finish_pool(_t_submit, _method, t, resp)
                 finally:
                     # run_ms includes the response write: that is what occupies a pool worker.
                     rpc_metrics.record(_method, "pool", _t_start - _t_submit, time.monotonic() - _t_start)
