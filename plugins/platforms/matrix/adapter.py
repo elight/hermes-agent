@@ -3111,9 +3111,10 @@ class MatrixAdapter(BasePlatformAdapter):
             return False
         if self._user_id and self._user_id in body:
             return True
-        localpart = self._user_localpart()
-        if localpart and re.search(r"\b" + re.escape(localpart) + r"\b", body, re.IGNORECASE):
-            return True
+        # Fleet contract (Evan, 2026-12-09, ALL-room storm): the only addresses that wake a
+        # seat are the full MXID in the body, an MSC3952 m.mentions.user_ids entry, a
+        # matrix.to pill (below), and @room (room_mention_wake, the sole broadcast).
+        # Bare localpart words ("pm", "ops") and bare @name tokens are not addresses.
         return bool(formatted_body and self._user_id and f"matrix.to/#/{self._user_id}" in formatted_body)
 
     def _is_requests_authority(self, sender: str) -> bool:
