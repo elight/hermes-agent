@@ -99,6 +99,7 @@ matrix:
     - "^@telegram_"
     - "^@whatsapp_"
   process_notices: false          # Ignore m.notice by default
+  strict_mentions: false          # Wake only on explicit @mentions, never bare localpart words (default: false)
   session_scope: room             # auto|room|thread; room is recommended for project rooms
   auto_thread: true               # Auto-create threads for responses (default: true)
   dm_mention_threads: false       # Create thread when @mentioned in DM (default: false)
@@ -119,6 +120,7 @@ MATRIX_AUTO_THREAD=true
 MATRIX_DM_MENTION_THREADS=false
 MATRIX_REACTIONS=true          # default: true — emoji reactions during processing
 MATRIX_ALLOW_ROOM_MENTIONS=false
+MATRIX_STRICT_MENTIONS=false     # default: false — when true, bare-word localpart never wakes the bot
 ```
 
 :::tip Disabling reactions
@@ -127,6 +129,10 @@ MATRIX_ALLOW_ROOM_MENTIONS=false
 
 :::tip Room-wide mentions
 Hermes sends structured Matrix user mentions for explicit Matrix IDs such as `@alice:example.org`. A whole-room `@room` from someone else (`m.mentions.room=true`, MSC3952) counts as a mention of the bot and wakes it wherever the room's mention rules would otherwise require one; set `MATRIX_ROOM_MENTION_WAKE=false` to ignore the room flag inbound. Outbound room-wide `@room` notifications are disabled by default; set `MATRIX_ALLOW_ROOM_MENTIONS=true` only in rooms where the bot is allowed to notify everyone.
+:::
+
+:::tip Strict mention addressing
+By default the bot also wakes when its username appears anywhere in a message as a bare word (for example `hermes` in "the hermes deploy looks fine"). In shared multi-bot rooms that wakes bots on unrelated prose. Set `MATRIX_STRICT_MENTIONS=true` (YAML `strict_mentions: true`) to require explicit addressing: an `@name` / `@name:domain` mention token, a real mention pill, or MSC3952 `m.mentions.user_ids`. `@room` broadcasts are unaffected — they stay governed by `MATRIX_ROOM_MENTION_WAKE`.
 :::
 
 :::note

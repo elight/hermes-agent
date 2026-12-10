@@ -1,0 +1,194 @@
+"""strict_mentions (t_f63f2201): only explicit addressing wakes the bot.
+
+With the flag on, ``_is_bot_mentioned`` accepts ONLY MSC3952 ``m.mentions.user_ids``,
+a full-MXID / ``@localpart(:domain)?`` sigil token, or a matrix.to pill. The bare-word
+localpart clause is dropped — prose containing 'hermes'/'ops' wakes nobody. With the
+flag off (default) the legacy matcher must behave exactly as before; the shared corpus
+below pins both columns so the off-path regression is explicit, not incidental.
+``@room`` semantics live in ``room_mention_wake`` and must not move either way.
+"""
+
+import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from gateway.config import PlatformConfig
+
+_PILL_HTML = '<a href="https://matrix.to/#/@hermes:example.org">Hermes</a> help'
+
+# (body, formatted_body, m.mentions.user_ids, strict-wakes, legacy-wakes)
+_MENTION_CORPUS = [
+    pytest.param("the ops team reviewed hermes today", None, None, False, True, id="bare-word"),
+    pytest.param("Hermes can you help?", None, None, False, True, id="bare-word-capitalized"),
+    pytest.param("@hermes help", None, None, True, True, id="sigil-bare"),
+    pytest.param("@HERMES help", None, None, True, True, id="sigil-case-insensitive"),
+    pytest.param("@hermes:example.org help", None, None, True, True, id="sigil-full-mxid"),
+    pytest.param("ping @hermes:other.example please", None, None, True, True, id="sigil-other-domain"),
+    pytest.param("Hermes help", _PILL_HTML, None, True, True, id="pill"),
+    pytest.param("please reply", None, ["@hermes:example.org"], True, True, id="m-mentions"),
+    pytest.param("hey @alice:example.org check this", None, ["@alice:example.org"], False, False,
+                 id="m-mentions-other-user"),
+    pytest.param("ping @hermes-agent now", None, None, False, True, id="longer-localpart-hyphen-not-us"),
+    pytest.param("ping @hermes2 now", None, None, False, False, id="longer-localpart-alnum-not-us"),
+    pytest.param("ops@hermes:example.org forwarded this", None, None, True, True, id="sigil-after-punct"),
+]
+
+
+def _make_adapter(strict=None):
+    """MatrixAdapter with mocked config; ``strict`` None leaves the flag at its default."""
+    from plugins.platforms.matrix.adapter import MatrixAdapter
+
+    extra = {
+        "homeserver": "https://matrix.example.org",
+        "user_id": "@hermes:example.org",
+    }
+    if strict is not None:
+        extra["strict_mentions"] = strict
+    adapter = MatrixAdapter(PlatformConfig(enabled=True, token="syt_test_token", extra=extra))
+    adapter._text_batch_delay_seconds = 0
+    adapter.handle_message = AsyncMock()
+    adapter._startup_ts = time.time() - 10  # avoid startup grace filter
+    return adapter
+
+
+def _make_event(body, formatted_body=None, mention_user_ids=None, room_mentioned=None,
+                sender="@alice:example.org", event_id="$evt1", room_id="!room1:example.org"):
+    content = {"body": body, "msgtype": "m.text"}
+    if formatted_body:
+        content["formatted_body"] = formatted_body
+        content["format"] = "org.matrix.custom.html"
+    if mention_user_ids is not None or room_mentioned is not None:
+        content["m.mentions"] = {}
+        if mention_user_ids is not None:
+            content["m.mentions"]["user_ids"] = mention_user_ids
+        if room_mentioned is not None:
+            content["m.mentions"]["room"] = room_mentioned
+    return SimpleNamespace(
+        sender=sender, event_id=event_id, room_id=room_id,
+        timestamp=int(time.time() * 1000), content=content)
+
+
+# ---------------------------------------------------------------------------
+# _is_bot_mentioned corpus: strict column vs legacy column
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("body,html,user_ids,strict_wakes,legacy_wakes", _MENTION_CORPUS)
+def test_strict_on_corpus(body, html, user_ids, strict_wakes, legacy_wakes):
+    adapter = _make_adapter(strict=True)
+    assert adapter._strict_mentions is True
+    assert adapter._is_bot_mentioned(body, html, user_ids) is strict_wakes
+
+
+@pytest.mark.parametrize("body,html,user_ids,strict_wakes,legacy_wakes", _MENTION_CORPUS)
+def test_strict_off_is_legacy(body, html, user_ids, strict_wakes, legacy_wakes):
+    """Flag off (explicit and defaulted): verdicts pinned to the historical matcher."""
+    for adapter in (_make_adapter(strict=False), _make_adapter()):
+        assert adapter._strict_mentions is False
+        assert adapter._is_bot_mentioned(body, html, user_ids) is legacy_wakes
+
+
+# ---------------------------------------------------------------------------
+# Config plumbing: env var and YAML extra both arm the flag; default is off
+# ---------------------------------------------------------------------------
+
+
+def test_default_off_without_any_config(monkeypatch):
+    monkeypatch.delenv("MATRIX_STRICT_MENTIONS", raising=False)
+    assert _make_adapter()._strict_mentions is False
+
+
+def test_env_var_arms_strict(monkeypatch):
+    monkeypatch.setenv("MATRIX_STRICT_MENTIONS", "true")
+    assert _make_adapter()._strict_mentions is True
+
+
+def test_yaml_extra_arms_strict():
+    assert _make_adapter(strict=True)._strict_mentions is True
+
+
+def test_yaml_bridge_seeds_strict_mentions(monkeypatch):
+    """config.yaml ``strict_mentions: true`` reaches extra AND the MATRIX_ env var."""
+    from plugins.platforms.matrix import adapter as matrix_adapter
+
+    monkeypatch.delenv("MATRIX_STRICT_MENTIONS", raising=False)
+    seeded = matrix_adapter._apply_yaml_config({}, {"strict_mentions": True})
+    assert seeded == {"strict_mentions": True}
+    assert matrix_adapter.os.environ["MATRIX_STRICT_MENTIONS"] == "true"
+
+
+# ---------------------------------------------------------------------------
+# @room semantics must not move (Evan ruling 2026-12-09, on-card)
+# ---------------------------------------------------------------------------
+
+
+def test_room_flag_still_wakes_with_strict_on():
+    adapter = _make_adapter(strict=True)
+    assert adapter._content_mentions_bot("everyone stand up", {"m.mentions": {"room": True}})
+
+
+def test_room_flag_still_ignored_when_wake_off_even_with_strict_on():
+    adapter = _make_adapter(strict=True)
+    adapter._room_mention_wake = False
+    assert not adapter._content_mentions_bot("everyone stand up", {"m.mentions": {"room": True}})
+
+
+# ---------------------------------------------------------------------------
+# End-to-end through the require-mention gate in _on_room_message
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_bare_word_does_not_wake_with_strict_on(monkeypatch):
+    monkeypatch.delenv("MATRIX_REQUIRE_MENTION", raising=False)
+    monkeypatch.delenv("MATRIX_FREE_RESPONSE_ROOMS", raising=False)
+    monkeypatch.delenv("MATRIX_ROOM_MENTION_WAKE", raising=False)
+    monkeypatch.setenv("MATRIX_AUTO_THREAD", "false")
+    monkeypatch.setenv("MATRIX_STRICT_MENTIONS", "true")
+
+    adapter = _make_adapter()
+    await adapter._on_room_message(_make_event("the hermes deployment looks healthy"))
+    adapter.handle_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_bare_word_still_wakes_with_strict_off(monkeypatch):
+    monkeypatch.delenv("MATRIX_REQUIRE_MENTION", raising=False)
+    monkeypatch.delenv("MATRIX_FREE_RESPONSE_ROOMS", raising=False)
+    monkeypatch.delenv("MATRIX_ROOM_MENTION_WAKE", raising=False)
+    monkeypatch.delenv("MATRIX_STRICT_MENTIONS", raising=False)
+    monkeypatch.setenv("MATRIX_AUTO_THREAD", "false")
+
+    adapter = _make_adapter()
+    await adapter._on_room_message(_make_event("the hermes deployment looks healthy"))
+    adapter.handle_message.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_bare_sigil_wakes_with_strict_on(monkeypatch):
+    monkeypatch.delenv("MATRIX_REQUIRE_MENTION", raising=False)
+    monkeypatch.delenv("MATRIX_FREE_RESPONSE_ROOMS", raising=False)
+    monkeypatch.delenv("MATRIX_ROOM_MENTION_WAKE", raising=False)
+    monkeypatch.setenv("MATRIX_AUTO_THREAD", "false")
+    monkeypatch.setenv("MATRIX_STRICT_MENTIONS", "true")
+
+    adapter = _make_adapter()
+    await adapter._on_room_message(_make_event("@hermes help"))
+    adapter.handle_message.assert_awaited_once()
+    msg = adapter.handle_message.await_args.args[0]
+    assert msg.text == "help"
+
+
+@pytest.mark.asyncio
+async def test_pill_only_wakes_with_strict_on(monkeypatch):
+    monkeypatch.delenv("MATRIX_REQUIRE_MENTION", raising=False)
+    monkeypatch.delenv("MATRIX_FREE_RESPONSE_ROOMS", raising=False)
+    monkeypatch.delenv("MATRIX_ROOM_MENTION_WAKE", raising=False)
+    monkeypatch.setenv("MATRIX_AUTO_THREAD", "false")
+    monkeypatch.setenv("MATRIX_STRICT_MENTIONS", "true")
+
+    adapter = _make_adapter()
+    await adapter._on_room_message(_make_event("Hermes help", formatted_body=_PILL_HTML))
+    adapter.handle_message.assert_awaited_once()
