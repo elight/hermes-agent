@@ -103,6 +103,7 @@ matrix:
   auto_thread: true               # Auto-create threads for responses (default: true)
   dm_mention_threads: false       # Create thread when @mentioned in DM (default: false)
   max_message_length: 15000       # Outbound chunk size in UTF-8 bytes (default and max: 15000)
+  deliver_non_conversational: false  # Post gateway status bumps (💾 review, update, restart) in chat (default: false)
 ```
 
 Or via environment variables:
@@ -119,6 +120,7 @@ MATRIX_AUTO_THREAD=true
 MATRIX_DM_MENTION_THREADS=false
 MATRIX_REACTIONS=true          # default: true — emoji reactions during processing
 MATRIX_ALLOW_ROOM_MENTIONS=false
+MATRIX_DELIVER_NON_CONVERSATIONAL=false
 ```
 
 :::tip Disabling reactions
@@ -127,6 +129,10 @@ MATRIX_ALLOW_ROOM_MENTIONS=false
 
 :::tip Room-wide mentions
 Hermes sends structured Matrix user mentions for explicit Matrix IDs such as `@alice:example.org`. A whole-room `@room` from someone else (`m.mentions.room=true`, MSC3952) counts as a mention of the bot and wakes it wherever the room's mention rules would otherwise require one; set `MATRIX_ROOM_MENTION_WAKE=false` to ignore the room flag inbound. Outbound room-wide `@room` notifications are disabled by default; set `MATRIX_ALLOW_ROOM_MENTIONS=true` only in rooms where the bot is allowed to notify everyone.
+:::
+
+:::tip Lifecycle status messages
+Gateway lifecycle bumps — background self-improvement reviews (`💾 Self-improvement review: …`), update results (`✅ Hermes update finished …`), and restart/online notices (`♻️ Gateway restarted …`) — are not conversation, so they are **not posted** to Matrix rooms by default; shared rooms stay free of machine chatter. Set `deliver_non_conversational: true` (or `MATRIX_DELIVER_NON_CONVERSATIONAL=true`) to see them. The gate never touches anything another switch already governs: a turn's final answer always arrives; tool progress and the `⏳ Working — N min` heartbeat follow `display.tool_progress` / `display.long_running_notifications`; background-process completions follow `display.background_process_notifications`; streamed update output and interactive update prompts still post, as do storage-failure warnings. `gateway_restart_notification: false` keeps suppressing the restart/online notice itself, upstream of this gate.
 :::
 
 :::note
