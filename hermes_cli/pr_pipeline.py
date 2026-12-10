@@ -38,6 +38,14 @@ API_ROOT = "https://api.github.com"
 # and exhausted attempts are a PipelineError (fail closed), not an open gate.
 FETCH_TIMEOUT_S = 20
 FETCH_ATTEMPTS = 3
+# CI reading (ci_state_at_head): conclusions that count as green when a check-run
+# is completed; the check-runs listing page shape (GitHub caps per_page at 100);
+# a hard page budget so a hostile/surprising total_count cannot spin the loop; and
+# how many green names an evidence line may name before "+N more".
+_GREEN_CHECK_CONCLUSIONS = frozenset({"success", "skipped", "neutral"})
+_CHECK_RUNS_PAGE_SIZE = 100
+_CHECK_RUNS_MAX_PAGES = 10
+_MAX_EVIDENCE_NAMES = 8
 
 # --- verdict (hand-off) ---------------------------------------------------------------
 # First line of a reviewer comment: `[<profile>] VERDICT: go|approve|no-go` (the bracket tag
@@ -174,6 +182,12 @@ def _default_opener(request: urllib.request.Request, timeout: float):
     return urllib.request.urlopen(request, timeout=timeout)
 
 
+def _join_capped(names: list[str], cap: int = _MAX_EVIDENCE_NAMES) -> str:
+    """Comma-join evidence names, capped so a 100-check matrix cannot flood the log."""
+    more = f", +{len(names) - cap} more" if len(names) > cap else ""
+    return ", ".join(names[:cap]) + more
+
+
 class GitHub:
     """The three reads the gates need from GitHub, with retry and fail-closed errors.
 
@@ -268,17 +282,123 @@ class GitHub:
                 pulls.append(full)
         return pulls
 
-    def ci_state_at_head(self, repo: str, sha: str) -> tuple[str, list[str]]:
-        """(combined state at ``sha``, non-green context names). Only ``success`` is green;
-        zero statuses report as ``pending`` — silence never satisfies the green rule."""
+    def ci_state_at_head(self, repo: str, sha: str) -> tuple[str, list[str], list[str]]:
+        """Combined CI state at ``sha`` over BOTH GitHub CI APIs.
+
+        GitHub posts CI results through two independent endpoints and no repo is
+        obliged to use both: commit statuses (legacy; the Woodpecker house gate
+        posts there) and check-runs (GitHub Actions posts *only* there — card
+        t_1f62519a proved the status-only read refuses every merge on an
+        Actions-only repo, forever). Returns ``(state, non_green_names,
+        per_source_evidence)``. The worse source wins: failure > pending >
+        success. A silent source contributes nothing; silence in BOTH reports
+        ``pending`` — silence never satisfies the green rule (fail closed).
+        Non-green check-runs carry a ``check:`` prefix; commit-status contexts keep
+        their bare context names. The evidence lines name what each source saw so
+        every ``[gate]`` line stays auditable after the fact.
+        """
+        status_state, status_names, status_evidence = self._commit_status_source(repo, sha)
+        checks_state, check_names, check_evidence = self._check_runs_source(repo, sha)
+        states = [s for s in (status_state, checks_state) if s is not None]
+        if "failure" in states:
+            state = "failure"
+        elif "pending" in states or not states:
+            state = "pending"
+        else:
+            state = "success"
+        return state, sorted(status_names + check_names), [status_evidence, check_evidence]
+
+    def _commit_status_source(self, repo: str, sha: str) -> tuple[str | None, list[str], str]:
+        """(state or None when silent, non-green contexts, evidence) from the legacy
+        combined commit-status API — what Woodpecker/llmbox post to."""
         report = self._get(f"/repos/{repo}/commits/{sha}/status")
-        state = str(report.get("state") or "pending").lower()
+        statuses = report.get("statuses") or []
+        if not statuses:
+            # The endpoint's own aggregate answers "pending" on total silence
+            # (measured on elight/firecrawl-ebay at a fully green Actions head:
+            # {"state": "pending", "statuses": [], "total": null}). Silence is
+            # ABSENCE of evidence, not pending evidence; the union decides.
+            return None, [], "statuses: none"
+        aggregate = str(report.get("state") or "pending").lower()
+        state = aggregate if aggregate in ("success", "failure") else "pending"
         non_green = sorted(
             str(s.get("context", "?"))
-            for s in (report.get("statuses") or [])
+            for s in statuses
             if str(s.get("state", "")).lower() != "success"
         )
-        return state, non_green
+        green = len(statuses) - len(non_green)
+        if non_green:
+            evidence = f"statuses: {green} of {len(statuses)} green"
+        else:
+            contexts = _join_capped(sorted(str(s.get("context", "?")) for s in statuses))
+            evidence = f"statuses: {green} green ({contexts})"
+        return state, non_green, evidence
+
+    def _check_runs_source(self, repo: str, sha: str) -> tuple[str | None, list[str], str]:
+        """(state or None when silent, non-green names, evidence) from the
+        check-runs API — the only CI source GitHub Actions ever posts to.
+        Green iff every run is completed with a conclusion in {success, skipped,
+        neutral}; anything queued/in_progress is pending; every other conclusion
+        (failure, timed_out, action_required, cancelled, ...) is failure."""
+        runs = self._fetch_check_runs(repo, sha)
+        if not runs:
+            return None, [], "check-runs: none"
+        non_green: list[str] = []
+        saw_failure = False
+        saw_pending = False
+        for run in runs:
+            name = str(run.get("name") or "?")
+            status = str(run.get("status") or "").lower()
+            conclusion = str(run.get("conclusion") or "").lower()
+            if status != "completed":
+                saw_pending = True
+                non_green.append(f"check:{name} [{status or 'unknown-status'}]")
+            elif conclusion not in _GREEN_CHECK_CONCLUSIONS:
+                saw_failure = True
+                non_green.append(f"check:{name} [{conclusion or 'no-conclusion'}]")
+        state = "failure" if saw_failure else ("pending" if saw_pending else "success")
+        green = len(runs) - len(non_green)
+        if non_green:
+            evidence = f"check-runs: {green} of {len(runs)} green"
+        else:
+            names = _join_capped([str(r.get("name") or "?") for r in runs])
+            evidence = f"check-runs: {green} green ({names})"
+        return state, non_green, evidence
+
+    def _fetch_check_runs(self, repo: str, sha: str) -> list[dict]:
+        """Every check-run at ``sha``, paging until ``total_count`` is covered.
+
+        A listing we cannot fully read is a ``PipelineError``, never a partial
+        pass: judging CI on half the checks is exactly the silence-shaped hole
+        this gate exists to close.
+        """
+        runs: list[dict] = []
+        page = 1
+        total = 0
+        while True:
+            report = self._get(
+                f"/repos/{repo}/commits/{sha}/check-runs"
+                f"?per_page={_CHECK_RUNS_PAGE_SIZE}&page={page}"
+            )
+            if not isinstance(report, dict) or not isinstance(report.get("check_runs"), list):
+                raise PipelineError(
+                    f"unexpected shape from the check-runs lookup for {sha[:10]}: "
+                    f"expected an object with a `check_runs` list, got "
+                    f"{type(report).__name__}"
+                )
+            batch = report["check_runs"]
+            runs.extend(batch)
+            raw_total = report.get("total_count")
+            total = raw_total if isinstance(raw_total, int) else len(runs)
+            if len(runs) >= total:
+                return runs
+            if not batch or page >= _CHECK_RUNS_MAX_PAGES:
+                raise PipelineError(
+                    f"check-runs listing for {sha[:10]} is incomplete: {total} runs "
+                    f"reported, {len(runs)} read after {page} page(s) — refusing to "
+                    f"judge CI on a partial listing"
+                )
+            page += 1
 
 
 _SLUG_PART = re.compile(r"^[\w.-]+$")
