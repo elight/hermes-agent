@@ -333,6 +333,11 @@ _SPECS = [
         _reason("Optional reason/note — recorded as a comment before unblocking. Quote multi-word reasons."),
         _TASK_IDS,
     ], help="Return blocked/scheduled tasks to ready, or todo while parents remain open"),
+    _cmd("clear-failure", [
+        _reason("Optional reason/note — recorded as a comment before clearing. Quote multi-word reasons."),
+        _TASK_IDS,
+    ], help="Clear a task's failure evidence (last_failure_error + counter) so a stale "
+            "respawn-guard stamp cannot hold a ready card back; does not change status"),
     _cmd("heal", [
         _arg("--dry-run", action="store_true",
              help="Print what the healer would do; change nothing on the board"),

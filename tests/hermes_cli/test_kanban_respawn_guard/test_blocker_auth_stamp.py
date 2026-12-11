@@ -73,10 +73,12 @@ def test_stale_auth_stamp_superseded_by_later_run(kanban_home, superseding_outco
 
 def test_auth_stamp_holds_after_failure_flavoured_latest_run(kanban_home):
     """Amnesty is for successful handoffs only: the latest run failed and the
-    quota stamp stays armed (the breaker still trips eventually)."""
+    quota stamp stays armed (the breaker still trips eventually). ``now`` is
+    passed explicitly so the TTL (t_517e3b60) sees the fake clock's fresh
+    stamp as fresh — the guard's documented injectable-clock contract."""
     now = 5_000_000
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="real blocker", assignee="a")
         _stamp_run(conn, tid, outcome="timed_out", ended_at=now,
                    stamp="provider authentication failed (403)")
-        assert kbd.check_respawn_guard(conn, tid) == "blocker_auth"
+        assert kbd.check_respawn_guard(conn, tid, now=now + 60) == "blocker_auth"
