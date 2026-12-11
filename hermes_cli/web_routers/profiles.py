@@ -394,7 +394,142 @@ def _csv_list(value: Optional[str]) -> list[str]:
     return [s.strip() for s in (value or "").split(",") if s.strip()]
 
 
+# ── Unified sessions-list cache (perf card 8989) ──────────────────────────────────────
+# ``/api/profiles/sessions`` fans out EVERY profile's state.db per request and is polled
+# ~12 calls/min by Desktop, hosted-room loops and Vory. Measured fleet cost (prod-store
+# snapshot copies, 2026-12-11): warm fan-out 0.45–0.76 s (multi-GB stores, ~1.7 ms/row
+# conversion), ~5 s on a cold page cache after a gateway restart, and pinned at the 30 s
+# histogram ceiling (mean 51.7 s, p95 at the ceiling, 22% of gateway service-time) while
+# the worker-pool convoy lasted: one gateway process, one AnyIO threadpool, one GIL.
+#
+# Doctrine is this module's sidebar scan cache, extended with stale-while-revalidate:
+# hot fleet stores churn their WAL every agent turn, so a request-blocking revalidation
+# would pay the full fan-out again on nearly every poll. Instead an EXPIRED entry serves
+# its last payload immediately and one background refresh converges it — polls return a
+# deepcopy (milliseconds) and never wait on a scan. Cold starts and new parameter shapes
+# still scan synchronously behind a singleflight, so the first paint is data, not a
+# loading state. Staleness stays bounded by TTL + one scan; mutations to these lists
+# arrive over the ws RPCs and the desktop already accepts the sidebar's 5 s budget on
+# the very same rows. All scans — background or synchronous cold — serialize on one
+# lock, so this route never runs two fan-outs at once; the refresher is a daemon thread:
+# a pending refresh must never extend a gateway drain (30 s budget).
+_LIST_CACHE_TTL_SECONDS = 5.0
+_LIST_CACHE_MAX_ENTRIES = 32
+_LIST_CACHE: "OrderedDict[Any, tuple[float, dict]]" = OrderedDict()
+_LIST_CACHE_LOCK = threading.Lock()
+_LIST_REFRESH_IN_FLIGHT: set = set()   # keys with a started-but-unjoined background refresh
+_LIST_REFRESH_LOCK = threading.Lock()  # one fan-out at a time for the whole route
+
+
+def _profiles_sessions_list_cache_clear() -> None:
+    """Test/isolation seam: drop unified-list results (an in-flight refresh writes a dead
+    cache generation; the next request rescans either way)."""
+    with _LIST_CACHE_LOCK:
+        _LIST_CACHE.clear()
+
+
+def _stale_revalidate_cache(func):
+    """Memoize a polled scan: fresh hit returns a copy; expired hit returns the previous
+    copy IMMEDIATELY and spawns one background refresh per key (all scans share
+    ``_LIST_REFRESH_LOCK``); a cold key scans synchronously behind the same lock so
+    concurrent identical misses cost one scan. Responses carrying profile ``errors[]``,
+    and scans that raise, are never retained — and a failed background refresh drops the
+    stale entry, so a store that STARTED failing surfaces on the next poll instead of
+    hiding behind a healthy-looking page for the TTL. A TTL of zero disables the cache."""
+    signature = inspect.signature(func)
+
+    def _store(key: Any, response: dict) -> None:
+        with _LIST_CACHE_LOCK:
+            _LIST_CACHE[key] = (time.monotonic() + _LIST_CACHE_TTL_SECONDS, copy.deepcopy(response))
+            _LIST_CACHE.move_to_end(key)
+            while len(_LIST_CACHE) > _LIST_CACHE_MAX_ENTRIES:
+                _LIST_CACHE.popitem(last=False)
+
+    def _scan_and_publish(key: Any, call: Callable[[], Any]) -> dict:
+        """One fan-out under the route-wide scan lock; publishes unless it carries errors."""
+        try:
+            response = call()
+        except Exception:
+            with _LIST_CACHE_LOCK:
+                _LIST_CACHE.pop(key, None)
+            raise
+        if not isinstance(response, dict) or response.get("errors"):
+            with _LIST_CACHE_LOCK:
+                _LIST_CACHE.pop(key, None)
+            return response
+        _store(key, response)
+        return response
+
+    def _refresh_in_background(key: Any, call: Callable[[], Any]) -> None:
+        def _run() -> None:
+            try:
+                with _LIST_REFRESH_LOCK:
+                    _scan_and_publish(key, call)
+            except Exception:  # health: allow BLE001 -- refresh boundary: drops the
+                # entry and logs debug(exc_info); store read errors already warn once
+                # per profile in _read_profile_db, and a down store would log per TTL.
+                # The next poll scans synchronously and reports the failure to the client.
+                _log.debug("profiles-sessions background refresh failed", exc_info=True)
+            finally:
+                with _LIST_CACHE_LOCK:
+                    _LIST_REFRESH_IN_FLIGHT.discard(key)
+
+        # health: allow HX012 -- one-shot daemon refresh thread; the daemon flag is the
+        # point: a pending fan-out must never extend a gateway drain (30 s budget).
+        # Precedent: perf_metrics writer thread, modeld/daemon.py.
+        thread = threading.Thread(target=_run, name="profiles-sessions-refresh", daemon=True)
+        try:
+            thread.start()
+        except (RuntimeError, OSError):
+            # Interpreter shutting down: keep serving stale; daemon threads never
+            # block exit, so nothing is owed to drain.
+            with _LIST_CACHE_LOCK:
+                _LIST_REFRESH_IN_FLIGHT.discard(key)
+
+    @functools.wraps(func)
+    def wrapped(*args: Any, **kwargs: Any) -> Any:
+        if _LIST_CACHE_TTL_SECONDS <= 0:
+            return func(*args, **kwargs)
+        bound = signature.bind(*args, **kwargs)
+        bound.apply_defaults()
+        key = repr(tuple(bound.args) + tuple(bound.kwargs.items()))
+        call = functools.partial(func, *bound.args, **bound.kwargs)
+        now = time.monotonic()
+        with _LIST_CACHE_LOCK:
+            entry = _LIST_CACHE.get(key)
+            if entry is not None:
+                _LIST_CACHE.move_to_end(key)
+        if entry is not None:
+            expires_at, response = entry
+            if now < expires_at:
+                return copy.deepcopy(response)
+            # Expired: serve the previous payload now; start (or join) one refresh.
+            with _LIST_CACHE_LOCK:
+                spawn = key not in _LIST_REFRESH_IN_FLIGHT
+                if spawn:
+                    _LIST_REFRESH_IN_FLIGHT.add(key)
+            if spawn:
+                _refresh_in_background(key, call)
+            return copy.deepcopy(response)
+        with _LIST_REFRESH_LOCK:
+            with _LIST_CACHE_LOCK:
+                entry = _LIST_CACHE.get(key)
+            if entry is not None and time.monotonic() < entry[0]:
+                return copy.deepcopy(entry[1])
+            with _LIST_CACHE_LOCK:
+                _LIST_REFRESH_IN_FLIGHT.add(key)
+            try:
+                return _scan_and_publish(key, call)
+            finally:
+                with _LIST_CACHE_LOCK:
+                    _LIST_REFRESH_IN_FLIGHT.discard(key)
+
+    wrapped.__signature__ = signature
+    return wrapped
+
+
 @sessions_router.get("/api/profiles/sessions")
+@_stale_revalidate_cache
 def get_profiles_sessions(
     # ``le=500`` caps the page size — this endpoint fans out across EVERY profile's state.db.
     # 500 (not 100) because desktop callers use limit=200 and the electron remote-merge
