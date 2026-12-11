@@ -329,7 +329,7 @@ def _rows_wave(store, todo):
         try:
             return {str(sid): row for sid, row in get_many(todo).items()}
         except Exception:  # health: allow BLE001 -- an old/odd store facade answers per-id reads
-            pass
+            _log.debug("sessions search: batched get_many failed; using per-id reads", exc_info=True)
     found = {}
     for sid in todo:
         try:
@@ -414,7 +414,7 @@ def _lineage_tips(store, session_ids):
         try:
             return {str(sid): str(tip) for sid, tip in tips(ids).items()}
         except Exception:  # health: allow BLE001 -- an old/odd store facade answers per-id tips
-            pass
+            _log.debug("sessions search: batched tips failed; using per-id tips", exc_info=True)
     found = {}
     for sid in ids:
         try:

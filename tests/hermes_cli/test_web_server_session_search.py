@@ -357,10 +357,9 @@ class _BatchedLineageStore:
     def _search_messages(self, query, **kw):
         # Both segments of the lineage hit, child first; dedup must collapse them to one
         # row keyed by the root and re-stamped to the tip.
-        return tuple(SearchHit(**{
-            "session_id": sid, "snippet": f"hit in {sid}", "role": "user",
-            "source": "cli", "model": "claude", "session_started": 100})
-            for sid in ("C", "P"))
+        return tuple(SearchHit(session_id=sid, snippet=f"hit in {sid}", role="user",
+                               source="cli", model="claude", session_started=100)
+                     for sid in ("C", "P"))
 
     def _get_many(self, session_ids):
         ids = [str(sid) for sid in session_ids]
