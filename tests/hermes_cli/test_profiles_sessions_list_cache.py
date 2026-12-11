@@ -34,6 +34,19 @@ def _fresh_caches():
     slc.reset()
 
 
+@pytest.fixture(autouse=True)
+def _sync_reads(monkeypatch):
+    """8909 moved the MISS-path store reads to a PROCESS pool by default. These
+    tests pin the CACHE against the parent-process read seam — ``open_counts``
+    monkeypatches ``_open_session_db_at_path`` in-process — and that seam only
+    sees reads executed in-process. Pool-on behavior (identical responses, real
+    spawn workers, fallback semantics) is pinned in
+    tests/hermes_cli/test_profiles_sessions_fanout.py; racing the two paths
+    duplicates a read, never a wrong row."""
+    from hermes_cli import profile_scan_pool as pool
+    monkeypatch.setattr(pool, "_KILL_SWITCH", False)
+
+
 @pytest.fixture
 def homes(monkeypatch, tmp_path, _isolate_hermes_home):
     """Default profile home plus one named profile (``Path.home`` seam, PR #121 —

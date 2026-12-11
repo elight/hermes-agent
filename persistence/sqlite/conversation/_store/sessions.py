@@ -809,6 +809,20 @@ def get_session(holder: StoreHolder, session_id: str) -> Optional[dict[str, Any]
     return _session_row_dict(row) if row else None
 
 
+def get_sessions(holder: StoreHolder, session_ids: Sequence[str]) -> dict[str, dict[str, Any]]:
+    """Raw session rows for many ids in ONE read: the batched ``get_session`` minus the
+    prompt-resolution joins and the token-delta flush — lineage-walk readers (search's
+    compression-root dedup, t_eb749f12) read only the lineage columns, and one acquisition
+    per wave replaced one per id behind a shared read-only holder. Ids with no row are absent.
+    Callers that cost-read must keep using ``get_session`` (it drains queued token deltas)."""
+    ids = list(dict.fromkeys(sid for sid in session_ids if sid))
+    if not ids:
+        return {}
+    marks = ",".join("?" * len(ids))
+    rows = holder._read_all(f"SELECT * FROM sessions WHERE id IN ({marks})", tuple(ids))
+    return {row["id"]: _session_row_dict(row) for row in rows}
+
+
 def get_session_list_row(holder: StoreHolder, session_id: str) -> Optional[dict[str, Any]]:
     """Picker columns only: the live listing skips ``get_session``'s prompt/tool JOIN and flush."""
     row = holder._read_one(
