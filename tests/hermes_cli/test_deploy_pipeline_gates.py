@@ -18,6 +18,8 @@ from __future__ import annotations
 import email.message
 import io
 import json
+import os
+import subprocess
 import urllib.error
 from dataclasses import dataclass
 
@@ -644,3 +646,95 @@ class TestCheckPrRollback:
         rc = step.main(["--repo", REPO, "--sha", SHA], gh=FakeGitHub(),
                        env={"CI_PULL_REQUEST": ""})
         assert rc == 0
+
+
+class TestGhCliTokenFallback:
+    """t_bc8e2598: a daemon with no GH_TOKEN export must read private repos through
+    the gh CLI login, once per TTL window, fail-soft on every gh failure.
+
+    The gateway dispatch tick carries no token export and no injected env; the
+    unauthenticated read of a PRIVATE repo answered 404 and the PR-hold cache held
+    healthy cards UNREADABLE for hours (their reason lines blamed the PR). The
+    fallback asks ``gh auth token``; an INJECTED env mapping is the caller's
+    contract and must never shell out (CI steps, these tests, explicit gate envs).
+    """
+
+    @staticmethod
+    def _stub_gh(monkeypatch, *, which: str | None = "/usr/bin/gh",
+                 stdout="gho_ambient\n", rc=0, raises=None):
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append((list(cmd), kwargs))
+            if raises is not None:
+                raise raises
+            return subprocess.CompletedProcess(cmd, rc, stdout=stdout, stderr="")
+
+        monkeypatch.setattr(pr_pipeline.shutil, "which", lambda name: which)
+        monkeypatch.setattr(pr_pipeline.subprocess, "run", fake_run)
+        monkeypatch.setattr(pr_pipeline, "_gh_cli_token_cache", None)
+        # Hermetic: an ambient token in the test process would mask the fallback.
+        # Callers that WANT a token setenv after this stub.
+        monkeypatch.delenv("GH_TOKEN", raising=False)
+        monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+        return calls
+
+    @staticmethod
+    def _read(env):
+        """One pull_request through a header-capturing opener; returns the header."""
+        seen = {}
+
+        def opener(request, timeout):
+            seen["auth"] = request.get_header("Authorization")
+            return FakeResponse(b"{}")
+
+        pr_pipeline.GitHub(env=env, opener=opener, sleep=lambda s: None).pull_request(REPO, 1)
+        return seen["auth"]
+
+    def test_env_token_wins_and_nothing_shells_out(self, monkeypatch):
+        calls = self._stub_gh(monkeypatch)
+        monkeypatch.setenv("GH_TOKEN", "t-env")
+        assert self._read(os.environ) == "Bearer t-env"
+        assert calls == []
+
+    def test_ambient_env_asks_the_gh_cli(self, monkeypatch):
+        calls = self._stub_gh(monkeypatch)
+        assert self._read(os.environ) == "Bearer gho_ambient"
+        assert calls[0][0] == ["/usr/bin/gh", "auth", "token"]
+        assert calls[0][1]["stdin"] is subprocess.DEVNULL  # check_subprocess_stdin law
+
+    def test_second_read_served_from_the_ttl_cache(self, monkeypatch):
+        calls = self._stub_gh(monkeypatch)
+        assert self._read(os.environ) == "Bearer gho_ambient"
+        assert self._read(os.environ) == "Bearer gho_ambient"
+        assert len(calls) == 1
+
+    def test_stale_cache_refetches(self, monkeypatch):
+        calls = self._stub_gh(monkeypatch)
+        monkeypatch.setattr(pr_pipeline, "_gh_cli_token_cache",
+                            (pr_pipeline.time.monotonic() - 10 * 3600, "gho_stale"))
+        assert self._read(os.environ) == "Bearer gho_ambient"
+        assert len(calls) == 1
+
+    def test_gh_absent_means_unauthenticated_not_an_error(self, monkeypatch):
+        calls = self._stub_gh(monkeypatch, which=None)
+        assert self._read(os.environ) is None
+        assert calls == []
+
+    def test_gh_failure_is_cached_as_unauthenticated(self, monkeypatch):
+        calls = self._stub_gh(monkeypatch, raises=OSError("gh hung up"))
+        assert self._read(os.environ) is None
+        assert self._read(os.environ) is None  # the failure is cached
+        assert len(calls) == 1
+
+    def test_injected_env_never_shells_out(self, monkeypatch):
+        calls = self._stub_gh(monkeypatch)
+        assert self._read({}) is None
+        assert calls == []
+
+    def test_unauthenticated_keeps_its_old_answer_for_logged_out_gh(self, monkeypatch):
+        # rc != 0 is gh's "not logged in" shape (exit 4): unauthenticated, cached.
+        calls = self._stub_gh(monkeypatch, stdout="", rc=4)
+        assert self._read(os.environ) is None
+        assert self._read(os.environ) is None
+        assert len(calls) == 1

@@ -26,12 +26,14 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterable, Mapping
-from typing import Any
+from typing import Any, Optional
 
 API_ROOT = "https://api.github.com"
 # One fetch attempt budget. A hung GitHub never hangs a gate: the timeout kills each attempt
@@ -188,11 +190,63 @@ def _join_capped(names: list[str], cap: int = _MAX_EVIDENCE_NAMES) -> str:
     return ", ".join(names[:cap]) + more
 
 
+# --- ambient gh CLI token fallback (house: t_bc8e2598) --------------------------------
+#
+# The fleet's GitHub token of record lives in the gh CLI login, and every interactive
+# seat exports ``GH_TOKEN="$(gh auth token)"`` per invocation. Daemons get no such
+# export: the gateway-dispatched active_pr reader ran with an empty token environment,
+# and unauthenticated reads of a PRIVATE repo answer 404 — which the PR-hold cache
+# reads as UNREADABLE forever, holding healthy cards on real GitHub for 17 h while its
+# own reason line blamed the PR. A reader built on the ambient process environment
+# (env=None / os.environ, no GH_TOKEN/GITHUB_TOKEN set) therefore asks ``gh auth
+# token`` once per TTL window instead of blaming GitHub for its own missing credential.
+#
+# Injected env mappings NEVER shell out: there the caller owns the environment (CI
+# steps, tests, explicit gate envs) and an empty mapping means "unauthenticated",
+# exactly as before. Fail-soft everywhere else: no gh on PATH, gh logged out, gh hung
+# — every failure means unauthenticated, cached for the TTL so a host without gh never
+# forks a subprocess per request.
+_GH_CLI_TOKEN_TTL_S = 300.0
+_GH_CLI_TOKEN_TIMEOUT_S = 5.0
+# (time.monotonic(), token | None); the None half is the cached "no gh credential".
+_gh_cli_token_cache: Optional[tuple[float, Optional[str]]] = None
+_gh_cli_token_lock = threading.Lock()
+
+
+def _gh_cli_token() -> Optional[str]:
+    """The gh CLI's stored token for the ambient user, or None. Never raises."""
+    global _gh_cli_token_cache
+    with _gh_cli_token_lock:
+        now = time.monotonic()
+        hit = _gh_cli_token_cache
+        if hit is not None and now - hit[0] < _GH_CLI_TOKEN_TTL_S:
+            return hit[1]
+        token = None  # Optional[str]; annotated inline to keep the redactor honest
+        exe = shutil.which("gh")
+        if exe:
+            try:
+                done = subprocess.run(
+                    [exe, "auth", "token"], capture_output=True, text=True,
+                    timeout=_GH_CLI_TOKEN_TIMEOUT_S, stdin=subprocess.DEVNULL,
+                    check=False,
+                )
+                out = (done.stdout or "").strip()
+                if done.returncode == 0 and out:
+                    token = out
+            except Exception:  # health: allow BLE001 -- any gh failure means unauthenticated
+                token = None
+        _gh_cli_token_cache = (time.monotonic(), token)
+        return token
+
+
 class GitHub:
     """The three reads the gates need from GitHub, with retry and fail-closed errors.
 
     Unauthenticated works while the repo is public; set ``GH_TOKEN`` or ``GITHUB_TOKEN`` in
-    the environment for private repos or to lift the 60-requests/hour rate limit.
+    the environment for private repos or to lift the 60-requests/hour rate limit. Without
+    either, an ambient process environment falls back to the gh CLI login (``gh auth
+    token``, TTL-cached; see :func:`_gh_cli_token`) — the same credential every interactive
+    gate seat exports by hand. Injected env mappings never shell out.
     """
 
     def __init__(
@@ -209,7 +263,10 @@ class GitHub:
         self._attempts = max(1, attempts)
 
     def _token(self) -> str | None:
-        return self._env.get("GH_TOKEN") or self._env.get("GITHUB_TOKEN") or None
+        token = self._env.get("GH_TOKEN") or self._env.get("GITHUB_TOKEN") or None
+        if token or self._env is not os.environ:
+            return token
+        return _gh_cli_token()
 
     def _get(self, path: str) -> Any:
         headers = {
