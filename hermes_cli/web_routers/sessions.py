@@ -8,12 +8,15 @@ helpers are reached via the late-binding seam so monkeypatching keeps working.
 
 import asyncio
 import contextlib
+import contextvars
+import functools
 import json
 import re
 import sqlite3
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Any, Callable, List, Optional
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.encoders import jsonable_encoder
@@ -57,6 +60,23 @@ _NOT_FOUND = "Session not found"
 # Stream-safe import: FastAPI otherwise buffers an arbitrarily large JSON body
 # before the store can enforce its own per-session and transaction limits.
 _SESSION_IMPORT_MAX_BYTES = 25 * 1024 * 1024
+
+# Transcript reads on their own pool (#164919, upstream 32ca0c45): opening a chat with
+# GET /api/sessions/{id}/messages runs the lineage display read (bounded to the newest
+# segments when that is provably whole — lineage_tail.py); a long chat can still take
+# seconds, and a burst of opens (plus the client's retries after its 30 s timeout) held
+# every worker of the loop's default executor, parking /api/config, /api/profiles and
+# every other endpoint's asyncio.to_thread call behind them. 4 workers cap the pool's
+# share of the box; one slow read then costs latency, not the whole API.
+_TRANSCRIPT_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="transcript-read")
+
+
+async def _on_transcript_pool(fn: Callable, *args, **kwargs) -> Any:
+    """``fn(*args, **kwargs)`` on ``_TRANSCRIPT_POOL``, in this task's context — the context
+    copy is what ``asyncio.to_thread`` does, so logging and request context survive."""
+    context = contextvars.copy_context()
+    return await asyncio.get_running_loop().run_in_executor(
+        _TRANSCRIPT_POOL, functools.partial(context.run, fn, *args, **kwargs))
 
 
 async def _read_session_import_body(request: Request) -> bytes:
@@ -220,10 +240,33 @@ def get_sessions(
     if order not in ("created", "recent"):
         raise HTTPException(status_code=400, detail="order must be one of: created, recent")
     profile_name = _cron_profile_home(profile)[0] if profile else None
+    db_path = _session_db_path_for_profile(profile)
+
+    # Bounded-staleness response cache (8919): a repeat poll inside the TTL with a
+    # provably-unchanged store signature copies the assembled response and opens no
+    # store; a settled write invalidates immediately; a racy write serves bounded-stale
+    # until the crossing. Errors never reach the cache: _api_sessions_scan raises past
+    # it (validation raised above before any entry existed).
+    from tui_gateway import session_list_cache
+    key = (limit, offset, min_messages, archived, order, source, sources,
+           exclude_sources, cwd_prefix, full, profile, str(db_path))
+    signature = (session_list_cache.store_signature(db_path.parent),)
+    return session_list_cache.API_SESSIONS.get_or_compute(
+        key, signature,
+        lambda: _api_sessions_scan(
+            db_path, profile=profile, profile_name=profile_name, limit=limit,
+            offset=offset, min_messages=min_messages, archived=archived, order=order,
+            source=source, sources=sources, exclude_sources=exclude_sources,
+            cwd_prefix=cwd_prefix, full=full))
+
+
+def _api_sessions_scan(db_path, *, profile, profile_name, limit, offset, min_messages,
+                       archived, order, source, sources, exclude_sources, cwd_prefix, full):
+    """The uncached read behind the cache: open the store, project rows, map failures."""
     try:
         store = _open_session_db_for_profile(profile, read_only=True)
         try:
-            home = _session_db_path_for_profile(profile).parent
+            home = db_path.parent
             min_message_count = max(0, min_messages)
             archived_only = archived == "only"
             include_archived = archived == "include"
@@ -272,7 +315,7 @@ def get_sessions(
         raise
     except StoreReplaced as exc:
         # RuntimeError family, not sqlite3: same 503 payload as the analytics reads (#110054).
-        raise corrupt_store_status(_session_db_path_for_profile(profile), exc) from exc
+        raise corrupt_store_status(db_path, exc) from exc
     except PersistenceError as exc:
         cause = exc.__cause__ if isinstance(exc.__cause__, sqlite3.Error) else None
         if is_transient_store_error(exc) or isinstance(cause, sqlite3.OperationalError):
@@ -289,14 +332,13 @@ def get_sessions(
             ) from exc
         # A damaged store is unavailable, not empty and not an internal error (#72046). Damage SQLite scopes to
         # the search index counts only when it reads as a malformed image.
-        db_path = _session_db_path_for_profile(profile)
         if not (isinstance(exc, CorruptStoreError) and (
                 cause is None or not isinstance(exc, SearchIndexCorrupt) or is_malformed_db_error(cause))):
             _log.exception("GET /api/sessions failed")
             raise HTTPException(status_code=500, detail="Internal server error") from exc
         _log.error("GET /api/sessions: state.db at %s is corrupt: %s", db_path, exc)
         raise HTTPException(status_code=503, detail=dict(CORRUPT_STORE_DETAIL)) from exc
-    except Exception:
+    except Exception:  # health: allow BLE001 -- dashboard boundary: any unmapped read failure becomes a logged 500, never a raw traceback (#72046 shape)
         _log.exception("GET /api/sessions failed")
         raise HTTPException(status_code=500, detail="Internal server error")
 
@@ -496,7 +538,25 @@ async def search_sessions(
         return await asyncio.to_thread(_with_db, profile, _search, read_only=True)
 
 
+def _invalidates_session_lists(fn):
+    """Decorator for every session-MUTATING dashboard endpoint (8919).
+
+    A user's own write must be visible on their next read: bounded staleness would
+    otherwise hide a rename/archive/delete until the TTL crossing. Drop the whole
+    cache on success — mutations are rare next to the poll storm, so one recompute
+    per mutation is the whole cost. A raised mutation leaves no partial assumption
+    to serve (the moved store signature invalidates within the freshness rules)."""
+    @functools.wraps(fn)
+    async def _wrapped(*args, **kwargs):
+        result = await fn(*args, **kwargs)
+        from tui_gateway import session_list_cache
+        session_list_cache.reset()
+        return result
+    return _wrapped
+
+
 @manage_router.post("/api/sessions/bulk-delete")
+@_invalidates_session_lists
 async def bulk_delete_sessions_endpoint(body: BulkDeleteSessions):
     """Delete every session in ``body.ids`` in one transaction (POST: many
     clients refuse a DELETE body).
@@ -534,6 +594,7 @@ async def bulk_delete_sessions_endpoint(body: BulkDeleteSessions):
 
 
 @manage_router.post("/api/sessions/import")
+@_invalidates_session_lists
 async def import_sessions_endpoint(request: Request):
     """Import sessions exported from the dashboard or CLI (session rows only —
     ``/api/ops/import`` restores a whole backup archive)."""
@@ -561,6 +622,7 @@ async def count_empty_sessions_endpoint(profile: Optional[str] = None):
 
 
 @manage_router.delete("/api/sessions/empty")
+@_invalidates_session_lists
 async def delete_empty_sessions_endpoint(profile: Optional[str] = None):
     """Delete every empty, ended, non-archived session in one transaction.
 
@@ -829,11 +891,11 @@ async def get_session_messages(
             offset=offset, latest=latest_page, include_lineage=True))
         return sid, _limit, [row.as_wire_row() for row in rows]
 
-    result = await asyncio.to_thread(_with_db, profile, _read, read_only=True)
+    result = await _on_transcript_pool(_with_db, profile, _read, read_only=True)
     if result is None:
         raise HTTPException(status_code=404, detail=_NOT_FOUND)
     sid, _limit, messages = result
-    projected_messages = await asyncio.to_thread(
+    projected_messages = await _on_transcript_pool(
         _project_for_display, messages, home=_history_profile_home(profile),
         inline_images=inline_images)
     return {
@@ -885,7 +947,7 @@ async def get_session_timeline(
                                "returned": timeline.returned, "total": timeline.total,
                                "has_more": timeline.has_more, "next_cursor": timeline.next_cursor}}
 
-    return await asyncio.to_thread(_with_db, profile, _read, read_only=True)
+    return await _on_transcript_pool(_with_db, profile, _read, read_only=True)
 
 
 @manage_router.get("/api/sessions/{session_id}/messages/around")
@@ -907,13 +969,14 @@ async def get_session_messages_around(
                                "order": "oldest", "offset": page.offset, "total": page.total,
                                "has_older": page.has_older, "has_newer": page.has_newer}}
 
-    result = await asyncio.to_thread(_with_db, profile, _read, read_only=True)
-    result["messages"] = await asyncio.to_thread(
+    result = await _on_transcript_pool(_with_db, profile, _read, read_only=True)
+    result["messages"] = await _on_transcript_pool(
         _project_for_display, result["messages"], home=_history_profile_home(profile))
     return result
 
 
 @manage_router.delete("/api/sessions/{session_id}")
+@_invalidates_session_lists
 async def delete_session_endpoint(session_id: str, request: Request, profile: Optional[str] = None,
                                   request_id: Optional[str] = None, expected_revision: Optional[int] = None,
                                   expected_generation: Optional[int] = None):
@@ -958,6 +1021,7 @@ def _owner_store_for(request: Request, profile: Optional[str]):
 
 
 @manage_router.post("/api/sessions/owner-backfill")
+@_invalidates_session_lists
 async def backfill_session_owner_profiles(body: SessionOwnerBackfill, request: Request):
     """Stamp legacy ``profile_name = NULL`` rows with the serving-profile identity.
 
@@ -994,6 +1058,7 @@ async def backfill_session_owner_profiles(body: SessionOwnerBackfill, request: R
 
 
 @manage_router.patch("/api/sessions/{session_id}")
+@_invalidates_session_lists
 async def rename_session_endpoint(session_id: str, body: SessionRename, request: Request):
     """Title and sidebar flags share one authoritative revision and receipt."""
     from hermes_cli.web_server_sessions import _mutate_session_request
@@ -1044,6 +1109,7 @@ async def export_session_endpoint(session_id: str, profile: Optional[str] = None
 
 
 @manage_router.post("/api/sessions/prune")
+@_invalidates_session_lists
 async def prune_sessions_endpoint(body: SessionPrune):
     """Delete ended sessions matching filters without blocking the event loop."""
     if body.dry_run:
