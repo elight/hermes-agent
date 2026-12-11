@@ -6,13 +6,14 @@ import json
 import logging
 import sqlite3
 import time
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 from persistence.sqlite._state.common import _BOUNDARY_END_REASONS, _ended_by_compression, is_automatic_end_reason
 from persistence.sqlite._schema_ddl import _RESET_CHILD_SQL, _sql_json_extract
 from persistence.sqlite.conversation._store.core import _session_row_dict
 from persistence.sqlite.conversation._store.messages import _carry_parent_timestamps, _clone_message_rows, _execute_transcript_write, _insert_message_rows, _is_explicit_fork_child_row, _tail_rows_after_watermark
 from persistence.sqlite.conversation._store.sql_common import (
     _COMPRESSION_LOCK_ROW_SQL as _LOCK_ROW_SQL, _ENDED_ROW_SQL, _non_continuation_child_sql, _sql_session_last_active,
+    _in_one_read,
 )
 from persistence.sqlite._holder import StoreHolder
 
@@ -701,6 +702,22 @@ def get_compression_tip(holder: StoreHolder, session_id: str) -> Optional[str]:
     id when no continuation exists."""
     chain = get_compression_chain(holder, session_id)
     return chain[-1] if chain else session_id
+
+
+def get_compression_tips(holder: StoreHolder, session_ids: Sequence[str]) -> dict[str, str]:
+    """``get_compression_tip`` for every id in ONE read snapshot (batched form, same walk
+    semantics — ``_compression_tip_on`` is the step): lineage dedup walks one tip per search
+    hit, and one hop was one ``_read_ctx`` acquisition, so a fan-out of hits multiplied into
+    hundreds of hand-offs through a shared read-only holder (t_eb749f12, /api/sessions/search).
+    Ids with no row map to themselves, mirroring ``get_compression_tip``."""
+    ids = list(dict.fromkeys(sid for sid in session_ids if sid))
+    if not ids:
+        return {}
+
+    def read(conn: sqlite3.Connection) -> dict[str, str]:
+        return {sid: _compression_tip_on(holder, conn, sid) for sid in ids}
+
+    return _in_one_read(holder, read)
 
 
 def _compression_tip_on(holder: StoreHolder, conn, session_id: str) -> str:
