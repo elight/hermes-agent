@@ -43,7 +43,8 @@ from hermes_cli.kanban_db.self_closed import (
     CLOSE_CAS_CLAUSE, amend_blocked_reason, owns_self_closed_block,
 )
 from hermes_cli.kanban_db.deployer_seat import (  # facade surface: callers use kb.DeployerSeatVerdictError
-    DeployerSeatVerdictError, try_decider_handoff,
+    DeployerSeatVerdictError, try_decider_handoff, synthetic_route_run_fields,
+    _prior_reviewer,
 )
 from hermes_cli.kanban_db.live_claims import (  # facade surface: callers use kb.LiveClaimError etc.
     LiveClaimError, _claim_is_live, _prefence_live_claim,
@@ -3115,6 +3116,7 @@ def request_review(
     conn: sqlite3.Connection, task_id: str, *, summary: Optional[str] = None,
     metadata: Optional[dict] = None, reviewer: Optional[str] = None,
     expected_run_id: Optional[int] = None, force: bool = False, with_reason: bool = False,
+    dispatcher_origin: Optional[str] = None,
 ):
     """``running``/``ready`` -> ``review``; never touches block recurrence accounting.
 
@@ -3124,14 +3126,18 @@ def request_review(
     claim is only cleared with proof of ownership (``expected_run_id``) or
     ``force=True``. Returns ``bool``, or ``(ok, reason)`` with ``with_reason``.
 
-    ``metadata["artifacts"]`` names the handoff's deliverable
-    files; a review handoff is the last implementer transition, and the
-    *reviewer's* completion is what cleans the managed scratch workspace up, so
-    the files are staged into the task's durable attachments dir here and the
-    staged paths ride the ``review_requested`` payload for the notifier to
-    upload. A declared artifact that cannot be preserved raises
-    :class:`ArtifactPreservationError`, rolling the whole transition back: the
-    task stays ``running`` and retryable, with no attachments and no event.
+    ``dispatcher_origin="<seam>"`` is the DISPATCHER's own hand-off (the
+    pr_hold auto-route, t_9dbdf1af): the zero-duration run books under the
+    dispatcher sentinel with ``synthetic`` metadata, never under a profile
+    that never executed; see :func:`synthetic_route_run_fields`.
+
+    ``metadata["artifacts"]`` names the handoff's deliverable files; a review
+    handoff is the last implementer transition and the *reviewer's* completion
+    is what cleans the managed scratch workspace up, so files are staged into
+    the task's durable attachments dir here and the staged paths ride the
+    ``review_requested`` payload for the notifier. An artifact that cannot be
+    preserved raises :class:`ArtifactPreservationError`, rolling the whole
+    transition back: the task stays ``running`` and retryable.
     """
 
     def _ret(ok: bool, reason: Optional[str] = None):
@@ -3226,10 +3232,17 @@ def request_review(
                 )
             if isinstance(metadata, dict):
                 staged_copies = _stage_completion_artifacts(conn, task_id, metadata, now, uploaded_by="kanban_request_review")
+            # t_9dbdf1af: a dispatcher-authored route books its run
+            # dispatcher-origin (synthetic), never under a profile that never
+            # executed; worker-driven calls get the caller's fields untouched.
+            run_profile, run_metadata = synthetic_route_run_fields(
+                dispatcher_origin, metadata, implementer,
+                expected_run_id=expected_run_id, force=force,
+            )
             run_id = _end_or_synthesize_run(
                 conn, task_id, outcome="review_requested", status="review",
-                summary=summary, metadata=metadata, synthesize=bool(summary or metadata),
-                profile=implementer,
+                summary=summary, metadata=run_metadata, synthesize=bool(summary or run_metadata),
+                profile=run_profile,
             )
             payload: dict = {"summary": _first_line(summary, 400) or None,
                              "implementer": implementer, "reviewer": reviewer}
@@ -3241,22 +3254,6 @@ def request_review(
             _discard_staged_copies(staged_copies, staged_copies[0].parent)
         raise
     return _ret(True)
-
-
-def _prior_reviewer(conn: sqlite3.Connection, task_id: str):
-    """Reviewer recorded by the latest ``changes_requested`` run's event.
-    ``None`` = first review (no such run); ``False`` = a run exists but its
-    provenance is missing/malformed."""
-    changes_run = conn.execute(
-        "SELECT id FROM task_runs "
-        "WHERE task_id = ? AND outcome = 'changes_requested' "
-        "ORDER BY id DESC LIMIT 1", (task_id,),
-    ).fetchone()
-    if changes_run is None:
-        return None
-    changes_event = _latest_event(conn, task_id, "changes_requested", changes_run["id"])
-    reviewer = _json_dict(_row_get(changes_event, "payload")).get("reviewer")
-    return reviewer if isinstance(reviewer, str) and reviewer.strip() else False
 
 
 def _nonblank_str(value: Any) -> Optional[str]:
