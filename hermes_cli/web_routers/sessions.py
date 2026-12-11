@@ -525,15 +525,13 @@ async def search_sessions(
                 # landed, so only the budget can cut here.
                 nonlocal truncated
                 for raw_sid, base in candidates:
-                    if budget_hit():
+                    if len(accepted) >= safe_limit or budget_hit():
                         break
                     root = roots_by_id.get(raw_sid, raw_sid)
                     if root in accepted_roots:
                         continue
                     accepted_roots.add(root)
                     accepted.append((root, raw_sid, base))
-                    if len(accepted) >= safe_limit:
-                        break
                 candidates.clear()
 
             def hit_payload(snippet: str, role, source, model, session_started, last_active=None) -> dict:

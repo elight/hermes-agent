@@ -424,3 +424,35 @@ def test_search_states_its_budget_and_truncates_when_it_spends_it(monkeypatch):
     response = asyncio.run(_rt_sessions.search_sessions(q="chain", limit=20))
 
     assert response == {"results": [], "budget_ms": 0, "truncated": True}
+
+
+def test_search_caps_results_at_limit_across_lanes(monkeypatch):
+    # The batched accept pass must not let a later lane push the response past
+    # ``limit`` (the pre-batch path capped at every add_lineage_result).
+    base = _BatchedLineageStore._row
+    rows = {
+        "P": base("P"), "C": base("C"),
+        "X": {"id": "X", "source": "cli", "model": "claude", "started_at": 300,
+              "title": "standalone", "ended_at": None, "message_count": 1,
+              "tool_call_count": 0, "input_tokens": 1, "output_tokens": 1,
+              "parent_session_id": None, "archived": False, "end_reason": None},
+    }
+
+    def row_record(sid):
+        return _record(**{("session_id" if k == "id" else k): v for k, v in rows[sid].items()})
+
+    fake = _BatchedLineageStore()
+    fake.sessions.search_by_id = lambda text, **kw: (_entry(rows["P"]),)  # id lane fills limit=1
+    fake.search.search_messages = lambda query, **kw: tuple(
+        SearchHit(session_id=sid, snippet=f"hit {sid}", role="user", source="cli",
+                  model="claude", session_started=100) for sid in ("C", "X"))
+    fake.sessions.get_many = lambda ids: {str(i): row_record(str(i)) for i in ids}
+    fake.lineage.tips = lambda ids: {str(i): ("C" if str(i) in ("P", "C") else "X") for i in ids}
+    fake.sessions.summary = lambda sid: _entry(rows[str(sid)]) if str(sid) in rows else None
+    monkeypatch.setattr(_rt_sessions, "_open_session_db_for_profile",
+                        lambda profile, *, read_only: fake)
+
+    response = asyncio.run(_rt_sessions.search_sessions(q="p", limit=1))
+
+    assert [r["session_id"] for r in response["results"]] == ["C"]
+    assert response["truncated"] is False
