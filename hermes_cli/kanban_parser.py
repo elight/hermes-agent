@@ -367,6 +367,10 @@ _SPECS = [
         _arg("--rm", dest="purge_ids", nargs="+",
              help="Permanently delete already-archived task ids from the board"),
     ], help="Archive one or more tasks"),
+    _cmd("deletions", [
+        _arg("--limit", type=int, default=50, help="Max audit rows, newest first (default 50)"),
+        _json_flag(),
+    ], help="Read the durable hard-delete audit log (task id, actor, via=cli|dashboard per purge)"),
     _cmd("tail", [_TASK_ID, _arg("--interval", type=float, default=1.0)], help="Follow a task's event stream"),
     _cmd("dispatch", [
         _arg("--dry-run", action="store_true", help="Don't actually spawn processes; just print what would happen"),

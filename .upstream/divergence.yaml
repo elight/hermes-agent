@@ -78,6 +78,11 @@ entries:
     intent: pre-merge deploy gate refuses merges without a go verdict + green CI at head
     area: deploy-gates
     date: 2026-12-05
+  - path: hermes_cli/deploy_gate.py
+    card: t_a4978d29
+    intent: merge-time main-drift probe - origin base tip must be an ancestor of the PR head, never merge an unreviewed re-merge product
+    area: deploy-gates
+    date: 2026-12-11
   - path: hermes_cli/pr_pipeline.py
     card: t_c5701324
     intent: shared PR-pipeline mechanics so the CI gate and the deploy gate cannot drift
@@ -129,6 +134,21 @@ entries:
     intent: regression suite for the PR-hold release/route/escalate policy (the t_c5701324 ready-forever family)
     area: kanban-dispatch
     date: 2026-12-09
+  - path: hermes_cli/kanban_db_respawn_guard.py
+    card: t_9dbdf1af
+    intent: a card in the deployer seat is not held by the implementer-seat duplicate-work guards — its open PR is the seat's work item
+    area: kanban-dispatch
+    date: 2026-12-10
+  - path: hermes_cli/kanban_db/deployer_seat.py
+    card: t_9dbdf1af
+    intent: dispatcher-synthesized ship-chain runs book dispatcher-origin with a synthetic flag, never under a profile that never executed
+    area: kanban-dispatch
+    date: 2026-12-10
+  - path: hermes_cli/kanban_db_dispatch/pr_hold.py
+    card: t_9dbdf1af
+    intent: the auto-route names itself dispatcher-origin when it synthesizes the review hand-off
+    area: kanban-dispatch
+    date: 2026-12-10
   - path: hermes_cli/kanban_db_respawn_guard.py
     card: t_fce58510
     intent: an owner-wire loss is infrastructure, not a worker failure — respawn, do not block
@@ -198,3 +218,8 @@ entries:
     intent: full test suite runs on every nmm commit (upstream merges prove themselves before main)
     area: ops-wiring
     date: 2026-12-05
+  - path: persistence/sqlite/_holder.py
+    card: t_61a77c18
+    intent: read-only attach confirms the WAL header and escalates to the bounded read pool under contention, so the serve browse pool's one shared holder per store never serializes concurrent reads
+    area: state-db-read-path
+    date: 2026-12-11

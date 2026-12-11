@@ -164,7 +164,14 @@ def _cached(kind: str, key: tuple, fetch: Callable[[], Any]) -> Any:
         return hit[1]
     try:
         value = fetch()
-    except Exception:  # health: allow BLE001 — any read failure is UNREADABLE: hold, never lift
+    except Exception as exc:  # health: allow BLE001 — any read failure is UNREADABLE: hold, never lift
+        # The cached None keeps the hold fail-closed; this line keeps the CAUSE visible.
+        # t_bc8e2598: three cards held ~17 h on `state=unreadable ci=unknown` while the
+        # reads died on a missing daemon token — the sentinel was the only signal, and it
+        # blamed the PR. The TTL bounds this to one WARNING per PR per window.
+        _DIGEST.warning("heal_pr_hold read_failed kind=%s key=%s error=%s: %s",
+                        kind, "/".join(str(part) for part in key),
+                        type(exc).__name__, exc)
         value = None
     if len(_PR_CACHE) > 256:
         _PR_CACHE.clear()
@@ -274,8 +281,12 @@ def _route_to_review(conn, task_id, age, settings: _Settings, board) -> bool:
         summary = (f"auto-routed: implementer never requested review. PR {url} "
                    f"state=open head={head} ci={ci[0]}.")
         try:
+            # house: t_9dbdf1af — this route is the dispatcher's act — book the
+            # synthesized run dispatcher-origin, never under the assignee's
+            # name (the deployer-seat fabrication, runs 2709/2755).
             ret = _kb.request_review(conn, task_id, summary=summary,
-                                     reviewer=settings.reviewer, with_reason=True)
+                                     reviewer=settings.reviewer, with_reason=True,
+                                     dispatcher_origin="dispatcher.pr_hold_auto_route")
         except ValueError as exc:
             # NoDeliverableError is the expected shape; a refused hand-off is
             # not a dispatcher crash and must not take the tick down.
