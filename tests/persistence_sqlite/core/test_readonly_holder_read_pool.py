@@ -18,7 +18,6 @@ back to the locked single connection exactly as before.
 """
 
 import threading
-import time
 
 import pytest
 import sqlite3
@@ -166,18 +165,26 @@ def test_read_only_holder_pool_is_bounded(db):
     lock = threading.Lock()
     inside = threading.Barrier(_READ_POOL_MAX)
 
-    def reader():
+    def reader(entered: threading.Event) -> None:
         with ro._read_ctx() as conn:
             with lock:
                 conns.append(id(conn))
+            entered.set()  # announced from INSIDE: the read path is held from here on
             inside.wait(5)  # all readers are inside at once (peak)
             conn.execute("SELECT count(*) FROM sessions").fetchone()
 
     try:
-        threads = [threading.Thread(target=reader) for _ in range(_READ_POOL_MAX)]
-        for t in threads:
+        threads = []
+        for _ in range(_READ_POOL_MAX):
+            entered = threading.Event()
+            t = threading.Thread(target=reader, args=(entered,))
+            threads.append(t)
             t.start()
-            time.sleep(0.05)  # stagger: the gate must observe the live contention
+            # Event-driven stagger: the next reader starts only after the
+            # previous one is confirmed inside the read path, so every
+            # escalation decision observes live contention — deterministic,
+            # no wall-clock assumption.
+            assert entered.wait(5), "reader never entered the read path"
         for t in threads:
             t.join(10)
         assert not any(t.is_alive() for t in threads), "readers wedged"
