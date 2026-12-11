@@ -433,3 +433,27 @@ def test_approved_pm_blocks_sha256_pinned() -> None:
             block = _pinned_block(text, EVAN_WORDS_BEGIN, EVAN_WORDS_END)
         actual = hashlib.sha256(block.encode("utf-8")).hexdigest()
         assert actual == digest, f"{key}: drifted from the Evan-approved words"
+
+
+# Verification worktree placement (card t_6eac3308, 2026-12-11): the 2026-12-09 ship
+# runs carved two `vt-<sha>` verification worktrees INSIDE the runtime checkout
+# ~/.hermes/hermes-agent — the tree the gateway runs from — ~330 MB each, untracked
+# by git so the prod tree read clean. Every executing seat carries the placement +
+# refusal rule below; this gate keeps a future prompt rewrite from silently dropping
+# it. PM seats stay out: they never run a tree at a SHA.
+WORKTREE_RULE_MARKERS = (
+    "Verification worktree placement",
+    "/home/claude/repos/elight/hermes-agent",
+    "worktree add --detach",
+    "/home/claude/.hermes/hermes-agent",
+    "Refuse the placement",
+)
+
+
+@pytest.mark.parametrize("name", sorted(PROMPT_FILES))
+def test_seat_prompts_carry_worktree_placement_rule(name: str) -> None:
+    text = (PROMPT_DIR / name).read_text(encoding="utf-8")
+    for marker in WORKTREE_RULE_MARKERS:
+        assert marker in text, (
+            f"{name} lost the verification-worktree placement rule ({marker!r})"
+        )

@@ -480,6 +480,91 @@ async def _drive_dashboard_sse_route(capture):
     assert "status=200" in lines[0]
 
 
+# ── declared long-poll: stream aggregate, never the request histogram ────────
+
+
+def test_long_poll_http_finishes_as_one_stream_aggregate(capture):
+    """Card 8959 (/pc/next parks 25 s BY DESIGN): a declared long-poll emits kind=stream — one
+    aggregate at close (Decision 2) — never kind=request. No ttfb/fields the family carries
+    but a long-poll cannot mean: it delivers one body at close, so ttfb_ms/frames stay absent
+    and only the park duration rides in ``ms``."""
+    t0 = perf_telemetry.now()
+    perf_telemetry.finish_http(t0, surface="dashboard",
+                               path="/api/plugins/conduit_push/pc/next", route=None,
+                               conn="10.0.0.9", status=200, long_poll=True)
+    lines = [ln for ln in capture.lines() if "pc/next" in ln]
+    assert len(lines) == 1, lines
+    assert "kind=stream" in lines[0], lines[0]
+    assert " ms=" in lines[0] and "status=200" in lines[0], lines[0]
+    assert "frames=" not in lines[0] and "ttfb_ms=" not in lines[0], lines[0]
+
+
+def test_long_poll_moves_the_metric_to_the_stream_family(capture):
+    """The metrics half (Decision 7): the park lands in hermes_perf_stream_total_seconds and
+    adds NOTHING to the request-duration histogram — that pollution is the card's defect."""
+    probe_op = "/api/plugins/conduit_push/__perf_family_probe"
+    t0 = perf_telemetry.now()
+    perf_telemetry.finish_http(t0, surface="dashboard", path=probe_op, route=None,
+                               conn="10.0.0.9", status=200, long_poll=True)
+    text = perf_metrics.render()
+    labels = f'proto="http",surface="dashboard",op="{probe_op}",status_class="ok"'
+    assert f'hermes_perf_stream_total_seconds_count{{{labels}}}' in text
+    assert f'hermes_perf_request_duration_seconds_count{{{labels}}}' not in text
+
+
+def test_streaming_wins_over_a_long_poll_declaration(capture):
+    """An SSE response that also declares long-poll stays kind=event-count: the out-of-scope
+    rule (header time says nothing about a stream) must not be downgraded to a timed
+    aggregate. streaming is checked first, deliberately."""
+    t0 = perf_telemetry.now()
+    perf_telemetry.finish_http(t0, surface="dashboard", path="/api/both-shapes", route=None,
+                               conn="c", status=200, streaming=True, long_poll=True)
+    lines = [ln for ln in capture.lines() if "op=/api/both-shapes" in ln]
+    assert len(lines) == 1, lines
+    assert "kind=event-count" in lines[0] and " ms=" not in lines[0], lines[0]
+
+
+def test_dashboard_declared_long_poll_moves_out_of_the_request_histogram(capture):
+    """Drives the REAL production middleware (same shape as the SSE middleware test): a route
+    whose response carries ``X-Hermes-Perf-Kind: long-poll`` records kind=stream with the
+    park duration — the plugin's honest park moves out of request-duration semantics."""
+    import asyncio
+
+    asyncio.run(_drive_dashboard_long_poll_route(capture))
+
+
+async def _drive_dashboard_long_poll_route(capture):
+    import httpx
+    from fastapi.responses import JSONResponse
+
+    from hermes_cli import web_server as W
+
+    probe_path = "/__perf_telemetry_long_poll_probe"
+
+    async def _lp_probe():
+        return JSONResponse({"ok": True, "requests": []},
+                            headers={"X-Hermes-Perf-Kind": "long-poll"})
+
+    W.app.get(probe_path)(_lp_probe)
+    # Hoist above the SPA-fallback {path:path} catch-alls (the SSE probe test's precedent).
+    W.app.router.routes.insert(0, W.app.router.routes.pop())
+
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=W.app),
+                                     base_url="http://127.0.0.1") as client:
+            resp = await client.get(probe_path,
+                                    headers={W._SESSION_HEADER_NAME: W._SESSION_TOKEN})
+            assert resp.status_code == 200
+            assert resp.headers.get("x-hermes-perf-kind") == "long-poll"
+    finally:
+        W.app.router.routes[:] = [r for r in W.app.router.routes
+                                  if getattr(r, "path", None) != probe_path]
+    lines = [ln for ln in capture.lines() if probe_path in ln]
+    assert len(lines) == 1, lines
+    assert "surface=dashboard" in lines[0] and "kind=stream" in lines[0], lines[0]
+    assert " ms=" in lines[0] and "status=200" in lines[0], lines[0]
+
+
 # ── relay: send stamp → settle result ────────────────────────────────────────
 
 

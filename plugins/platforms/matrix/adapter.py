@@ -8,6 +8,9 @@ Env vars (config.yaml ``matrix:`` keys alias several — env wins):
   MATRIX_RECOVERY_KEY_OUTPUT_FILE (one-time 0600 write of a bootstrapped key), MATRIX_PROXY;
   MATRIX_ALLOWED_USERS, MATRIX_ALLOWED_ROOMS (whitelist; DMs exempt), MATRIX_IGNORE_USER_PATTERNS
   (regexes for bridge ghosts), MATRIX_HOME_ROOM (cron delivery), MATRIX_REACTIONS (default true);
+  MATRIX_REACTION_TRIGGERS (CSV emoji allowlist, true/all = every emoji on the bot's own messages
+  only; DEFAULT off — reactions are logged and dropped), MATRIX_REACTION_TRIGGER_TARGET
+  (optional <room_id>[|<thread-root-event>] handoff for reaction-triggered turns);
   MATRIX_REQUIRE_MENTION (default true), MATRIX_THREAD_REQUIRE_MENTION, MATRIX_FREE_RESPONSE_ROOMS,
   MATRIX_PROCESS_NOTICES, MATRIX_ALLOW_ROOM_MENTIONS, MATRIX_ALLOW_PUBLIC_ROOMS (all default false);
   MATRIX_AUTO_THREAD (default true), MATRIX_DM_AUTO_THREAD, MATRIX_DM_MENTION_THREADS,
@@ -426,6 +429,11 @@ _MATRIX_MEDIA_FILENAME_EXTS = frozenset({
 # Keycap 1-9, 🔟; choice pickers (/reasoning, /fast) can need 12 slots, so they add 🅰️ 🅱️.
 _MATRIX_MODEL_PICKER_REACTIONS = tuple(f"{d}\ufe0f\u20e3" for d in "123456789") + ("\U0001f51f",)
 _MATRIX_CHOICE_PICKER_REACTIONS = _MATRIX_MODEL_PICKER_REACTIONS + ("\U0001f170\ufe0f", "\U0001f171\ufe0f")
+# Agent lifecycle/request markers the bot seeds across the fleet (👀 processing, ✅/❌ completion
+# on processed messages, ❓ open-ask write-back on REQUESTS roots). They are agent→room signals:
+# feeding one back as user input makes bots talk to each other, so they never trigger the
+# reaction-input path — not even when an operator names them in matrix.reaction_triggers.
+_MATRIX_REACTION_LIFECYCLE_EMOJIS = frozenset(("\U0001f440", "\u2705", "\u274c", "\u2753"))
 
 def _looks_like_matrix_image_filename(text: str) -> bool:
     """True when an m.image body is just the uploaded filename (no caption) — not user text."""
@@ -831,6 +839,9 @@ class MatrixAdapter(BasePlatformAdapter):
         self._process_notices: bool = self._extra_truthy(config, "process_notices", "MATRIX_PROCESS_NOTICES", "false")
         self._reactions_enabled: bool = str(_extra_or_secret(config.extra, "reactions", "MATRIX_REACTIONS", "true")).lower() not in {"false", "0", "no"}
         self._pending_reactions: dict[tuple[str, str], str] = {}
+        # Reaction-input routing (t_2f2f190c): reacted-to event -> (sender, thread_root),
+        # bounded best-effort; only consulted when matrix.reaction_triggers is armed.
+        self._reaction_origin_cache: dict[str, tuple] = {}
         # Let the final message land before redacting reactions ("missing event" in some
         # clients). 5s is empirically safe; if it must be tunable, use config.yaml not env.
         self._reaction_redaction_delay_seconds = 5.0
@@ -844,7 +855,11 @@ class MatrixAdapter(BasePlatformAdapter):
         self._text_batch_split_delay_seconds = float(os.getenv("HERMES_MATRIX_TEXT_BATCH_SPLIT_DELAY_SECONDS", "2.0"))
         self._approval_reaction_map = {
             "✅": "once", "🌀": "session", "♾️": "always", "♾": "always", "\u267e\ufe0f": "always",
-            "\u267e": "always", "❌": "deny", "❎": "deny"}
+            "\u267e": "always", "❌": "deny", "❎": "deny",
+            # 👍/👎 aliases (t_2f2f190c): Evan's standing convention is that a thumbs-up approves
+            # everywhere. Additive to the card — the bot still seeds only _EA_REACTIONS, and every
+            # guard (expiry, requester binding, approvals.approvers, offered-tier) applies as-is.
+            "\U0001f44d": "once", "\U0001f44e": "deny"}
         self._approval_prompts_by_event: dict[str, _MatrixApprovalPrompt] = {}
         # Live delivery probes (②): strong refs so the event loop cannot GC a pending read-back.
         self._approval_delivery_probes: set[asyncio.Task] = set()
@@ -2214,13 +2229,17 @@ class MatrixAdapter(BasePlatformAdapter):
 
     async def _build_inbound_event(
         self, room_id: str, sender: str, event_id: str, body: str, source_content: dict, relates_to: dict,
-        ctx: Optional[tuple] = None, **extra) -> Optional[MessageEvent]:
+        ctx: Optional[tuple] = None, mention_claimed: bool = False, **extra) -> Optional[MessageEvent]:
         """Gate + normalise an inbound event into a MessageEvent (None => drop). Text body may
         still change (reply-fallback strip); ``extra`` carries media fields / message_type.
         ``ctx`` is a pre-resolved ``_resolve_message_context`` result (media path gates before
-        downloading); resolving it twice would double the read receipt / thread mark."""
+        downloading); resolving it twice would double the read receipt / thread mark.
+        ``mention_claimed`` marks an event the sender addressed to the bot without a typed
+        mention (voice follow-up claim, reaction-trigger synthetic message)."""
         if ctx is None:
-            ctx = await self._resolve_message_context(room_id, sender, event_id, body, source_content, relates_to)
+            ctx = await self._resolve_message_context(
+                room_id, sender, event_id, body, source_content, relates_to,
+                mention_claimed=mention_claimed)
         if ctx is None:
             return None
         body, _is_dm, _chat_type, _thread_id, display_name, source = ctx
@@ -2582,6 +2601,8 @@ class MatrixAdapter(BasePlatformAdapter):
                         self._handle_choice_picker_reaction):
             if await handler(room_id, reacts_to, key, sender):
                 return
+        await self._route_reaction_as_input(
+            event_id, room_id, reacts_to, key, sender, _matrix_event_timestamp_seconds(event))
 
     async def _claim_reaction_prompt(
         self, registry: dict, room_id: str, reacts_to: str, key: str, sender: str, label: str, invalid_text: str,
@@ -2737,6 +2758,130 @@ class MatrixAdapter(BasePlatformAdapter):
                 logger.debug("Matrix: redacted model picker reaction %s (%s)", emoji, evt_id)
             except Exception as exc:
                 logger.debug("Matrix: failed to redact model picker reaction %s: %s", emoji, exc)
+
+    def _reaction_triggers(self) -> Optional[set]:
+        """Reaction-input routing opt-in (mirrors ``slack.reaction_triggers``): None = disabled
+        (default; the reaction stays logged-and-dropped), empty set = all emoji but only ON the
+        bot's own messages, non-empty = these emoji on any message. From ``matrix.reaction_triggers``
+        or ``MATRIX_REACTION_TRIGGERS`` (CSV; ``true``/``all``/``*`` = all emoji)."""
+        extra = getattr(getattr(self, "config", None), "extra", None) or {}
+        raw = extra.get("reaction_triggers")
+        if raw is None:
+            raw = _get_scoped_secret("MATRIX_REACTION_TRIGGERS") or None
+        if raw is None:
+            return None
+        if isinstance(raw, bool):
+            return set() if raw else None
+        if isinstance(raw, (list, tuple, set)):
+            return {str(p).strip().strip(":") for p in raw if str(p).strip().strip(":")}
+        text = str(raw or "").strip()
+        if not text or text.lower() in {"false", "0", "no", "off"}:
+            return None
+        if text.lower() in {"true", "1", "yes", "on", "all", "*"}:
+            return set()
+        return {p.strip().strip(":") for p in re.split(r"[,\s]+", text) if p.strip().strip(":")}
+
+    def _reaction_trigger_target(self) -> tuple[str, str]:
+        """Optional (room, thread-root) handoff for a reaction-triggered turn: ``!room:server``
+        or ``!room:server|$threadRootEvent``. Empty (default) routes into the reacted-to
+        message's thread. Separator is ``|`` because Matrix room/event IDs contain colons."""
+        extra = getattr(getattr(self, "config", None), "extra", None) or {}
+        raw = extra.get("reaction_trigger_target")
+        if raw is None:
+            raw = _get_scoped_secret("MATRIX_REACTION_TRIGGER_TARGET", "")
+        room, _, thread = str(raw or "").strip().partition("|")
+        return room.strip(), thread.strip()
+
+    async def _reaction_origin(self, room_id: str, event_id: str) -> tuple[Optional[str], Optional[str]]:
+        """``(sender, thread_root)`` of a reacted-to event via one homeserver read. Same
+        ``get_event`` contract as the approval delivery probe: deserialized Event on success,
+        ``MatrixRequestError`` (errcode/http_status) otherwise — the exception carries the verdict.
+        A failed or unwired lookup yields ``(None, None)`` and the caller decides (Slack parity:
+        unknown author keeps the reacted-to message as parent). Bounded best-effort cache."""
+        cache = self._reaction_origin_cache
+        if event_id in cache:
+            return cache[event_id]
+        origin: tuple[Optional[str], Optional[str]] = (None, None)
+        if self._client is not None:
+            try:
+                event = await asyncio.wait_for(self._client.get_event(room_id, event_id), timeout=10)
+                content = getattr(event, "content", None)
+                relates = (content.get("m.relates_to", {}) if isinstance(content, dict)
+                           else getattr(content, "relates_to", {}) or {})
+                root = relates.get("event_id") if isinstance(relates, dict) else None
+                origin = (str(getattr(event, "sender", "") or "") or None, root or None)
+            except Exception as exc:  # health: allow BLE001 -- best-effort read; any mautrix/aiohttp error means "unknown", handled fail-safe by the caller
+                logger.debug("Matrix: reacted-to lookup failed for %s: %s", event_id, exc)
+        if len(cache) >= 512:
+            cache.pop(next(iter(cache)), None)
+        cache[event_id] = origin
+        return origin
+
+    async def _route_reaction_as_input(
+        self, reaction_id: str, room_id: str, reacts_to: str, key: str, sender: str,
+        event_ts: float = 0.0) -> None:
+        """Port of Slack's ``_handle_slack_reaction`` shape (t_2f2f190c): after the prompt handlers
+        decline, an opted-in human reaction becomes a synthetic ``reaction:added:<emoji>`` message
+        on the reacted-to root's thread and rides the normal inbound path: the same entry gates
+        ``_on_room_message`` runs (startup grace against initial-sync backfill, bridge/system
+        senders, ignore patterns, room allowlist) plus ``_build_inbound_event``'s gates (mention
+        policy, REQUESTS authority), so the gateway's downstream user authorization sees exactly
+        what a typed reply would. The event is built in-process — nothing is posted to the room,
+        so no other bot's seat is woken and the fleet's ``room_mention_wake`` /
+        ``thread_require_mention`` contracts keep holding for every *real* message.
+        ``mention_claimed`` reflects the opt-in itself: casting a trigger reaction is the human
+        addressing this bot.
+
+        Own reactions never reach this method (``_on_reaction`` drops self-senders); lifecycle
+        markers (👀/✅/❌/❓) are excluded even when allowlisted, or bots would echo each other."""
+        triggers = self._reaction_triggers()
+        if triggers is None or not reacts_to or not key:
+            return
+        if key in _MATRIX_REACTION_LIFECYCLE_EMOJIS:
+            return
+        if triggers and key not in triggers:
+            return
+        if event_ts and event_ts < self._startup_ts - _STARTUP_GRACE_SECONDS:
+            return  # initial-sync backfill of an old reaction: same grace as real messages
+        if self._is_system_or_bridge_sender(sender):
+            return
+        if any(pattern.search(sender or "") for pattern in self._ignored_user_patterns):
+            return
+        target_room, target_thread = self._reaction_trigger_target()
+        room = target_room or room_id
+        if not await self._is_allowed_matrix_room_event(room):
+            logger.debug("Matrix: reaction trigger room %s not allowlisted", hash_for_log(room))
+            return
+        same_room = room == room_id
+        origin_sender, origin_root = await self._reaction_origin(room_id, reacts_to)
+        if not triggers and origin_sender and not self._is_self_sender(origin_sender):
+            return  # implicit "all emoji" mode routes only reactions on the bot's own messages
+        thread_root = target_thread or ((origin_root or reacts_to) if same_room else None)
+        synthetic_id = f"reaction-added:{reaction_id or f'{reacts_to}:{key}:{sender}'}"
+        if self._is_duplicate_event(synthetic_id):
+            return
+        body = f"reaction:added:{key}"
+        content: dict = {"msgtype": "m.text", "body": body}
+        relates_to: dict = {}
+        if thread_root:
+            # The adapter's own threading contract (see _apply_relation_metadata): thread relation
+            # + falling-back in-reply pill. A cross-room handoff carries no reply linkage — an
+            # m.in_reply_to into another room is not valid Matrix.
+            relates_to = {"rel_type": "m.thread", "event_id": thread_root, "is_falling_back": True}
+            if same_room:
+                relates_to["m.in_reply_to"] = {"event_id": reacts_to}
+            content["m.relates_to"] = relates_to
+        if origin_sender and self._user_id and self._is_self_sender(origin_sender):
+            # The reaction answers THIS bot's message: MSC3952-address it to us so the strict
+            # REQUESTS hearing rule (authority + addressed/participated) can hear an ask verdict
+            # without a typed mention. Unknown author = no stamp = REQUESTS stays deaf.
+            content["m.mentions"] = {"user_ids": [self._user_id]}
+        logger.info("Matrix: routing reaction %s from %s on %s as input (%s)",
+                    key, sender, reacts_to, hash_for_log(room))
+        msg_event = await self._build_inbound_event(
+            room, sender, synthetic_id, body, content, relates_to, mention_claimed=True)
+        if msg_event is not None:
+            await self.handle_message(msg_event)
 
     def _background_read_receipt(self, room_id: str, event_id: str) -> None:
 
@@ -3446,6 +3591,8 @@ _YAML_BRIDGE = (  # (yaml key, env var, kind) for apply_yaml_bridge
     ("allowed_users", "MATRIX_ALLOWED_USERS", "csv"), ("free_response_rooms", "MATRIX_FREE_RESPONSE_ROOMS", "csv"),
     ("allowed_rooms", "MATRIX_ALLOWED_ROOMS", "csv"), ("ignore_user_patterns", "MATRIX_IGNORE_USER_PATTERNS", "csv"),
     ("max_message_length", "MATRIX_MAX_MESSAGE_LENGTH", "str"),
+    ("reaction_triggers", "MATRIX_REACTION_TRIGGERS", "csv"),
+    ("reaction_trigger_target", "MATRIX_REACTION_TRIGGER_TARGET", "str"),
 )
 
 
