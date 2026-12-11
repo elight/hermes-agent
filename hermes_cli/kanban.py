@@ -1173,10 +1173,27 @@ def _cmd_archive(args: argparse.Namespace) -> int:
         return _err("at least one task_id is required")
     with kbc.connect_closing() as conn:
         if purge_ids:
-            return _bulk_apply(purge_ids, lambda tid: kb.delete_archived_task(conn, tid), lambda tid: f"Deleted {tid}",
+            return _bulk_apply(purge_ids,
+                               lambda tid: kb.delete_archived_task(conn, tid, actor=_profile_author(), via="cli"),
+                               lambda tid: f"Deleted {tid}",
                                lambda tid: f"cannot delete {tid} (must already be archived)")
         return _bulk_apply(ids, lambda tid: kb.archive_task(conn, tid),
                            lambda tid: f"Archived {tid}", lambda tid: f"cannot archive {tid}")
+
+
+def _cmd_deletions(args: argparse.Namespace) -> int:
+    """Show the durable hard-delete audit log (one line per purged card)."""
+    with kbc.connect_closing() as conn:
+        rows = kb.list_task_deletions(conn, limit=args.limit)
+    if _json_out(args, rows):
+        return 0
+    if not rows:
+        print("no hard-deletions recorded on this board")
+        return 0
+    for r in rows:
+        print(f"{_fmt_ts(r['created_at'])}  {r['task_id']}  via={r['via']:<9s} "
+              f"actor={r['actor'] or '?':<16s} [{r['status']}]  {r['title'] or ''}")
+    return 0
 
 
 def _cmd_stats(args: argparse.Namespace) -> int:
@@ -1397,6 +1414,7 @@ _HANDLERS = {
     "request-review": _cmd_request_review, "request-changes": _cmd_request_changes,
     "reopen-review": _cmd_reopen_review, "promote": _cmd_promote,
     "archive": _cmd_archive, "tail": _cmd_tail, "dispatch": _cmd_dispatch,
+    "deletions": _cmd_deletions,
     "daemon": _cmd_daemon,
     "heal": _cmd_heal, "watch": _cmd_watch, "stats": _cmd_stats,
     "log": _cmd_log, "runs": _cmd_runs, "heartbeat": _cmd_heartbeat,

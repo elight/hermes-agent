@@ -290,6 +290,86 @@ def test_ci_red_does_not_route(kanban_home, monkeypatch) -> None:
 
 
 # ---------------------------------------------------------------------------
+# B attribution (t_9dbdf1af): the auto-route books NO run under a real profile
+# ---------------------------------------------------------------------------
+
+def _runs(conn, tid: str):
+    return conn.execute(
+        "SELECT profile, outcome, started_at, ended_at, metadata FROM task_runs "
+        "WHERE task_id = ? ORDER BY id", (tid,)).fetchall()
+
+
+def _orphan_green_pr_card(conn, repo: str, number: int):
+    """Worker claimed, posted the PR comment, blocked on the parent; parent
+    done; unblocked to ready — the t_c5701324 shape at the route instant."""
+    parent = kb.create_task(conn, title="deploy parent", assignee="ops")
+    tid = kb.create_task(conn, title="merge step", assignee="worker")
+    assert kb.claim_task(conn, tid) is not None
+    kb.add_comment(conn, tid, author="worker",
+                   body=f"Opened https://github.com/{repo}/pull/{number} — done.")
+    assert kb.block_task(conn, tid, reason="waiting on parent", kind="dependency") is True
+    kb.add_comment(conn, parent, "ops", "deliverable: none")
+    assert kb.complete_task(conn, parent, result="deployed") is not False
+    assert kb.unblock_task(conn, tid) is True
+    return tid
+
+
+def test_auto_route_books_no_zero_second_run_under_a_real_profile(
+    kanban_home, monkeypatch,
+) -> None:
+    """The t_5f1679d2 fabrication: the synthesized review_requested run was
+    authored by the card's assignee (the deployer seat, profile ops — runs
+    2709/2755, started_at == ended_at), so a later reader had to decode the
+    0-second signature to avoid treating it as an attempted merge. The route is
+    the DISPATCHER's act: book it dispatcher-origin with an explicit synthetic
+    flag, never under a profile that never executed."""
+    _config(monkeypatch, route_after_s=0)
+    head = "a1" * 20
+    _stub_prs(monkeypatch, {("acme/attr", 21): {"status": "open", "head": head}})
+    _stub_ci(monkeypatch, "success")
+    with kbc.connect() as conn:
+        tid = _orphan_green_pr_card(conn, "acme/attr", 21)
+        real_before = {r["profile"] for r in _runs(conn, tid) if r["outcome"] == "review_requested"}
+        kbd.dispatch_once(conn, dry_run=False)
+        assert _status(conn, tid) == "review"
+        routed = [r for r in _runs(conn, tid) if r["outcome"] == "review_requested"][-1]
+        # Dispatcher-origin, explicitly synthetic — not the assignee's name.
+        assert routed["profile"] == "dispatcher"
+        assert "worker" not in {r["profile"] for r in _runs(conn, tid)
+                                if r["outcome"] == "review_requested"} - real_before
+        meta = json.loads(routed["metadata"] or "{}")
+        assert meta.get("synthetic") is True
+        assert meta.get("origin") == "dispatcher.pr_hold_auto_route"
+        # The handoff event keeps its provenance so request_changes still
+        # routes back to the implementer; only the RUN attribution changed.
+        requested = _events(conn, tid, "review_requested")
+        payload = requested[-1][1] if requested else None
+        assert payload and payload["implementer"] == "worker"
+        assert payload["reviewer"] == "principal-engineer"
+
+
+def test_real_request_review_still_books_the_acting_profile(kanban_home, monkeypatch) -> None:
+    """Control: the worker's own hand-off remains attributed to its real run —
+    the synthetic marking is scoped to the dispatcher's synthesized route."""
+    _config(monkeypatch)
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="honest handoff", assignee="worker")
+        claimed = kb.claim_task(conn, tid)
+        assert claimed is not None
+        kb.add_comment(conn, tid, "worker", "deliverable: none")
+        assert kb.request_review(
+            conn, tid, summary="done + verified", reviewer="principal-engineer",
+            expected_run_id=claimed.current_run_id,
+        ) is True
+        run = kb.latest_run(conn, tid)
+        assert run is not None
+        assert run.outcome == "review_requested" and run.profile == "worker"
+        raw = run.metadata
+        meta = json.loads(raw) if isinstance(raw, str) else (raw or {})
+        assert "synthetic" not in meta
+
+
+# ---------------------------------------------------------------------------
 # D — visible escalation when routing cannot happen
 # ---------------------------------------------------------------------------
 
