@@ -139,14 +139,41 @@ def _(rid, params: dict) -> dict:
     """Project -> repo -> lane overview with counts + a few preview sessions per project, plus the
     flat set of session ids claimed by any project (excluded from flat Recents). Lanes carry no
     session rows; drill-in uses ``projects.project_sessions``."""
-    with _profile_db(params) as db:
-        if db is None:
-            return _ok(rid, {"projects": [], "active_id": None, "scoped_session_ids": []})
-        tree, active_id = _stamped_project_tree(
-            db, params, preview_limit=int(params.get("preview_limit") or 3), hydrate=False,
-            session_limit=int(params.get("session_limit") or 2000), include_discovered=True)
-        return _ok(rid, {"projects": tree["projects"], "active_id": active_id,
-                         "scoped_session_ids": tree["scoped_session_ids"]})
+    # Bounded-staleness response cache (8919): the build scans up to session_limit rows and
+    # resolves every cwd; the GIL makes that seconds per poll. A hit copies and returns.
+    # The tree reads BOTH stores — sessions from the profile's state.db, projects/discovered
+    # repos from projects.db — so the signature covers both; the discovery-policy key rides in
+    # the cache key because a policy flip only reveals itself inside a rebuild.
+    from tui_gateway import session_list_cache
+
+    from hermes_cli import projects_db as pdb
+    profile = (params.get("profile") or "").strip() or None
+    home = _profile_home(profile) or _launch_home()
+    preview_limit = int(params.get("preview_limit") or 3)
+    session_limit = int(params.get("session_limit") or 2000)
+    key = (str(home), preview_limit, session_limit,
+           _repo_discovery_policy_key(_repo_discovery_policy()))
+    signature = (session_list_cache.store_signature(home),
+                 session_list_cache.file_signature(pdb.projects_db_path()))
+    opened = {"store": False}
+
+    def _build() -> dict:
+        with _profile_db(params) as db:
+            if db is None:
+                # An unavailable store is a transient error shape, not an answer — and
+                # a profile with no store has nothing to key on (roster doctrine: never
+                # cache what the signatures cannot vouch for).
+                return {"projects": [], "active_id": None, "scoped_session_ids": []}
+            opened["store"] = True
+            tree, active_id = _stamped_project_tree(
+                db, params, preview_limit=preview_limit, hydrate=False,
+                session_limit=session_limit, include_discovered=True)
+            return {"projects": tree["projects"], "active_id": active_id,
+                    "scoped_session_ids": tree["scoped_session_ids"]}
+
+    payload = session_list_cache.PROJECTS_TREE.get_or_compute(
+        key, signature, _build, cacheable=lambda _payload: opened["store"])
+    return _ok(rid, payload)
 
 
 @_projects_handler("projects.project_sessions")
