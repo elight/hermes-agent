@@ -78,6 +78,11 @@ entries:
     intent: pre-merge deploy gate refuses merges without a go verdict + green CI at head
     area: deploy-gates
     date: 2026-12-05
+  - path: hermes_cli/deploy_gate.py
+    card: t_a4978d29
+    intent: merge-time main-drift probe - origin base tip must be an ancestor of the PR head, never merge an unreviewed re-merge product
+    area: deploy-gates
+    date: 2026-12-11
   - path: hermes_cli/pr_pipeline.py
     card: t_c5701324
     intent: shared PR-pipeline mechanics so the CI gate and the deploy gate cannot drift
