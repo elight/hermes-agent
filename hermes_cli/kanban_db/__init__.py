@@ -43,10 +43,14 @@ from hermes_cli.kanban_db.self_closed import (
     CLOSE_CAS_CLAUSE, amend_blocked_reason, owns_self_closed_block,
 )
 from hermes_cli.kanban_db.deployer_seat import (  # facade surface: callers use kb.DeployerSeatVerdictError
-    DeployerSeatVerdictError, try_decider_handoff,
+    DeployerSeatVerdictError, try_decider_handoff, synthetic_route_run_fields,
+    _prior_reviewer,
 )
 from hermes_cli.kanban_db.live_claims import (  # facade surface: callers use kb.LiveClaimError etc.
     LiveClaimError, _claim_is_live, _prefence_live_claim,
+)
+from hermes_cli.kanban_db.deletions import (  # facade surface: callers use kb.delete_task etc.
+    _delete_task_relations, _record_task_deletion, delete_archived_task, delete_task, list_task_deletions,
 )
 from hermes_cli.worker_exit_codes import (  # facade surface: callers import these from this package
     KANBAN_OWNER_WIRE_LOSS_EXIT_CODE, KANBAN_RATE_LIMIT_EXIT_CODE, KANBAN_TERMINAL_PROVIDER_EXIT_CODE,
@@ -916,6 +920,24 @@ CREATE TABLE IF NOT EXISTS kanban_notify_subs (
     PRIMARY KEY (task_id, platform, chat_id, thread_id)
 );
 
+-- Durable hard-delete audit: one row per permanent task deletion, written
+-- inside the same txn that wipes the task's rows. Deliberately NOT a
+-- ``task_events`` row: ``_delete_task_relations`` deletes the task's events
+-- and ``gc_events`` prunes terminal-task events, so neither can carry the
+-- evidence. After a purge this table is the only surviving record that the
+-- card existed, its title/status/assignee, and who (``actor``) deleted it
+-- through which surface (``via``: cli|dashboard|db). Never garbage-collected.
+CREATE TABLE IF NOT EXISTS task_deletions (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id    TEXT NOT NULL,
+    title      TEXT,
+    status     TEXT,
+    assignee   TEXT,
+    actor      TEXT,
+    via        TEXT NOT NULL DEFAULT 'unknown',
+    created_at INTEGER NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_tasks_status          ON tasks(status);
 CREATE INDEX IF NOT EXISTS idx_links_child           ON task_links(child_id);
 CREATE INDEX IF NOT EXISTS idx_links_parent          ON task_links(parent_id);
@@ -925,6 +947,7 @@ CREATE INDEX IF NOT EXISTS idx_runs_task             ON task_runs(task_id, start
 CREATE INDEX IF NOT EXISTS idx_runs_status           ON task_runs(status);
 CREATE INDEX IF NOT EXISTS idx_attachments_task      ON task_attachments(task_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_notify_task           ON kanban_notify_subs(task_id);
+CREATE INDEX IF NOT EXISTS idx_deletions_task        ON task_deletions(task_id, created_at);
 """
 
 
@@ -3115,6 +3138,7 @@ def request_review(
     conn: sqlite3.Connection, task_id: str, *, summary: Optional[str] = None,
     metadata: Optional[dict] = None, reviewer: Optional[str] = None,
     expected_run_id: Optional[int] = None, force: bool = False, with_reason: bool = False,
+    dispatcher_origin: Optional[str] = None,
 ):
     """``running``/``ready`` -> ``review``; never touches block recurrence accounting.
 
@@ -3124,14 +3148,18 @@ def request_review(
     claim is only cleared with proof of ownership (``expected_run_id``) or
     ``force=True``. Returns ``bool``, or ``(ok, reason)`` with ``with_reason``.
 
-    ``metadata["artifacts"]`` names the handoff's deliverable
-    files; a review handoff is the last implementer transition, and the
-    *reviewer's* completion is what cleans the managed scratch workspace up, so
-    the files are staged into the task's durable attachments dir here and the
-    staged paths ride the ``review_requested`` payload for the notifier to
-    upload. A declared artifact that cannot be preserved raises
-    :class:`ArtifactPreservationError`, rolling the whole transition back: the
-    task stays ``running`` and retryable, with no attachments and no event.
+    ``dispatcher_origin="<seam>"`` is the DISPATCHER's own hand-off (the
+    pr_hold auto-route, t_9dbdf1af): the zero-duration run books under the
+    dispatcher sentinel with ``synthetic`` metadata, never under a profile
+    that never executed; see :func:`synthetic_route_run_fields`.
+
+    ``metadata["artifacts"]`` names the handoff's deliverable files; a review
+    handoff is the last implementer transition and the *reviewer's* completion
+    is what cleans the managed scratch workspace up, so files are staged into
+    the task's durable attachments dir here and the staged paths ride the
+    ``review_requested`` payload for the notifier. An artifact that cannot be
+    preserved raises :class:`ArtifactPreservationError`, rolling the whole
+    transition back: the task stays ``running`` and retryable.
     """
 
     def _ret(ok: bool, reason: Optional[str] = None):
@@ -3226,10 +3254,17 @@ def request_review(
                 )
             if isinstance(metadata, dict):
                 staged_copies = _stage_completion_artifacts(conn, task_id, metadata, now, uploaded_by="kanban_request_review")
+            # t_9dbdf1af: a dispatcher-authored route books its run
+            # dispatcher-origin (synthetic), never under a profile that never
+            # executed; worker-driven calls get the caller's fields untouched.
+            run_profile, run_metadata = synthetic_route_run_fields(
+                dispatcher_origin, metadata, implementer,
+                expected_run_id=expected_run_id, force=force,
+            )
             run_id = _end_or_synthesize_run(
                 conn, task_id, outcome="review_requested", status="review",
-                summary=summary, metadata=metadata, synthesize=bool(summary or metadata),
-                profile=implementer,
+                summary=summary, metadata=run_metadata, synthesize=bool(summary or run_metadata),
+                profile=run_profile,
             )
             payload: dict = {"summary": _first_line(summary, 400) or None,
                              "implementer": implementer, "reviewer": reviewer}
@@ -3241,22 +3276,6 @@ def request_review(
             _discard_staged_copies(staged_copies, staged_copies[0].parent)
         raise
     return _ret(True)
-
-
-def _prior_reviewer(conn: sqlite3.Connection, task_id: str):
-    """Reviewer recorded by the latest ``changes_requested`` run's event.
-    ``None`` = first review (no such run); ``False`` = a run exists but its
-    provenance is missing/malformed."""
-    changes_run = conn.execute(
-        "SELECT id FROM task_runs "
-        "WHERE task_id = ? AND outcome = 'changes_requested' "
-        "ORDER BY id DESC LIMIT 1", (task_id,),
-    ).fetchone()
-    if changes_run is None:
-        return None
-    changes_event = _latest_event(conn, task_id, "changes_requested", changes_run["id"])
-    reviewer = _json_dict(_row_get(changes_event, "payload")).get("reviewer")
-    return reviewer if isinstance(reviewer, str) and reviewer.strip() else False
 
 
 def _nonblank_str(value: Any) -> Optional[str]:
@@ -3712,35 +3731,6 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None) -> b
     recompute_ready(conn)
     # Reap the workspace on archive too (never-completed tasks kept it forever).
     _cleanup_workspace(conn, task_id)
-    return True
-
-
-def _delete_task_relations(conn: sqlite3.Connection, task_id: str) -> None:
-    """Delete every row referencing ``task_id`` (schema has no ON DELETE CASCADE)."""
-    conn.execute("DELETE FROM task_links WHERE parent_id = ? OR child_id = ?", (task_id, task_id))
-    for table in ("task_comments", "task_events", "task_runs", "kanban_notify_subs"):
-        conn.execute(f"DELETE FROM {table} WHERE task_id = ?", (task_id,))
-
-
-def delete_archived_task(conn: sqlite3.Connection, task_id: str) -> bool:
-    """Hard-delete an ARCHIVED task (+ related rows); anything else must be
-    archived first so data loss takes two deliberate actions."""
-    with write_txn(conn):
-        if _task_status(conn, task_id) != "archived":
-            return False
-        _delete_task_relations(conn, task_id)
-        cur = conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
-        return cur.rowcount == 1
-
-
-def delete_task(conn: sqlite3.Connection, task_id: str) -> bool:
-    """Hard-delete a task and its related rows in one txn; False when not found."""
-    with write_txn(conn):
-        cur = conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
-        if cur.rowcount != 1:
-            return False
-        _delete_task_relations(conn, task_id)
-    recompute_ready(conn)
     return True
 
 
