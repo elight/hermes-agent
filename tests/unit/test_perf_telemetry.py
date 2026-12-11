@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import threading
 import time
 from pathlib import Path
@@ -273,6 +274,31 @@ def test_normalize_op_folds_profile_prefix_model_slug_and_ids():
     assert perf_telemetry.normalize_op("/api/static_routes/stable-list") == "/api/static_routes/stable-list"
 
 
+def test_normalize_op_folds_minted_base64url_session_keys():
+    """Card t_d3ed71a9: the OAuth flows mint ``secrets.token_urlsafe(16)`` session keys (22 chars,
+    alphabet ``[A-Za-z0-9_-]``) that ride PATH segments — ``/oauth/{provider}/poll/{session_id}``
+    and ``/oauth/sessions/{session_id}``. Every minted key must fold to ``*`` so one interactive
+    sign-in never mints a fresh op series. The threshold (20) beats the mint length (22) for EVERY
+    draw — deterministic, not probabilistic — and stays above the longest live route literal
+    (19 chars, route-table census 2026-12-11: gateway-connections/hermes-achievements/
+    advanced-delegation), so real route names keep their spelling."""
+    key = "3gZx9Kq0pLmNwRt5vXy1zA"  # a real token_urlsafe(16) shape: 22 base64url chars
+    assert len(key) == 22
+    assert perf_telemetry.normalize_op(f"/api/providers/oauth/nous/poll/{key}") \
+        == "/api/providers/oauth/nous/poll/*"
+    assert perf_telemetry.normalize_op(f"/api/providers/oauth/sessions/{key}") \
+        == "/api/providers/oauth/sessions/*"
+    for _ in range(64):  # every draw of the real mint folds (full-alphabet coverage)
+        sid = secrets.token_urlsafe(16)
+        assert perf_telemetry.normalize_op(f"/api/providers/oauth/nous/poll/{sid}") \
+            == "/api/providers/oauth/nous/poll/*"
+    # Route-literal guardrail: 19-char literals are the longest real segments; they stay intact.
+    assert perf_telemetry.normalize_op("/api/gateway-connections/last-used") \
+        == "/api/gateway-connections/last-used"
+    assert perf_telemetry.normalize_op("/api/plugins/advanced-delegation/presets") \
+        == "/api/plugins/advanced-delegation/presets"
+
+
 # ── (f) one aggregate per stream ─────────────────────────────────────────────
 
 
@@ -446,7 +472,9 @@ async def _drive_dashboard_sse_route(capture):
 
     from hermes_cli import web_server as W
 
-    probe_path = "/__perf_telemetry_sse_probe"
+    # Kept under the 20-char opaque-segment fold (card t_d3ed71a9): a longer probe name would
+    # be recorded as op=/* and the capture filter below (path substring) would match nothing.
+    probe_path = "/__perf_sse_probe"
 
     async def _sse_probe():
         async def gen():
@@ -540,7 +568,8 @@ async def _drive_dashboard_long_poll_route(capture):
 
     from hermes_cli import web_server as W
 
-    probe_path = "/__perf_telemetry_long_poll_probe"
+    # Kept under the 20-char opaque-segment fold (card t_d3ed71a9), like the SSE probe sibling.
+    probe_path = "/__perf_lp_probe"
 
     async def _lp_probe():
         return JSONResponse({"ok": True, "requests": []},

@@ -73,8 +73,15 @@ _QUERY_SPLIT = re.compile(r"[?#]")
 _PROFILE_PREFIX_RE = re.compile(r"^/p/[^/]+(?=/|$)")
 _MODEL_SLUG_RE = re.compile(r"^(/v1/models)/[^/]+")
 # Numeric ids, hex/uuid-ish tokens (>=16 chars of hex/dash), minted session keys
-# (``\d{8}_\d{6}_[0-9a-f]{6}``), and opaque relay/turn hex ids all read as dynamic.
-_DYNAMIC_SEGMENT_RE = re.compile(r"^(?:\d+|[0-9a-fA-F][0-9a-fA-F-]{15,}|\d{8}_\d{6}_[0-9a-f]{6})$")
+# (``\d{8}_\d{6}_[0-9a-f]{6}``), opaque relay/turn hex ids, and base64url-opaque tokens
+# (>=20 chars of ``[A-Za-z0-9_-]`` — the ``secrets.token_urlsafe`` alphabet, e.g. the 22-char
+# OAuth session keys riding ``/oauth/{provider}/poll/{sid}`` and ``/oauth/sessions/{sid}``)
+# all read as dynamic. The 20-char floor is above every literal route segment live on the
+# dashboard as of 2026-12-11 (route-table census: longest is 19, ``gateway-connections``),
+# so route names keep their spelling (card t_d3ed71a9).
+_DYNAMIC_SEGMENT_RE = re.compile(
+    r"^(?:\d+|[0-9a-fA-F][0-9a-fA-F-]{15,}|\d{8}_\d{6}_[0-9a-f]{6}|[A-Za-z0-9_-]{20,})$"
+)
 
 
 def normalize_op(path: str) -> str:

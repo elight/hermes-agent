@@ -11,6 +11,8 @@ perf-telemetry park contract (card t_d89c2055): a ``wait > 0`` exchange declares
 
 from __future__ import annotations
 
+import re
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -136,9 +138,11 @@ def test_with_no_record_the_handoff_is_idle(portal, since):
 # ── the perf-telemetry park contract (card t_d89c2055, follow-up of 8959) ────
 
 # The middleware records the NORMALIZED path as op (its scope["route"] lookup answers None behind
-# BaseHTTPMiddleware, so normalize_op is the live lane): the minted session key rides unfolded —
-# see the handoff note on fold-cardinality follow-up.
-_POLL_OP_PREFIX = "op=/api/providers/oauth/nous/poll/"
+# BaseHTTPMiddleware, so normalize_op is the live lane). The minted session key folds to "*"
+# (normalize_op's opaque-segment rule, cardinality card t_d3ed71a9), so every sign-in shares ONE
+# poll op series instead of minting a fresh one per session.
+_POLL_OP_PREFIX = "op=/api/providers/oauth/nous/poll/"  # era-agnostic line filter
+_POLL_OP = _POLL_OP_PREFIX + "*"  # the ONE folded op series (pinned by the cardinality test)
 
 
 def test_a_parked_poll_declares_the_perf_contract_and_a_plain_read_does_not(portal):
@@ -194,3 +198,35 @@ def test_parked_oauth_reads_are_booked_as_streams_not_slow_requests(portal, capt
     assert " ms=" in parked_lines[0] and "status=200" in parked_lines[0], parked_lines
     assert "frames=" not in parked_lines[0] and "ttfb_ms=" not in parked_lines[0], parked_lines
     assert len(request_lines) == 1, lines
+
+
+def test_two_sign_ins_book_into_one_bounded_poll_op_series(portal, capture):
+    """Cardinality contract (card t_d3ed71a9): two sign-ins mint two session keys, yet every
+    exchange through the REAL middleware — parked poll, plain read, session DELETE — books the
+    ONE folded op series. A minted key appearing in any line would mint a fresh Prometheus op
+    series per interactive sign-in (unbounded cardinality on a low-traffic route)."""
+    anon_auth.ensure_portal_identity(explicit=True)
+    portal.token_pending = True
+    first = client.post("/api/providers/oauth/nous/start", headers=HEADERS).json()
+    second = client.post("/api/providers/oauth/nous/start", headers=HEADERS).json()
+    assert first["session_id"] != second["session_id"]
+    try:
+        _poll(first["session_id"], wait=0.3)  # kind=stream (the deliberate park)
+        _poll(second["session_id"], wait=0)  # kind=request (plain read)
+    finally:
+        for sid in (first["session_id"], second["session_id"]):
+            assert client.delete(f"/api/providers/oauth/sessions/{sid}",
+                                 headers=HEADERS).status_code == 200
+
+    lines = capture.lines()
+    for sid in (first["session_id"], second["session_id"]):
+        assert not any(sid in ln for ln in lines), lines
+    poll_ops = {m.group(1) for ln in lines
+                if (m := re.search(r"\bop=(\S+)", ln)) and "/oauth/nous/poll/" in m.group(1)}
+    session_ops = {m.group(1) for ln in lines
+                   if (m := re.search(r"\bop=(\S+)", ln)) and "/oauth/sessions/" in m.group(1)}
+    assert poll_ops == {"/api/providers/oauth/nous/poll/*"}, lines
+    assert session_ops == {"/api/providers/oauth/sessions/*"}, lines
+    poll_lines = [ln for ln in lines if _POLL_OP in ln]
+    assert len(poll_lines) == 2, lines
+    assert any("kind=stream" in ln for ln in poll_lines) and any("kind=request" in ln for ln in poll_lines), lines
