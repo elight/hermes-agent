@@ -494,6 +494,18 @@ def _reset_profile_list_cache():
 
 
 @pytest.fixture(autouse=True)
+def _reset_profiles_sessions_list_cache():
+    """The unified sessions-list cache (perf card 8989) is process-wide with a TTL and
+    keyed on query args only: drop it around every test so fake fan-outs and tmp-store
+    payloads cannot leak across test boundaries."""
+    if (mod := sys.modules.get("hermes_cli.web_routers.profiles")) is not None:
+        mod._profiles_sessions_list_cache_clear()
+    yield
+    if (mod := sys.modules.get("hermes_cli.web_routers.profiles")) is not None:
+        mod._profiles_sessions_list_cache_clear()
+
+
+@pytest.fixture(autouse=True)
 def _skill_sig_cache_neutralized(monkeypatch):
     """Zero the skills-signature recompute floor for every test (t_4cab1969).
 
