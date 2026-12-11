@@ -110,7 +110,8 @@ def test_invalidate_overrides_the_floor(tmp_path, monkeypatch):
 
 def test_a_volatile_store_signature_is_served_for_the_floor_only(tmp_path, monkeypatch):
     """A store written this very tick cannot be signature-matched, but its value is still
-    usable for the floor window. Cache it, serve it inside the floor, recompute after."""
+    usable for the floor window. Past the floor the PREVIOUS value keeps serving while a
+    background recompute runs (t_defe0b51): the poll never pays the store read itself."""
     (tmp_path / "state.db").write_bytes(b"\0" * 4096)  # mtime = now, so racy
     assert cache.store_signature(tmp_path) == cache.VOLATILE
 
@@ -125,8 +126,121 @@ def test_a_volatile_store_signature_is_served_for_the_floor_only(tmp_path, monke
     cache.cached_session_fields(tmp_path, compute)
     assert len(calls) == 1
 
-    monkeypatch.setattr(cache, "_MIN_RECOMPUTE_SECONDS", 0.0)
-    assert cache.cached_session_fields(tmp_path, compute) == {"n": 2}
+    monkeypatch.setattr(cache, "_MIN_RECOMPUTE_SECONDS", 0.05)
+    time.sleep(0.06)  # past the (tiny) floor — floor <= 0 would mean "no stale serving" at all
+    # Past the floor: served the previous value at once, refresh runs off the request path.
+    assert cache.cached_session_fields(tmp_path, compute) == {"n": 1}
+    wait_until(lambda: cache.cached_session_fields(tmp_path, compute)["n"] >= 2,
+               what="background refresh of a volatile store")
+
+
+def test_a_stale_hit_never_waits_on_a_slow_recompute(tmp_path, monkeypatch):
+    """The t_defe0b51 acceptance shape: a hot store whose recompute takes seconds. Once an entry
+    exists, the polling reader is answered from it IMMEDIATELY — before the slow recompute
+    finishes — because the recompute runs on a background thread."""
+    monkeypatch.setattr(cache, "_MIN_RECOMPUTE_SECONDS", 0.05)
+    (tmp_path / "state.db").write_bytes(b"\0" * 4096)  # VOLATILE: churns on every tick
+    started, gate = threading.Event(), threading.Event()
+    calls = []
+
+    def compute():
+        calls.append(1)
+        if len(calls) > 1:  # the store read went slow (cold page cache, WAL replay)
+            started.set()
+            gate.wait(5)
+        return {"n": len(calls)}
+
+    assert cache.cached_session_fields(tmp_path, compute) == {"n": 1}  # cold: computes inline
+
+    time.sleep(0.06)  # past the tiny floor: the stale-serving window is open
+    t0 = time.monotonic()
+    assert cache.cached_session_fields(tmp_path, compute) == {"n": 1}  # stale, served at once
+    assert time.monotonic() - t0 < 0.5, "the reader paid for the slow recompute"
+    assert started.wait(5), "no background refresh was kicked"
+    assert len(calls) == 2
+    gate.set()
+
+
+def test_concurrent_stale_readers_trigger_one_refresh(tmp_path, monkeypatch):
+    """Single-flight holds off-path too: a whole roster poll's worth of stale readers collapses
+    into ONE background recompute; the rest are served the previous value."""
+    monkeypatch.setattr(cache, "_MIN_RECOMPUTE_SECONDS", 0.05)
+    (tmp_path / "state.db").write_bytes(b"\0" * 4096)
+    started, gate = threading.Event(), threading.Event()
+    calls = []
+
+    def compute():
+        calls.append(1)
+        if len(calls) > 1:
+            started.set()
+            gate.wait(5)
+        return {"n": len(calls)}
+
+    cache.cached_session_fields(tmp_path, compute)  # cold: computed inline, no kick (no entry existed)
+    time.sleep(0.06)  # past the tiny floor: stale serving is live
+    answers = []
+    threads = [threading.Thread(target=lambda: answers.append(
+        cache.cached_session_fields(tmp_path, compute))) for _ in range(6)]
+    for t in threads:
+        t.start()
+    assert started.wait(5)
+    for t in threads:
+        t.join(5)
+    gate.set()
+
+    assert answers == [{"n": 1}] * 6, "a stale reader was made to wait for / pay the recompute"
+    assert wait_until(lambda: len(calls) == 2, what="exactly one background recompute")
+    time.sleep(0.2)
+    assert len(calls) == 2, "concurrent stale readers each started their own recompute"
+
+
+def test_a_failing_refresh_keeps_serving_the_previous_value(tmp_path, monkeypatch):
+    """A background recompute that raises must not poison the cache: readers keep getting the
+    last good fields, and a later call retries."""
+    monkeypatch.setattr(cache, "_MIN_RECOMPUTE_SECONDS", 0.05)
+    (tmp_path / "state.db").write_bytes(b"\0" * 4096)
+    calls = []
+
+    def compute():
+        calls.append(1)
+        if len(calls) == 2:
+            raise RuntimeError("store unreadable mid-churn")
+        return {"n": len(calls)}
+
+    assert cache.cached_session_fields(tmp_path, compute) == {"n": 1}
+    time.sleep(0.06)
+    assert cache.cached_session_fields(tmp_path, compute) == {"n": 1}  # stale served; refresh #2 raises
+    assert wait_until(lambda: cache.cached_session_fields(tmp_path, compute)["n"] >= 3,
+                      what="retry after a failed background refresh")  # kick #3 succeeds
+
+
+def test_an_invalidate_during_a_refresh_is_not_overwritten_by_it(tmp_path, monkeypatch):
+    """t_bd031f52 seam race: a background refresh that read the store BEFORE a mutation (and
+    would store AFTER the targeted invalidate) must not re-cache its pre-write fields."""
+    monkeypatch.setattr(cache, "_MIN_RECOMPUTE_SECONDS", 0.05)
+    (tmp_path / "state.db").write_bytes(b"\0" * 4096)
+    started, gate = threading.Event(), threading.Event()
+    calls = []
+
+    def compute():
+        calls.append(1)
+        if len(calls) > 1:
+            started.set()
+            gate.wait(5)
+        return {"n": len(calls)}
+
+    cache.cached_session_fields(tmp_path, compute)          # seed entry
+    time.sleep(0.06)
+    assert cache.cached_session_fields(tmp_path, compute) == {"n": 1}  # kicks refresh (reads pre-write)
+    assert started.wait(5)
+    cache.invalidate(tmp_path)                              # the seam: mutation lands mid-refresh
+    gate.set()
+    wait_until(lambda: len(calls) == 2)
+    time.sleep(0.1)                                         # let the refresh thread finish storing
+    # Without the generation guard the dropped entry would be back (pre-write n=2) and this VOLATILE
+    # read would serve it; with the guard the entry stays gone and the read recomputes synchronously.
+    assert cache.cached_session_fields(tmp_path, compute) == {"n": 3}, \
+        "a pre-write background refresh re-cached its stale fields over an invalidation"
 
 
 def test_no_store_never_caches_and_picks_a_new_file_up(tmp_path, monkeypatch):

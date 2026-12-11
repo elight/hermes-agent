@@ -15,11 +15,13 @@ production code reaches through (``roster_cache._walk`` late-imports the facade)
 from __future__ import annotations
 
 import threading
+import time
 
 import pytest
 
 from hermes_cli import profiles as profiles_mod
 from hermes_cli.profiles import roster_cache
+from tests.waiting import wait_until
 
 
 class _Clock:
@@ -94,7 +96,9 @@ def test_second_call_inside_the_ttl_does_not_walk(monkeypatch):
 
 def test_the_ttl_expires(monkeypatch):
     """Expiry is driven by a fake clock, not by sleeping: the TTL contract is about
-    monotonic time, so the test advances exactly that."""
+    monotonic time, so the test advances exactly that. Since t_defe0b51 an expired entry
+    SERVES its previous value immediately and the re-walk runs on a background thread —
+    a polled caller never pays the walk."""
     fake = _FakeList()
     fake.gate.set()
     monkeypatch.setattr(profiles_mod, "list_profiles", fake)
@@ -107,8 +111,89 @@ def test_the_ttl_expires(monkeypatch):
     clock.advance(0.06)                             # past the deadline
     third = roster_cache.list_profiles_cached(ttl=0.05)
 
-    assert len(fake.calls) == 2
-    assert third == ["row2"]
+    assert third == ["row1"], "an expired poll was made to wait on the re-walk"
+    assert wait_until(lambda: len(fake.calls) == 2, what="background re-walk"), \
+        "expiry must still re-walk, off the request path"
+    assert wait_until(lambda: roster_cache.list_profiles_cached(ttl=60.0) == ["row2"],
+                      what="background re-walk landing")
+
+
+def test_an_expired_cache_serves_while_a_slow_walk_runs(monkeypatch):
+    """The acceptance shape: the walk went slow (cold multi-GB stores). Expired polls are
+    answered from the previous roster in microseconds, not by waiting for the walk."""
+    fake = _FakeList()
+    fake.gate.set()
+    monkeypatch.setattr(profiles_mod, "list_profiles", fake)
+    clock = _Clock()
+    monkeypatch.setattr(roster_cache, "time", clock)
+
+    assert roster_cache.list_profiles_cached(ttl=10.0) == ["row1"]  # cold walk, inline
+    fake.gate.clear()                                               # the next walk goes slow
+    clock.advance(11.0)                                             # TTL expired
+
+    t0 = time.monotonic()
+    assert roster_cache.list_profiles_cached(ttl=10.0) == ["row1"]  # stale, served at once
+    assert time.monotonic() - t0 < 0.5, "the poll paid for the slow walk"
+    assert wait_until(lambda: len(fake.calls) == 2, what="background walk started")
+
+    fake.gate.set()
+    assert wait_until(lambda: roster_cache.list_profiles_cached(ttl=60.0) == ["row2"],
+                      what="background walk landing")
+
+
+def test_expired_readers_share_one_background_walk(monkeypatch):
+    """A whole poll cycle's worth of expired readers kicks exactly ONE re-walk; the rest are
+    served the previous roster without blocking."""
+    fake = _FakeList()
+    fake.gate.set()
+    monkeypatch.setattr(profiles_mod, "list_profiles", fake)
+    clock = _Clock()
+    monkeypatch.setattr(roster_cache, "time", clock)
+
+    roster_cache.list_profiles_cached(ttl=10.0)
+    fake.gate.clear()
+    clock.advance(11.0)
+    assert roster_cache.list_profiles_cached(ttl=10.0) == ["row1"]  # expired reader kicked the walk
+    assert wait_until(lambda: len(fake.calls) == 2)
+
+    answers: list = []
+    threads = [threading.Thread(target=lambda: answers.append(
+        roster_cache.list_profiles_cached(ttl=10.0))) for _ in range(5)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(5)
+    fake.gate.set()
+
+    assert answers == [["row1"]] * 5
+    time.sleep(0.2)
+    assert len(fake.calls) == 2, "expired readers kicked duplicate background walks"
+
+
+def test_a_failed_background_walk_keeps_serving_and_retries(monkeypatch):
+    """A raising background walk must not poison the cache or strand the single-flight:
+    readers keep getting the previous roster, and a later expired read re-kicks."""
+
+    class _Flaky(_FakeList):
+        def __call__(self, *, lazy_skill_count: bool = False):
+            self.calls.append(lazy_skill_count)
+            if len(self.calls) == 2:  # the background walk raises
+                raise RuntimeError("walk hit a cold multi-GB store and died")
+            self.entered.set()
+            self.gate.wait(5)
+            return ["row1"] if len(self.calls) == 1 else ["row2"]  # the retry yields row2
+
+    fake = _Flaky()
+    fake.gate.set()
+    monkeypatch.setattr(profiles_mod, "list_profiles", fake)
+    clock = _Clock()
+    monkeypatch.setattr(roster_cache, "time", clock)
+
+    assert roster_cache.list_profiles_cached(ttl=10.0) == ["row1"]
+    clock.advance(11.0)
+    assert roster_cache.list_profiles_cached(ttl=10.0) == ["row1"]  # background walk raised
+    assert wait_until(lambda: roster_cache.list_profiles_cached(ttl=60.0) == ["row2"],
+                      what="re-kick after a failed background walk")
 
 
 def test_ttl_zero_bypasses_entirely(monkeypatch):
