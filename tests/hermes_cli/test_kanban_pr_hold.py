@@ -337,6 +337,29 @@ def test_unreadable_pr_also_escalates(kanban_home, monkeypatch, caplog) -> None:
     assert any("heal_pr_hold" in r.getMessage() for r in caplog.records)
 
 
+def test_failed_read_logs_its_cause_not_just_the_sentinel(caplog) -> None:
+    """t_bc8e2598: the 17 h blackout's only signal was the bare `unreadable`
+    sentinel on every PR card. The cached UNREADABLE must now ride one WARNING
+    naming the failing read and the exception — and the failure stays cached, so
+    the log cannot flood past one line per PR per TTL window."""
+    pr_hold._PR_CACHE.clear()
+    caplog.set_level(logging.WARNING, logger="hermes.kanban.healer")
+    probes = []
+
+    def boom():
+        probes.append(1)
+        raise PipelineError("GET /repos/acme/cause/pulls/99: HTTP 404"
+                            " — repo private without a token, or PR/commit gone")
+
+    assert pr_hold._cached("pr", ("acme/cause", 99), boom) is None
+    assert pr_hold._cached("pr", ("acme/cause", 99), boom) is None
+    lines = [r.getMessage() for r in caplog.records
+             if "heal_pr_hold" in r.getMessage() and "read" in r.getMessage()]
+    assert any("kind=pr" in line and "acme/cause/99" in line
+               and "PipelineError" in line for line in lines)
+    assert len(probes) == 1  # the None is cached: no re-probe inside the TTL
+
+
 # ---------------------------------------------------------------------------
 # dry_run reports intent, writes nothing
 # ---------------------------------------------------------------------------
