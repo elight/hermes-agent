@@ -8,12 +8,15 @@ helpers are reached via the late-binding seam so monkeypatching keeps working.
 
 import asyncio
 import contextlib
+import contextvars
+import functools
 import json
 import re
 import sqlite3
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Any, Callable, List, Optional
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.encoders import jsonable_encoder
@@ -57,6 +60,23 @@ _NOT_FOUND = "Session not found"
 # Stream-safe import: FastAPI otherwise buffers an arbitrarily large JSON body
 # before the store can enforce its own per-session and transaction limits.
 _SESSION_IMPORT_MAX_BYTES = 25 * 1024 * 1024
+
+# Transcript reads on their own pool (#164919, upstream 32ca0c45): opening a chat with
+# GET /api/sessions/{id}/messages runs the lineage display read (bounded to the newest
+# segments when that is provably whole — lineage_tail.py); a long chat can still take
+# seconds, and a burst of opens (plus the client's retries after its 30 s timeout) held
+# every worker of the loop's default executor, parking /api/config, /api/profiles and
+# every other endpoint's asyncio.to_thread call behind them. 4 workers cap the pool's
+# share of the box; one slow read then costs latency, not the whole API.
+_TRANSCRIPT_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="transcript-read")
+
+
+async def _on_transcript_pool(fn: Callable, *args, **kwargs) -> Any:
+    """``fn(*args, **kwargs)`` on ``_TRANSCRIPT_POOL``, in this task's context — the context
+    copy is what ``asyncio.to_thread`` does, so logging and request context survive."""
+    context = contextvars.copy_context()
+    return await asyncio.get_running_loop().run_in_executor(
+        _TRANSCRIPT_POOL, functools.partial(context.run, fn, *args, **kwargs))
 
 
 async def _read_session_import_body(request: Request) -> bytes:
@@ -829,11 +849,11 @@ async def get_session_messages(
             offset=offset, latest=latest_page, include_lineage=True))
         return sid, _limit, [row.as_wire_row() for row in rows]
 
-    result = await asyncio.to_thread(_with_db, profile, _read, read_only=True)
+    result = await _on_transcript_pool(_with_db, profile, _read, read_only=True)
     if result is None:
         raise HTTPException(status_code=404, detail=_NOT_FOUND)
     sid, _limit, messages = result
-    projected_messages = await asyncio.to_thread(
+    projected_messages = await _on_transcript_pool(
         _project_for_display, messages, home=_history_profile_home(profile),
         inline_images=inline_images)
     return {
@@ -885,7 +905,7 @@ async def get_session_timeline(
                                "returned": timeline.returned, "total": timeline.total,
                                "has_more": timeline.has_more, "next_cursor": timeline.next_cursor}}
 
-    return await asyncio.to_thread(_with_db, profile, _read, read_only=True)
+    return await _on_transcript_pool(_with_db, profile, _read, read_only=True)
 
 
 @manage_router.get("/api/sessions/{session_id}/messages/around")
@@ -907,8 +927,8 @@ async def get_session_messages_around(
                                "order": "oldest", "offset": page.offset, "total": page.total,
                                "has_older": page.has_older, "has_newer": page.has_newer}}
 
-    result = await asyncio.to_thread(_with_db, profile, _read, read_only=True)
-    result["messages"] = await asyncio.to_thread(
+    result = await _on_transcript_pool(_with_db, profile, _read, read_only=True)
+    result["messages"] = await _on_transcript_pool(
         _project_for_display, result["messages"], home=_history_profile_home(profile))
     return result
 
