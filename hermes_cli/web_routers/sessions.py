@@ -311,6 +311,145 @@ def _is_compression_edge(child, parent) -> bool:
         and started_at >= parent_ended_at)
 
 
+# Wall-clock budget for one /api/sessions/search (t_eb749f12). A 25-minute synchronous request
+# is not a design: the endpoint batches its lineage reads and answers inside the budget, stating
+# it in the response. A lane already in flight can overshoot by at most one statement (measured
+# worst single lane on the 3.5 GB prod store: 5.3 s, a cold CJK trigram); everything between
+# statements is cut at the deadline with ``truncated: true``.
+_SEARCH_BUDGET_S = 4.0
+
+_ROOT_WALK_CAP = 256  # measured compression chains run ~180 deep; cycles still stop via ``visited``
+
+
+def _rows_wave(store, todo):
+    """The session rows for ``todo`` in one read where the store has the batch verb; per-id
+    ``get`` (the pre-batch shape, faults swallowed per row as it did) otherwise or on failure."""
+    get_many = getattr(store.sessions, "get_many", None)
+    if get_many is not None:
+        try:
+            return {str(sid): row for sid, row in get_many(todo).items()}
+        except Exception:  # health: allow BLE001 -- an old/odd store facade answers per-id reads
+            pass
+    found = {}
+    for sid in todo:
+        try:
+            row = store.sessions.get(sid)
+        except Exception:  # health: allow BLE001 -- a per-row fault reads as no row, as the pre-batch path did
+            row = None
+        if row is not None:
+            found[str(sid)] = row
+    return found
+
+
+def _lineage_roots(store, session_ids, deadline):
+    """``({id: compression lineage root}, complete)`` — the same ``_is_compression_edge`` walk up
+    the compression chain that each search hit used to run for itself, but one batched row read
+    per hop for ALL ids (t_eb749f12: ~120 single-statement acquisitions per search request
+    multiplied into ~25-minute calls once the shared read path queued). Stops at branch/delegate
+    edges (those stay searchable), as the per-hit walk did. Every id answers; ``complete`` is
+    False when the budget or ``_ROOT_WALK_CAP`` cut a walk, and an id still walking resolves to
+    the deepest node visited — what a shorter walk would have reported."""
+    cursors = {sid: sid for sid in dict.fromkeys(str(sid) for sid in session_ids if sid)}
+    visited = {sid: {sid} for sid in cursors}
+    rows, absent, roots = {}, set(), {}
+    pending, waves = list(cursors), 0
+    while pending:
+        missing = [cursors[sid] for sid in pending if cursors[sid] not in rows and cursors[sid] not in absent]
+        if missing:
+            waves += 1
+            if time.monotonic() >= deadline or waves > _ROOT_WALK_CAP:
+                roots.update({sid: cursors[sid] for sid in pending})
+                return roots, False
+            got = _rows_wave(store, missing)
+            rows.update(got)
+            absent.update(sid for sid in missing if sid not in got)
+        still = []
+        for sid in pending:
+            cur = cursors[sid]
+            row = rows.get(cur)
+            if row is None:
+                roots[sid] = cur  # no row at the cursor: the walk ends here, as the per-hop path did
+                continue
+            parent_id = str(row.parent_session_id) if row.parent_session_id else None
+            if not parent_id or parent_id in absent:
+                roots[sid] = cur  # no parent, or a parent with no row: same ending as the per-hop path
+                continue
+            if parent_id not in rows:
+                still.append(sid)  # the parent row lands next wave
+                continue
+            if not _is_compression_edge(row, rows[parent_id]):
+                roots[sid] = cur
+                continue
+            if parent_id in visited[sid]:
+                roots[sid] = parent_id  # cycle: the revisited ancestor is the root, as the pre-batch walk answered
+                continue
+            visited[sid].add(cur)
+            cursors[sid] = parent_id
+            still.append(sid)
+        pending = still
+    return roots, True
+
+
+def _lineage_tips(store, session_ids):
+    """``{id: live tip}`` for every id in one read snapshot where the store has the batch verb;
+    per-id ``tip`` otherwise (a fault answers the id itself, as the endpoint always did). Tips
+    resolve from the MATCHED id, never the lineage root: the forward chain walk is defensively
+    bounded, so a lineage deeper than the bound truncates to a stale mid id when started at the
+    root (#125041)."""
+    ids = [str(sid) for sid in dict.fromkeys(session_ids) if sid]
+    tips = getattr(store.lineage, "tips", None)
+    if tips is not None:
+        try:
+            return {str(sid): str(tip) for sid, tip in tips(ids).items()}
+        except Exception:  # health: allow BLE001 -- an old/odd store facade answers per-id tips
+            pass
+    found = {}
+    for sid in ids:
+        try:
+            found[sid] = str(store.lineage.tip(sid))
+        except Exception:  # health: allow BLE001 -- a tip read that faults reports the id itself
+            found[sid] = sid
+    return found
+
+
+def _lineage_payload(store, base: dict, tip, root, row_profile, now) -> dict:
+    """One accepted hit's row: the lane's base payload re-stamped to the lineage tip, then
+    enriched from the tip's fresh summary row when one exists (the pre-batch shape)."""
+    payload = dict(base)
+    payload["session_id"] = tip
+    payload["lineage_root"] = root
+    payload["profile"] = row_profile
+    payload["is_default_profile"] = row_profile == "default"
+    try:
+        entry = store.sessions.summary(tip)
+    except Exception:  # health: allow BLE001 -- a summary that faults leaves the lane's base row, as before
+        entry = None
+    if entry:
+        row = entry.session
+        last_active = entry.last_active or row.started_at
+        payload.update({
+            "id": row.session_id or tip,
+            "source": row.source,
+            "model": row.model,
+            "title": row.title,
+            "started_at": row.started_at,
+            "ended_at": row.ended_at,
+            "last_active": last_active,
+            "is_active": (
+                row.ended_at is None and (now - (last_active or 0)) < 300),
+            "message_count": row.message_count or 0,
+            "tool_call_count": row.tool_call_count or 0,
+            "input_tokens": row.input_tokens or 0,
+            "output_tokens": row.output_tokens or 0,
+            "preview": entry.preview or None,
+            "parent_session_id": row.parent_session_id,
+            "profile": row_profile,
+            "archived": row.archived})
+    else:
+        payload["id"] = tip
+    return payload
+
+
 @search_router.get("/api/sessions/search")
 async def search_sessions(
     q: str = "", limit: int = 20, profile: Optional[str] = None, source: str | None = None,
@@ -321,6 +460,11 @@ async def search_sessions(
     auto-compression rotates a chat onto a fresh id and leaves the old segment
     in the FTS index.  Branches also use ``parent_session_id`` but are real
     alternate conversations — they are NOT collapsed into the parent.
+
+    The response carries ``budget_ms`` and ``truncated``: the search runs inside
+    a wall-clock budget and stops adding work (with its partial results) when it
+    spends it, so no call is open-ended (t_eb749f12). Lane reads are batched per
+    lineage hop for all hits at once, not per hit.
     """
     if not q or not q.strip():
         return {"results": []}
@@ -334,94 +478,51 @@ async def search_sessions(
             include_sources = [source_filter] if source_filter else (source_list or None)
             exclude_list = _csv(exclude_sources)
             now = time.time()
+            deadline = time.monotonic() + _SEARCH_BUDGET_S
+            truncated = False
 
-            def get_session(sid):
-                try:
-                    return store.sessions.get(sid)
-                except Exception:
-                    return None
+            def budget_hit() -> bool:
+                nonlocal truncated
+                if time.monotonic() >= deadline:
+                    truncated = True
+                    return True
+                return False
 
-            # Walk parent_session_id to the compression root, memoized per
-            # chain; stops at branch/delegate edges (those stay searchable).
-            root_cache: dict = {}
+            # One keyspace for id-hits, content-hits and title-hits, keyed by lineage
+            # root; first hit wins, and ID matches run first. Roots and tips are read
+            # in batches per lane (t_eb749f12): one statement per chain hop for ALL
+            # hits of a lane, replacing one acquisition per hop per hit that turned
+            # into ~120 hand-offs per request behind the shared read path.
+            candidates: list = []   # (raw_sid, base payload) as the lane produced them
+            accepted: list = []     # (root, raw_sid, base payload), first hit wins
+            accepted_roots: set = set()
+            roots_by_id: dict = {}
 
-            def compression_root(session_id: str) -> str:
-                chain, cur, root = [], session_id, session_id
-                while cur and cur not in chain:  # ``not in chain`` guards parent cycles
-                    if cur in root_cache:
-                        root = root_cache[cur]
-                        break
-                    chain.append(cur)
-                    s = get_session(cur)
-                    parent = s.parent_session_id if s is not None else None
-                    parent_session = get_session(parent) if parent else None
-                    if not parent_session or not _is_compression_edge(s, parent_session):
-                        root = cur
-                        break
-                    cur = parent
-                for node in chain:
-                    root_cache[node] = root
-                return root
-
-            tip_cache: dict = {}
-
-            def lineage_tip(session_id: str) -> str:
-                # Resolve the tip from the MATCHED id, never from the lineage
-                # root: the forward chain walk is defensively bounded, so a
-                # lineage deeper than the bound truncates to a stale mid id
-                # when started at the root. Resuming from the matched id is
-                # what the CLI does and always reaches the live tip (#125041).
-                if session_id not in tip_cache:
-                    try:
-                        tip_cache[session_id] = store.lineage.tip(session_id)
-                    except Exception:
-                        tip_cache[session_id] = session_id
-                return tip_cache[session_id]
-
-            # One keyspace for id-hits and content-hits, keyed by lineage root;
-            # first hit wins, and ID matches run first.
-            seen: dict = {}
-
-            def add_lineage_result(raw_sid: str, payload: dict) -> None:
-                if not raw_sid:
+            def take_roots(ids) -> None:
+                nonlocal truncated
+                todo = [str(sid) for sid in ids if sid and str(sid) not in roots_by_id]
+                if not todo or budget_hit():
                     return
-                root = compression_root(raw_sid)
-                if root in seen or len(seen) >= safe_limit:
-                    return
-                payload = dict(payload)
-                sid = lineage_tip(raw_sid)
-                payload["session_id"] = sid
-                payload["lineage_root"] = root
-                payload["profile"] = row_profile
-                payload["is_default_profile"] = row_profile == "default"
-                try:
-                    entry = store.sessions.summary(sid)
-                except Exception:
-                    entry = None
-                if entry:
-                    row = entry.session
-                    last_active = entry.last_active or row.started_at
-                    payload.update({
-                        "id": row.session_id or sid,
-                        "source": row.source,
-                        "model": row.model,
-                        "title": row.title,
-                        "started_at": row.started_at,
-                        "ended_at": row.ended_at,
-                        "last_active": last_active,
-                        "is_active": (
-                            row.ended_at is None and (now - (last_active or 0)) < 300),
-                        "message_count": row.message_count or 0,
-                        "tool_call_count": row.tool_call_count or 0,
-                        "input_tokens": row.input_tokens or 0,
-                        "output_tokens": row.output_tokens or 0,
-                        "preview": entry.preview or None,
-                        "parent_session_id": row.parent_session_id,
-                        "profile": _serving_profile(profile),
-                        "archived": row.archived})
-                else:
-                    payload["id"] = sid
-                seen[root] = payload
+                roots, complete = _lineage_roots(store, todo, deadline)
+                roots_by_id.update(roots)
+                if not complete:
+                    truncated = True
+
+            def accept_lane() -> None:
+                # Dedup walks the lane's candidates in order; the batched read already
+                # landed, so only the budget can cut here.
+                nonlocal truncated
+                for raw_sid, base in candidates:
+                    if budget_hit():
+                        break
+                    root = roots_by_id.get(raw_sid, raw_sid)
+                    if root in accepted_roots:
+                        continue
+                    accepted_roots.add(root)
+                    accepted.append((root, raw_sid, base))
+                    if len(accepted) >= safe_limit:
+                        break
+                candidates.clear()
 
             def hit_payload(snippet: str, role, source, model, session_started, last_active=None) -> dict:
                 # `last_active` rides only on id-match rows (sessions table); FTS
@@ -438,10 +539,14 @@ async def search_sessions(
                 exclude_sources=exclude_list):
                 row = entry.session
                 sid = row.session_id
+                if not sid:
+                    continue
                 preview = entry.preview.strip()
                 snippet = preview or f"Session ID: {sid}"
-                add_lineage_result(sid, hit_payload(
-                    snippet, None, row.source, row.model, row.started_at, entry.last_active))
+                candidates.append((str(sid), hit_payload(
+                    snippet, None, row.source, row.model, row.started_at, entry.last_active)))
+            take_roots([sid for sid, _ in candidates])
+            accept_lane()
 
             # Prefix wildcards so partial words match ("nimb" -> "nimb*");
             # quoted phrases and existing wildcards are kept as-is.
@@ -450,16 +555,18 @@ async def search_sessions(
                 for tok in re.findall(r'"[^"]*"|\S+', q.strip()))
             # Over-fetch so lineage dedup can still surface `limit` distinct
             # conversations when several hits collapse onto one root.
-            matches = store.search.search_messages(
-                prefix_query, source_filter=include_sources,
-                exclude_sources=exclude_list or None, limit=max(safe_limit * 5, 50),
-                fields=("session_id", "role", "snippet", "source", "model", "session_started"))
-            for m in matches:
-                if len(seen) >= safe_limit:
-                    break
-                add_lineage_result(
-                    m.session_id,
-                    hit_payload(m.snippet, m.role, m.source, m.model, m.session_started))
+            if not budget_hit():
+                matches = store.search.search_messages(
+                    prefix_query, source_filter=include_sources,
+                    exclude_sources=exclude_list or None, limit=max(safe_limit * 5, 50),
+                    fields=("session_id", "role", "snippet", "source", "model", "session_started"))
+                for m in matches:
+                    if not m.session_id:
+                        continue
+                    candidates.append((str(m.session_id), hit_payload(
+                        m.snippet, m.role, m.source, m.model, m.session_started)))
+                take_roots([sid for sid, _ in candidates])
+                accept_lane()
 
             # Title matches fill any remaining slots (#66242): the FTS index
             # only covers message content, so a term that lives solely in a
@@ -469,7 +576,7 @@ async def search_sessions(
             # helper the sidebar listing uses), so reuse it rather than adding
             # a second title query path here. Best-effort: an old/odd store
             # that rejects the call just skips the lane.
-            if len(seen) < safe_limit:
+            if len(accepted) < safe_limit and not budget_hit():
                 try:
                     title_rows = store.sessions.list_sessions(
                         SessionQuery(search_text=q.strip(), include_archived=True, order=SessionOrder.LAST_ACTIVE,
@@ -480,17 +587,35 @@ async def search_sessions(
                     _log.debug("Title-match supplement skipped for %r", q[: 200])
                     title_rows = []
                 for entry in title_rows:
-                    if len(seen) >= safe_limit:
-                        break
-                    row = entry.session
-                    sid = row.session_id
+                    sid = entry.session.session_id
                     if not sid:
                         continue
                     preview = entry.preview.strip()
-                    add_lineage_result(
-                        sid, hit_payload(preview or f"Session title matched: {q.strip()}",
-                                         None, row.source, row.model, row.started_at, entry.last_active))
-            return {"results": list(seen.values())}
+                    candidates.append((str(sid), hit_payload(
+                        preview or f"Session title matched: {q.strip()}",
+                        None, entry.session.source, entry.session.model, entry.session.started_at,
+                        entry.last_active)))
+                take_roots([sid for sid, _ in candidates])
+                accept_lane()
+
+            # Tips resolve from the MATCHED ids, never the lineage root: the forward
+            # chain walk is defensively bounded, so a lineage deeper than the bound
+            # truncates to a stale mid id when started at the root. Resuming from the
+            # matched id is what the CLI does and always reaches the live tip (#125041).
+            tips = {}
+            if accepted and not budget_hit():
+                tips = _lineage_tips(store, [raw_sid for _, raw_sid, _ in accepted])
+            results = []
+            for root, raw_sid, base in accepted:
+                if budget_hit():
+                    break
+                results.append(_lineage_payload(
+                    store, base, tips.get(raw_sid, raw_sid), root, row_profile, now))
+            # The cap is part of the contract: the response states its budget and
+            # whether it spent it (t_eb749f12 acceptance — a 25-minute synchronous
+            # request is not a design).
+            return {"results": results, "budget_ms": int(_SEARCH_BUDGET_S * 1000),
+                    "truncated": truncated}
 
         # FTS over a large state.db is the slowest read here; keep it off the loop (#60747).
         return await asyncio.to_thread(_with_db, profile, _search, read_only=True)
