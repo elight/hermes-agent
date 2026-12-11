@@ -12,13 +12,17 @@ logfmt fields, on a dedicated capped file that never shares agent.log's budget.
 """
 
 import contextlib
+import inspect
 import json
 import logging
+import os
 import re
 import time
+from pathlib import Path
 
 import pytest
 
+import perf_metrics
 import perf_telemetry
 
 _TS_LINE_RE = re.compile(r"^ts=\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z ")
@@ -87,8 +91,11 @@ class _Transport:
 
 
 def test_gate_off_produces_zero_records_across_every_completion_point(off):
+    # Decision 7 (2026-12-10): now() always stamps — the always-on metrics half needs every
+    # exchange's duration. The knob-off guarantee is ZERO LINES; an explicit None stamp stays
+    # the caller's opt-out (below) and no-ops BOTH halves.
     t0 = perf_telemetry.now()
-    assert t0 is None  # hooks do not even read the clock when the gate is off
+    assert t0 is not None
     perf_telemetry.finish_stdio(None, {"id": 1, "method": "sessions.list"}, {"result": {}})
     perf_telemetry.finish_ws(None, {"id": 1, "method": "ping"}, {"result": {}}, _Transport())
     perf_telemetry.finish_pool(None, "session.prompt", _Transport(), {"result": {}})
@@ -113,14 +120,45 @@ def test_debug_log_level_alone_is_not_a_trigger(off):
         logging.getLogger().setLevel(root_level)
 
 
-def test_gate_off_hot_path_is_a_boolean_not_a_pipeline(off):
-    # 100k exchanges through now()+finish_ws() must stay far below any loop-visible cost.
+def test_gate_off_hot_path_stays_in_the_always_on_metrics_cost_band(off):
+    # Decision 1's "one boolean" band became "clock read + bucket increment" when Decision 7
+    # landed (2026-12-10): the metrics half is always-on. The ruled-in ceiling is the rpc_metrics
+    # accounting baseline; this budget (15 us/exchange) is a hair-trigger smoke bound for the
+    # WHOLE finish_ws pass (stamp + fields + emit + observe), not a contract number. Measured
+    # observe()-vs-rpc_metrics.record() numbers ride the PR body.
     start = time.monotonic()
     for _ in range(100_000):
         t0 = perf_telemetry.now()
         perf_telemetry.finish_ws(t0, {"id": 1, "method": "ping"}, {"result": {}}, _Transport())
-    assert time.monotonic() - start < 0.5
+    assert time.monotonic() - start < 1.5
     assert off.lines() == []
+
+
+def test_always_on_observe_costs_the_same_order_as_rpc_metrics(off):
+    # Decision 7's cost ceiling is the rpc_metrics baseline, so the two accountings run
+    # against each other. Generous ratio + floor: CI jitter must never make the cost contract
+    # flaky — this catches an order-of-magnitude regression (a lock storm, an O(cap) scan per
+    # request), not 20% noise. The PR body carries the actual measured numbers.
+    import perf_metrics
+    from tui_gateway import rpc_metrics as R
+
+    n = 100_000
+    start = time.monotonic()
+    for _ in range(n):
+        R.record("sessions.list", "pool", 0.001, 0.05)
+    rpc_s = time.monotonic() - start
+
+    perf_metrics.reset()
+    perf_metrics._writer_started = True  # suppress the thread in-suite
+    try:
+        start = time.monotonic()
+        for _ in range(n):
+            perf_metrics.observe(kind="request", proto="ws", surface="s", op="ping",
+                                 ms=5.0, status="ok")
+        perf_s = time.monotonic() - start
+    finally:
+        perf_metrics.reset()
+    assert perf_s <= 3.0 * rpc_s + 0.05
 
 
 # ── (b) the knob is the sole trigger; the global level is untouched ──────────
@@ -333,8 +371,9 @@ def test_sse_handler_crash_reports_one_error_stream_record(capture):
 
 
 def test_sse_writes_emit_nothing_until_the_stream_closes(off):
-    # Gate-off pass-through: no state box, no wrap, nothing logged. (The knob-ON batching is
-    # pinned structurally by the one-line assertions in the real-server tests above.)
+    # Gate-off pass-through of the RAW LINE: the surface is always installed (Decision 7), but
+    # a non-stream response wraps nothing and logs nothing while the knob is off. (The knob-ON
+    # batching is pinned structurally by the one-line assertions in the real-server tests above.)
     import asyncio
 
     from gateway.platforms.api_server_perf import api_perf_middleware
@@ -356,6 +395,16 @@ def test_sse_writes_emit_nothing_until_the_stream_closes(off):
         remote = None
         match_info = _MatchInfo()
 
+        def __init__(self):
+            self._storage = {}  # the real aiohttp Request is a MutableMapping; the always-on
+                                # middleware parks its state box there (Decision 7)
+
+        def __setitem__(self, key, value):
+            self._storage[key] = value
+
+        def get(self, key, default=None):
+            return self._storage.get(key, default)
+
     async def handler(request):
         return _Resp()
 
@@ -364,16 +413,18 @@ def test_sse_writes_emit_nothing_until_the_stream_closes(off):
     assert off.lines() == []
 
 
-def test_gate_off_builds_a_plain_app_without_the_prepare_hook(off):
-    """Decision 1: with the knob off there is no telemetry surface at all — the
-    on_response_prepare hook is not even registered."""
+def test_prepare_hook_is_registered_even_with_the_knob_off(off):
+    """Decision 7 (2026-12-10) supersedes the e74a326fad gate-off shape: the stream families
+    need ttfb/frames with the knob OFF too, so the perf surface is always installed and the
+    knob drops only the log record (pinned by the zero-lines assertions throughout this file)."""
     from aiohttp import web
 
     from gateway.platforms.api_server_perf import build_api_app
 
     app = build_api_app(middlewares=[])
-    assert len(list(app.on_response_prepare)) == 0
+    assert len(list(app.on_response_prepare)) == 1
     assert isinstance(app, web.Application)
+    assert off.lines() == []  # the raw-log half is still knob-gated
 
 
 def test_dashboard_sse_route_records_event_count_not_a_timed_request(capture):
@@ -497,3 +548,272 @@ def test_records_land_in_their_own_file_with_logfmt_fields(tmp_path, monkeypatch
     fields = dict(pair.split("=", 1) for pair in lines[0].split()[1:])
     assert fields["proto"] == "http" and fields["status"] == "200"
     assert json.dumps(fields)  # logfmt values are single-token; nothing broke the line shape
+
+
+# ── Decision 7: always-on bounded metrics (t_208de21a acceptance set) ────────
+#
+# The knob NEVER gates the registry (Evan 2026-12-09: correlation against the other
+# hermes_* series is worthless if the metric exists only inside a manual window).
+# Labels are exactly proto/surface/op/status_class — the conn tag the raw log carries is
+# deliberately absent. Buckets are the fixed 1 ms..30 s ladder; the op cap is 500 with
+# the tail folded into "unmatched"; the textfile lands atomically in the collector dir.
+
+@pytest.fixture
+def metrics(monkeypatch):
+    """Fresh registry per test, writer thread suppressed (exposition is tested through
+    explicit ``write_textfile`` calls; the live thread gets its own pinned test)."""
+    perf_metrics.reset()
+    monkeypatch.setattr(perf_metrics, "_writer_started", True)
+    yield perf_metrics
+    perf_metrics.reset()
+
+
+def _count(text, family, labels):
+    """Value of the family's _count line for an exact label set, or None if absent."""
+    base = ",".join(f'{k}="{v}"' for k, v in labels)
+    line = next((ln for ln in text.splitlines() if ln.startswith(f"{family}_count{{{base}}}")),
+                None)
+    return None if line is None else int(line.rsplit(" ", 1)[1])
+
+
+def test_metrics_always_on_with_knob_unset(off, metrics, monkeypatch):
+    # The card's always-on proof: knob TRULY unset, raw log silent, series present anyway.
+    monkeypatch.delenv("HERMES_PERF_TELEMETRY", raising=False)
+    assert perf_telemetry.ENABLED is False
+    t0 = time.monotonic() - 0.05
+    perf_telemetry.finish_ws(t0, {"id": 1, "method": "ping"}, {"result": {}}, _Transport())
+    perf_telemetry.finish_http(t0, surface="api_server", path="/v1/chat/completions",
+                               route="/v1/chat/completions", conn="10.0.0.2", status=500)
+    assert off.lines() == []  # the raw log stays knob-gated
+    text = metrics.render()
+    assert _count(text, "hermes_perf_request_duration_seconds",
+                  [("proto", "ws"), ("surface", "tui_gateway.rpc"),
+                   ("op", "ping"), ("status_class", "ok")]) == 1
+    assert _count(text, "hermes_perf_request_duration_seconds",
+                  [("proto", "http"), ("surface", "api_server"),
+                   ("op", "/v1/chat/completions"), ("status_class", "error")]) == 1
+
+
+def test_status_class_label_is_bounded_ok_or_error(metrics):
+    # 4xx is client-caused and reads ok (the server completed the exchange); 5xx, the RPC
+    # error dict and the relay timeout/error words read error. Only these two values exist.
+    t0 = time.monotonic() - 0.01
+    for status in (200, 404, 500, "error"):
+        perf_telemetry.finish_http(t0, surface="dashboard", path="/api/x",
+                                   route=f"/api/x/{status}", conn="c", status=status)
+
+    class _R:
+        _platform = "telegram"
+        _bot_id = "b"
+
+    perf_telemetry.finish_relay(t0, _R(), {"op": "send_message"}, "timeout")
+    text = metrics.render()
+    assert set(re.findall(r'status_class="([^"]+)"', text)) == {"ok", "error"}
+    for code, klass in (("200", "ok"), ("404", "ok"), ("500", "error"), ("error", "error")):
+        assert _count(text, "hermes_perf_request_duration_seconds",
+                      [("proto", "http"), ("surface", "dashboard"),
+                       ("op", f"/api/x/{code}"), ("status_class", klass)]) == 1, code
+    assert _count(text, "hermes_perf_request_duration_seconds",
+                  [("proto", "relay"), ("surface", "relay"),
+                   ("op", "send_message"), ("status_class", "error")]) == 1
+
+
+def test_exposition_shape_and_fixed_bucket_ladder(metrics):
+    metrics.observe(kind="request", proto="ws", surface="s", op="ping", ms=0.05, status="ok")
+    text = metrics.render()
+    assert "# TYPE hermes_perf_request_duration_seconds histogram" in text
+    # Fixed buckets 1 ms..30 s, verbatim from the ADR — never deployment-configurable.
+    assert metrics.BUCKETS_S == (0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30)
+    les = re.findall(r'hermes_perf_request_duration_seconds_bucket\{[^}]*,le="([^"]+)"\}', text)
+    assert les[-1] == "+Inf"
+    assert set(les[:-1]) <= {repr(b) for b in metrics.BUCKETS_S}
+
+
+def test_bucket_assignment_inclusive_at_boundary_and_capped_at_inf(metrics):
+    metrics.observe(kind="request", proto="ws", surface="s", op="exact", ms=1.0, status="ok")
+    metrics.observe(kind="request", proto="ws", surface="s", op="over", ms=45_000.0, status="ok")
+    text = metrics.render()
+
+    def buckets_of(op):
+        pat = (r'hermes_perf_request_duration_seconds_bucket\{[^}]*op="' + re.escape(op)
+               + r'"[^}]*,le="([^"]+)"\} (\d+)')
+        return dict((m[0], int(m[1])) for m in re.findall(pat, text))
+
+    assert buckets_of("exact")["0.001"] == 1  # le=boundary is INCLUSIVE: 0.001s lands in le=0.001
+    assert buckets_of("over") == {"+Inf": 1}  # >30 s lands only in +Inf
+
+
+def test_stream_families_get_one_observation_per_stream(metrics):
+    t0 = time.monotonic() - 0.3
+    perf_telemetry.finish_stream(t0, proto="ws", surface="tui_gateway.turn", op="turn",
+                                 conn="sess-1", first_byte_s=0.05, frames=12)
+    key = [("proto", "ws"), ("surface", "tui_gateway.turn"),
+           ("op", "turn"), ("status_class", "ok")]
+    text = metrics.render()
+    for family in ("hermes_perf_stream_ttfb_seconds", "hermes_perf_stream_total_seconds",
+                   "hermes_perf_stream_frames"):
+        assert _count(text, family, key) == 1, family  # ONE observation per aggregate
+    frames_sum = next(ln for ln in text.splitlines()
+                      if ln.startswith("hermes_perf_stream_frames_sum{"))
+    assert frames_sum.endswith(" 12.0")  # _sum is the total frames delivered
+
+    # A stream that never flushed a frame: total/frames land, ttfb stays absent (never 0).
+    t1 = time.monotonic() - 0.1
+    perf_telemetry.finish_stream(t1, proto="http", surface="api_server", op="/v1/x", conn="c",
+                                 first_byte_s=None, frames=0)
+    key_h = [("proto", "http"), ("surface", "api_server"),
+             ("op", "/v1/x"), ("status_class", "ok")]
+    text = metrics.render()
+    assert _count(text, "hermes_perf_stream_ttfb_seconds", key_h) is None
+    assert _count(text, "hermes_perf_stream_total_seconds", key_h) == 1
+    assert _count(text, "hermes_perf_stream_frames", key_h) == 1
+
+
+def test_events_counter_covers_notification_and_sse_lanes(metrics):
+    # kind=event-count is counted, never timed: a counter family, no buckets, no ms.
+    perf_telemetry.finish_ws(0.0, {"method": "event.ping"}, None, _Transport())
+    perf_telemetry.finish_http(0.0, surface="dashboard", path="/api/push", route="/api/push",
+                               conn="c", status=200, streaming=True)
+    text = metrics.render()
+    assert 'hermes_perf_events_total{proto="ws",surface="tui_gateway.rpc",op="event.ping"} 1' in text
+    assert 'hermes_perf_events_total{proto="http",surface="dashboard",op="/api/push"} 1' in text
+
+
+def test_op_cap_folds_lowest_count_tail_into_unmatched(metrics, caplog):
+    with caplog.at_level(logging.WARNING, logger="perf_metrics"):
+        for i in range(500):
+            metrics.observe(kind="request", proto="ws", surface="s", op=f"op{i}",
+                            ms=5.0, status="ok")
+        for _ in range(4):  # op0 becomes the standout: the fold keeps TOP ops by count
+            metrics.observe(kind="request", proto="ws", surface="s", op="op0",
+                            ms=5.0, status="ok")
+        assert 'op="unmatched",status_class' not in metrics.render()  # cap not exceeded yet
+        # (series lines carry the op label right before status_class; the folds HELP text
+        # mentions op="unmatched" in prose and must not be mistaken for a series)
+        metrics.observe(kind="request", proto="ws", surface="s", op="op500", ms=5.0, status="ok")
+    text = metrics.render()
+    assert 'op="op500"' in text and 'op="unmatched"' in text
+    assert _count(text, "hermes_perf_request_duration_seconds",
+                  [("proto", "ws"), ("surface", "s"),
+                   ("op", "op0"), ("status_class", "ok")]) == 5  # the standout survived
+    total = sum(int(ln.rsplit(" ", 1)[1]) for ln in text.splitlines()
+                if ln.startswith("hermes_perf_request_duration_seconds_count{"))
+    assert total == 505  # totals are conserved across the fold
+    assert "hermes_perf_metrics_op_folds_total 1" in text
+    warned = lambda: sum(1 for r in caplog.records if "folding the lowest-count" in r.getMessage())
+    assert warned() == 1
+    metrics.observe(kind="request", proto="ws", surface="s", op="op501", ms=5.0, status="ok")
+    assert "hermes_perf_metrics_op_folds_total 2" in metrics.render()
+    assert warned() == 1  # ONE WARN, per the contract
+
+
+def test_exposition_has_no_conn_session_or_scrape_config_labels(metrics):
+    # Cardinality doctrine: connection attribution lives in the raw log ONLY; host/instance
+    # come from the node scrape config, never baked into the file.
+    t0 = time.monotonic() - 0.02
+    perf_telemetry.finish_ws(t0, {"id": 1, "method": "ping"}, {"result": {}},
+                             _Transport(peer="peer-secret-42"))
+    perf_telemetry.finish_http(t0, surface="dashboard", path="/api/h", route="/api/h",
+                               conn="10.9.8.7", status=200)
+    text = metrics.render()
+    assert text  # sanity: there IS content it could have leaked into
+    for banned in ('conn=', 'session=', 'host=', 'instance=', "peer-secret-42", "10.9.8.7"):
+        assert banned not in text
+
+
+def test_textfile_write_is_atomic_rename(metrics, tmp_path, monkeypatch):
+    t0 = time.monotonic() - 0.01
+    perf_telemetry.finish_http(t0, surface="dashboard", path="/api/h", route="/api/h",
+                               conn="c", status=200)
+    target = tmp_path / "hermes-perf.prom"
+    target.write_text("stale garbage\n", encoding="utf-8")
+    seen = []
+    real_replace = os.replace
+
+    def spy(src, dst, **kwargs):
+        seen.append((Path(src), Path(dst)))
+        return real_replace(src, dst, **kwargs)
+
+    monkeypatch.setattr(perf_metrics.os, "replace", spy)
+    assert metrics.write_textfile(target) is True
+    assert seen and seen[0][1] == target  # landed via rename, never a truncating write
+    assert seen[0][0].parent == target.parent and seen[0][0] != target
+    assert seen[0][0].name.endswith(".tmp")  # node_exporter ignores *.prom.tmp
+    body = target.read_text(encoding="utf-8")
+    assert "hermes_perf_request_duration_seconds_count" in body and "garbage" not in body
+    assert not list(tmp_path.glob("*.tmp"))  # no temp litter left behind
+    assert metrics.write_textfile(target) is True  # the 15-30 s rewrite re-runs cleanly
+
+
+def test_textfile_default_path_lands_in_the_collector_dir(metrics, tmp_path, monkeypatch):
+    # The collector-directory convention (node_exporter's textfile dir under $HOME), with
+    # no env knob: a retarget for tests is a module-attribute patch, not a deployment knob.
+    monkeypatch.setattr(perf_metrics, "_OUT_DEFAULT", str(tmp_path / "collector" / "hermes-perf.prom"))
+    metrics.observe(kind="event-count", proto="stdio", surface="s", op="ev")
+    assert metrics.write_textfile() is True
+    assert 'hermes_perf_events_total{proto="stdio",surface="s",op="ev"} 1' in \
+        (tmp_path / "collector" / "hermes-perf.prom").read_text(encoding="utf-8")
+
+
+def test_writer_thread_starts_on_first_observe(metrics, tmp_path, monkeypatch):
+    # The thread itself, live: clears the harness marker, tightens the interval, pins the
+    # output under tmp_path (production default is the node_exporter textfile directory).
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setattr(metrics, "_writer_started", False)
+    monkeypatch.setattr(metrics, "_INTERVAL_S", 0.05)
+    out = tmp_path / "hermes-perf.prom"
+    monkeypatch.setattr(metrics, "_OUT_DEFAULT", str(out))
+    metrics.observe(kind="request", proto="ws", surface="s", op="ping", ms=5.0, status="ok")
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and not out.exists():
+        time.sleep(0.05)
+    assert metrics._writer_started is True
+    assert out.exists(), "writer thread never produced the textfile"
+    assert "hermes_perf_request_duration_seconds_count" in out.read_text(encoding="utf-8")
+
+
+def test_exposition_carries_liveness_and_failure_families(metrics, tmp_path):
+    # A series that merely AGEING must be distinguishable from a series that is flat
+    # (the hermes_gateway_cgroup_metrics_last_write_timestamp_seconds precedent).
+    target = tmp_path / "hermes-perf.prom"
+    assert metrics.write_textfile(target) is True
+    body = target.read_text(encoding="utf-8")
+    stamp = float(next(ln for ln in body.splitlines()
+                       if ln.startswith("hermes_perf_metrics_last_write_timestamp_seconds"))
+                  .split()[1])
+    assert abs(stamp - time.time()) < 120
+    assert "hermes_perf_metrics_op_folds_total 0" in body
+    assert "hermes_perf_metrics_failures_total 0" in body
+
+
+def test_observe_swallows_junk_and_counts_the_failure(metrics):
+    # rpc_metrics doctrine: accounting must never fail the exchange it measures — and a
+    # swallow must not be silent either (the failures counter is the proof).
+    metrics.observe(kind="stream", proto="ws", surface="s", op="t", frames="banana", ms=None)
+    metrics.observe(kind="bogus-kind", proto="ws", surface="s", op="t", ms=1.0)
+    metrics.observe(kind="request", proto="ws", surface="s", op="ping", ms=5.0, status="ok")
+    text = metrics.render()
+    assert "hermes_perf_metrics_failures_total 1" in text  # junk counted; bogus kind ignored
+    assert _count(text, "hermes_perf_request_duration_seconds",
+                  [("proto", "ws"), ("surface", "s"),
+                   ("op", "ping"), ("status_class", "ok")]) == 1
+
+
+def test_label_values_are_escaped(metrics):
+    # ``op`` can carry an attacker-controlled JSON-RPC method name: quotes, backslashes
+    # and newlines must not be able to break out of the label and inject series.
+    metrics.observe(kind="request", proto='a"b', surface="s", op="x\\y\nz", ms=5.0, status="ok")
+    line = next(ln for ln in metrics.render().splitlines()
+                if ln.startswith("hermes_perf_request_duration_seconds_count{"))
+    assert 'proto="a\\"b"' in line and 'op="x\\\\y\\nz"' in line
+    assert line.count("\n") == 0  # one physical line per series, always
+
+
+def test_metrics_module_carries_no_knob_read():
+    # Structural pin of the card's GATE rule: the knob name may appear in PROSE (it is the
+    # documented exception), but no environment read of it may exist in the metrics module,
+    # and no ENABLED reference at all. The behavioural pin is the always-on test above.
+    src = inspect.getsource(perf_metrics)
+    assert re.search(r'(environ\.get|env_var_enabled|getenv)\(\s*["\']HERMES_PERF_TELEMETRY',
+                     src) is None
+    assert "ENABLED" not in src
