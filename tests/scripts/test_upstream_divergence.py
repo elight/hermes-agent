@@ -5,6 +5,10 @@ The acceptance bar from card t_04714e3c: the seeded ledger parses over the real
 divergence, the tree and ledger agree (drift clean), a PR over a ledger path without
 the annotation is refused, and the pre-merge verdict says NO exactly when the merge
 diff carries ledger paths. Git-dependent tests build tiny throwaway repos.
+
+Card t_327591bb adds the blast-radius direction that parked five PRs: the PR gate
+must judge the PR's OWN side (merge-base diff), so a head whose base predates main's
+tip — folded or not — never inherits main's ledger-path commits.
 """
 
 from __future__ import annotations
@@ -19,6 +23,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT))
 
+import scripts.check_upstream_divergence as scud
 from hermes_cli import pr_pipeline
 from hermes_cli import update_upstream_gate as gate
 from hermes_cli import upstream_divergence as ud
@@ -216,3 +221,193 @@ def test_gate_blocks_when_push_machinery_fails(sandbox: Path) -> None:
     assert reason  # the merge stays refused even when the PR leg is broken
     assert not any(" ".join(c).startswith("gh pr create") for c in run.calls)
     assert len(run.calls) == 2  # both branch attempts tried, then manual instructions
+
+
+# ── the PR blast radius is the PR's own side (card t_327591bb) ─────────────────
+#
+# Five parked PRs (#180 #189 #206 #237 #37) went red because the CI gate diffed
+# the PR head against main's TIP two-dot: main's commits after the PR's fork point
+# appear reversed in that diff, so an untouched PR inherited main's ledger-path
+# touches and the annotation gate fired on a clean PR. The fix under test: judge
+# `base...head` (since the merge base — GitHub's own "Files changed" semantics).
+
+_GUARDED_V2 = "#" + " house: t_deadbeef — bug fix lives here\nX = 2  # main moved on\n"
+
+
+def _advance_main(repo: Path, edits: dict[str, str]) -> str:
+    """New commits on main: the base moving out from under a parked PR."""
+    _git(repo, "checkout", "-q", "main")
+    for rel, text in edits.items():
+        (repo / rel).write_text(text, encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "main moves on")
+    return _git(repo, "rev-parse", "HEAD").strip()
+
+
+def _fold_main_in(repo: Path, branch: str, main_sha: str) -> str:
+    """Merge main INTO the branch (the sanctioned additive fold — never a rebase)."""
+    _git(repo, "checkout", "-q", branch)
+    _git(repo, "merge", "-q", "--no-edit", main_sha)
+    sha = _git(repo, "rev-parse", "HEAD").strip()
+    _git(repo, "checkout", "-q", "main")
+    return sha
+
+
+def _ci_verdict(repo: Path, monkeypatch, base_sha: str, head_sha: str,
+                *, body: str = "", branch: str = "feature") -> tuple[int, str]:
+    """Run the CI gate's main() against a fake PR record; returns (exit, stdout)."""
+    pr = {"number": 7, "base": {"sha": base_sha}, "labels": [], "body": body,
+          "head": {"ref": branch}}
+    monkeypatch.setattr(pr_pipeline, "resolve_repo", lambda _repo=None, **_kw: "x/y")
+    monkeypatch.setattr(scud, "_find_pr", lambda *_a, **_kw: pr)
+    import contextlib
+    import io
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = scud.main(["--ci", "--repo", "x/y", "--pr", "7",
+                        "--repo-dir", str(repo), "--sha", head_sha])
+    return rc, buf.getvalue()
+
+
+def test_pr_diff_is_the_prs_own_side(sandbox: Path) -> None:
+    """Unit: merge-base diff never reports main's own commits as the PR's."""
+    head = _branch_off_head(sandbox, "feature", {"free.py": "Y = 3\n"})
+    base = _advance_main(sandbox, {"guarded.py": _GUARDED_V2})
+    assert ud.pr_changed_files(sandbox, base, head) == ["free.py"]
+    # The two-dot view the guard used to take DOES see main's edit — that was the bug.
+    assert "guarded.py" in ud.changed_files(sandbox, base, head)
+
+
+def test_parked_head_with_stale_base_passes_unannotated(sandbox: Path, monkeypatch) -> None:
+    """Red→green (the #237 shape): clean PR, base older than main's tip, no
+    annotation. Main's ledger-path commit must NOT be blamed on the PR."""
+    head = _branch_off_head(sandbox, "feature", {"free.py": "Y = 3\n"})
+    base = _advance_main(sandbox, {"guarded.py": _GUARDED_V2})
+    rc, out = _ci_verdict(sandbox, monkeypatch, base, head)
+    assert rc == 0, out
+    assert "zero ledger paths" in out
+
+
+def test_folded_head_passes(sandbox: Path, monkeypatch) -> None:
+    """The card's go-condition: after merging origin/main in, the head must gate
+    green — the fold commit itself adds no files to the blast radius."""
+    _branch_off_head(sandbox, "feature", {"free.py": "Y = 3\n"})
+    base = _advance_main(sandbox, {"guarded.py": _GUARDED_V2})
+    folded = _fold_main_in(sandbox, "feature", base)
+    rc, out = _ci_verdict(sandbox, monkeypatch, base, folded)
+    assert rc == 0, out
+    assert "zero ledger paths" in out
+
+
+def test_own_ledger_rewrite_stays_red_folded_or_not(sandbox: Path, monkeypatch) -> None:
+    """The ratchet still ratchets: a head whose OWN diff rewrites a ledger path is
+    refused unannotated — unfolded, after folding main in, and as main keeps moving."""
+    head = _branch_off_head(sandbox, "dirty", {"guarded.py":
+                                               "# guarded rewrite\n" + _GUARDED_V2})
+    main_tip = _git(sandbox, "rev-parse", "HEAD").strip()
+    rc, out = _ci_verdict(sandbox, monkeypatch, main_tip, head, branch="dirty")
+    assert rc == 1 and "guarded.py" in out and "house intent:" in out
+    folded = _fold_main_in(sandbox, "dirty", _advance_main(sandbox, {"free.py": "Y = 9\n"}))
+    rc, out = _ci_verdict(sandbox, monkeypatch, _git(sandbox, "rev-parse", "HEAD").strip(),
+                          folded, branch="dirty")
+    assert rc == 1 and "guarded.py" in out, out
+    # ...and the documented escape hatches still let it through.
+    rc, out = _ci_verdict(sandbox, monkeypatch, main_tip, head, branch="dirty",
+                          body="Annotation: upstream-touched")
+    assert rc == 0 and "reviewer has been shown" in out, out
+    rc, out = _ci_verdict(sandbox, monkeypatch, main_tip, head,
+                          branch="upstream-sync/2026-12-08")
+    assert rc == 0, out
+
+
+# ── the CI clone does not contain the base object (card t_97702c9c) ──────────
+#
+# The Woodpecker clone carries the PR ref plus its history — never main's newer
+# tip — while GitHub's PR record reports that tip as the base. Any `git diff
+# base...head` then died "fatal: Invalid revision range" and the guard failed
+# closed on clean PRs: every open PR went red at once when main merged (pipelines
+# 480/481/482 on 2026-12-08 09:23Z; PR #252 again in 513/532). The fix under test:
+# fetch the base when the clone lacks it (GitHub serves fetch-by-sha for commits
+# reachable from a ref; the fixture turns on the same uploadpack knob), stay fail
+# closed when the object cannot be fetched at all, and print an actionable note
+# when the resolved base is not an ancestor of head (the branch is behind main).
+
+def _clone_single_branch(repo: Path, dest: Path, branch: str) -> Path:
+    """Clone ONE branch through the file:// transport — the CI clone topology.
+
+    A plain local-path clone must not be used here: it hardlinks the source's
+    whole object store, so main's tip is present and the defect is invisible —
+    the same artifact that makes the failure unreproducible in a dev's full clone.
+    """
+    _git(repo, "clone", "-q", "--single-branch", "-b", branch, repo.as_uri(), str(dest))
+    return dest
+
+
+def _allow_sha_want(repo: Path) -> None:
+    """Turn on the uploadpack setting GitHub runs with for reachable commits."""
+    _git(repo, "config", "uploadpack.allowReachableSHA1InWant", "true")
+
+
+def _has_object(repo: Path, sha: str) -> bool:
+    proc = subprocess.run(["git", "cat-file", "-e", f"{sha}^{{commit}}"],
+                          cwd=str(repo), capture_output=True,
+                          text=True, encoding="utf-8", errors="replace", check=False)
+    return proc.returncode == 0
+
+
+def test_ci_fetches_base_absent_from_single_ref_clone(sandbox: Path, monkeypatch) -> None:
+    """Red→green (pipelines 480/481/482): the PR head's clone never contained
+    main's new tip. The guard must fetch the base and judge the PR's own diff —
+    a clean PR stays green and the output says WHY the view is merge-base-based."""
+    head = _branch_off_head(sandbox, "feature", {"free.py": "Y = 3\n"})
+    _allow_sha_want(sandbox)
+    clone = _clone_single_branch(sandbox, sandbox / "ci-clone", "feature")
+    base = _advance_main(sandbox, {"guarded.py": _GUARDED_V2})
+    # Premise: this is the CI topology — the clone cannot resolve the base yet.
+    assert not _has_object(clone, base)
+    rc, out = _ci_verdict(clone, monkeypatch, base, head)
+    assert rc == 0, out
+    assert "zero ledger paths" in out, out
+    assert "behind main" in out, out  # the actionable note, not a silent pass
+    assert _has_object(clone, base)   # the base arrived, it was not skipped
+
+
+def test_ci_fails_closed_when_base_cannot_be_fetched(sandbox: Path, monkeypatch) -> None:
+    """Fetch trouble stays fail closed — but with a reason and a remedy, not a
+    raw `Invalid revision range`: main was rewritten past the base and the
+    object is gone host-side, so neither fetch route can resolve it."""
+    head = _branch_off_head(sandbox, "feature", {"free.py": "Y = 3\n"})
+    clone = _clone_single_branch(sandbox, sandbox / "ci-clone", "feature")
+    base = _advance_main(sandbox, {"free.py": "Y = 4\n"})
+    # Rewrite main past the base (a force-push shape) and then destroy the object
+    # host-side: expire unreachable reflog entries and prune, so no fetch route
+    # can produce it — the faithful shape of "the fetch itself fails".
+    fork = _git(sandbox, "merge-base", base, "feature").strip()
+    _git(sandbox, "checkout", "-q", "main")
+    _git(sandbox, "reset", "--hard", fork)
+    (sandbox / "free.py").write_text("Y = 5\n", encoding="utf-8")
+    _git(sandbox, "commit", "-qam", "main rewritten without the base")
+    _git(sandbox, "reflog", "expire", "--expire-unreachable=now", "--all")
+    _git(sandbox, "gc", "--prune=now", "-q")
+    rc, out = _ci_verdict(clone, monkeypatch, base, head)
+    assert rc == 1, out
+    assert "cannot resolve" in out and base[:10] in out, out
+    assert "Invalid revision range" not in out  # the old bare-git death is gone
+
+
+def test_base_position_note_only_when_branch_is_behind(sandbox: Path) -> None:
+    """No noise for a fresh or folded head; the note names the remedy otherwise."""
+    head = _branch_off_head(sandbox, "feature", {"free.py": "Y = 3\n"})
+    contained = _git(sandbox, "rev-parse", "main").strip()
+    assert ud.base_position_note(sandbox, contained, head) == ""
+    tip = _advance_main(sandbox, {"free.py": "Y = 9\n"})
+    note = ud.base_position_note(sandbox, tip, head)
+    assert "behind main" in note and "gh pr update-branch" in note
+
+
+def test_ensure_revision_is_noop_when_object_present(sandbox: Path) -> None:
+    """A full dev clone pays no fetch: resolvable means done."""
+    sha = _git(sandbox, "rev-parse", "HEAD").strip()
+    ud.ensure_revision(sandbox, sha)
+    with pytest.raises(ud.LedgerError, match="cannot resolve"):
+        ud.ensure_revision(sandbox, "0" * 40, remote="no/such/remote")

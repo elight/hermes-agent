@@ -90,7 +90,8 @@ def _work_lines(verb: str, home: Path, work: dict[str, Any], flag_hint: str) -> 
     if not units:
         lines.append(f"  • {count} active agent run(s) (this gateway does not name them)")
     lines += ["  Let them finish, or interrupt them deliberately:",
-              f"    {flag_hint.format(verb=verb)}   # interrupts {count} live session(s)"]
+              f"    {flag_hint.format(verb=verb)}   # interrupts {count} live session(s)",
+              "    (--force does not skip this prompt; -y does)"]
     return lines
 
 
@@ -110,14 +111,14 @@ def refuse_while_sessions_live(verb: str, args, *, host_home: Optional[Path] = N
 
     if getattr(args, "interrupt", False):
         print_warning(lines[0].replace(f"Refusing to {verb} the gateway", f"--yes: {verb} proceeds"))
-        for line in lines[1:-2]:
+        for line in lines[1:-3]:
             print(line)
         return
     if sys.stdin.isatty() and sys.stdout.isatty():
         from hermes_cli.cli_output import prompt_yes_no
 
         print_warning(lines[0].replace(f"Refusing to {verb} the gateway", f"{verb.capitalize()} the gateway"))
-        for line in lines[1:-2]:
+        for line in lines[1:-3]:
             print(line)
         if prompt_yes_no(f"Interrupt them and {verb} the gateway?", default=False):
             return

@@ -1470,10 +1470,14 @@ def _advance_waiting(
     if next_retry_at is None or now < next_retry_at:
         return  # not due yet (or still awaiting the park to anchor on)
     # Respect the dispatcher's own cooldowns: unblocking into an active
-    # rate-limit or infrastructure cooldown churns the board without any
-    # spawn happening. Wait for the next tick once the wall clears.
-    guard = _kbd.check_respawn_guard(conn, tid, lane="ready")
-    if guard in ("rate_limit_cooldown", "infrastructure_cooldown"):
+    # rate-limit, infrastructure, or attach-failure cooldown churns the board
+    # without any spawn happening. Wait for the next tick once the wall clears.
+    # The attach backoff matters most here: the healer is the component that
+    # keeps releasing a crash-parked card whose owner cannot attach, and each
+    # release into the window burns a ladder rung on a spawn that never starts
+    # (t_3ed53b2b; same lesson t_17563342 learned for the rate-limit wall).
+    guard = _kbd.check_respawn_guard(conn, tid, lane="ready", now=now)
+    if guard in ("rate_limit_cooldown", "infrastructure_cooldown", "attach_backoff"):
         result.quota.append({"task_id": tid})
         logger.info("heal_quota board=%s task=%s action=deferred_guard=%s",
                     board or "default", tid, guard)
