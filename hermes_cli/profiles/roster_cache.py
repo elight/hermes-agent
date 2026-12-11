@@ -136,8 +136,12 @@ def list_profiles_cached(*, ttl: float | None = None) -> list[ProfileInfo]:
                 if not _PROFILE_LIST_CACHE["busy"]:
                     _PROFILE_LIST_CACHE["busy"] = True
                     started_gen = _PROFILE_LIST_CACHE["gen"]
-                    threading.Thread(target=_background_walk, args=(eff_ttl, started_gen),
-                                     daemon=True, name="roster-walk-refresh").start()
+                    # spawn_context_thread: the re-walk runs under the spawning caller's
+                    # contextvars, exactly the context the cold inline walk runs in
+                    # (ContextVars do not cross a bare Thread; HX012).
+                    from agent.memory_provider import spawn_context_thread  # late import
+                    spawn_context_thread(_background_walk, name="roster-walk-refresh",
+                                         args=(eff_ttl, started_gen)).start()
                 return list(expired_value)
             if not _PROFILE_LIST_CACHE["busy"]:
                 break

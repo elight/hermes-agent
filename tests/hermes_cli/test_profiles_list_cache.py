@@ -163,10 +163,17 @@ def test_expired_readers_share_one_background_walk(monkeypatch):
         t.start()
     for t in threads:
         t.join(5)
-    fake.gate.set()
 
     assert answers == [["row1"]] * 5
-    time.sleep(0.2)
+    # HX013-safe quiescence (replaces a sleep(0.2) guess): the kick decision is SYNCHRONOUS
+    # under the cache lock — an expired reader kicks only while `busy` is False — and walk #2
+    # claimed busy on the first kick and holds it until it lands. All five readers are joined
+    # while busy is still True, so none of them can have kicked a duplicate walk; the landing
+    # below then proves the one walk was enough (a third call would push the count to 3).
+    assert roster_cache._PROFILE_LIST_CACHE["busy"] is True
+    fake.gate.set()
+    assert wait_until(lambda: roster_cache.list_profiles_cached(ttl=60.0) == ["row2"],
+                      what="the one shared walk landing")
     assert len(fake.calls) == 2, "expired readers kicked duplicate background walks"
 
 

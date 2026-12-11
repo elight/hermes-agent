@@ -60,6 +60,36 @@ def _settle(profile_dir, age_ns: int = 60 * 1_000_000_000) -> None:
         os.utime(profile_dir / name, ns=(now, now))
 
 
+def _expire_entries() -> None:
+    """Open the stale-serving window WITHOUT a wall-clock sleep (HX013): the floor reads each
+    entry's own monotonic stamp (t_6b58ad7b), so back-dating the stamps is exactly what crossing
+    the floor does — deterministically, with no race against a loaded runner."""
+    past = time.monotonic() - 60.0
+    stale: list[dict] = [cache._SESSION_CACHE, cache._READER_SESSION_CACHE, cache._UI_META_CACHE]
+    for entry_map in stale:
+        for key, (sig, fields, _at) in list(entry_map.items()):
+            entry_map[key] = (sig, fields, past)
+
+
+def _watch_refreshes(monkeypatch):
+    """Track every kicked background refresh: ``kicked`` counts threads that started,
+    ``settled`` counts threads that RETURNED (the lock-holder cached or refused; the losers
+    bounced on the non-blocking lock). A test waits on ``settled`` instead of sleeping a
+    guess about when the refresh thread finished storing."""
+    kicked, settled = [], []
+    real = cache._refresh_value
+
+    def spy(*args, **kwargs):
+        kicked.append(1)
+        try:
+            return real(*args, **kwargs)
+        finally:
+            settled.append(1)
+
+    monkeypatch.setattr(cache, "_refresh_value", spy)  # looked up at kick time
+    return kicked, settled
+
+
 # ---------------------------------------------------------------------------
 # floor. a churning store recomputes at most once per floor
 # ---------------------------------------------------------------------------
@@ -127,7 +157,7 @@ def test_a_volatile_store_signature_is_served_for_the_floor_only(tmp_path, monke
     assert len(calls) == 1
 
     monkeypatch.setattr(cache, "_MIN_RECOMPUTE_SECONDS", 0.05)
-    time.sleep(0.06)  # past the (tiny) floor — floor <= 0 would mean "no stale serving" at all
+    _expire_entries()  # past the floor by stamp (HX013); floor <= 0 would still mean no stale serving
     # Past the floor: served the previous value at once, refresh runs off the request path.
     assert cache.cached_session_fields(tmp_path, compute) == {"n": 1}
     wait_until(lambda: cache.cached_session_fields(tmp_path, compute)["n"] >= 2,
@@ -152,7 +182,7 @@ def test_a_stale_hit_never_waits_on_a_slow_recompute(tmp_path, monkeypatch):
 
     assert cache.cached_session_fields(tmp_path, compute) == {"n": 1}  # cold: computes inline
 
-    time.sleep(0.06)  # past the tiny floor: the stale-serving window is open
+    _expire_entries()  # past the tiny floor by stamp (HX013): the stale-serving window is open
     t0 = time.monotonic()
     assert cache.cached_session_fields(tmp_path, compute) == {"n": 1}  # stale, served at once
     assert time.monotonic() - t0 < 0.5, "the reader paid for the slow recompute"
@@ -167,6 +197,7 @@ def test_concurrent_stale_readers_trigger_one_refresh(tmp_path, monkeypatch):
     monkeypatch.setattr(cache, "_MIN_RECOMPUTE_SECONDS", 0.05)
     (tmp_path / "state.db").write_bytes(b"\0" * 4096)
     started, gate = threading.Event(), threading.Event()
+    kicked, settled = _watch_refreshes(monkeypatch)
     calls = []
 
     def compute():
@@ -177,7 +208,7 @@ def test_concurrent_stale_readers_trigger_one_refresh(tmp_path, monkeypatch):
         return {"n": len(calls)}
 
     cache.cached_session_fields(tmp_path, compute)  # cold: computed inline, no kick (no entry existed)
-    time.sleep(0.06)  # past the tiny floor: stale serving is live
+    _expire_entries()  # past the tiny floor by stamp (HX013): stale serving is live
     answers = []
     threads = [threading.Thread(target=lambda: answers.append(
         cache.cached_session_fields(tmp_path, compute))) for _ in range(6)]
@@ -189,8 +220,12 @@ def test_concurrent_stale_readers_trigger_one_refresh(tmp_path, monkeypatch):
     gate.set()
 
     assert answers == [{"n": 1}] * 6, "a stale reader was made to wait for / pay the recompute"
-    assert wait_until(lambda: len(calls) == 2, what="exactly one background recompute")
-    time.sleep(0.2)
+    # Every kicked refresh has RETURNED — the winner cached, five losers bounced on the
+    # non-blocking lock — so the compute count is CLOSED, not sleeping a guess: a late
+    # second acquire (the shape the old sleep(0.2) raced) must land calls==3 before
+    # settled==6 can hold. Six kicks, one recompute.
+    assert wait_until(lambda: len(kicked) == 6 and len(settled) == 6,
+                      what="all six kicked refreshes to settle")
     assert len(calls) == 2, "concurrent stale readers each started their own recompute"
 
 
@@ -208,7 +243,7 @@ def test_a_failing_refresh_keeps_serving_the_previous_value(tmp_path, monkeypatc
         return {"n": len(calls)}
 
     assert cache.cached_session_fields(tmp_path, compute) == {"n": 1}
-    time.sleep(0.06)
+    _expire_entries()  # past the tiny floor by stamp (HX013)
     assert cache.cached_session_fields(tmp_path, compute) == {"n": 1}  # stale served; refresh #2 raises
     assert wait_until(lambda: cache.cached_session_fields(tmp_path, compute)["n"] >= 3,
                       what="retry after a failed background refresh")  # kick #3 succeeds
@@ -220,6 +255,7 @@ def test_an_invalidate_during_a_refresh_is_not_overwritten_by_it(tmp_path, monke
     monkeypatch.setattr(cache, "_MIN_RECOMPUTE_SECONDS", 0.05)
     (tmp_path / "state.db").write_bytes(b"\0" * 4096)
     started, gate = threading.Event(), threading.Event()
+    _kicked, settled = _watch_refreshes(monkeypatch)
     calls = []
 
     def compute():
@@ -230,13 +266,16 @@ def test_an_invalidate_during_a_refresh_is_not_overwritten_by_it(tmp_path, monke
         return {"n": len(calls)}
 
     cache.cached_session_fields(tmp_path, compute)          # seed entry
-    time.sleep(0.06)
+    _expire_entries()  # past the tiny floor by stamp (HX013)
     assert cache.cached_session_fields(tmp_path, compute) == {"n": 1}  # kicks refresh (reads pre-write)
     assert started.wait(5)
     cache.invalidate(tmp_path)                              # the seam: mutation lands mid-refresh
     gate.set()
-    wait_until(lambda: len(calls) == 2)
-    time.sleep(0.1)                                         # let the refresh thread finish storing
+    # Deterministic where the old sleep(0.1) guessed: the refresh thread has RETURNED —
+    # its generation check and cache-write attempt are both behind it — before the next
+    # read runs. (wait_until(len(calls)==2 only proves compute started, not that the
+    # storing phase finished: the very race this test pins.)
+    assert wait_until(lambda: len(settled) == 1, what="the mid-refresh thread to settle")
     # Without the generation guard the dropped entry would be back (pre-write n=2) and this VOLATILE
     # read would serve it; with the guard the entry stays gone and the read recomputes synchronously.
     assert cache.cached_session_fields(tmp_path, compute) == {"n": 3}, \

@@ -58,6 +58,16 @@ def _settle(profile_dir, age_ns: int = 60 * 1_000_000_000) -> None:
         if f.exists():
             os.utime(f, ns=(now, now))
 
+def _expire_entries() -> None:
+    """Open the stale-serving window WITHOUT a wall-clock sleep (HX013): the floor reads each
+    entry's own monotonic stamp (t_6b58ad7b), so back-dating the stamps is exactly what crossing
+    the floor does — deterministically, with no race against a loaded runner."""
+    past = time.monotonic() - 60.0
+    stale: list[dict] = [cache._SESSION_CACHE, cache._READER_SESSION_CACHE, cache._UI_META_CACHE]
+    for entry_map in stale:
+        for key, (sig, fields, _at) in list(entry_map.items()):
+            entry_map[key] = (sig, fields, past)
+
 def _rows(params=None):
     _resp = srv._methods["profiles.list"](1, params or {})
     if "result" not in _resp:
@@ -89,7 +99,7 @@ def test_a_churning_store_shows_new_data_without_the_poll_paying_for_it(home, mo
     assert _row("bob")["last_session"]["title"] == "first chat"  # cold: computes inline
 
     _seed(bob, "20260920_000002_b", "second chat")  # deliberately NOT settled: the store churns
-    time.sleep(0.06)                                # past the tiny floor: stale serving is live
+    _expire_entries()  # past the tiny floor by stamp (HX013): stale serving is live
 
     assert _row("bob")["last_session"]["title"] == "first chat", \
         "a poll was made to wait on the churning store's recompute"
@@ -136,7 +146,7 @@ def test_a_same_tick_same_size_wal_rewrite_is_not_masked(tmp_path, monkeypatch):
 
     (tmp_path / "state.db-wal").write_bytes(b"\1" * 4096)
     os.utime(tmp_path / "state.db-wal", ns=(now, now))
-    time.sleep(0.06)  # past the tiny floor: stale serving is live
+    _expire_entries()  # past the tiny floor by stamp (HX013): stale serving is live
 
     # The store reads VOLATILE: the reader is served the previous value at once (t_defe0b51)...
     assert cache.cached_session_fields(tmp_path, lambda: {"session_count": 2}) == {"session_count": 1}

@@ -170,10 +170,13 @@ def _refresh_value(cache: dict, key, sig_fn, compute: Callable[[], dict],
 def _schedule_refresh(cache: dict, key, sig_fn, compute: Callable[[], dict],
                       copier: Callable[[dict], dict], signature) -> None:
     """One background recompute per key (enforced by the non-blocking lock inside). Thread-per-kick
-    matches the off-request refresh precedent in ``hermes_cli.profiles`` (lazy skill counts)."""
-    threading.Thread(target=_refresh_value,
-                     args=(cache, key, sig_fn, compute, copier, signature, _INVALIDATION_GEN),
-                     daemon=True, name="roster-cache-refresh").start()
+    matches the off-request refresh precedent in ``hermes_cli.profiles`` (lazy skill counts);
+    spawn_context_thread so the refresh keeps the caller's profile scope (ContextVars do not cross
+    a bare Thread) — same seam the tui_gateway off-request threads use."""
+    from agent.memory_provider import spawn_context_thread  # late import: roster-path boot closure
+    spawn_context_thread(_refresh_value, name="roster-cache-refresh",
+                         args=(cache, key, sig_fn, compute, copier, signature,
+                               _INVALIDATION_GEN)).start()
 
 
 def _cached(cache: dict, key, signature: Optional[tuple], compute: Callable[[], dict],
