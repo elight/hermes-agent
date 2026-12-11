@@ -218,3 +218,8 @@ entries:
     intent: full test suite runs on every nmm commit (upstream merges prove themselves before main)
     area: ops-wiring
     date: 2026-12-05
+  - path: persistence/sqlite/_holder.py
+    card: t_61a77c18
+    intent: read-only attach confirms the WAL header and escalates to the bounded read pool under contention, so the serve browse pool's one shared holder per store never serializes concurrent reads
+    area: state-db-read-path
+    date: 2026-12-11
