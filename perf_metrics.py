@@ -90,6 +90,11 @@ _FOLDED_OPS = 0    # ops evicted into UNMATCHED (the "fix normalization" signal)
 _WRITE_FAILED = 0  # textfile write attempts that failed (series then age — visible via last_write)
 _fold_warned = False
 _writer_started = False
+# Retirement latch for the writer loop. reset() raises it so a thread started under a
+# test cannot outlive its teardown (it would loop at production cadence against the real
+# collector dir); start_writer() drops it before spawning, so a fresh writer never sees a
+# stale stop. Production never calls reset(): exactly one writer per process, forever.
+_writer_stopped = False
 _lock_handle = None  # held for the process lifetime once this writer owns the file
 
 
@@ -349,8 +354,10 @@ def _acquire_collector_lock() -> bool:
 
 def _writer_loop() -> None:
     global _WRITE_FAILED
-    while True:
+    while not _writer_stopped:
         time.sleep(_INTERVAL_S)
+        if _writer_stopped:
+            break  # retire between ticks: never write after a reset() tore the test down
         try:
             if _acquire_collector_lock():
                 write_textfile()
@@ -366,12 +373,13 @@ def start_writer() -> bool:
     under the guarded home between assertions. The thread itself is pinned explicitly by
     test_writer_thread_starts_on_first_observe, which clears the marker in a fake home.
     """
-    global _writer_started
+    global _writer_started, _writer_stopped
     if _writer_started or os.environ.get("PYTEST_CURRENT_TEST"):
         return _writer_started
     with _START_LOCK:
         if _writer_started:
             return True
+        _writer_stopped = False  # a fresh writer must not inherit a stale reset() stop
         # perf_metrics is stdlib-only by doctrine (the instrument must survive a venv
         # rebuild); spawn_context_thread would drag the agent package into the stdio-TUI
         # boot closure, and the writer reads only module globals + the filesystem — there
@@ -384,8 +392,13 @@ def start_writer() -> bool:
 
 
 def reset() -> None:
-    """Drop all state (test/diagnostic seam; production never calls it)."""
-    global _FAILED, _FOLDED_OPS, _WRITE_FAILED, _fold_warned, _writer_started, _lock_handle
+    """Drop all state (test/diagnostic seam; production never calls it).
+
+    Also raises the writer stop-latch: a live writer loop retires within one tick, so a
+    test that started the real thread cannot leak it past teardown.
+    """
+    global _FAILED, _FOLDED_OPS, _WRITE_FAILED, _fold_warned, _writer_started
+    global _writer_stopped, _lock_handle
     with _LOCK:
         for table in (_REQUEST, _STREAM_TTFB, _STREAM_TOTAL, _STREAM_FRAMES):
             table.clear()
@@ -394,6 +407,7 @@ def reset() -> None:
         _FAILED = _FOLDED_OPS = _WRITE_FAILED = 0
         _fold_warned = False
         _writer_started = False
+        _writer_stopped = True
         if _lock_handle not in (None, "noop"):
             _lock_handle.close()
         _lock_handle = None

@@ -29,6 +29,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from fastapi import APIRouter, HTTPException, Query
 
 from hermes_cli.session_listing import subagent_listing_scope
+from hermes_cli import profile_scan_pool
 from hermes_cli.web_deps import late
 from hermes_cli.config import get_process_hermes_home
 from hermes_cli.isolated_scope import scope_to_launch_profile
@@ -460,9 +461,9 @@ def _profiles_sessions_scan(targets, *, limit, offset, min_messages, archived, o
     totals: dict[str, int] = {}
     errors: list[dict[str, str]] = []
     now = time.time()
-    for name, home in targets:
-        result = _profile_session_slice(name, home, errors, filters=filters,
-                                        per_profile=per_profile, order=order, full=full)
+    slices = _fan_out_slices(targets, errors, filters=filters,
+                             per_profile=per_profile, order=order, full=full)
+    for (name, home), result in zip(targets, slices):
         if result is None:
             continue
         rows, total = result
@@ -486,6 +487,82 @@ def _profiles_sessions_scan(targets, *, limit, offset, min_messages, archived, o
             "storage": _corrupt_profile_stores(targets)}
 
 
+def _slice_plan(name, home, filters, per_profile, order, full):
+    """The cache key for one profile's slice plus its resolved, plain (picklable)
+    read parameters.
+
+    Everything the slice depends on beyond the store's bytes rides in the key: the
+    profile, the page shape, and the resolved subagent scope (whose config source
+    projects.db-like reads cannot move the store signature). ``count_query`` is
+    returned as plain kwargs because the 8909 process pool ships it to a worker
+    across a pickle boundary — the worker gets the parent's RESOLVED scope, never a
+    second resolution that could drift from the key."""
+    include_subagents, exclude = subagent_listing_scope(
+        home, source=filters["source"], sources=filters["sources"],
+        exclude_sources=filters["exclude_sources"])
+    scoped = {**filters, "exclude_sources": exclude, "include_subagents": include_subagents}
+    sources_in = [filters["source"]] if filters["source"] else (filters["sources"] or [])
+    count_query = dict(
+        sources=tuple(sources_in) or None, exclude_sources=tuple(exclude or ()),
+        min_message_count=filters["min_message_count"], include_archived=filters["include_archived"],
+        archived_only=filters["archived_only"], exclude_children=True,
+        include_subagents=include_subagents)
+    key = (name, str(home), per_profile, order, full, include_subagents, tuple(exclude or ()),
+           filters["source"], tuple(filters["sources"] or ()),
+           filters["min_message_count"], filters["include_archived"], filters["archived_only"])
+    return key, scoped, count_query
+
+
+def _slice_read_uncached(name, home, *, scoped, count_query, per_profile, order, full):
+    """Read ONE profile's slice, side-effect-free: a plain status dict, picklable so
+    a pool worker can run this exact function (8909) and the sync path maps the same
+    statuses — one source of truth for both.
+
+    Never raises: any read failure becomes ``{"status": "error", "error": str}`` for
+    the caller to map (warn-once + ``errors[]``), exactly like the in-thread failure
+    path behaved before processes existed.
+    """
+    db_path = _profile_state_db(home)
+    if db_path is None:
+        return {"status": "no_location"}
+    if not db_path.exists():
+        return {"status": "missing_file"}
+    store = None
+    try:
+        store = _open_session_db_at_path(db_path, read_only=True)
+        rows = _session_rows(
+            store, limit=per_profile, offset=0, order_by_last_active=order == "recent",
+            # Same SQL-level blob skip as /api/sessions.
+            compact_rows=not full, include_pinned=True, **scoped)
+        total = store.sessions.count_sessions(SessionCountQuery(**count_query))
+        return {"status": "ok", "rows": rows, "total": total}
+    except Exception as exc:  # health: allow BLE001 -- read boundary for both paths: a failure is data (mapped to errors[]), never a traceback across the pool
+        return {"status": "error", "error": str(exc)}
+    finally:
+        if store is not None:
+            store.close()
+
+
+def _apply_slice_status(name, status, errors):
+    """Map one slice status onto the slice contract ``(rows, total)`` or None,
+    reproducing the long-standing side effects: a store with no location gets the
+    ``errors[]`` "no file" line; a failed read warns once and appends. The fan-out
+    loop calls this per target IN TARGET ORDER, so error ordering is preserved."""
+    kind = status.get("status")
+    if kind == "ok":
+        return (status["rows"], status["total"])
+    if kind == "missing_file":
+        return None
+    if kind == "no_location":
+        _no_store_file(name, errors)
+        return None
+    exc = RuntimeError(status.get("error", "unknown read failure"))
+    _warn_profile_read_error(name, exc)
+    if errors is not None:
+        errors.append({"profile": name, "error": str(exc)})
+    return None
+
+
 def _profile_session_slice(name, home, errors, *, filters, per_profile, order, full):
     """``(rows, total)`` from one profile's store, or None (no store / failed read — the
     reason is already in ``errors``).
@@ -493,37 +570,62 @@ def _profile_session_slice(name, home, errors, *, filters, per_profile, order, f
     Per-profile bounded staleness (8919): the store's own signature decides whether this
     slice needs a re-read, so one churning store costs its own rows and not the whole
     fan-out. A failed read (None) is never cached: an empty slice parked in front of a
-    store that has recovered reads as data loss for the window."""
+    store that has recovered reads as data loss for the window.
+
+    Also the 8909 synchronous fallback: when the process pool cannot serve (kill
+    switch, broken pool, timeout), ``_fan_out_slices`` re-runs exactly this path."""
     from tui_gateway import session_list_cache
-    include_subagents, exclude = subagent_listing_scope(
-        home, source=filters["source"], sources=filters["sources"],
-        exclude_sources=filters["exclude_sources"])
-    scoped = {**filters, "exclude_sources": exclude, "include_subagents": include_subagents}
-    sources_in = [filters["source"]] if filters["source"] else (filters["sources"] or [])
-    count_query = SessionCountQuery(
-        sources=tuple(sources_in) or None, exclude_sources=tuple(exclude or ()),
-        min_message_count=filters["min_message_count"], include_archived=filters["include_archived"],
-        archived_only=filters["archived_only"], exclude_children=True,
-        include_subagents=include_subagents)
-    # The key carries everything the slice depends on beyond the store's bytes: the
-    # profile, the page shape, and the resolved subagent scope (whose config source
-    # projects.db-like reads cannot move the store signature).
-    key = (name, str(home), per_profile, order, full, include_subagents, tuple(exclude or ()),
-           filters["source"], tuple(filters["sources"] or ()),
-           filters["min_message_count"], filters["include_archived"], filters["archived_only"])
+    key, scoped, count_query = _slice_plan(name, home, filters, per_profile, order, full)
 
     def _read():
-        def _fn(store):
-            return (_session_rows(
-                store, limit=per_profile, offset=0, order_by_last_active=order == "recent",
-                # Same SQL-level blob skip as /api/sessions.
-                compact_rows=not full, include_pinned=True, **scoped),
-                store.sessions.count_sessions(count_query))
-        return _read_profile_db(name, home, errors, _fn)
+        return _apply_slice_status(name, _slice_read_uncached(
+            name, home, scoped=scoped, count_query=count_query,
+            per_profile=per_profile, order=order, full=full), errors)
 
     return session_list_cache.PROFILES_SESSION_ROWS.get_or_compute(
         key, (session_list_cache.store_signature(home),), _read,
         cacheable=lambda slice_: slice_ is not None)
+
+
+def _fan_out_slices(targets, errors, *, filters, per_profile, order, full):
+    """One slice per target, in target order: warm slices from the cache, misses read
+    on the PROCESS pool (8909 — threading is GIL-capped at ~2.5 cores; see
+    :mod:`hermes_cli.profile_scan_pool`), and any profile the pool could not serve
+    re-read through the synchronous single-flight path.
+
+    Dispatch is deliberately batched: every miss is submitted before any outcome is
+    awaited, so ONE cold fan-out is parallel inside itself. Batch dispatch cannot
+    hold N per-key flight locks, so it uses ``peek``/``store`` — the same freshness
+    rules as ``get_or_compute``; racing a concurrent read costs a duplicate read,
+    never a wrong row. A failed read is never stored (t_24d18279 doctrine: an empty
+    slice parked in front of a recovered store reads as data loss for the window)."""
+    from tui_gateway import session_list_cache
+    results: list = [None] * len(targets)
+    misses: list = []  # (index, name, home, key, sig, request)
+    for index, (name, home) in enumerate(targets):
+        key, scoped, count_query = _slice_plan(name, home, filters, per_profile, order, full)
+        sig = (session_list_cache.store_signature(home),)
+        hit = session_list_cache.PROFILES_SESSION_ROWS.peek(key, sig)
+        if hit is not session_list_cache.MISS:
+            results[index] = hit
+            continue
+        misses.append((index, name, home, key, sig, {
+            "profile_name": name, "home": str(home), "scoped": scoped,
+            "count_query": count_query, "per_profile": per_profile,
+            "order": order, "full": full}))
+    if misses:
+        outcomes = profile_scan_pool.scan_slices([miss[5] for miss in misses])
+        for (index, name, home, key, sig, _request), outcome in zip(misses, outcomes):
+            if outcome is None:
+                results[index] = _profile_session_slice(
+                    name, home, errors, filters=filters, per_profile=per_profile,
+                    order=order, full=full)
+                continue
+            value = _apply_slice_status(name, outcome, errors)
+            if value is not None:
+                session_list_cache.PROFILES_SESSION_ROWS.store(key, sig, value)
+            results[index] = value
+    return results
 
 
 @sessions_router.get("/api/profiles/sessions/sidebar")
