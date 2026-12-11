@@ -354,15 +354,27 @@ def _lineage_roots(store, session_ids, deadline):
     rows, absent, roots = {}, set(), {}
     pending, waves = list(cursors), 0
     while pending:
-        missing = [cursors[sid] for sid in pending if cursors[sid] not in rows and cursors[sid] not in absent]
-        if missing:
+        # A wave fetches every node a walk is about to consult: each cursor, and the
+        # parent each held cursor is about to test — fetching only cursors can never
+        # learn a parent exists, which would park every walk forever.
+        need = []
+        for sid in pending:
+            cur = cursors[sid]
+            if cur in rows or cur in absent:
+                if cur in rows and rows[cur].parent_session_id:
+                    parent = str(rows[cur].parent_session_id)
+                    if parent not in rows and parent not in absent:
+                        need.append(parent)
+            else:
+                need.append(cur)
+        if need:
             waves += 1
             if time.monotonic() >= deadline or waves > _ROOT_WALK_CAP:
                 roots.update({sid: cursors[sid] for sid in pending})
                 return roots, False
-            got = _rows_wave(store, missing)
+            got = _rows_wave(store, dict.fromkeys(need))
             rows.update(got)
-            absent.update(sid for sid in missing if sid not in got)
+            absent.update(sid for sid in dict.fromkeys(need) if sid not in got)
         still = []
         for sid in pending:
             cur = cursors[sid]
@@ -375,7 +387,7 @@ def _lineage_roots(store, session_ids, deadline):
                 roots[sid] = cur  # no parent, or a parent with no row: same ending as the per-hop path
                 continue
             if parent_id not in rows:
-                still.append(sid)  # the parent row lands next wave
+                still.append(sid)  # the cursor's row arrived this wave; its parent row arrives next wave
                 continue
             if not _is_compression_edge(row, rows[parent_id]):
                 roots[sid] = cur
