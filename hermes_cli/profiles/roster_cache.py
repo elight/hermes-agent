@@ -136,12 +136,19 @@ def list_profiles_cached(*, ttl: float | None = None) -> list[ProfileInfo]:
                 if not _PROFILE_LIST_CACHE["busy"]:
                     _PROFILE_LIST_CACHE["busy"] = True
                     started_gen = _PROFILE_LIST_CACHE["gen"]
-                    # spawn_context_thread: the re-walk runs under the spawning caller's
-                    # contextvars, exactly the context the cold inline walk runs in
-                    # (ContextVars do not cross a bare Thread; HX012).
-                    from agent.memory_provider import spawn_context_thread  # late import
-                    spawn_context_thread(_background_walk, name="roster-walk-refresh",
-                                         args=(eff_ttl, started_gen)).start()
+                    try:
+                        # spawn_context_thread: the re-walk runs under the spawning caller's
+                        # contextvars, exactly the context the cold inline walk runs in
+                        # (ContextVars do not cross a bare Thread; HX012).
+                        from agent.memory_provider import spawn_context_thread  # late import
+                        spawn_context_thread(_background_walk, name="roster-walk-refresh",
+                                             args=(eff_ttl, started_gen)).start()
+                    except Exception:  # health: allow BLE001 -- a kick that cannot launch must release the claim it took; stranding busy with no thread behind it wedges every later cold read forever
+                        _PROFILE_LIST_CACHE["busy"] = False
+                        _PROFILE_LIST_COND.notify_all()
+                        logger.warning("roster re-walk could not start; serving the previous "
+                                       "roster and re-kicking on the next expired poll",
+                                       exc_info=True)
                 return list(expired_value)
             if not _PROFILE_LIST_CACHE["busy"]:
                 break

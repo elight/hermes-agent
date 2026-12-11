@@ -282,6 +282,80 @@ def test_an_invalidate_during_a_refresh_is_not_overwritten_by_it(tmp_path, monke
         "a pre-write background refresh re-cached its stale fields over an invalidation"
 
 
+def test_a_refresh_spawn_that_fails_serves_stale(tmp_path, monkeypatch):
+    """D2 (review round 1): _schedule_refresh launched its thread UNGUARDED on the request
+    path, so a Thread.start() failure under thread pressure raised out of the poll instead of
+    serving stale (probe B1). There is no flag to strand here, so no wedge (B2/B3) — but a
+    kick that cannot kick must degrade exactly like the refresh itself degrades: previous
+    value now, retry on the next expired read."""
+    monkeypatch.setattr(cache, "_MIN_RECOMPUTE_SECONDS", 0.05)
+    (tmp_path / "state.db").write_bytes(b"\0" * 4096)  # VOLATILE: churns on every tick
+    from agent import memory_provider
+
+    real_spawn = memory_provider.spawn_context_thread
+    calls = []
+
+    def compute():
+        calls.append(1)
+        return {"n": len(calls)}
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("can't start new thread (test)")
+
+    assert cache.cached_session_fields(tmp_path, compute) == {"n": 1}  # cold: inline compute
+    _expire_entries()  # past the tiny floor by stamp (HX013): the stale-serving window is open
+    monkeypatch.setattr(memory_provider, "spawn_context_thread", _boom)
+
+    assert cache.cached_session_fields(tmp_path, compute) == {"n": 1}  # poll survives, stale served
+    assert len(calls) == 1, "a failed kick somehow recomputed on the request path"
+
+    monkeypatch.setattr(memory_provider, "spawn_context_thread", real_spawn)
+    assert wait_until(lambda: cache.cached_session_fields(tmp_path, compute)["n"] >= 2,
+                      what="re-kick after a failed refresh spawn")
+
+
+def test_an_invalidate_between_the_guard_check_and_the_store_is_undone(tmp_path, monkeypatch):
+    """D3 (review round 1): the refresh's generation CHECK and its cache STORE are not atomic
+    against invalidate() (a different lock). The shipped sibling test lands the invalidation
+    BEFORE the check; this one lands it strictly INSIDE the window. The copier is evaluated
+    after the check and before the assignment, so invalidating from inside it fires exactly
+    there (no production delay-injection needed). The pre-write entry the seam just dropped as
+    stale must not survive the refresh: without the post-store re-check it reappears with
+    pre-write fields, hiding this process's write behind the floor — the exact claim the module
+    docstring makes absolute."""
+    monkeypatch.setattr(cache, "_MIN_RECOMPUTE_SECONDS", 0.05)
+    (tmp_path / "state.db").write_bytes(b"\0" * 4096)  # VOLATILE for the whole test
+    _kicked, settled = _watch_refreshes(monkeypatch)
+    calls = []
+
+    def compute():
+        calls.append(1)
+        return {"n": len(calls)}
+
+    key = str(tmp_path)
+    fired = []
+
+    def copier(fields):
+        if len(calls) > 1:  # only the BACKGROUND refresh's copy fires the mutation seam
+            cache.invalidate(tmp_path)
+            fired.append(1)
+        return dict(fields)
+
+    # _cached directly: the public helper hard-codes copier=dict, and the copier is the seam
+    # that runs strictly between the generation check and the store.
+    args = (cache._SESSION_CACHE, key, cache.VOLATILE, compute, copier)
+    kwargs = {"floor": 0.05, "sig_fn": lambda: cache.store_signature(tmp_path)}
+    assert cache._cached(*args, **kwargs) == {"n": 1}  # cold: inline compute (copier no-op)
+    _expire_entries()
+    assert cache._cached(*args, **kwargs) == {"n": 1}  # VOLATILE past floor: stale served, kicked
+    assert wait_until(lambda: len(settled) == 1, what="the background refresh to settle")
+    assert fired, "test premise: the copier seam never ran inside the background refresh"
+    assert key not in cache._SESSION_CACHE, \
+        "a pre-write refresh re-cached over an invalidate() that landed between check and store"
+    # And the drop forces a fresh synchronous recompute (the seam contract's next-poll promise).
+    assert cache._cached(*args, **kwargs) == {"n": 3}
+
+
 def test_no_store_never_caches_and_picks_a_new_file_up(tmp_path, monkeypatch):
     """Preserved from the old contract. With nothing to key on the cache must not hold
     the value, or a store created later would stay invisible."""

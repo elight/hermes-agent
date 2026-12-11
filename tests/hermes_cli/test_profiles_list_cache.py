@@ -203,6 +203,48 @@ def test_a_failed_background_walk_keeps_serving_and_retries(monkeypatch):
                       what="re-kick after a failed background walk")
 
 
+def test_a_failed_refresh_spawn_serves_stale_and_leaves_no_stranded_claim(monkeypatch):
+    """D1 (review round 1): the expired-kick committed ``busy`` and launched the walk thread
+    UNGUARDED, so one ``Thread.start()`` failure (``can't start new thread`` under thread/memory
+    pressure) left ``busy`` True with no thread behind it — the roster then never refreshed
+    again, and after the next mutation invalidation every cold poll blocked forever on
+    ``_PROFILE_LIST_COND`` (8 blocked polls stop the RPC pool: the Dec-4 incident made
+    permanent), while the poll that kicked FAILED instead of serving stale. A failed kick must
+    serve the previous roster, release the claim, stay recoverable after an invalidation, and
+    re-kick once threads can spawn again."""
+    from agent import memory_provider
+
+    fake = _FakeList()
+    fake.gate.set()
+    monkeypatch.setattr(profiles_mod, "list_profiles", fake)
+    clock = _Clock()
+    monkeypatch.setattr(roster_cache, "time", clock)
+    real_spawn = memory_provider.spawn_context_thread
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("can't start new thread (test)")
+
+    assert roster_cache.list_profiles_cached(ttl=10.0) == ["row1"]  # cold walk, inline
+    monkeypatch.setattr(memory_provider, "spawn_context_thread", _boom)
+    clock.advance(11.0)  # expired: this poll tries to kick the background re-walk
+
+    assert roster_cache.list_profiles_cached(ttl=10.0) == ["row1"]  # kick failed; stale SERVED
+    assert roster_cache._PROFILE_LIST_CACHE["busy"] is False, "the failed kick stranded the claim"
+
+    # The wedge probe (probe A5): after a mutation invalidation the next poll walks on its own
+    # thread. With the flag stranded it parked in _PROFILE_LIST_COND.wait() — no timeout, no
+    # notifier — forever.
+    roster_cache.invalidate_profile_list_cache()
+    assert roster_cache.list_profiles_cached(ttl=10.0) == ["row2"]
+
+    # Recovery (probe A3): once launches work, an expired poll re-kicks and the roster moves.
+    monkeypatch.setattr(memory_provider, "spawn_context_thread", real_spawn)
+    clock.advance(11.0)
+    assert roster_cache.list_profiles_cached(ttl=10.0) == ["row2"]  # stale again; kick #2 lands
+    assert wait_until(lambda: roster_cache.list_profiles_cached(ttl=60.0) == ["row3"],
+                      what="the re-kicked walk after a failed spawn")
+
+
 def test_ttl_zero_bypasses_entirely(monkeypatch):
     fake = _FakeList()
     fake.gate.set()

@@ -45,8 +45,9 @@ re-read costs 0.7 s warm and tens of seconds cold (multi-GB ``state.db`` + WAL r
 churn) — with single-flight waiters piling behind it, ``profiles.list`` mean sat at 11.9 s with p95
 pinned at the 30 s histogram ceiling. So when the entry EXISTS but the store's CURRENT signature
 is VOLATILE (churning out-of-process, unmatchable to any value), the previous value is served
-immediately and the recompute runs on a background thread, at most one per key and at most one per
-floor window;
+immediately and the recompute runs on a background thread — at most one per key is ever IN
+FLIGHT (every expired read kicks a thread; the losers bounce off the per-key non-blocking
+lock, so that is a concurrency bound, not a rate);
 that is the same serve-last-known/refresh-off-request shape ``lazy_skill_count`` uses. Freshness for
 a churning store is now bounded by one floor PLUS one in-flight recompute instead of requiring a
 request to pay for one. A settled (trustworthy) signature that changed still recomputes
@@ -160,7 +161,16 @@ def _refresh_value(cache: dict, key, sig_fn, compute: Callable[[], dict],
             return
         if len(cache) >= _MAX_ENTRIES:
             cache.clear()
-        cache[key] = (sig, copier(fields), time.monotonic())
+        entry = (sig, copier(fields), time.monotonic())
+        cache[key] = entry
+        if _INVALIDATION_GEN != gen and cache.get(key) is entry:
+            # The check above and this store are NOT atomic against invalidate() (a different
+            # lock): an invalidation landing between them just dropped, as stale, an entry our
+            # pre-write copy would silently re-create. Re-check after the store and undo our own
+            # write. Identity-guarded: if a fresher compute already replaced the entry, that one
+            # is post-write and stays; a spurious pop of OUR entry costs one recompute, keeping
+            # it would hide this process's write behind the floor (docstring claim).
+            cache.pop(key, None)
     except Exception:  # health: allow BLE001 -- a failed refresh keeps serving the previous value; the next expired read retries
         _log.debug("roster cache background refresh failed for %s", key, exc_info=True)
     finally:
@@ -169,14 +179,21 @@ def _refresh_value(cache: dict, key, sig_fn, compute: Callable[[], dict],
 
 def _schedule_refresh(cache: dict, key, sig_fn, compute: Callable[[], dict],
                       copier: Callable[[dict], dict], signature) -> None:
-    """One background recompute per key (enforced by the non-blocking lock inside). Thread-per-kick
-    matches the off-request refresh precedent in ``hermes_cli.profiles`` (lazy skill counts);
-    spawn_context_thread so the refresh keeps the caller's profile scope (ContextVars do not cross
-    a bare Thread) — same seam the tui_gateway off-request threads use."""
-    from agent.memory_provider import spawn_context_thread  # late import: roster-path boot closure
-    spawn_context_thread(_refresh_value, name="roster-cache-refresh",
-                         args=(cache, key, sig_fn, compute, copier, signature,
-                               _INVALIDATION_GEN)).start()
+    """At most one recompute per key is ever IN FLIGHT (the non-blocking lock inside: every
+    expired read kicks a thread, the losers bounce off that lock — a concurrency bound, not a
+    rate). Thread-per-kick matches the off-request refresh precedent in ``hermes_cli.profiles``
+    (lazy skill counts); spawn_context_thread so the refresh keeps the caller's profile scope
+    (ContextVars do not cross a bare Thread) — same seam the tui_gateway off-request threads use.
+    A launch that fails (thread/memory pressure) is swallowed here, never raised into the poll
+    that kicked it: the caller serves the previous value and the next expired read re-kicks."""
+    try:
+        from agent.memory_provider import spawn_context_thread  # late import: roster-path boot closure
+        spawn_context_thread(_refresh_value, name="roster-cache-refresh",
+                             args=(cache, key, sig_fn, compute, copier, signature,
+                                   _INVALIDATION_GEN)).start()
+    except Exception:  # health: allow BLE001 -- a kick that cannot launch must degrade to serving the previous value; failing the poll would make the refresh path the outage this cache exists to end
+        _log.debug("roster cache refresh could not start for %s; serving the previous value "
+                   "and re-kicking on the next expired read", key, exc_info=True)
 
 
 def _cached(cache: dict, key, signature: Optional[tuple], compute: Callable[[], dict],
