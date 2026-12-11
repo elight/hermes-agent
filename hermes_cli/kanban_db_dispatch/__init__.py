@@ -81,11 +81,7 @@ from hermes_cli.kanban_terminal_reap import (  # re-export: one impl, patched vi
 )
 from hermes_cli.kanban_review_staleness import warn_stale_reviews
 # Crash-text grammar lives in its own module (t_d63d98a8; FILE_LINES: dispatch may only shrink).
-from hermes_cli.kanban_worker_error import (
-    WORKER_OUTPUT_SEP,
-    error_fingerprint as _error_fingerprint,
-    is_drain_window_error,
-)
+from hermes_cli.kanban_worker_error import WORKER_OUTPUT_SEP, error_fingerprint as _error_fingerprint, is_drain_window_error
 # Review-lane fan-out (t_1f2a243c): mode resolution + auditor tick (facade pattern, no cycle).
 from hermes_cli.kanban_db_dispatch import pr_hold, review_fanout_lane
 

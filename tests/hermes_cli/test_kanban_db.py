@@ -547,8 +547,6 @@ def test_respawn_guard_ignores_auth_words_in_crashed_worker_output(kanban_home):
         conn.commit()
 
         assert kbd.check_respawn_guard(conn, crashed_id) is None
-        # now is passed explicitly: the TTL (t_517e3b60) ages stamps off the
-        # guard's clock, and this fixture's stamp is deliberately fake-dated.
         assert kbd.check_respawn_guard(conn, spawn_failed_id, now=5_000_000 + 60) == "blocker_auth"
 
 

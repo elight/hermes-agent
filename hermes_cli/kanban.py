@@ -23,6 +23,7 @@ from hermes_cli import kanban_db_workspace as kbw
 from hermes_cli import kanban_db_notify as kbn
 from hermes_cli import kanban_swarm as ks
 from hermes_cli import kanban_workflow
+from hermes_cli.kanban_db.failure_state import clear_failure_state
 from hermes_cli.kanban_output import (
     _ATTACHMENT_FIELDS, _RUNS_RUN_FIELDS, _SHOW_RUN_FIELDS, _bulk_apply, _err,
     _fmt_counts, _fmt_task_line, _fmt_ts, _json_out, _obj_dict, _print_json,
@@ -1089,7 +1090,7 @@ def _cmd_clear_failure(args: argparse.Namespace) -> int:
     suffix = f": {reason}" if reason else ""
     with kbc.connect_closing() as conn:
         op = _commented(conn, reason, author, "CLEAR-FAILURE",
-                        lambda tid: kb.clear_failure_state(conn, tid))
+                        lambda tid: clear_failure_state(conn, tid))
         return _bulk_apply(ids, op, lambda tid: f"Cleared failure state on {tid}{suffix}",
                            lambda tid: f"cannot clear failure state on {tid} (unknown task?)")
 

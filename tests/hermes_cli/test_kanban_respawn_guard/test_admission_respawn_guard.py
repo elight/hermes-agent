@@ -15,8 +15,8 @@ Contract pinned here (the card's named acceptance test):
   provider auth codes, so the admission stamp outranks the regex;
 * genuine 401/402/auth text still produces ``blocker_auth`` while fresh;
 * a stale auth stamp expires via the auth-blocker TTL (probe, restamp, retry);
-* ``kb.clear_failure_state`` (``hermes kanban clear-failure``) releases one
-  without DB surgery, and the CLI verb parses and dispatches.
+* ``failure_state.clear_failure_state`` (``hermes kanban clear-failure``)
+  releases one without DB surgery, and the CLI verb parses and dispatches.
 
 The drain-window charging side (no retry-budget ticks, no systemic hold, the
 infrastructure cooldown pacing) is pinned in
@@ -35,6 +35,7 @@ from hermes_cli import kanban as kc
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
+from hermes_cli.kanban_db.failure_state import clear_failure_state
 from hermes_cli.kanban_worker_error import is_drain_window_error
 
 
@@ -193,7 +194,7 @@ def test_clear_failure_state_releases_the_guard(kanban_home):
         tid = _seed_stamped_task(conn, "stuck-ready", "provider authentication failed (403)",
                                  ended_at=now - 10)
         assert kbd.check_respawn_guard(conn, tid, now=now) == "blocker_auth"
-        assert kb.clear_failure_state(conn, tid) is True
+        assert clear_failure_state(conn, tid) is True
         row = conn.execute(
             "SELECT status, last_failure_error, consecutive_failures FROM tasks WHERE id=?",
             (tid,)).fetchone()
