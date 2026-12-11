@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from pathlib import Path
 
@@ -661,6 +662,11 @@ def _count(text, family, labels):
     return None if line is None else int(line.rsplit(" ", 1)[1])
 
 
+def _live_writer_threads():
+    """Live threads carrying the production writer's exact name (the leak census)."""
+    return [t for t in threading.enumerate() if t.name == "perf-metrics-writer"]
+
+
 def test_metrics_always_on_with_knob_unset(off, metrics, monkeypatch):
     # The card's always-on proof: knob TRULY unset, raw log silent, series present anyway.
     monkeypatch.delenv("HERMES_PERF_TELEMETRY", raising=False)
@@ -855,6 +861,14 @@ def test_writer_thread_starts_on_first_observe(metrics, tmp_path, monkeypatch):
     assert metrics._writer_started is True
     assert out.exists(), "writer thread never produced the textfile"
     assert "hermes_perf_request_duration_seconds_count" in out.read_text(encoding="utf-8")
+    # Teardown contract: reset() — which the fixture's teardown calls — must retire this
+    # live loop. A surviving writer outlives the monkeypatched interval/output and loops
+    # at production _INTERVAL_S against the real collector dir; the census proves it died.
+    metrics.reset()
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and _live_writer_threads():
+        time.sleep(0.02)
+    assert not _live_writer_threads(), "perf-metrics-writer survived reset()"
 
 
 def test_exposition_carries_liveness_and_failure_families(metrics, tmp_path):

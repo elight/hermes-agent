@@ -79,6 +79,11 @@ _CACHE_TTL_SECONDS = env_float("HERMES_SESSION_LIST_CACHE_TTL_S", _DEFAULT_TTL_S
 _MAX_RESPONSE_ENTRIES = 32
 _MAX_PROFILE_ROWS_ENTRIES = 128
 
+# Returned by :meth:`ResponseCache.peek` for "no fresh entry" — a distinct object so
+# a cached ``None``-adjacent value can never masquerade as a hit (see peek's docstring
+# for why None payloads still recomputes, exactly as in ``get_or_compute``).
+MISS = object()
+
 
 def file_signature(path: str | Path) -> Optional[tuple]:
     """``(name, mtime_ns, size)`` of one side file (``projects.db``), :data:`VOLATILE`
@@ -141,7 +146,11 @@ def _vanished(sig) -> bool:
 class ResponseCache:
     """Per-key single-flight response cache with signature invalidation and a TTL cap.
 
-    ``get_or_compute`` is the whole API. One lock per cache guards the entries, one
+    ``get_or_compute`` is the single-key API. ``peek``/``store`` are the batched
+    pair the process-pool fan-out (8909) uses — it cannot hold N per-key flight
+    locks around one dispatched batch — and they obey EXACTLY the same freshness
+    and deepcopy rules, so one cache never has two sets of
+    freshness semantics behind one name. One lock per cache guards the entries, one
     lock per in-flight key collapses concurrent identical misses into a single compute;
     contenders block on the flight (they are AnyIO/RPC pool threads — sleeping there
     holds no GIL work), then read the entry the flight just wrote. Cached values are
@@ -179,6 +188,38 @@ class ResponseCache:
         self._entries.move_to_end(key)
         return copy.deepcopy(payload)
 
+    def _store_snapshot(self, key, signature: tuple, snapshot) -> None:
+        """Insert an already-deep-copied payload. LOCK HELD."""
+        self._entries[key] = (signature, snapshot, time.monotonic())
+        self._entries.move_to_end(key)
+        while len(self._entries) > self._max:
+            self._entries.popitem(last=False)
+
+    def peek(self, key, signature: Optional[tuple]):
+        """The cached payload under ``signature`` while the freshness rule holds,
+        else :data:`MISS`. Read half of the batched pair: the fan-out peeks every
+        slice key before dispatching, so misses execute in one sweep. A ``None``
+        payload is indistinguishable from absent here — as in ``get_or_compute``,
+        a None answer recomputes every time.
+
+        No flight lock is taken: racing a concurrent ``get_or_compute`` costs a
+        duplicated read (both sides write identical values), never a wrong row."""
+        if signature is None or _CACHE_TTL_SECONDS <= 0:
+            return MISS
+        with self._lock:
+            hit = self._fresh_copy(key, signature)
+        return MISS if hit is None else hit
+
+    def store(self, key, signature: Optional[tuple], payload) -> None:
+        """Insert ``payload`` under ``signature``, deep-copied exactly like
+        ``get_or_compute``'s write path. Write half of the batched pair; TTL<=0
+        and ``signature=None`` obey the same never-cache rules."""
+        if signature is None or _CACHE_TTL_SECONDS <= 0:
+            return
+        snapshot = copy.deepcopy(payload)
+        with self._lock:
+            self._store_snapshot(key, signature, snapshot)
+
     def get_or_compute(self, key, signature: Optional[tuple], compute: Callable[[], Any],
                        *, cacheable: Optional[Callable[[Any], bool]] = None) -> Any:
         """``compute()``'s payload, reused while *signature* stays provably unchanged
@@ -202,10 +243,7 @@ class ResponseCache:
                 return payload
             snapshot = copy.deepcopy(payload)
             with self._lock:
-                self._entries[key] = (signature, snapshot, time.monotonic())
-                self._entries.move_to_end(key)
-                while len(self._entries) > self._max:
-                    self._entries.popitem(last=False)
+                self._store_snapshot(key, signature, snapshot)
             return payload
 
     def clear(self) -> None:
