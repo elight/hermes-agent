@@ -414,6 +414,35 @@ def get_profiles_sessions(
     targets = ([_cron_profile_home(profile)] if profile and profile != "all"
                else _profile_targets("GET /api/profiles/sessions"))
 
+    # Bounded-staleness response cache (8919): the fan-out opens every profile's store
+    # and the GIL turns that Python into seconds per poll. A repeat poll inside the TTL
+    # with provably-unchanged store signatures copies the assembled response and opens
+    # nothing; a settled write invalidates immediately; a racy write serves bounded-stale
+    # until the crossing. Failed scans (errors non-empty) are never cached — sidebar
+    # doctrine. Per-profile granularity lives in _profile_session_slice: when this entry
+    # expires, only profiles whose signature moved are re-read.
+    from tui_gateway import session_list_cache
+    # The store identities ride in the KEY as well as the signature: two different
+    # stores must never answer for each other's entry (a process relaunch, a test
+    # harness, a moved profile dir).
+    key = (limit, offset, min_messages, archived, order, profile,
+           source, sources, exclude_sources, full,
+           tuple((name, str(home)) for name, home in targets))
+    signature = tuple((name, session_list_cache.store_signature(home))
+                      for name, home in targets)
+    return session_list_cache.PROFILES_SESSIONS.get_or_compute(
+        key, signature,
+        lambda: _profiles_sessions_scan(
+            targets, limit=limit, offset=offset, min_messages=min_messages,
+            archived=archived, order=order, source=source, sources=sources,
+            exclude_sources=exclude_sources, full=full),
+        cacheable=lambda response: not response["errors"])
+
+
+def _profiles_sessions_scan(targets, *, limit, offset, min_messages, archived, order,
+                            source, sources, exclude_sources, full):
+    """The uncached fan-out behind the cache: one per-profile slice per profile, merged,
+    sorted and windowed into the response."""
     # Source scoping (see /api/sessions): recents pass exclude_sources=cron, the cron-jobs
     # section source=cron — two independent lists so cron sessions can't starve recents.
     filters = dict(
@@ -432,22 +461,13 @@ def get_profiles_sessions(
     errors: list[dict[str, str]] = []
     now = time.time()
     for name, home in targets:
-        def _read(store, name=name, home=home):
-            include_subagents, exclude = subagent_listing_scope(
-                home, source=filters["source"], sources=filters["sources"],
-                exclude_sources=filters["exclude_sources"])
-            scoped = {**filters, "exclude_sources": exclude, "include_subagents": include_subagents}
-            rows = _session_rows(
-                store, limit=per_profile, offset=0, order_by_last_active=order == "recent",
-                # Same SQL-level blob skip as /api/sessions.
-                compact_rows=not full, include_pinned=True, **scoped)
-            sources_in = [filters["source"]] if filters["source"] else (filters["sources"] or [])
-            totals[name] = store.sessions.count_sessions(SessionCountQuery(
-                sources=tuple(sources_in) or None, exclude_sources=tuple(exclude or ()),
-                min_message_count=filters["min_message_count"], include_archived=filters["include_archived"],
-                archived_only=filters["archived_only"], exclude_children=True, include_subagents=include_subagents))
-            merged.extend(_tag_rows(rows, name, now))
-        _read_profile_db(name, home, errors, _read)
+        result = _profile_session_slice(name, home, errors, filters=filters,
+                                        per_profile=per_profile, order=order, full=full)
+        if result is None:
+            continue
+        rows, total = result
+        totals[name] = total
+        merged.extend(_tag_rows(rows, name, now))
 
     sort_key = "last_active" if order == "recent" else "started_at"
     merged.sort(key=lambda s: s.get(sort_key) or s.get("started_at") or 0, reverse=True)
@@ -464,6 +484,46 @@ def get_profiles_sessions(
     return {"sessions": window, "total": sum(totals.values()), "profile_totals": totals,
             "limit": limit, "offset": offset, "errors": errors,
             "storage": _corrupt_profile_stores(targets)}
+
+
+def _profile_session_slice(name, home, errors, *, filters, per_profile, order, full):
+    """``(rows, total)`` from one profile's store, or None (no store / failed read — the
+    reason is already in ``errors``).
+
+    Per-profile bounded staleness (8919): the store's own signature decides whether this
+    slice needs a re-read, so one churning store costs its own rows and not the whole
+    fan-out. A failed read (None) is never cached: an empty slice parked in front of a
+    store that has recovered reads as data loss for the window."""
+    from tui_gateway import session_list_cache
+    include_subagents, exclude = subagent_listing_scope(
+        home, source=filters["source"], sources=filters["sources"],
+        exclude_sources=filters["exclude_sources"])
+    scoped = {**filters, "exclude_sources": exclude, "include_subagents": include_subagents}
+    sources_in = [filters["source"]] if filters["source"] else (filters["sources"] or [])
+    count_query = SessionCountQuery(
+        sources=tuple(sources_in) or None, exclude_sources=tuple(exclude or ()),
+        min_message_count=filters["min_message_count"], include_archived=filters["include_archived"],
+        archived_only=filters["archived_only"], exclude_children=True,
+        include_subagents=include_subagents)
+    # The key carries everything the slice depends on beyond the store's bytes: the
+    # profile, the page shape, and the resolved subagent scope (whose config source
+    # projects.db-like reads cannot move the store signature).
+    key = (name, str(home), per_profile, order, full, include_subagents, tuple(exclude or ()),
+           filters["source"], tuple(filters["sources"] or ()),
+           filters["min_message_count"], filters["include_archived"], filters["archived_only"])
+
+    def _read():
+        def _fn(store):
+            return (_session_rows(
+                store, limit=per_profile, offset=0, order_by_last_active=order == "recent",
+                # Same SQL-level blob skip as /api/sessions.
+                compact_rows=not full, include_pinned=True, **scoped),
+                store.sessions.count_sessions(count_query))
+        return _read_profile_db(name, home, errors, _fn)
+
+    return session_list_cache.PROFILES_SESSION_ROWS.get_or_compute(
+        key, (session_list_cache.store_signature(home),), _read,
+        cacheable=lambda slice_: slice_ is not None)
 
 
 @sessions_router.get("/api/profiles/sessions/sidebar")
