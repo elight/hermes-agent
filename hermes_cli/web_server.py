@@ -585,8 +585,6 @@ async def _perf_telemetry_middleware(request: Request, call_next):
     their header time says nothing about the stream's duration.
     """
     t0 = perf_telemetry.now()
-    if t0 is None:
-        return await call_next(request)
     conn = request.client.host if request.client else "unknown"
     path = request.url.path
     route = getattr(request.scope.get("route"), "path", None)
