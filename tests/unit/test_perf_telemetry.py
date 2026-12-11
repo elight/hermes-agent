@@ -500,7 +500,7 @@ def test_long_poll_http_finishes_as_one_stream_aggregate(capture):
     assert "frames=" not in lines[0] and "ttfb_ms=" not in lines[0], lines[0]
 
 
-def test_long_poll_moves_the_metric_to_the_stream_family(capture):
+def test_long_poll_moves_the_metric_to_the_stream_family(capture, metrics):
     """The metrics half (Decision 7): the park lands in hermes_perf_stream_total_seconds and
     adds NOTHING to the request-duration histogram — that pollution is the card's defect."""
     probe_op = "/api/plugins/conduit_push/__perf_family_probe"
@@ -508,7 +508,8 @@ def test_long_poll_moves_the_metric_to_the_stream_family(capture):
     perf_telemetry.finish_http(t0, surface="dashboard", path=probe_op, route=None,
                                conn="10.0.0.9", status=200, long_poll=True)
     text = perf_metrics.render()
-    labels = f'proto="http",surface="dashboard",op="{probe_op}",status_class="ok"'
+    labels = (f'proto="http",surface="dashboard",op="{probe_op}",status_class="ok",'
+              f'proc="{_FIXTURE_PROC}"')
     assert f'hermes_perf_stream_total_seconds_count{{{labels}}}' in text
     assert f'hermes_perf_request_duration_seconds_count{{{labels}}}' not in text
 
@@ -640,14 +641,33 @@ def test_records_land_in_their_own_file_with_logfmt_fields(tmp_path, monkeypatch
 #
 # The knob NEVER gates the registry (Evan 2026-12-09: correlation against the other
 # hermes_* series is worthless if the metric exists only inside a manual window).
-# Labels are exactly proto/surface/op/status_class — the conn tag the raw log carries is
-# deliberately absent. Buckets are the fixed 1 ms..30 s ladder; the op cap is 500 with
-# the tail folded into "unmatched"; the textfile lands atomically in the collector dir.
+# Labels are exactly proto/surface/op/status_class/proc (proc added 2026-12-11 by
+# t_e6042319 — it is the ONLY thing distinguishing the two daemons' series, and what
+# keeps the client_golang one-file-per-dir precondition true across per-daemon files).
+# The conn tag the raw log carries is deliberately absent. Buckets are the fixed
+# 1 ms..30 s ladder; the op cap is 500 with the tail folded into "unmatched"; the
+# textfile lands atomically in the collector dir.
+
+# Identity source of truth: the argv tails measured LIVE 2026-12-11 from
+# /proc/<MainPID>/cmdline of the two user units (argv[1:] is exactly the subcommand
+# tail after the launcher program — hermes boots as `python -I -c <bootstrap> …`).
+# Pinned by test: if a unit's ExecStart shape changes, the identity map must change
+# with it; that is what keeps the writer gate honest.
+GATEWAY_ARGV = ["hermes", "gateway", "run"]
+SERVE_ARGV = ["hermes", "dashboard", "--skip-build", "--no-open", "--host", "0.0.0.0",
+              "--port", "9119"]
+
+# The identity the `metrics` fixture boots every test under (fixture docstring).
+_FIXTURE_PROC = "gateway"
+
 
 @pytest.fixture
 def metrics(monkeypatch):
     """Fresh registry per test, writer thread suppressed (exposition is tested through
-    explicit ``write_textfile`` calls; the live thread gets its own pinned test)."""
+    explicit ``write_textfile`` calls; the live thread gets its own pinned test).
+    Default identity: the gateway unit's argv, so every rendered series carries
+    proc="gateway" — tests wanting serve/none swap ``sys.argv`` themselves."""
+    monkeypatch.setattr(perf_metrics.sys, "argv", list(GATEWAY_ARGV))
     perf_metrics.reset()
     monkeypatch.setattr(perf_metrics, "_writer_started", True)
     yield perf_metrics
@@ -655,8 +675,9 @@ def metrics(monkeypatch):
 
 
 def _count(text, family, labels):
-    """Value of the family's _count line for an exact label set, or None if absent."""
-    base = ",".join(f'{k}="{v}"' for k, v in labels)
+    """Value of the family's _count line for an exact label set (+ the fixture's
+    proc identity), or None if absent."""
+    base = ",".join(f'{k}="{v}"' for k, v in list(labels) + [("proc", _FIXTURE_PROC)])
     line = next((ln for ln in text.splitlines() if ln.startswith(f"{family}_count{{{base}}}")),
                 None)
     return None if line is None else int(line.rsplit(" ", 1)[1])
@@ -766,8 +787,10 @@ def test_events_counter_covers_notification_and_sse_lanes(metrics):
     perf_telemetry.finish_http(0.0, surface="dashboard", path="/api/push", route="/api/push",
                                conn="c", status=200, streaming=True)
     text = metrics.render()
-    assert 'hermes_perf_events_total{proto="ws",surface="tui_gateway.rpc",op="event.ping"} 1' in text
-    assert 'hermes_perf_events_total{proto="http",surface="dashboard",op="/api/push"} 1' in text
+    assert ('hermes_perf_events_total{proto="ws",surface="tui_gateway.rpc",op="event.ping",'
+            f'proc="{_FIXTURE_PROC}"}} 1') in text
+    assert ('hermes_perf_events_total{proto="http",surface="dashboard",op="/api/push",'
+            f'proc="{_FIXTURE_PROC}"}} 1') in text
 
 
 def test_op_cap_folds_lowest_count_tail_into_unmatched(metrics, caplog):
@@ -790,11 +813,11 @@ def test_op_cap_folds_lowest_count_tail_into_unmatched(metrics, caplog):
     total = sum(int(ln.rsplit(" ", 1)[1]) for ln in text.splitlines()
                 if ln.startswith("hermes_perf_request_duration_seconds_count{"))
     assert total == 505  # totals are conserved across the fold
-    assert "hermes_perf_metrics_op_folds_total 1" in text
+    assert f'hermes_perf_metrics_op_folds_total{{proc="{_FIXTURE_PROC}"}} 1' in text
     warned = lambda: sum(1 for r in caplog.records if "folding the lowest-count" in r.getMessage())
     assert warned() == 1
     metrics.observe(kind="request", proto="ws", surface="s", op="op501", ms=5.0, status="ok")
-    assert "hermes_perf_metrics_op_folds_total 2" in metrics.render()
+    assert f'hermes_perf_metrics_op_folds_total{{proc="{_FIXTURE_PROC}"}} 2' in metrics.render()
     assert warned() == 1  # ONE WARN, per the contract
 
 
@@ -838,12 +861,20 @@ def test_textfile_write_is_atomic_rename(metrics, tmp_path, monkeypatch):
 
 def test_textfile_default_path_lands_in_the_collector_dir(metrics, tmp_path, monkeypatch):
     # The collector-directory convention (node_exporter's textfile dir under $HOME), with
-    # no env knob: a retarget for tests is a module-attribute patch, not a deployment knob.
+    # no env knob: a retarget for tests is a module-attribute patch, not a deployment
+    # knob. The FILE is per identity (t_e6042319): gateway here, serve under the serve
+    # unit's argv — one daemon can never overwrite the other's export.
     monkeypatch.setattr(perf_metrics, "_OUT_DEFAULT", str(tmp_path / "collector" / "hermes-perf.prom"))
     metrics.observe(kind="event-count", proto="stdio", surface="s", op="ev")
     assert metrics.write_textfile() is True
-    assert 'hermes_perf_events_total{proto="stdio",surface="s",op="ev"} 1' in \
-        (tmp_path / "collector" / "hermes-perf.prom").read_text(encoding="utf-8")
+    assert (f'hermes_perf_events_total{{proto="stdio",surface="s",op="ev",'
+            f'proc="{_FIXTURE_PROC}"}} 1') in \
+        (tmp_path / "collector" / "hermes-perf-gateway.prom").read_text(encoding="utf-8")
+    # fresh process booting as SERVE: reset drops the memoized identity, the serve
+    # unit's argv re-resolves it — the filename follows the identity.
+    metrics.reset()
+    monkeypatch.setattr(perf_metrics.sys, "argv", list(SERVE_ARGV))
+    assert metrics.out_path().name == "hermes-perf-serve.prom"
 
 
 def test_writer_thread_starts_on_first_observe(metrics, tmp_path, monkeypatch):
@@ -852,8 +883,8 @@ def test_writer_thread_starts_on_first_observe(metrics, tmp_path, monkeypatch):
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
     monkeypatch.setattr(metrics, "_writer_started", False)
     monkeypatch.setattr(metrics, "_INTERVAL_S", 0.05)
-    out = tmp_path / "hermes-perf.prom"
-    monkeypatch.setattr(metrics, "_OUT_DEFAULT", str(out))
+    monkeypatch.setattr(metrics, "_OUT_DEFAULT", str(tmp_path / "hermes-perf.prom"))
+    out = tmp_path / "hermes-perf-gateway.prom"  # per-identity name (fixture argv = gateway)
     metrics.observe(kind="request", proto="ws", surface="s", op="ping", ms=5.0, status="ok")
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline and not out.exists():
@@ -874,15 +905,16 @@ def test_writer_thread_starts_on_first_observe(metrics, tmp_path, monkeypatch):
 def test_exposition_carries_liveness_and_failure_families(metrics, tmp_path):
     # A series that merely AGEING must be distinguishable from a series that is flat
     # (the hermes_gateway_cgroup_metrics_last_write_timestamp_seconds precedent).
+    # t_e6042319: these families carry proc too — every hermes_perf_* series does.
     target = tmp_path / "hermes-perf.prom"
     assert metrics.write_textfile(target) is True
     body = target.read_text(encoding="utf-8")
     stamp = float(next(ln for ln in body.splitlines()
                        if ln.startswith("hermes_perf_metrics_last_write_timestamp_seconds"))
-                  .split()[1])
+                  .split()[-1])
     assert abs(stamp - time.time()) < 120
-    assert "hermes_perf_metrics_op_folds_total 0" in body
-    assert "hermes_perf_metrics_failures_total 0" in body
+    assert f'hermes_perf_metrics_op_folds_total{{proc="{_FIXTURE_PROC}"}} 0' in body
+    assert f'hermes_perf_metrics_failures_total{{proc="{_FIXTURE_PROC}"}} 0' in body
 
 
 def test_observe_swallows_junk_and_counts_the_failure(metrics):
@@ -892,7 +924,7 @@ def test_observe_swallows_junk_and_counts_the_failure(metrics):
     metrics.observe(kind="bogus-kind", proto="ws", surface="s", op="t", ms=1.0)
     metrics.observe(kind="request", proto="ws", surface="s", op="ping", ms=5.0, status="ok")
     text = metrics.render()
-    assert "hermes_perf_metrics_failures_total 1" in text  # junk counted; bogus kind ignored
+    assert f'hermes_perf_metrics_failures_total{{proc="{_FIXTURE_PROC}"}} 1' in text  # junk counted; bogus kind ignored
     assert _count(text, "hermes_perf_request_duration_seconds",
                   [("proto", "ws"), ("surface", "s"),
                    ("op", "ping"), ("status_class", "ok")]) == 1
@@ -916,3 +948,142 @@ def test_metrics_module_carries_no_knob_read():
     assert re.search(r'(environ\.get|env_var_enabled|getenv)\(\s*["\']HERMES_PERF_TELEMETRY',
                      src) is None
     assert "ENABLED" not in src
+
+
+# ── t_e6042319: per-daemon textfiles make the holder-switch blackout impossible ─
+#
+# The 2026-12-11 incident: ONE shared hermes-perf.prom behind a process-lifetime
+# exclusive flock. On every daemon restart the flock winner decided which process's
+# ENTIRE registry Prometheus saw; the loser kept serving real traffic that stayed
+# invisible for hours (three blackout windows, 194+137+75 minutes in one day). The
+# three tests below are the acceptance set from the card's RCA: (1) both registries
+# export under ANY lock interleaving, (2) the client_golang pair-uniqueness invariant
+# across the two files, (3) non-daemon identities never write + boot-sweep semantics.
+
+def test_process_identity_is_the_argv_subcommand_token():
+    # PE decision A constraint (1): identity derived ONLY from the argv subcommand
+    # token, pinned against BOTH real units' ExecStart (GATEWAY_ARGV/SERVE_ARGV above,
+    # measured from /proc). Fail-closed: every other shape -> None -> never a writer.
+    assert perf_metrics.process_identity(GATEWAY_ARGV) == "gateway"
+    assert perf_metrics.process_identity(SERVE_ARGV) == "serve"  # dashboard subcommand!
+    for argv in (["hermes"],                                        # bare REPL/unknown
+                 ["hermes", "-p", "code-monkey", "ask", "go"],      # kanban worker
+                 ["hermes", "worker", "--run-id", "7"],             # dispatched worker
+                 ["hermes", "doctor"], ["hermes", "update"],        # one-shot CLIs
+                 ["hermes", "restart", "gateway"],                  # NAMES gateway, isn't it
+                 ["hermes", "gateway", "status"],                   # not `gateway run`
+                 ["hermes", "serve"]):                              # unit runs `dashboard`!
+        assert perf_metrics.process_identity(argv) is None, argv
+
+
+@pytest.mark.skipif(perf_metrics.fcntl is None, reason="POSIX flock semantics")
+def test_both_registries_export_under_any_lock_interleaving(metrics, tmp_path, monkeypatch):
+    # THE blackout regression. Old protocol: second writer loses the shared directory
+    # lock forever -> its whole registry vanishes from Prometheus (card body: 0 plugin
+    # series scraped for 137 min while serve served 3238 exchanges). New protocol:
+    # per-identity files, per-identity locks — BOTH always export, in any order.
+    collector = tmp_path / "collector"
+    monkeypatch.setattr(perf_metrics, "_OUT_DEFAULT", str(collector / "hermes-perf.prom"))
+
+    # (a) export phase: gateway generation renders (fixture argv = gateway)...
+    metrics.observe(kind="request", proto="http", surface="dashboard",
+                    op="/api/plugins/kanban/next", ms=5.0, status="ok")
+    assert metrics.write_textfile() is True
+    # ...then a SERVE generation (fresh process => fresh registry) renders the SAME op.
+    monkeypatch.setattr(perf_metrics.sys, "argv", list(SERVE_ARGV))
+    metrics.reset()
+    metrics.observe(kind="request", proto="http", surface="dashboard",
+                    op="/api/plugins/kanban/next", ms=5.0, status="ok")
+    assert metrics.write_textfile() is True
+
+    gw = (collector / "hermes-perf-gateway.prom").read_text(encoding="utf-8")
+    sv = (collector / "hermes-perf-serve.prom").read_text(encoding="utf-8")
+    assert 'proc="gateway"' in gw and 'op="/api/plugins/kanban/next"' in gw
+    assert 'proc="serve"' in sv and 'op="/api/plugins/kanban/next"' in sv
+
+    # (b) lock phase: gateway holds its writer lock for its lifetime; serve acquires
+    # its OWN lock while that holder is alive — the retired shared .hermes-perf.lock
+    # made exactly this impossible, and that was the blackout. A second gateway or
+    # serve process still cannot take over a live file (one writer per file stays).
+    metrics.reset()
+    monkeypatch.setattr(perf_metrics.sys, "argv", list(GATEWAY_ARGV))
+    assert metrics._acquire_writer_lock() is True
+    gw_fd = metrics._lock_handle         # gateway's lock fd: kept open below, alive
+    assert hasattr(gw_fd, "close")       # real handle (this test is POSIX-only above)
+    metrics._lock_handle = None          # (each fresh daemon starts these clean:)
+    metrics._PROC = None
+    metrics._proc_resolved = False
+    monkeypatch.setattr(perf_metrics.sys, "argv", list(SERVE_ARGV))
+    assert metrics._acquire_writer_lock() is True   # serve's OWN lock, holder alive
+    second_serve_fd = metrics._lock_handle
+    metrics._lock_handle = None
+    metrics._PROC = None
+    metrics._proc_resolved = False
+    assert metrics._acquire_writer_lock() is False  # second serve: live file, refuses
+    for handle in (gw_fd, second_serve_fd):         # teardown releases both locks
+        handle.close()
+
+
+@pytest.mark.skipif(perf_metrics.fcntl is None, reason="POSIX flock semantics")
+def test_no_metric_labels_pair_repeats_across_the_two_files(metrics, tmp_path, monkeypatch):
+    # The client_golang one-file-per-dir precondition (duplicate metric+labels across
+    # files fails the WHOLE textfile gather) now holds BY CONSTRUCTION: proc makes
+    # every pair unique across files — enforced by this test, not by the retired flock.
+    collector = tmp_path / "collector"
+    monkeypatch.setattr(perf_metrics, "_OUT_DEFAULT", str(collector / "hermes-perf.prom"))
+    for argv in (GATEWAY_ARGV, SERVE_ARGV):
+        monkeypatch.setattr(perf_metrics.sys, "argv", list(argv))
+        metrics.reset()
+        metrics.observe(kind="request", proto="http", surface="dashboard",
+                        op="/api/plugins/kanban/next", ms=5.0, status="ok")
+        metrics.observe(kind="event-count", proto="ws", surface="s", op="kanban.run")
+        assert metrics.write_textfile() is True
+    files = sorted(collector.glob("*.prom"))
+    assert [p.name for p in files] == ["hermes-perf-gateway.prom", "hermes-perf-serve.prom"]
+
+    def pairs(path):
+        # Series identity as client_golang sees it: metric name + full label set.
+        return {ln.split(" ", 1)[0] for ln in path.read_text(encoding="utf-8").splitlines()
+                if ln and not ln.startswith("#")}
+
+    a, b = pairs(files[0]), pairs(files[1])
+    assert a and b                       # both files actually carry series
+    assert not (a & b)                   # zero metric+labels collisions across files
+
+
+@pytest.mark.skipif(perf_metrics.fcntl is None, reason="POSIX flock semantics")
+def test_non_daemon_never_writes_and_boot_sweep_respects_flock(metrics, tmp_path, monkeypatch):
+    # (a) PE constraint A(2): a process with identity None (here: a kanban worker's
+    # argv) never starts the writer thread — closes the latent hijack where any
+    # short-lived Hermes process could win the OLD global lock and export nothing.
+    monkeypatch.setattr(perf_metrics.sys, "argv", ["hermes", "-p", "code-monkey", "ask", "go"])
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)  # harness suppresses anyway
+    metrics.reset()
+    assert perf_metrics.start_writer() is False
+    assert perf_metrics._writer_started is False
+    assert not _live_writer_threads()
+    monkeypatch.setenv("PYTEST_CURRENT_TEST", "suppressed-again")
+
+    # (b) PE constraint A(3): the boot sweep deletes hermes-perf*.prom whose flock is
+    # FREE — crashed residue AND the legacy shared file (dashboards must never be
+    # left reading a dead no-proc file) — and NEVER touches a locked (live) file.
+    collector = tmp_path / "collector"
+    collector.mkdir()
+    legacy = collector / "hermes-perf.prom"
+    legacy.write_text("legacy ghost\n", encoding="utf-8")
+    residue = collector / "hermes-perf-gateway.prom"
+    residue.write_text("crashed generation\n", encoding="utf-8")
+    live = collector / "hermes-perf-serve.prom"
+    live.write_text("live registry\n", encoding="utf-8")
+    live_lock = open(collector / ".hermes-perf-serve.lock", "a+b")
+    try:
+        perf_metrics.fcntl.flock(live_lock.fileno(),
+                                 perf_metrics.fcntl.LOCK_EX | perf_metrics.fcntl.LOCK_NB)
+        monkeypatch.setattr(perf_metrics, "_OUT_DEFAULT", str(collector / "hermes-perf.prom"))
+        monkeypatch.setattr(perf_metrics.sys, "argv", list(GATEWAY_ARGV))
+        assert metrics._sweep_stale_files() == 2  # legacy + crashed residue
+        assert not legacy.exists()
+        assert not residue.exists()               # own dead generation's file too
+        assert live.read_text(encoding="utf-8") == "live registry\n"  # locked: untouched
+    finally:
+        live_lock.close()
