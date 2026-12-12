@@ -123,6 +123,10 @@ def _(rid, params: dict) -> dict:
             pdb.clear_discovered_repos(conn, policy_key=policy_key)
     with _profile_db(params) as db:
         repos = _discover_repos_payload(db, include_cached=policy["enabled"])
+        if accepted:
+            # The recorded tier IS tree content (zero-session repos): visible on the
+            # next poll, not one TTL later (t_2e52e27b #2).
+            _bust_tree_cache(params)
         return _ok(rid, {"repos": repos, "accepted": accepted, "discovery_policy": policy})
 
 
@@ -153,26 +157,49 @@ def _(rid, params: dict) -> dict:
     session_limit = int(params.get("session_limit") or 2000)
     key = (str(home), preview_limit, session_limit,
            _repo_discovery_policy_key(_repo_discovery_policy()))
-    signature = (session_list_cache.store_signature(home),
-                 session_list_cache.file_signature(pdb.projects_db_path()))
+    # Captured under this handler's profile scope: a background SWR refresh runs
+    # without the request's scope contextvar, and the projects path must not
+    # silently drift to the launch profile's store.
+    projects_path = pdb.projects_db_path()
+
+    def _signature() -> tuple:
+        return (session_list_cache.store_signature(home),
+                session_list_cache.file_signature(projects_path))
+
+    signature = _signature()
     opened = {"store": False}
 
     def _build() -> dict:
-        with _profile_db(params) as db:
-            if db is None:
-                # An unavailable store is a transient error shape, not an answer — and
-                # a profile with no store has nothing to key on (roster doctrine: never
-                # cache what the signatures cannot vouch for).
-                return {"projects": [], "active_id": None, "scoped_session_ids": []}
-            opened["store"] = True
-            tree, active_id = _stamped_project_tree(
-                db, params, preview_limit=preview_limit, hydrate=False,
-                session_limit=session_limit, include_discovered=True)
-            return {"projects": tree["projects"], "active_id": active_id,
-                    "scoped_session_ids": tree["scoped_session_ids"]}
+        # The rebuild reads through the pooled browse reader (8909's seam): a fresh
+        # read-only open per rebuild cost 0.23-0.30 s against the pooled 0.07-0.08 s
+        # measured on the fleet's worst profile, and rebuilds are now background legs.
+        # The scope override makes this closure safe to run on ANY thread (the SWR
+        # refresh has no request context): projects.db, config and discovery all
+        # resolve through the profile home this entry is keyed on.
+        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+        from persistence_assembly import open_browse_reader
+        token = set_hermes_home_override(home)
+        try:
+            with open_browse_reader(home) as reader:
+                opened["store"] = True
+                tree, active_id = _stamped_project_tree(
+                    None, params, preview_limit=preview_limit, hydrate=False,
+                    session_limit=session_limit, include_discovered=True,
+                    persistence=reader)
+        except (OSError, RuntimeError):
+            # An unavailable store is a transient error shape, not an answer — and
+            # a profile with no store has nothing to key on (roster doctrine: never
+            # cache what the signatures cannot vouch for). Same contract as the old
+            # `_profile_db`-returned-None path.
+            return {"projects": [], "active_id": None, "scoped_session_ids": []}
+        finally:
+            reset_hermes_home_override(token)
+        return {"projects": tree["projects"], "active_id": active_id,
+                "scoped_session_ids": tree["scoped_session_ids"]}
 
     payload = session_list_cache.PROJECTS_TREE.get_or_compute(
-        key, signature, _build, cacheable=lambda _payload: opened["store"])
+        key, signature, _build, cacheable=lambda _payload: opened["store"],
+        signature_fn=_signature)
     return _ok(rid, payload)
 
 

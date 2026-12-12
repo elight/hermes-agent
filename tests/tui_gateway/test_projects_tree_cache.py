@@ -102,6 +102,17 @@ def _tree_session_ids(payload) -> set:
                for s in g.get("sessions") or []]}
 
 
+def _settle_store(home: Path) -> None:
+    """Backdate the store files' mtimes past the racy window: the last write becomes a
+    SETTLED (provable) signature change — the same os.utime seam as
+    test_session_list_cache.TestFileSignature, deterministic without wall-clock sleep."""
+    past = (int(time.time()) - 60) * 1_000_000_000
+    for name in ("state.db", "state.db-wal", "projects.db"):
+        path = home / name
+        if path.exists():
+            os.utime(path, ns=(past, past))
+
+
 def _expire_tree_entries() -> None:
     """Sanctioned TTL crossing: back-date every entry's own monotonic stamp (the same
     seam as tests/tui_gateway/test_profile_roster_recompute_floor.py), so the boundary
@@ -135,6 +146,7 @@ def test_tree_picks_up_a_new_session_at_the_ttl_crossing(tmp_path, monkeypatch):
     _seed_session(home, "s1", repo)
 
     with _serving_launch_profile(home, monkeypatch) as builds:
+        _settle_store(home)  # the entry must be stored under a SETTLED signature
         _call("projects.tree", {"session_limit": 50})
 
         _seed_session(home, "s2", repo)
@@ -144,9 +156,41 @@ def test_tree_picks_up_a_new_session_at_the_ttl_crossing(tmp_path, monkeypatch):
         assert len(builds) == 1
         assert "s2" not in _tree_session_ids(stale)
 
+        _settle_store(home)
         _expire_tree_entries()
         fresh = _call("projects.tree", {"session_limit": 50})
+        # The settle makes the write a PROVEN change: the crossing (indeed any poll)
+        # rebuilds synchronously — the deployed contract, unchanged (t_2e52e27b keeps
+        # proven writes immediately visible).
         assert len(builds) == 2
+        assert {"s1", "s2"} <= _tree_session_ids(fresh)
+
+
+def test_tree_ttl_crossing_under_churn_serves_stale_then_refreshes(tmp_path, monkeypatch):
+    """The fleet shape that forced t_2e52e27b: a store that churns forever keeps the
+    signature VOLATILE, so no poll can PROVE a move. Under the deployed contract every
+    TTL crossing paid the full rebuild in-request (2.4 s census p50); now the crossing
+    RESPONSE is the previous tree and the recompute lands on the background leg
+    (inline in the test — the request itself served before it ran)."""
+    home = tmp_path / "launch"
+    home.mkdir(parents=True)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _seed_session(home, "s1", repo)
+    monkeypatch.setattr(slc, "store_signature", lambda home: slc.VOLATILE)
+    monkeypatch.setattr(slc, "_spawn_refresh", lambda fn: fn())  # deterministic leg
+
+    with _serving_launch_profile(home, monkeypatch) as builds:
+        _call("projects.tree", {"session_limit": 50})
+        _seed_session(home, "s2", repo)
+
+        _expire_tree_entries()
+        crossing = _call("projects.tree", {"session_limit": 50})
+        assert "s2" not in _tree_session_ids(crossing)  # the request served stale
+        assert len(builds) == 2  # the leg ran off the response path (inline stand-in)
+
+        fresh = _call("projects.tree", {"session_limit": 50})
+        assert len(builds) == 2  # served from the refreshed entry — no third build
         assert {"s1", "s2"} <= _tree_session_ids(fresh)
 
 
@@ -178,9 +222,11 @@ def test_tree_cache_kill_switch_ttl_zero(tmp_path, monkeypatch):
         assert not slc.PROJECTS_TREE._entries
 
 
-def test_tree_projects_db_write_invalidates_after_ttl(tmp_path, monkeypatch):
-    """The tree reads ``projects.db`` too: a settled project write must not hide behind
-    the session-store signature."""
+def test_tree_projects_db_write_shows_on_the_next_poll(tmp_path, monkeypatch):
+    """The tree reads ``projects.db`` too, and a projects mutation THIS process served
+    BUSTS the profile's cache entries (t_2e52e27b hard requirement #2): the write is
+    visible on the very next poll — no TTL wait, because Vory's write path cannot
+    tolerate fighting a ghost."""
     home = tmp_path / "launch"
     home.mkdir(parents=True)
     repo = tmp_path / "repo"
@@ -191,7 +237,42 @@ def test_tree_projects_db_write_invalidates_after_ttl(tmp_path, monkeypatch):
         first = _call("projects.tree", {"session_limit": 50})
         _call("projects.create", {"name": "Demo", "folders": [str(repo)], "use": True})
 
-        _expire_tree_entries()
+        second = _call("projects.tree", {"session_limit": 50})
+        assert len(builds) == 2  # bust forced a synchronous rebuild inside the poll
+        assert [p["id"] for p in second["projects"]] != [p["id"] for p in first["projects"]]
+
+
+def test_session_archive_shows_on_the_next_poll(tmp_path, monkeypatch):
+    """A session mutation THIS process served busts the tree the same way: archive ->
+    the next poll is without it (and unarchive would put it back; same seam)."""
+    home = tmp_path / "launch"
+    home.mkdir(parents=True)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _seed_session(home, "s1", repo)
+
+    with _serving_launch_profile(home, monkeypatch) as builds:
+        first = _call("projects.tree", {"session_limit": 50})
+        assert "s1" in _tree_session_ids(first)
+
+        _call("session.archive", {"session_id": "s1", "archived": True})
         second = _call("projects.tree", {"session_limit": 50})
         assert len(builds) == 2
-        assert [p["id"] for p in second["projects"]] != [p["id"] for p in first["projects"]]
+        assert "s1" not in _tree_session_ids(second)
+
+
+def test_tree_cold_and_warm_payloads_are_identical(tmp_path, monkeypatch):
+    """Parity (t_2e52e27b hard requirement #3): the cache MEMOIZES, never transforms —
+    the warm payload must be equal to the cold one, key for key."""
+    home = tmp_path / "launch"
+    home.mkdir(parents=True)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _seed_session(home, "s1", repo)
+    _seed_session(home, "s2", repo)
+
+    with _serving_launch_profile(home, monkeypatch) as builds:
+        cold = _call("projects.tree", {"session_limit": 50})
+        warm = _call("projects.tree", {"session_limit": 50})
+        assert len(builds) == 1
+        assert warm == cold
