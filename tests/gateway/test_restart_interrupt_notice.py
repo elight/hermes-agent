@@ -1,9 +1,12 @@
-"""#134889 F1: ``agent.restart_drain_timeout`` stays 0, and a turn a restart interrupts says so.
+"""#134889 F1: a turn a restart interrupts says so, on every surface.
 
-With the 0 s default a restart or stop interrupts in-flight turns at once. The admission settles
-``interrupted`` (never replayed: ``tests/gateway/test_journey_new_session_queued_work.py`` restart
-case, ``tests/gateway/test_prompt_queued_transfer.py`` owner-restart case), and its
-``message.complete`` carries a named notice in ``warning``, the slot Ink and Desktop already render.
+``agent.restart_drain_timeout`` defaults to a short 20 s grace (t_d73cf27e: with the old 0 default
+any stop force-interrupted every in-flight turn at once). The admission settles ``interrupted``
+(never replayed: ``tests/gateway/test_journey_new_session_queued_work.py`` restart case,
+``tests/gateway/test_prompt_queued_transfer.py`` owner-restart case), and its ``message.complete``
+carries a named notice in ``warning``, the slot Ink and Desktop already render — and the chat
+delivery path must surface that notice even under warning suppression (see
+``test_silence_warning_suppression.py`` and ``test_gateway_stop_notice_chat.py``).
 """
 import asyncio
 import sqlite3
@@ -27,12 +30,14 @@ from tests.gateway.fixtures.storage_handles import close_storage_handles, storag
 pytestmark = pytest.mark.usefixtures("authority_cwd_in_tmp")  # symbolic profile ids are relative homes
 
 
-def test_restart_drain_timeout_default_stays_zero():
+def test_restart_drain_timeout_default_is_the_short_grace_window():
+    """t_d73cf27e: the shipped default gives in-flight turns a 20 s grace, not instant interrupt.
+    ``0`` stays a legal explicit opt-out; the env override and parse rules are unchanged."""
     from gateway.restart import DEFAULT_GATEWAY_RESTART_DRAIN_TIMEOUT
     from hermes_cli.config import DEFAULT_CONFIG
 
-    assert DEFAULT_CONFIG['agent']['restart_drain_timeout'] == 0
-    assert DEFAULT_GATEWAY_RESTART_DRAIN_TIMEOUT == 0.0
+    assert DEFAULT_CONFIG['agent']['restart_drain_timeout'] == 20.0
+    assert DEFAULT_GATEWAY_RESTART_DRAIN_TIMEOUT == 20.0
 
 
 class _Stream:

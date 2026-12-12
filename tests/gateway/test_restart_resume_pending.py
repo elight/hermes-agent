@@ -1370,3 +1370,58 @@ async def test_startup_boot_sends_still_run_when_they_finish_quickly(monkeypatch
     runner._claim_pending_obligations.assert_awaited_once()
     runner._redeliver_claimed_obligations.assert_awaited_once()
 
+
+
+def _resume_entry(key, sid, source, marked_at, reason="shutdown_timeout"):
+    return SessionEntry(
+        session_key=key, session_id=sid, created_at=datetime.now(), updated_at=datetime.now(),
+        origin=source, platform=source.platform, chat_type="group",
+        resume_pending=True, resume_reason=reason, last_resume_marked_at=marked_at,
+    )
+
+
+@pytest.mark.asyncio
+async def test_resume_skips_are_named_never_silent(caplog):
+    """t_d73cf27e: a boot that finds resume-pending sessions but schedules none must say why
+    (2026-12-07: three marked sessions sat through a restart with zero resume lines)."""
+    import logging
+    caplog.set_level(logging.INFO, logger="gateway.run")
+    runner, adapter = make_restart_runner()
+    runner._is_user_authorized = lambda _source: True
+    runner._persist_active_agents = MagicMock()
+    adapter.handle_message = AsyncMock()
+    runner.adapters = {Platform.TELEGRAM: adapter}
+    tg = make_restart_source(chat_id="resume-chat")
+    dc = SessionSource(platform=Platform.DISCORD, chat_id="dc-chat", chat_type="group", user_id="u1")
+    stale = datetime.now() - timedelta(days=7)
+    runner.session_store._entries = {
+        "ok": _resume_entry("ok", "sid-ok", tg, datetime.now()),
+        "old": _resume_entry("old", "sid-old", tg, stale),
+        "off": _resume_entry("off", "sid-off", dc, datetime.now()),
+    }
+
+    scheduled = runner._schedule_resume_pending_sessions()
+    await asyncio.sleep(0)
+
+    assert scheduled == 1
+    lines = [r.getMessage() for r in caplog.records if "Auto-resume scheduled" in r.getMessage()]
+    assert len(lines) == 1
+    assert "1 of 3" in lines[0] and "old: marker-stale" in lines[0] and "off: adapter-offline:discord" in lines[0]
+    assert caplog.records[[r.getMessage() for r in caplog.records].index(lines[0])].levelname == "INFO"
+
+
+@pytest.mark.asyncio
+async def test_all_skipped_auto_resume_warns_with_reasons(caplog):
+    """Zero scheduled out of non-empty candidates is a WARNING naming every session and reason."""
+    runner, _adapter = make_restart_runner()
+    runner._persist_active_agents = MagicMock()
+    tg = make_restart_source(chat_id="resume-chat")
+    old = datetime.now() - timedelta(days=2)
+    runner.session_store._entries = {"old": _resume_entry("old", "sid-old", tg, old)}
+
+    scheduled = runner._schedule_resume_pending_sessions()
+
+    assert scheduled == 0
+    warning = [r for r in caplog.records
+               if r.levelname == "WARNING" and "Auto-resume scheduled 0 of 1" in r.getMessage()]
+    assert warning and "old: marker-stale" in warning[0].getMessage()

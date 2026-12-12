@@ -2,7 +2,9 @@
 
 On a human turn the notice is the reply text itself, so the adapter's warning boundary never sees
 it. With suppression on for the turn's platform (globally or per platform), a bare silence marker
-on a healthy completed turn stays silent instead, on the live, queued and crash-recovery paths.
+on a healthy completed turn stays silent instead, on the live, queued and crash-recovery paths —
+except on a reply-expected turn (t_d73cf27e): a gate-passed mention is owed an answer, and the
+notice IS that answer, so suppression never applies there.
 Failed, partial, interrupted, error and empty results keep their presentation. Driven through the
 real turn path with the policy read from the profile's config.yaml.
 """
@@ -39,12 +41,27 @@ def _source(platform):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("platform", ["slack", "whatsapp"])
 @pytest.mark.parametrize("scope", ["global", "per-platform"])
-@pytest.mark.parametrize("reply_expected", [None, True])
+@pytest.mark.parametrize("reply_expected", [None, False])
 async def test_suppression_keeps_a_healthy_marker_silent(monkeypatch, tmp_path, platform, scope, reply_expected):
+    """Unaddressed shared-chat chatter (reply_expected None/False) stays silent under suppression."""
     _profile(GLOBAL if scope == "global" else _per_platform(platform))
     runner = _runner(monkeypatch, tmp_path)
 
     assert await _live(runner, _event(_source(platform), reply_expected=reply_expected)) == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platform", ["slack", "whatsapp"])
+@pytest.mark.parametrize("scope", ["global", "per-platform"])
+async def test_reply_expected_mention_is_never_silenced_by_suppression(monkeypatch, tmp_path, platform, scope):
+    """t_d73cf27e regression: a gate-passed mention owes an answer, and the unexpected-silence
+    notice IS that answer. The 2026-12-07 incident: ops matrix had
+    ``suppress_warning_notifications: true`` + no room ``allow_silence``, so a mentioned agent's
+    marker-only final left Evan with nothing."""
+    _profile(GLOBAL if scope == "global" else _per_platform(platform))
+    runner = _runner(monkeypatch, tmp_path)
+
+    assert await _live(runner, _event(_source(platform), reply_expected=True)) == _unexpected_silence_reply()
 
 
 @pytest.mark.asyncio
@@ -63,14 +80,18 @@ async def test_notice_stays_where_warnings_are_shown(monkeypatch, tmp_path, raw,
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("raw,sent", [(GLOBAL, None), ({}, "notice")])
-async def test_queued_first_response_follows_suppression(monkeypatch, tmp_path, raw, sent):
+@pytest.mark.parametrize("raw,reply_expected,expected", [
+    (GLOBAL, None, None),      # suppression covers unaddressed shared-chat chatter
+    (GLOBAL, True, "notice"),  # t_d73cf27e: a owed answer is never silenced
+    ({}, None, "notice"),      # no policy: the default reply rule answers the marker
+])
+async def test_queued_first_response_follows_suppression(monkeypatch, tmp_path, raw, reply_expected, expected):
     _profile(raw)
     runner = _runner(monkeypatch, tmp_path)
 
-    text = await _queued(runner, _wa_source(), reply_expected=True)
+    text = await _queued(runner, _wa_source(), reply_expected=reply_expected)
 
-    assert text == (None if sent is None else _unexpected_silence_reply())
+    assert text == (None if expected is None else _unexpected_silence_reply())
 
 
 @pytest.mark.asyncio
