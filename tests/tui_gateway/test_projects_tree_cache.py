@@ -142,7 +142,7 @@ def test_repeated_tree_poll_builds_once(tmp_path, monkeypatch):
         assert "s1" in _tree_session_ids(first)
 
 
-def test_tree_picks_up_a_new_session_at_the_ttl_crossing(tmp_path, monkeypatch):
+def test_tree_picks_up_a_new_session_next_poll(tmp_path, monkeypatch):
     home = tmp_path / "launch"
     home.mkdir(parents=True)
     repo = tmp_path / "repo"
@@ -154,43 +154,50 @@ def test_tree_picks_up_a_new_session_at_the_ttl_crossing(tmp_path, monkeypatch):
         _call("projects.tree", {"session_limit": 50})
 
         _seed_session(home, "s2", repo)
-        # The write landed inside the racy mtime window: the previous tree serves
-        # (bounded staleness), no rebuild, and s2 is not yet visible.
-        stale = _call("projects.tree", {"session_limit": 50})
-        assert len(builds) == 1
-        assert "s2" not in _tree_session_ids(stale)
-
-        _settle_store(home)
-        _expire_tree_entries()
+        # 8915 v3: the create committed a tombstone, and the deltas gate — not
+        # state.db's racy stat — decides the rebuild. The new session is visible on
+        # the NEXT poll even while the state.db write is still inside the racy mtime
+        # window (the 8919 "bounded stale until the crossing" era is over: membership
+        # never waits for the backstop; under SWR the moved gate is a PROVEN settled
+        # mismatch, so the synchronous rebuild happens at ANY age).
         fresh = _call("projects.tree", {"session_limit": 50})
-        # The settle makes the write a PROVEN change: the crossing (indeed any poll)
-        # rebuilds synchronously — the deployed contract, unchanged (t_2e52e27b keeps
-        # proven writes immediately visible).
         assert len(builds) == 2
         assert {"s1", "s2"} <= _tree_session_ids(fresh)
 
 
-def test_tree_ttl_crossing_under_churn_serves_stale_then_refreshes(tmp_path, monkeypatch):
-    """The fleet shape that forced t_2e52e27b: a store that churns forever keeps the
-    signature VOLATILE, so no poll can PROVE a move. Under the deployed contract every
-    TTL crossing paid the full rebuild in-request (2.4 s census p50); now the crossing
-    RESPONSE is the previous tree and the recompute lands on the background leg
-    (inline in the test — the request itself served before it ran)."""
+def test_tree_ttl_crossing_under_drift_serves_stale_then_refreshes(tmp_path, monkeypatch):
+    """The SWR crossing leg on the GATE design (folded from t_2e52e27b's churn test):
+    the store-stat churn that forced the background refresh can no longer reach this
+    path — the tree does not ride state.db's stat. The same shape REMAINS for the
+    audit-drift class: a write that declared no tombstone leaves the gate
+    settled-equal, nothing is PROVEN changed, the crossing RESPONSE is the previous
+    tree, and the recompute lands on the background leg (inline in the test — the
+    request served before it ran)."""
     home = tmp_path / "launch"
     home.mkdir(parents=True)
     repo = tmp_path / "repo"
     repo.mkdir()
     _seed_session(home, "s1", repo)
-    monkeypatch.setattr(slc, "store_signature", lambda home: slc.VOLATILE)
     monkeypatch.setattr(slc, "_spawn_refresh", lambda fn: fn())  # deterministic leg
 
     with _serving_launch_profile(home, monkeypatch) as builds:
         _call("projects.tree", {"session_limit": 50})
-        _seed_session(home, "s2", repo)
+        import sqlite3
+        raw = sqlite3.connect(home / "state.db")  # a writer that declared NOTHING
+        raw.execute(
+            "INSERT INTO sessions (id, source, started_at, message_count, cwd) "
+            "VALUES ('s2', 'cli', 1, 1, ?)", (str(repo),),
+        )
+        raw.execute(
+            "INSERT INTO messages (session_id, role, content, timestamp) "
+            "VALUES ('s2', 'user', 'drifted', 1.0)"
+        )
+        raw.commit()
+        raw.close()
 
         _expire_tree_entries()
         crossing = _call("projects.tree", {"session_limit": 50})
-        assert "s2" not in _tree_session_ids(crossing)  # the request served stale
+        assert "s2" not in _tree_session_ids(crossing)  # gate settled: served stale
         assert len(builds) == 2  # the leg ran off the response path (inline stand-in)
 
         fresh = _call("projects.tree", {"session_limit": 50})
