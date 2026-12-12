@@ -61,7 +61,13 @@ def worker_env(monkeypatch, tmp_path):
     kb.init_db()
     conn = kbc.connect()
     try:
-        tid = kb.create_task(conn, title="worker-test", assignee="test-worker")
+        # The deliverable gate refuses bare complete/review transitions, so
+        # the fixture card carries the sanctioned `deliverable: none` sentinel
+        # (standalone line, card body — precedent 2719cc052f). Floor passes;
+        # the run then records deliverables_warning="no manifest" in metadata.
+        tid = kb.create_task(
+            conn, title="worker-test", assignee="test-worker",
+            body="deliverable: none")
         kb.claim_task(conn, tid)
         run_id = kb._current_run_id(conn, tid)
     finally:
@@ -192,7 +198,11 @@ def test_complete_happy_path(worker_env):
         run = kb.latest_run(conn, worker_env)
         assert run.outcome == "completed"
         assert run.summary == "got the thing done"
-        assert run.metadata == {"files": 2}
+        # The sentinel-rescued floor pass carries no manifest, so the kernel
+        # stamps deliverables_warning on the run metadata (kanban_deliverable_gate).
+        meta = run.metadata or {}
+        assert meta.get("files") == 2
+        assert meta.get("deliverables_warning") == "no manifest"
     finally:
         conn.close()
 
@@ -901,7 +911,11 @@ def test_worker_lifecycle_through_tools(worker_env):
         assert parent.current_run_id is None
         run = kb.latest_run(conn, worker_env)
         assert run.outcome == "completed"
-        assert run.metadata == {"child_task": child_out["task_id"]}
+        # Child creation clears the deliverable floor without a manifest, so
+        # the kernel also stamps deliverables_warning on the run metadata.
+        meta = run.metadata or {}
+        assert meta.get("child_task") == child_out["task_id"]
+        assert meta.get("deliverables_warning") == "no manifest"
         # Child is todo (parent just finished, but recompute_ready may
         # have promoted it — complete_task runs recompute internally).
         child = kb.get_task(conn, child_out["task_id"])
@@ -1050,7 +1064,10 @@ def test_orchestrator_complete_any_task_allowed(monkeypatch, tmp_path):
     kb.init_db()
     conn = kbc.connect()
     try:
-        tid = kb.create_task(conn, title="child to close out")
+        # Body carries the deliverable-gate sentinel so the bare close-out
+        # transition clears the floor (same pattern as the worker_env fixture).
+        tid = kb.create_task(conn, title="child to close out",
+                             body="deliverable: none")
         conn.execute("UPDATE tasks SET status='ready' WHERE id=?", (tid,))
         conn.commit()
     finally:
