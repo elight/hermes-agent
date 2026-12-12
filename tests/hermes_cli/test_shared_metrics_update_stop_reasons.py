@@ -105,7 +105,7 @@ def test_exits_before_the_receipt_opens_count_once_and_leave_the_holders_receipt
         def acquire(self):
             return False
 
-    monkeypatch.setattr(update_owning_install, "retarget_to_owning_install", lambda root: None)
+    monkeypatch.setattr(update_owning_install, "retarget_to_owning_install", lambda *_a, **_k: None)
     monkeypatch.setattr(main, "_update_preflight_handled", lambda args: False)
     monkeypatch.setattr(main, "_install_hangup_protection", lambda **kw: None)
     monkeypatch.setattr(main, "_finalize_update_output", lambda state: None)
@@ -249,7 +249,7 @@ def test_an_exception_before_the_apply_names_its_exit_through_the_command_bounda
         def release(self):
             pass
 
-    monkeypatch.setattr(update_owning_install, "retarget_to_owning_install", lambda root: None)
+    monkeypatch.setattr(update_owning_install, "retarget_to_owning_install", lambda *_a, **_k: None)
     monkeypatch.setattr(main, "_update_preflight_handled", lambda args: False)
     monkeypatch.setattr(main, "_install_hangup_protection", lambda **kw: None)
     monkeypatch.setattr(main, "_finalize_update_output", lambda state: None)
