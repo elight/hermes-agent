@@ -172,26 +172,69 @@ def test_kill_switch_ttl_zero_bypasses(store, monkeypatch):
     assert calls == [1, 1]
 
 
-def test_locked_gate_deferral_preserves_the_previous_signature(store):
+def test_locked_gate_deferral_preserves_the_previous_signature(store, monkeypatch):
     """A locked deltas DB mid-move must NOT be recorded as observed: returning the
     PREVIOUS signature keeps serving the fresh-enough entry, and the pending
     tombstone lands on the NEXT poll. (Recording the moved stat while deferring is
-    the swallow-until-backstop bug this test reddens.)"""
+    the swallow-until-backstop bug this test reddens.)
+
+    The landing is asserted through the CONSUME channel (deferred -> landed ids ->
+    quiet table -> settled registry), never through a stat VALUE. The signature is
+    ``(mtime_ns, size, inode, healthy)`` and this fs quantizes mtime ~4 ms (measured
+    min nonzero step 4,000,023 ns): when the deferred consume's DELETE restores the
+    page count inside the same tick that recorded sig1, a fully correct
+    implementation legitimately reproduces sig3 == sig1, so ``sig3 != sig1`` would
+    assert on the stat channel's resolution limit, not on behaviour (CI flake,
+    round-2 review)."""
     tmp, h = store
     db = tmp / "state.db"
     create_session(h, "one", "cli")
     sig1 = slc.observe_gate(db)  # consumes 'one'
+    assert sig1 is not None  # the store exists: gate always answers here
     create_session(h, "two", "cli")  # a membership commit: tombstone pending
+
+    consumed: list = []  # ids returned by each consume attempt inside observe_gate
+    real_consume = deltas.consume_deltas
+
+    def _recording(path):
+        out = real_consume(path)
+        consumed.append(out[0])  # None = deferred (locked); list = landed ids
+        return out
+
+    # Late-bound seam: persistence_assembly calls deltas.consume_deltas by attribute
+    # at call time (same seam the quiet-sweep test drives).
+    monkeypatch.setattr(deltas, "consume_deltas", _recording)
     blocker = sqlite3.connect(deltas.deltas_path_for(db), isolation_level=None)
     blocker.execute("BEGIN EXCLUSIVE")  # lock the gate away from the poll
     try:
         sig2 = slc.observe_gate(db)
         assert sig2 == sig1  # serves the previous generation
+        # The MOVED stat was not recorded: the registry still answers sig1's raw
+        # tuple (asserted on the registry internals, never on a stat VALUE, so no
+        # tick dependence). Recording-while-deferred is the swallow bug: once the
+        # 2 s racy window passes with the tombstone still pending, no later poll
+        # consults the table and the event waits for the backstop.
+        assert slc.gate_state_for_tests()[0][str(db)] == sig1[:-1]
+        # The locked poll claimed NO ids: either it attempted the consume and
+        # deferred (entry None) or the insert's stat move hid inside the same
+        # 4 ms tick and it never attempted at all — both are tick-legitimate,
+        # claiming ids while locked is not:
+        assert all(entry is None for entry in consumed), consumed
     finally:
         blocker.execute("COMMIT")
         blocker.close()
     sig3 = slc.observe_gate(db)
-    assert sig3 != sig1  # the deferred consume lands next poll
+    monkeypatch.undo()
+
+    # 1. the deferred tombstone was RETURNED by a consume (the landing, observable
+    #    on every fs — which poll runs it depends on stat visibility, its presence
+    #    in the channel does not):
+    assert ["two"] in consumed, consumed
+    # 2. nothing stays pending afterwards (not swallowed until the backstop):
+    assert deltas.consume_deltas(db)[0] == []
+    # 3. the registry settled on THIS poll's post-consume stat — a follow-up observe
+    #    answers sig3 unchanged (own-write churn never reads as an event):
+    assert slc.observe_gate(db) == sig3
 
 
 def test_consume_quiet_sweeps_a_tapper_that_lands_after_the_consume(store, monkeypatch):
