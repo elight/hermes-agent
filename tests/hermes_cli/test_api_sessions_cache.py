@@ -85,7 +85,8 @@ def test_repeated_poll_opens_no_store(client, home, open_counts):
     assert "chat-1" in _ids(first)
 
 
-def test_new_session_picked_up_at_ttl_crossing(client, home, open_counts):
+def test_new_session_picked_up_at_ttl_crossing(client, home, open_counts, monkeypatch):
+    monkeypatch.setattr(slc, "_spawn_refresh", lambda fn: fn())  # deterministic leg
     _seed(home, "chat-1")
     assert "chat-1" in _ids(client.get("/api/sessions").json())
 
@@ -95,9 +96,15 @@ def test_new_session_picked_up_at_ttl_crossing(client, home, open_counts):
     assert open_counts["n"] == 1
 
     _expire_entries()
+    crossing = client.get("/api/sessions").json()
+    # Contract change (t_2e52e27b): the crossing serves the previous answer (the move
+    # is unprovable) and the re-read lands on the background leg — off the response
+    # path; the very next read is refreshed.
+    assert "chat-2" not in _ids(crossing)
+    assert open_counts["n"] == 2  # the leg re-read (inline stand-in)
     fresh = client.get("/api/sessions").json()
-    assert open_counts["n"] == 2
     assert {"chat-1", "chat-2"} <= _ids(fresh)
+    assert open_counts["n"] == 2
 
 
 def test_distinct_params_get_distinct_entries(client, home, open_counts):
