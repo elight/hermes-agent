@@ -182,19 +182,24 @@ def _(rid, params: dict) -> dict:
         # this leg reads two stores and no credential; session_reaper's reader threads
         # set the precedent that a non-turn profile bind does not hydrate secrets.
         with bind_profile_scope(home, hydrate_secrets=False):
+            stack = contextlib.ExitStack()
             try:
-                with open_browse_reader(home) as reader:
-                    opened["store"] = True
-                    tree, active_id = _stamped_project_tree(
-                        None, params, preview_limit=preview_limit, hydrate=False,
-                        session_limit=session_limit, include_discovered=True,
-                        persistence=reader)
-            except (OSError, RuntimeError):
+                reader = stack.enter_context(open_browse_reader(home))
+            except Exception as exc:  # health: allow BLE001 -- parity with the old `_profile_db` seam: ANY open failure (typed StoreUnavailable, OS, lock) is the transient empty-tree shape, logged, never an RPC error; only the OPEN is swallowed — a failing query still propagates exactly as it did on the yielded old handle
+                logger.warning("TUI projects.tree store unavailable for %s: %s", home, exc)
                 # An unavailable store is a transient error shape, not an answer — and
                 # a profile with no store has nothing to key on (roster doctrine: never
-                # cache what the signatures cannot vouch for). Same contract as the old
-                # `_profile_db`-returned-None path.
+                # cache what the signatures cannot vouch for: `opened["store"]` stays
+                # False and `cacheable` refuses the entry).
                 return {"projects": [], "active_id": None, "scoped_session_ids": []}
+            try:
+                opened["store"] = True
+                tree, active_id = _stamped_project_tree(
+                    None, params, preview_limit=preview_limit, hydrate=False,
+                    session_limit=session_limit, include_discovered=True,
+                    persistence=reader)
+            finally:
+                stack.close()
         return {"projects": tree["projects"], "active_id": active_id,
                 "scoped_session_ids": tree["scoped_session_ids"]}
 
