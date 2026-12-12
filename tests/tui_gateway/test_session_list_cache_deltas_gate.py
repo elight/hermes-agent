@@ -118,13 +118,16 @@ def test_consumers_own_writes_never_read_as_an_event(store):
 
 def test_lost_tombstone_is_bounded_by_the_backstop(store, monkeypatch):
     """A write whose site forgot its tap moves NOTHING at the gate — the entry serves
-    stale — until the TTL backstop crosses. This is the ONLY staleness class the
-    backstop exists for (audit drift), and it is bounded by exactly the TTL."""
+    stale — until the TTL backstop crossing. This is the ONLY staleness class the
+    backstop exists for (audit drift), and under t_2e52e27b SWR the crossing serves
+    the previous payload while ONE background leg lands the recompute: visible at
+    TTL + one leg, unconditionally capped at 2 x TTL if the leg never lands."""
     tmp, h = store
     db = tmp / "state.db"
     create_session(h, "visible", "cli")
     cache = _cache()
     monkeypatch.setattr(slc, "_CACHE_TTL_SECONDS", 5.0)
+    monkeypatch.setattr(slc, "_spawn_refresh", lambda fn: fn())  # deterministic leg
     calls = []
 
     def compute():
@@ -148,8 +151,11 @@ def test_lost_tombstone_is_bounded_by_the_backstop(store, monkeypatch):
     key, (stored_sig, payload, at) = next(iter(cache._entries.items()))
     cache._entries[key] = (stored_sig, payload, at - (5.0 + 0.1))  # TTL crossing
     assert cache.get_or_compute(("k",), sig_after_drift, compute) == {
+        "n": 1
+    }  # crossing serves stale; the leg (inline stand-in) rebuilt off the response
+    assert cache.get_or_compute(("k",), sig_after_drift, compute) == {
         "n": 2
-    }  # backstop
+    }  # the leg's payload is served: drift visible at TTL + one leg
 
 
 def test_kill_switch_ttl_zero_bypasses(store, monkeypatch):
