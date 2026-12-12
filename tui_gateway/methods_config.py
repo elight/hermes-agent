@@ -176,24 +176,25 @@ def _(rid, params: dict) -> dict:
         # The scope override makes this closure safe to run on ANY thread (the SWR
         # refresh has no request context): projects.db, config and discovery all
         # resolve through the profile home this entry is keyed on.
-        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+        from agent.runtime_scope import bind_profile_scope
         from persistence_assembly import open_browse_reader
-        token = set_hermes_home_override(home)
-        try:
-            with open_browse_reader(home) as reader:
-                opened["store"] = True
-                tree, active_id = _stamped_project_tree(
-                    None, params, preview_limit=preview_limit, hydrate=False,
-                    session_limit=session_limit, include_discovered=True,
-                    persistence=reader)
-        except (OSError, RuntimeError):
-            # An unavailable store is a transient error shape, not an answer — and
-            # a profile with no store has nothing to key on (roster doctrine: never
-            # cache what the signatures cannot vouch for). Same contract as the old
-            # `_profile_db`-returned-None path.
-            return {"projects": [], "active_id": None, "scoped_session_ids": []}
-        finally:
-            reset_hermes_home_override(token)
+        # The replacement seam for a bare home override (HX016). hydrate_secrets=False:
+        # this leg reads two stores and no credential; session_reaper's reader threads
+        # set the precedent that a non-turn profile bind does not hydrate secrets.
+        with bind_profile_scope(home, hydrate_secrets=False):
+            try:
+                with open_browse_reader(home) as reader:
+                    opened["store"] = True
+                    tree, active_id = _stamped_project_tree(
+                        None, params, preview_limit=preview_limit, hydrate=False,
+                        session_limit=session_limit, include_discovered=True,
+                        persistence=reader)
+            except (OSError, RuntimeError):
+                # An unavailable store is a transient error shape, not an answer — and
+                # a profile with no store has nothing to key on (roster doctrine: never
+                # cache what the signatures cannot vouch for). Same contract as the old
+                # `_profile_db`-returned-None path.
+                return {"projects": [], "active_id": None, "scoped_session_ids": []}
         return {"projects": tree["projects"], "active_id": active_id,
                 "scoped_session_ids": tree["scoped_session_ids"]}
 
