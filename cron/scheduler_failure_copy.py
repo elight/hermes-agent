@@ -127,6 +127,18 @@ def generic_failure_notice(job_name: str, job_id: str, cleaned_error: str) -> st
     )
 
 
+def unreachable_exhausted_notice(job_id: str) -> str:
+    """The line appended when an unreachable-model failure is *delivered* — no automatic
+    re-runs remain (cron/unreachable_retry.py's ladder exhausted, yielded, or inapplicable).
+    The scheduled occurrence was consumed without producing an edition: say it plainly, a
+    generic failure line left subscribers to guess whether the run was delayed or lost
+    (kanban t_e58dfda0: the Dec 4 2026 21:00 wrap-up vanished silently in a dark model box)."""
+    return (
+        "\n\nThis run never reached the model and has no automatic retries left: the scheduled "
+        f"edition was lost, not just delayed. To produce it by hand now: `hermes cron run {job_id}`."
+    )
+
+
 def script_timeout_notice(job_name: str, job_id: str) -> str:
     return (
         f"⚠️ Cron '{job_name}' failed: its script timed out. No model was invoked. "

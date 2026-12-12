@@ -195,3 +195,92 @@ def test_ladder_reruns_do_not_spend_extra_repeat_budget(tmp_cron_home, monkeypat
     assert held == [True, True, True, False]
     # But a rung whose limit was edited down to the count does retire the job: send its notice.
     assert not ur.will_retry(dict(runs[1], repeat={"times": 1, "completed": 1}))
+
+
+# ------------------------------------------- Dec 4 2026 blindness (kanban t_e58dfda0)
+
+
+class _FakeAgent:
+    def __init__(self, api_calls: int = 0):
+        self.session_api_calls = api_calls
+
+
+def test_generic_sdk_connection_error_qualifies_for_the_ladder():
+    """The Dec 4 21:00 evening wrap-up died as a bare ``RuntimeError("Connection error.")`` —
+    cron's failed-result wrapper (cron/scheduler.py::_final_response_from_result) re-raises the
+    agent's error text chain-free, and "Connection error." is the openai/anthropic SDK summary
+    for ANY connect failure. The classifier only matched DNS/network wording, so the occurrence
+    was consumed with no retry at all during a 4-hour model-box outage. This class now rides the
+    ladder — gated, as always, on the agent having completed zero API calls."""
+    for text in (
+        "Connection error.",
+        "APIConnectionError: Connection error.",
+        "[Errno 111] Connection refused",
+        "Connection timed out",
+        "Network is unreachable",
+    ):
+        assert ur.is_model_unreachable_failure(RuntimeError(text), _FakeAgent(api_calls=0)) is True, text
+    # A run that reached the model was not blind: it must never auto-rerun on this text alone.
+    assert ur.is_model_unreachable_failure(
+        RuntimeError("Connection error."), _FakeAgent(api_calls=1)) is False
+    # Unrelated failures keep their old (no-rung) treatment.
+    assert ur.is_model_unreachable_failure(RuntimeError("bad cron expression"), _FakeAgent(0)) is False
+    assert ur.is_model_unreachable_failure(RuntimeError("HTTP 429: quota spent"), _FakeAgent(0)) is False
+
+
+def test_fixed_hour_deliverable_ladder_then_back_to_natural_lattice(tmp_cron_home, monkeypatch):
+    """The Dec 4 shape end-to-end: ``0 21 * * *`` deliverable whose 21:00 fire never reached
+    the model gets every rung (5/15/30 min) ahead of tomorrow's occurrence — the recovery lane
+    the outage crossed — then returns to the natural schedule, exhausted."""
+    now = datetime(2026, 12, 4, 21, 7, tzinfo=UTC)
+    monkeypatch.setattr("cron.jobs._hermes_now", lambda: now)
+    monkeypatch.setattr("cron.unreachable_retry._hermes_now", lambda: now)
+    job = create_job("evening wrap-up", "0 21 * * *")
+    job_id = job["id"]
+    for i, delay in enumerate(ur.RETRY_DELAYS_SECONDS):
+        assert mark_job_run(job_id, False, "RuntimeError: Connection error.", model_unreachable=True)
+        j = get_job(job_id)
+        assert j is not None and j[ur.STATE_KEY]["attempt"] == i + 1
+        rung = now + timedelta(seconds=delay)
+        assert datetime.fromisoformat(j["next_run_at"]) == rung, f"rung {i} not parked at +{delay}s"
+        now = rung  # the rung fires at its instant and finds the model still dark
+    assert mark_job_run(job_id, False, "RuntimeError: Connection error.", model_unreachable=True)
+    j = get_job(job_id)
+    assert j is not None and j.get(ur.STATE_KEY) is None
+    from cron.jobs import compute_next_run
+
+    natural = compute_next_run(j["schedule"], now.isoformat(), timezone=j.get("timezone"))
+    assert datetime.fromisoformat(j["next_run_at"]) == datetime.fromisoformat(natural)
+
+
+def test_lost_edition_line_only_when_no_retry_remains(tmp_cron_home):
+    """When an unreachable-model failure is DELIVERED (ladder exhausted / no rung available),
+    the notice must say the edition is lost — subscribers should not have to infer that from a
+    generic failure line. While a re-run is pending the line is not added (no notice goes out
+    at all in that case, and mid-ladder content must stay clean)."""
+    job = create_job("evening wrap-up", "every 24h")
+    j = get_job(job["id"])
+    assert j is not None
+    j["_model_unreachable"] = True
+    assert ur.will_retry(j) is True
+    assert sched._maybe_note_lost_edition("body", j, success=False) == "body"
+    # Exhausted ladder: the delivered failure gains the explicit loss line.
+    j[ur.STATE_KEY] = {"attempt": len(ur.RETRY_DELAYS_SECONDS), "at": j["next_run_at"],
+                       "expr": j["schedule"].get("expr")}
+    noted = sched._maybe_note_lost_edition("body", j, success=False)
+    assert noted.startswith("body")
+    assert "edition was lost" in noted and job["id"] in noted
+    # A successful run or a run that reached the model never gains it.
+    assert sched._maybe_note_lost_edition("body", j, success=True) == "body"
+    plain = get_job(job["id"])
+    assert sched._maybe_note_lost_edition("body", plain, success=False) == "body"
+    # Fast-cadence watch jobs self-heal at the next tick: no loss line on their notice.
+    # At attempt 1 the 15m rung loses to the 10m cadence (will_retry False), but the job
+    # re-fires within the ladder's own horizon — the edition is not lost.
+    fast = create_job("ten minute sync", "every 10m")
+    assert mark_job_run(fast["id"], False, "RuntimeError: Connection error.", model_unreachable=True)
+    jf = get_job(fast["id"])
+    assert jf is not None and jf[ur.STATE_KEY]["attempt"] == 1
+    jf["_model_unreachable"] = True
+    assert ur.will_retry(jf) is False, "10m cadence beats the 15m rung"
+    assert sched._maybe_note_lost_edition("body", jf, success=False) == "body"
