@@ -272,6 +272,51 @@ class TestCleanupProgress:
             }
             assert resolve_display_setting(config, "telegram", "cleanup_progress") is True, val
 
+
+# ---------------------------------------------------------------------------
+# memory_notifications — the 💾 background-review notice, per-platform (docs
+# website/docs/user-guide/features/memory.md promises display.platforms.<p>.)
+# ---------------------------------------------------------------------------
+
+class TestMemoryNotificationsPerPlatform:
+    """``memory_notifications`` resolves through the same per-platform path."""
+
+    def _resolve(self, display, platform):
+        from gateway.display_config import resolve_display_setting
+
+        return resolve_display_setting({"display": display}, platform, "memory_notifications", "on")
+
+    def test_platform_override_wins_and_other_platforms_keep_the_global(self):
+        config = {
+            "memory_notifications": "verbose",
+            "platforms": {"matrix": {"memory_notifications": "off"}},
+        }
+        assert self._resolve(config, "matrix") == "off"
+        assert self._resolve(config, "telegram") == "verbose"
+
+    def test_yaml_bare_off_normalises_to_off_string(self):
+        # YAML 1.1 parses a bare ``off`` as boolean False; the agent compares strings.
+        assert self._resolve({"platforms": {"matrix": {"memory_notifications": False}}}, "matrix") == "off"
+        assert self._resolve({"platforms": {"matrix": {"memory_notifications": True}}}, "matrix") == "on"
+
+    def test_unsupported_value_falls_through_then_to_default(self):
+        # A typo must not fail open into verbose chatter (#142368 family): it is
+        # skipped, the global still applies, and with no global the fallback wins.
+        config = {"memory_notifications": "on", "platforms": {"matrix": {"memory_notifications": "loud"}}}
+        assert self._resolve(config, "matrix") == "on"
+        assert self._resolve({"platforms": {"matrix": {"memory_notifications": "loud"}}}, "matrix") == "on"
+
+    def test_unset_resolves_to_on(self):
+        assert self._resolve({}, "matrix") == "on"
+        assert self._resolve({"platforms": {"matrix": {}}}, "matrix") == "on"
+
+    def test_key_is_overrideable_for_config_set_redirect(self):
+        # ``hermes config set platforms.matrix.memory_notifications`` must redirect
+        # to display.platforms.matrix.* — the redirect helper only knows OVERRIDEABLE_KEYS.
+        from gateway.display_config import OVERRIDEABLE_KEYS
+
+        assert "memory_notifications" in OVERRIDEABLE_KEYS
+
 # ---------------------------------------------------------------------------
 # visible_silence_notice_seconds — one-shot floor for live-but-silent turns
 # ---------------------------------------------------------------------------
