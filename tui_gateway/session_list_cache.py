@@ -1,13 +1,14 @@
-"""Bounded-staleness response caches for the three polled session-list surfaces (8919).
+"""Bounded-staleness response caches for the polled session-list surfaces (8919).
 
-``projects.tree``, ``/api/profiles/sessions`` and ``/api/sessions`` fan out over every
-profile's ``state.db`` (~150 SQL statements plus per-row JSON per call). The SQL itself
-is 8-49 ms; what makes a poll take seconds is the Python around it, serialized on the
-GIL behind every other gateway thread (measured 2.3-4.2 s/call at 8 threads vs
-0.18-0.55 s across processes — wiki gateway-session-list-gil-bound-2026-12-11). A
-cache HIT therefore has to do (almost) no Python: one key lookup, a handful of stats,
-one defensive copy. That is the only lever that beats the GIL — a faster rebuild still
-pays the queue.
+``projects.tree``, ``/api/profiles/sessions``, ``/api/sessions`` and the desktop
+sidebar ``/api/profiles/sessions/sidebar`` (folded in by t_15ff704c; it used to run
+its own hand-rolled blocking cache) fan out over every profile's ``state.db`` (~150
+SQL statements plus per-row JSON per call). The SQL itself is 8-49 ms; what makes a
+poll take seconds is the Python around it, serialized on the GIL behind every other
+gateway thread (measured 2.3-4.2 s/call at 8 threads vs 0.18-0.55 s across processes
+— wiki gateway-session-list-gil-bound-2026-12-11). A cache HIT therefore has to do
+(almost) no Python: one key lookup, a handful of stats, one defensive copy. That is
+the only lever that beats the GIL — a faster rebuild still pays the queue.
 
 The rules are the two house patterns composed, not invented:
 
@@ -60,7 +61,13 @@ Per-profile granularity lives in ``PROFILES_SESSION_ROWS``: when the assembled
 fan-out response expires, each profile's ``(rows, total)`` slice is re-validated
 against ITS OWN signature, so one churning store costs one profile re-read, not the
 whole fan-out. That is what makes the recompute path cheap enough for the TTL to
-cross every window even under churn.
+cross every window even under churn. The sidebar composes the same two layers
+(``SIDEBAR`` assembled over ``SIDEBAR_SLICES``); note the composed bound: an
+assembled refresh leg built from stale-serving slices under sustained churn can
+carry one extra stale window (worst case ~2 refresh windows of visible age), while
+any SETTLED write cuts in synchronously at every layer. That is the bound this
+house already ships for nested caches; a settled store NEVER serves a proven write
+stale.
 
 Like the roster cache, this is its own module because ``methods_config``'s bodies are
 rebound onto ``server.py``'s globals (``method_ctx.bind_module``) — a cache dict
@@ -384,8 +391,17 @@ PROJECTS_TREE = ResponseCache()
 PROFILES_SESSIONS = ResponseCache()
 PROFILES_SESSION_ROWS = ResponseCache(max_entries=_MAX_PROFILE_ROWS_ENTRIES)
 API_SESSIONS = ResponseCache()
+# The desktop sidebar (t_15ff704c): the assembled recents/cron/messaging payload and
+# its per-profile ``(recents, usage, cron, messaging)`` slices, on EXACTLY these same
+# rules. This is the fold that turns the sidebar's blocking TTL-crossing refresh
+# (measured mean 19.9 s, p95 >= 30 s, 1.87 worker-seconds per wall-second) into the
+# stale-while-revalidate shape: the poller gets the last answer immediately and the
+# scan lands on one background leg per key.
+SIDEBAR = ResponseCache()
+SIDEBAR_SLICES = ResponseCache(max_entries=_MAX_PROFILE_ROWS_ENTRIES)
 
-_ALL = (PROJECTS_TREE, PROFILES_SESSIONS, PROFILES_SESSION_ROWS, API_SESSIONS)
+_ALL = (PROJECTS_TREE, PROFILES_SESSIONS, PROFILES_SESSION_ROWS, API_SESSIONS,
+        SIDEBAR, SIDEBAR_SLICES)
 
 
 def reset() -> None:
@@ -396,14 +412,22 @@ def reset() -> None:
 
 
 def bust_profile_tree(profile_home) -> None:
-    """Write-side invalidation for ``projects.tree`` after a tree-shape mutation THIS
-    process committed (t_2e52e27b hard requirement #2: pin returns success and the
-    next tree render shows the pin, or the user is fighting a ghost).
+    """Write-side invalidation for ``projects.tree`` and the sidebar after a
+    tree-shape mutation THIS process committed (t_2e52e27b hard requirement #2: pin
+    returns success and the next tree render shows the pin, or the user is fighting
+    a ghost; t_15ff704c extends the same promise to the folded sidebar).
 
     The tree cache keys on the profile home *string*; the two ways that path reaches
     a handler (``_profile_home``/``_launch_home`` and ``store.scope.profile_dir``)
     differ by exactly one ``resolve()``, so both spellings are busted. Cheap: the
-    next poll rebuilds synchronously (the missing-entry path never stale-serves)."""
+    next poll rebuilds synchronously (the missing-entry path never stale-serves).
+    The sidebar's per-profile slices key the same way (home first) and are busted
+    per-home; its ASSEMBLED entries are fan-outs over every profile, so no key
+    carries a home prefix — the write clears them wholesale, the same cost the
+    dashboard mutation reset already pays per write (mutations are rare next to the
+    poll storm; one recompute per mutation is the whole cost)."""
     path = Path(profile_home)
     for spelling in dict.fromkeys((str(path), str(path.resolve()))):
         PROJECTS_TREE.bust(spelling)
+        SIDEBAR_SLICES.bust(spelling)
+    SIDEBAR.clear()
