@@ -1,0 +1,11 @@
+name: kanban-gate-pager
+version: 1.0.0
+description: "Page Evan on Matrix for every kanban gate event that waits on a human: needs_input/capability blocks, breaker trips (gave_up), block loops and review requests addressed to him. Line 1 is the bare @evan MXID so the phone actually notifies; one page per card per gate entry, never one per tick; dependency waits never page."
+author: "Evan Light (elight)"
+license: MIT
+homepage: "https://github.com/elight/hermes-agent/tree/t_89330a9a-matrix-gate-pager/local-plugins/kanban-gate-pager"
+tags:
+  - kanban
+  - notifications
+provides_hooks:
+  - on_kanban_dispatch_tick
