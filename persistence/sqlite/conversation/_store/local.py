@@ -31,8 +31,10 @@ def retire_local_receipts(conn, session_ids):
     """Deletion fence half for owner receipts. A local creation policy carries the launch request
     (``request_json``: a cron fire's job and raw prompt), so it goes exactly when its route does:
     when the receipt's current physical target is deleted (a pruned reset ancestor whose logical
-    session lives on in a child keeps it). An API binding and the declared conversation key that
-    resolves to it go with their id, so that key starts a fresh session."""
+    session lives on in a child keeps it). An API binding, the declared conversation key that
+    resolves to it, and a legacy adoption binding go with their id, so that key starts a fresh
+    session and a deleted session leaves no receipt behind to be resurrected by a boot scan."""
+    from .local_migration import LEGACY_PREFIX
     targets = set(session_ids)
     if not targets:
         return
@@ -43,6 +45,7 @@ def retire_local_receipts(conn, session_ids):
     gone += [key for key, value in conn.execute('SELECT key,value FROM state_meta WHERE key GLOB ?',
                                                 (API_DECLARED_PREFIX + '*',)) if value in targets]
     gone += [API_BINDING_PREFIX + sid for sid in targets]
+    gone += [LEGACY_PREFIX + sid for sid in targets]
     conn.executemany('DELETE FROM state_meta WHERE key=?', [(key,) for key in gone])
 
 

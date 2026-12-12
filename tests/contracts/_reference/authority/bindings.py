@@ -391,7 +391,12 @@ class InMemorySessionBindingRepository(ApiBindingVerbs, LineageWriteVerbs):
                 continue
             owner, target = key[len(RECEIPT_PREFIX):], _policy_target(raw)
             row = sessions.get(target) if isinstance(target, str) else None
-            if (row is None or row["ended_at"] is None or row["end_reason"] == "compression"
+            # Exact parity with the SQLite _BOOT_RECEIPTS_SQL: a decided target whose row is gone
+            # (deleted session) never boots on its row status; a receipt that decides no target
+            # fails open per contract (its own reads refuse it); unsettled input and a stored
+            # close keep a receipt bootable regardless of the row.
+            if (not isinstance(target, str)
+                    or (row is not None and (row["ended_at"] is None or row["end_reason"] == "compression"))
                     or any(a["target_session_id"] == owner and a["status"] in ("queued", "started", "unknown") for a in admissions)
                     or VIEWER_CLOSE_PREFIX + owner in meta):
                 kept.append(SessionId(owner))
