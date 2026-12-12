@@ -1747,15 +1747,19 @@ def _is_shell_token_spliced_gateway_lifecycle(command: str) -> bool:
     Delegates to ``cron.lifecycle_guard`` (shlex-tokenized, anchored on a hermes-gateway
     identifier). Runs last so an ordinary pattern match keeps its more specific reason; this layer
     only prompts — the non-bypassable block still lives in ``cron.lifecycle_guard``.
+    The delegated scan is the data-exempted one: a SQL literal or ``--body`` value that merely
+    CARRIES the token pair is inert data, and refusing it here while the hard block below passes
+    it makes the approval layer the strictest voice on the same command (measured false refusals,
+    2026-12-01: read-only sqlite SELECT and kanban card filing both refused from -q sessions).
 
     ``_normalize_command_for_detection`` strips backslash escapes, so ``kick\\start`` already reaches the
     launchctl pattern above. See #80269.
     """
     try:
-        from cron.lifecycle_guard import contains_gateway_lifecycle_command
+        from cron.lifecycle_guard import contains_executed_gateway_lifecycle_command
     except Exception:
         return False
-    return contains_gateway_lifecycle_command(command)
+    return contains_executed_gateway_lifecycle_command(command)
 
 
 def _upload_flag_owner_ranges(command: str) -> tuple[list[int], list[int]]:
