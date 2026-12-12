@@ -99,7 +99,7 @@ def _spawn_refresh(refresh: Callable[[], None]) -> None:
     by the per-key refresh locks (at most one in flight per key) and the cache's own
     entry bound — the roster t_defe0b51 shape. Tests replace this seam to run the leg
     inline."""
-    threading.Thread(target=refresh, name="session-list-cache-refresh", daemon=True).start()
+    threading.Thread(target=refresh, name="session-list-cache-refresh", daemon=True).start()  # health: allow HX012 -- caller-carried scope would race the explicit bind every refresh closure performs; the leg binds its owning home itself
 
 # Sized like the sidebar's caches (32 assembled responses; its per-profile cache caps at
 # 256 slices — ours holds up to ``limit + offset`` rows per entry, so it is capped
@@ -278,7 +278,7 @@ class ResponseCache:
                 if current is None:
                     return  # never cache what the signatures cannot vouch for
                 self._store_if_current(key, current, copy.deepcopy(payload), epoch)
-            except Exception:
+            except Exception:  # health: allow BLE001 -- deliberate background boundary: the stale entry keeps serving and the next poll retries; the full traceback is logged below
                 _log.exception("session-list cache background refresh failed for %r", key)
             finally:
                 slot.release()
