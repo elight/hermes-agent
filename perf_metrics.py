@@ -51,6 +51,7 @@ from __future__ import annotations
 import bisect
 import logging
 import os
+import provider_lock_metrics
 import sys
 import threading
 import time
@@ -322,6 +323,7 @@ def render() -> str:
     (tests, diagnostics) renders ``proc="none"``, which never reaches a scraped file
     because :func:`start_writer` refuses to spawn a writer there.
     """
+    global _FAILED
     proc = resolve_identity() or "none"
     proc_label = f'{{proc="{_esc(proc)}"}}'
     with _LOCK:
@@ -348,6 +350,14 @@ def render() -> str:
                             for name, value in zip(("proto", "surface", "op", "proc"),
                                                    key + (proc,)))
             out.append(f"hermes_perf_events_total{{{base}}} {_EVENTS[key]}")
+        # Provider-path breaker state (t_d5ba90d8): family render + catch live on either
+        # side of this one call — provider_lock_metrics reads the lock files, perf_metrics
+        # owns the single last-resort boundary so a dead lock layer still ships the perf
+        # registry and counts its own failure into the visible channel below.
+        try:
+            out.extend(provider_lock_metrics.render_lines(proc=proc))
+        except Exception:  # health: allow BLE001 -- last-resort boundary (rpc_metrics doctrine): a lock read must never fail the registry
+            _FAILED += 1
         out.append("# HELP hermes_perf_metrics_last_write_timestamp_seconds Unix time of "
                    "this process's last textfile write. Going STALE means the writer died — "
                    "a different failure than 'flat traffic' (hermes_gateway_cgroup_metrics_"
