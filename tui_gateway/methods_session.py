@@ -329,14 +329,18 @@ def _create_session(rid, params: dict, *, copy_parent_history: bool = False) -> 
                  "profile_name": _response_profile_name(profile)}})
 
 
-def _bust_tree_cache(params: dict) -> None:
+def _bust_tree_cache(params: dict, *, profile_home=None) -> None:
     """A tree-shape mutation just committed IN this process: drop the affected
     profile's ``projects.tree`` cache entries during this same request (t_2e52e27b
     hard requirement #2) — Vory's write path cannot tolerate a tree render fighting
     the write that just returned success. The next poll rebuilds synchronously (the
-    missing-entry path never stale-serves)."""
+    missing-entry path never stale-serves). Session-scoped handlers pass
+    ``profile_home`` = the live session's home: that is the store the write landed
+    in, which under multiplex is not what the params/launch resolution picks."""
     from tui_gateway.session_list_cache import bust_profile_tree
-    bust_profile_tree(_profile_home((params.get("profile") or "").strip() or None) or _launch_home())
+    bust_profile_tree(profile_home
+                      or _profile_home((params.get("profile") or "").strip() or None)
+                      or _launch_home())
 
 
 @method("session.create")
@@ -1113,6 +1117,12 @@ def _(rid, params: dict, session: dict, persistence) -> dict:
         except Exception as e:
             return _err(rid, 5007, str(e))
         session["pending_title"] = value if pending else None
+        # title is tree content (the tree's session rows carry it): the rename must
+        # bust like every other tree-shape mutation this process commits (t_2e52e27b
+        # hard requirement #2, review r1) — the next poll shows the new title. The
+        # session's own home, not the params resolution: that is the store set_title
+        # wrote through (_session_db is profile-aware; multiplex serves several homes).
+        _bust_tree_cache(params, profile_home=session.get("profile_home"))
         result = {"pending": pending, "title": value}
     _emit_session_info_for_session(params.get("session_id", ""), session)
     return _ok(rid, result)

@@ -93,13 +93,17 @@ def _seed_session(home: Path, session_id: str, cwd: Path) -> None:
         seed_messages(db, session_id, {"role": "user", "content": f"hello from {session_id}"})
 
 
-def _tree_session_ids(payload) -> set:
-    """Session ids the tree surfaces: the per-project previews (lanes carry no rows
-    on this hydrate=False path) plus any lane rows."""
-    return {s["id"] for p in payload["projects"]
+def _tree_session_rows(payload) -> dict:
+    """The session rows the tree surfaces, by id: the per-project previews (lanes carry
+    no rows on this hydrate=False path) plus any lane rows."""
+    return {s["id"]: s for p in payload["projects"]
             for s in (p.get("previewSessions") or [])
             + [s for r in p.get("repos") or [] for g in r.get("groups") or []
                for s in g.get("sessions") or []]}
+
+
+def _tree_session_ids(payload) -> set:
+    return set(_tree_session_rows(payload))
 
 
 def _settle_store(home: Path) -> None:
@@ -259,6 +263,35 @@ def test_session_archive_shows_on_the_next_poll(tmp_path, monkeypatch):
         second = _call("projects.tree", {"session_limit": 50})
         assert len(builds) == 2
         assert "s1" not in _tree_session_ids(second)
+
+
+def test_session_title_rename_shows_on_the_next_poll(tmp_path, monkeypatch):
+    """Review r1 finding 1: ``title`` IS tree content (the live fleet ROWKEYS carry it),
+    so the legacy direct-RPC rename surface must bust the same request like every other
+    tree-shape mutator (t_2e52e27b hard requirement #2). The canonical ``session.mutate``
+    rename already busted via ``_TREE_SHAPE_OPS``; ``session.title`` was the hole."""
+    home = tmp_path / "launch"
+    home.mkdir(parents=True)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _seed_session(home, "s1", repo)
+
+    with _serving_launch_profile(home, monkeypatch) as builds:
+        first = _call("projects.tree", {"session_limit": 50})
+        assert _tree_session_rows(first)["s1"]["title"] != "Renamed"
+
+        # session.title is session-scoped: it resolves the LIVE runtime id. Same
+        # injection seam as test_tui_gateway_server's title tests — the write below
+        # still goes through the real persistence into the store the tree reads.
+        server._sessions["s1"] = {"session_key": "s1"}
+        try:
+            _call("session.title", {"session_id": "s1", "title": "Renamed"})
+        finally:
+            server._sessions.pop("s1", None)
+
+        second = _call("projects.tree", {"session_limit": 50})
+        assert len(builds) == 2  # the bust forces a synchronous rebuild inside the poll
+        assert _tree_session_rows(second)["s1"]["title"] == "Renamed"
 
 
 def test_tree_treats_an_unopenable_profile_store_as_transient(tmp_path, monkeypatch):
