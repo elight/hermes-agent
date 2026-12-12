@@ -761,6 +761,7 @@ gateway:
     steered_tail: ". Jou boodskap kom na die volgende gereedskapsoproep aan."
     redirected_head: "↪ Huidige lopie herlei"
     redirected_tail: ". Ek sal aanpas volgens jou korreksie."
+    ack_destination: " in {destination}"
     subagent_working_head: "⏳ Subagent werk"
     compressing_head: "⏳ Konteks word saamgepers"
     queued_head: "⏳ In die tou vir die volgende beurt"
