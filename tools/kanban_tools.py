@@ -13,6 +13,7 @@ import logging
 import os
 import time
 from contextlib import ExitStack, contextmanager
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 from agent.delegation_context import owned_kanban_task
@@ -325,13 +326,83 @@ def _require_orchestrator_tool(tool_name: str) -> None:
             "kanban_heartbeat, or kanban_comment for their assigned task.")
 
 
+def _pinned_board_label(kb, pinned_path: Path) -> str:
+    """Best-effort slug for the board a fenced worker is pinned to: the
+    dispatcher's ``HERMES_KANBAN_BOARD`` injection, else derived from the
+    pinned DB path (``<boards>/<slug>/kanban.db`` / the default board file).
+    Falls back to quoting the path — the honest label beats a guessed slug."""
+    slug = (os.environ.get("HERMES_KANBAN_BOARD") or "").strip()
+    if slug:
+        return slug
+    try:
+        if pinned_path.parent.parent == kb.boards_root():
+            return pinned_path.parent.name
+        if pinned_path == kb.kanban_home() / "kanban.db":
+            return kb.DEFAULT_BOARD
+    except Exception:  # pragma: no cover - label derivation must never mask the fence
+        logger.debug("pinned board label derivation failed", exc_info=True)
+    return f"the board pinned by HERMES_KANBAN_DB ({pinned_path})"
+
+
+def _refuse_fenced_cross_board_arg(kb, board: Optional[str]) -> None:
+    """Refuse an explicit ``board=`` that points away from a fenced caller's
+    pinned board, and say why (card t_1da3efda).
+
+    The resolver deliberately keeps resolving fenced callers (dispatched
+    workers, delegated children) through the ``HERMES_KANBAN_DB`` pin even when
+    they pass ``board=<other>`` — that pin IS the dispatcher's board isolation
+    (PR#131913 side-effect screen, pinned UNEDITED by
+    tests/hermes_cli/test_kanban_board_path_priority.py). What must never
+    happen is answering from the pinned board with "task <id> not found": the
+    card exists on <other>; the lookup never went there. Fail fast instead,
+    naming the fence, the pinned board, and the sanctioned relay routes. This
+    closes no door — cross-board enablement is a separate ruling (Option 3 of
+    Evan's 2026-11-29 ruling)."""
+    if board is None or not str(board).strip():
+        return
+    # Same validation, same order as the resolver's own slug check: a malformed
+    # slug must keep raising the same ValueError before anything else can fire.
+    slug = kb._normalize_board_slug(board)
+    if slug is None:
+        return
+    # Mirror the resolver's condition exactly: the explicit slug is ignored only
+    # when a path pin exists AND this execution is fenced. Without the pin the
+    # slug genuinely resolves — no fence conflict to report.
+    if not (os.environ.get("HERMES_KANBAN_DB") or "").strip():
+        return
+    from agent.delegation_context import explicit_board_intent_is_pinned
+    if not explicit_board_intent_is_pinned():
+        return
+    opened = kb.kanban_db_path(board=slug)  # frozen: the pinned path for fenced callers
+    wanted = (kb.kanban_home() / "kanban.db" if slug == kb.DEFAULT_BOARD
+              else kb.board_dir(slug) / "kanban.db")
+    if opened == wanted or opened.resolve() == wanted.resolve():
+        return  # explicit board IS the pinned board: caller and resolver agree
+    pinned = _pinned_board_label(kb, opened)
+    raise _Reject(
+        f"kanban tool refused: this session is fenced to board '{pinned}' by the "
+        f"dispatcher (HERMES_KANBAN_TASK / delegation pin), so board={slug!r} "
+        f"cannot be served here — every kanban_* call resolves through the "
+        f"pinned board, and this call never went to {slug!r}. This is not a "
+        "missing card. Sanctioned routes: put the handoff content on your OWN "
+        "card (kanban_comment / kanban_create on your board) and have the "
+        "orchestrator or ops relay it; audited cross-board comments come "
+        "separately under Evan's 2026-11-29 ruling (Option 3; island-of-misfit-"
+        "cards t_896ec2f8 / elight/hermes-agent PR #72) and are not wired into "
+        "this tool yet. Never unset HERMES_KANBAN_* env vars to escape the fence.")
+
+
 @contextmanager
 def _board(board: Optional[str], *, quiet_close: bool = False):
     """``with _board(slug) as (kb, conn)``; lazy import so the module loads in non-kanban
     contexts. ``board=None`` keeps the env/symlink resolution chain; an explicit slug
-    overrides it per call. ``quiet_close`` swallows close() errors (best-effort bridges)."""
+    overrides it per call. ``quiet_close`` swallows close() errors (best-effort bridges).
+    An explicit slug that names a board OTHER than a fenced caller's pinned board
+    is refused here, centrally — the resolver keeps the pin, so a per-handler
+    lookup would only produce a false "not found" (see _refuse_fenced_cross_board_arg)."""
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as kbc
+    _refuse_fenced_cross_board_arg(kb, board)
     conn = kbc.connect(board=board)
     try:
         yield kb, conn
