@@ -169,16 +169,24 @@ def reap_run_jobs(
     still-current run under their cap are never touched.
     """
     from tools.process_registry_run_jobs import kill_run_job_record
+    from hermes_cli import kanban_db as _kb
 
     if homes is None:
         from hermes_constants import get_hermes_home
 
         homes = [get_hermes_home()]
     now = time.time()
-    # The connection's authority. Entries must name this board (or no board at
-    # all is not trusted): a stamp from another board's namespace proves
-    # nothing to this DB, and guessing would burn a live job.
-    want_board = board if board is not None else "default"
+    # The connection's board, resolved through the SAME expression the spawn uses
+    # to stamp ``HERMES_KANBAN_BOARD`` (``_default_spawn`` in ``__init__``): an
+    # explicit slug first, else the tick's board authority (scoped override ->
+    # ``HERMES_KANBAN_BOARD`` -> ``kanban/current`` -> ``default``). A literal
+    # "default" here made a board=None tick (``hermes kanban dispatch``, no
+    # ``--board``) blind to the very workers that tick had just stamped for the
+    # named board. Entries must still name this board exactly — an entry naming
+    # no board is not trusted: a stamp from another board's namespace proves
+    # nothing to this DB, and run ids are per-board, so guessing would burn a
+    # live job whose run merely shares a number with one of ours.
+    want_board = _kb._normalize_board_slug(board) or _kb.get_current_board()
 
     stamped: list[dict] = []
     for entry in iter_registry_entries(list(homes)):
@@ -207,8 +215,6 @@ def reap_run_jobs(
             groups.setdefault(str(entry.get("kanban_task_id")), []).append(entry)
     if not groups:
         return []
-
-    from hermes_cli import kanban_db as _kb
 
     with _kb.write_txn(conn):
         for task_id, entries in groups.items():
