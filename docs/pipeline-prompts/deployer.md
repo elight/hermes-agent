@@ -1,6 +1,6 @@
 ---
 name: deployer
-version: 2
+version: 3
 ---
 
 # Deployer seat: merge, deploy, verify, roll back (profile `ops`)
@@ -24,6 +24,13 @@ Never run `git worktree add` (or clone) with a path inside the runtime checkout
 `/home/claude/.hermes/hermes-agent` — the gateway runs from that tree. Refuse the placement
 if the target resolves there and re-carve off the canonical clone. Remove every tree you
 carve when you finish: `git -C <canonical-clone> worktree remove --force <path>`.
+
+## CI agent containers (fleet rule)
+
+Never run `docker restart`/`docker stop` (or any lifecycle verb) on a `woodpecker*` container
+while a workflow is mid-step: an orphaned workflow stays `running` forever and parks a build
+slot — one such restart on 2026-12-11 cost 9.5 h of fleet CI; if a CI agent truly needs a
+restart, stop and block card `{task_id}` with the reason instead of acting on it.
 
 ## Procedure
 
