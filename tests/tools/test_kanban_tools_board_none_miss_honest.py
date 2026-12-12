@@ -12,8 +12,9 @@ These tests pin the honest failure for the board=None lane — error text only.
 The resolver (``kanban_db_path`` / ``_board_path`` / ``get_current_board``)
 keeps byte-identical return values (its priority contract is frozen,
 unedited, by tests/hermes_cli/test_kanban_board_path_priority.py), the hint
-never fires for explicit-board misses, pinned sessions, or truly-nonexistent
-ids, and it never probes any other board's database.
+never fires for explicit-board misses, ``HERMES_KANBAN_BOARD``-selected
+lookups, pinned sessions, or malformed ids, and it never probes any other
+board's database.
 """
 from __future__ import annotations
 
@@ -188,6 +189,33 @@ def test_pinned_session_gets_no_hint(monkeypatch, tmp_path):
     ghost = "t_deadbeef"
     err = _error_of(kt._handle_comment({"task_id": ghost, "body": "hi"}))
     assert err == f"kanban_comment: unknown task {ghost}", err
+
+
+def test_env_selected_board_gets_no_hint(monkeypatch, tmp_path):
+    """Control leg: ``HERMES_KANBAN_BOARD`` outranks the pointer file in
+    ``get_current_board``, so a miss in that lane was NOT chosen by the pointer
+    — and the pointer here names another LIVE board (board-b), which any
+    fallback sentence would falsely deny. The env selection is caller intent:
+    wording stays byte-identical to main."""
+    kb, _tid_a, pointer = _two_boards_with_pointer_on_b(monkeypatch, tmp_path)
+    monkeypatch.setenv("HERMES_KANBAN_BOARD", "board-a")
+
+    # A real card that exists — on the board the pointer names, NOT the one
+    # the env selects: the honest pointer story would be tempting and wrong.
+    from hermes_cli import kanban_db_connect as kbc
+    conn = kbc.connect(board="board-b")
+    try:
+        tid_b = kb.create_task(conn, title="card on B2", assignee="ops",
+                               workspace_kind="scratch")
+    finally:
+        conn.close()
+
+    from tools import kanban_tools as kt
+    err = _error_of(kt._handle_comment({"task_id": tid_b, "body": "hi"}))
+    assert err == f"kanban_comment: unknown task {tid_b}", err
+    show_err = _error_of(kt._handle_show({"task_id": tid_b}))
+    assert show_err == f"task {tid_b} not found", show_err
+    assert str(pointer) not in err and str(pointer) not in show_err
 
 
 def test_missing_pointer_falls_through_honestly(monkeypatch, tmp_path):

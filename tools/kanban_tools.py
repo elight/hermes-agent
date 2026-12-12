@@ -467,7 +467,9 @@ def _honest_board_miss(kb, exc: BaseException, board: Optional[str]) -> Optional
     searched and the card is not on it". Fires ONLY when the call expressed no
     explicit board, no scoped ``--board`` context, no ``HERMES_KANBAN_DB`` pin
     (a pinned caller's miss is already an honest miss on its pinned board, and
-    the gate keeps existence information from leaking through a new door), and
+    the gate keeps existence information from leaking through a new door), no
+    ``HERMES_KANBAN_BOARD`` env selection (it outranks the pointer in
+    ``get_current_board``, so the pointer's story would not be true), and
     no delegation fence. It NEVER probes another board's database or claims
     where the card might be: it names only what the failed lookup already
     knew — the searched slug, the pointer file that selected it (when it did),
@@ -479,6 +481,13 @@ def _honest_board_miss(kb, exc: BaseException, board: Optional[str]) -> Optional
     if board is not None and str(board).strip():
         return None
     if (os.environ.get("HERMES_KANBAN_DB") or "").strip():
+        return None
+    # ``HERMES_KANBAN_BOARD`` OUTRANKS the pointer file in ``get_current_board``,
+    # so a miss in that lane was not selected by the pointer — and the pointer
+    # may well name another LIVE board, which would make any fallback sentence
+    # about it false. The env selection is the caller's own intent, the same
+    # class as an explicit ``board=``: nothing here may rewrite its wording.
+    if (os.environ.get("HERMES_KANBAN_BOARD") or "").strip():
         return None
     # A scoped --board context (CLI / dashboard) is explicit intent, not this lane.
     override = getattr(kb, "_CURRENT_BOARD_OVERRIDE", None)
