@@ -449,6 +449,10 @@ class SQLiteSessionRepository:
                 ) VALUES (?, ?, ?, ?, ?, ?)""",
                 (session_id, source, model, json.dumps(model_config) if model_config else None,
                  system_prompt, time.time()))
+            # 8915 v3 membership tap: a row is born (the API server's create path).
+            # A title-collision undo below leaves one stray tombstone beside a row
+            # that no longer exists — harmless: the consume refetch finds nothing.
+            holder.note_list_mutation(session_id)
             if title is not None:
                 clean_title = sanitize_title(str(title))
                 if clean_title:
