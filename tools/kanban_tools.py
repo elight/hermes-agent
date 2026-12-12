@@ -11,6 +11,7 @@ import functools
 import json
 import logging
 import os
+import re
 import time
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
@@ -392,6 +393,115 @@ def _refuse_fenced_cross_board_arg(kb, board: Optional[str]) -> None:
         "this tool yet. Never unset HERMES_KANBAN_* env vars to escape the fence.")
 
 
+# The two miss phrasings a kanban_* lookup yields when the id is not on the
+# board it queried: kernel-side ``ValueError("unknown task <id>")``
+# (``kanban_db._require_task`` et al.) and tool-layer ``task <id> not found``
+# (``_existing_task``). The id must be well-formed (``_new_task_id`` =
+# ``t_`` + 8 hex): a malformed id cannot name a card on ANY board, so a bare
+# miss is already honest for it and the hint stays off. The plural
+# ``unknown task(s): a, b`` (``kanban_db.link_tasks``) deliberately does not
+# match — a list of ids has no single-board story; everything else passes
+# through untouched.
+_TASK_MISS_RE = re.compile(r"(?:\bunknown task |\btask )t_[0-9a-f]{8}(?![0-9a-f])")
+
+
+def _plain_miss_message(exc: BaseException) -> Optional[str]:
+    """The miss text of ``exc`` in its OWN lane's wording, or None if ``exc``
+    is not a task-miss. A ``_Reject`` already carries a finished ``tool_error``
+    payload, so its plain message has to be read back out of the JSON; a kernel
+    ``ValueError`` carries the text directly. Both are returned WITHOUT the
+    decorator's tool-name prefix so the re-raised error keeps byte-identical
+    base wording plus the suffix."""
+    plain: Optional[str] = None
+    if isinstance(exc, _Reject):
+        try:
+            payload = json.loads(exc.args[0])
+        except (IndexError, TypeError, ValueError):
+            return None
+        if isinstance(payload, dict) and isinstance(payload.get("error"), str):
+            plain = payload["error"]
+    elif isinstance(exc, ValueError):
+        plain = str(exc)
+    if plain is None or not _TASK_MISS_RE.search(plain):
+        return None
+    return plain
+
+
+def _pointer_names_board(kb, slug: str) -> bool:
+    """True when the ``<home>/kanban/current`` file names ``slug``. The file is
+    read with the same utf-8-sig tolerance as ``get_current_board``; a stale or
+    tombstoned slug can never equal a slug the resolver actually returned, so
+    this mirrors "the pointer selected the board that was searched"."""
+    try:
+        pointer = kb.current_board_path()
+        if not pointer.exists():
+            return False
+        return kb._normalize_board_slug(
+            pointer.read_text(encoding="utf-8-sig").strip()) == slug
+    except (OSError, ValueError):
+        return False
+
+
+def _board_miss_suffix(kb) -> str:
+    """The honest tail: the one board searched, what selected it, the remedy."""
+    slug = kb.get_current_board()  # frozen resolver: the slug just searched
+    pointer = kb.current_board_path()
+    if _pointer_names_board(kb, slug):
+        source = f"chosen by {pointer} because no board= was passed"
+    else:
+        source = (f"the machine default board; no board= was passed and {pointer} "
+                  "does not name a live board")
+    return (
+        f" — this was a lookup miss on board '{slug}' only ({source}); "
+        "pass board=<slug> to search another board. Nothing else was searched "
+        "and nothing is claimed about where the card is.")
+
+
+def _honest_board_miss(kb, exc: BaseException, board: Optional[str]) -> Optional[BaseException]:
+    """Re-raise-ready honest variant of a board=None task-miss (card t_daf908d9),
+    or None when ``exc`` must pass through untouched.
+
+    A board-less call answers from whatever the machine-global
+    ``<home>/kanban/current`` pointer names, so a bare "unknown task <id>" reads
+    like the card exists nowhere when the honest sentence is "board B was
+    searched and the card is not on it". Fires ONLY when the call expressed no
+    explicit board, no scoped ``--board`` context, no ``HERMES_KANBAN_DB`` pin
+    (a pinned caller's miss is already an honest miss on its pinned board, and
+    the gate keeps existence information from leaking through a new door), no
+    ``HERMES_KANBAN_BOARD`` env selection (it outranks the pointer in
+    ``get_current_board``, so the pointer's story would not be true), and
+    no delegation fence. It NEVER probes another board's database or claims
+    where the card might be: it names only what the failed lookup already
+    knew — the searched slug, the pointer file that selected it (when it did),
+    and the ``board=<slug>`` remedy. The original text is kept verbatim as the
+    prefix and the exception CLASS is preserved, so each lane's existing wording
+    (decorator tool-name prefix included) is unchanged. Resolver return values
+    stay byte-identical: this is error text only.
+    """
+    if board is not None and str(board).strip():
+        return None
+    if (os.environ.get("HERMES_KANBAN_DB") or "").strip():
+        return None
+    # ``HERMES_KANBAN_BOARD`` OUTRANKS the pointer file in ``get_current_board``,
+    # so a miss in that lane was not selected by the pointer — and the pointer
+    # may well name another LIVE board, which would make any fallback sentence
+    # about it false. The env selection is the caller's own intent, the same
+    # class as an explicit ``board=``: nothing here may rewrite its wording.
+    if (os.environ.get("HERMES_KANBAN_BOARD") or "").strip():
+        return None
+    # A scoped --board context (CLI / dashboard) is explicit intent, not this lane.
+    override = getattr(kb, "_CURRENT_BOARD_OVERRIDE", None)
+    if override is not None and (override.get() or "").strip():
+        return None
+    if _is_delegated_child_context():
+        return None
+    plain = _plain_miss_message(exc)
+    if plain is None:
+        return None
+    augmented = plain + _board_miss_suffix(kb)
+    return _Reject(augmented) if isinstance(exc, _Reject) else ValueError(augmented)
+
+
 @contextmanager
 def _board(board: Optional[str], *, quiet_close: bool = False):
     """``with _board(slug) as (kb, conn)``; lazy import so the module loads in non-kanban
@@ -399,13 +509,21 @@ def _board(board: Optional[str], *, quiet_close: bool = False):
     overrides it per call. ``quiet_close`` swallows close() errors (best-effort bridges).
     An explicit slug that names a board OTHER than a fenced caller's pinned board
     is refused here, centrally — the resolver keeps the pin, so a per-handler
-    lookup would only produce a false "not found" (see _refuse_fenced_cross_board_arg)."""
+    lookup would only produce a false "not found" (see _refuse_fenced_cross_board_arg).
+    A task-miss raised from the body in the board=None lane gets the searched board
+    named, centrally (see _honest_board_miss)."""
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as kbc
     _refuse_fenced_cross_board_arg(kb, board)
     conn = kbc.connect(board=board)
     try:
         yield kb, conn
+    except Exception as exc:
+        # Error TEXT ONLY: the resolver's return values are frozen. This decorates
+        # the message a board=None task-miss yields with what the failed lookup
+        # already knew; anything that is not a task-miss passes through untouched.
+        augmented = _honest_board_miss(kb, exc, board)
+        raise (augmented if augmented is not None else exc) from exc
     finally:
         try:
             conn.close()
