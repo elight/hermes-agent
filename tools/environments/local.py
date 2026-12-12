@@ -1066,6 +1066,19 @@ def _leader_is_ours(pgid, expected_start) -> bool:
         return True
 
 
+def _reap_own_child(proc) -> None:
+    """Wait-without-blocking our own direct child so an already-exited command
+    stops being a ``Z (zombie)``.  Reaping is NOT signalling: ``waitpid()`` on a
+    PID we spawned can only ever collect OUR child (a recycled PID is not ours,
+    so the kernel answers ECHILD), which is why the #43044 PID-reuse guard —
+    built to stop us *signalling* a recycled PGID — must never gate this call.
+    Without it, a command that exited just before its kill is left a zombie
+    until this process dies, leaking PID slots under long-lived hosts
+    (gateway, dashboard, card-worker brokers)."""
+    with contextlib.suppress(OSError):
+        proc.poll()
+
+
 def _kill_process_group_posix(proc) -> None:
     """TERM the group, wait, KILL, then sweep setsid escapees. Descendants are
     snapshotted BEFORE the first signal — once the wrapper dies they reparent to
@@ -1092,6 +1105,10 @@ def _kill_process_group_posix(proc) -> None:
         except Exception:
             pass
         _sweep_escaped_descendants(descendants, pgid)
+        # The guard refuses to SIGNAL, never to REAP: our own child may already
+        # have exited (the common case — a command that raced its kill), and
+        # abandoning it here is what leaks `[python3] <defunct>` zombies.
+        _reap_own_child(proc)
         return
     try:  # psutil children snapshot; empty on any failure (must never break the kill)
         import psutil
@@ -1108,7 +1125,9 @@ def _kill_process_group_posix(proc) -> None:
             if not _wait_for_group_exit(proc, pgid, 1.0):
                 if not _leader_is_ours(pgid, expected_start):
                     # Leader exited during the grace window; do not escalate to
-                    # SIGKILL on a possibly-recycled PGID.
+                    # SIGKILL on a possibly-recycled PGID. Reaping our own child
+                    # stays safe and required even here (see _reap_own_child).
+                    _reap_own_child(proc)
                     return
                 os.killpg(pgid, signal.SIGKILL)  # windows-footgun: ok — POSIX only (see _IS_WINDOWS gate in caller)
                 _wait_for_group_exit(proc, pgid, 2.0)
@@ -1124,6 +1143,10 @@ def _kill_process_group_posix(proc) -> None:
             # PIDs instead so a live child (a group we may not signal) cannot outlive us.
             _kill_known_pids(proc, descendants)
     _sweep_escaped_descendants(descendants, pgid)
+    # Every fall-through route (own-group PID kill, EPERM zombie group, ESRCH)
+    # leaves here too; a no-op when a wait above already reaped, the belt when
+    # it did not.
+    _reap_own_child(proc)
 
 
 def _kill_known_pids(proc, descendants) -> None:
