@@ -261,6 +261,28 @@ def test_session_archive_shows_on_the_next_poll(tmp_path, monkeypatch):
         assert "s1" not in _tree_session_ids(second)
 
 
+def test_tree_treats_an_unopenable_profile_store_as_transient(tmp_path, monkeypatch):
+    """Parity (t_2e52e27b hard requirement #3): the old seam answered an unopenable
+    profile store with the transient empty-tree payload (``_profile_db`` caught the
+    open failure and yielded None; the desktop reads that as ``not ready yet``).
+    The browse-reader swap raises the typed ``StoreUnavailable`` — same bucket: a
+    transient error shape, never an RPC error, and never cached (the signature
+    cannot vouch for a store it could not open)."""
+    launch_home = tmp_path / "launch"
+    launch_home.mkdir()
+    ghost_home = tmp_path / "homes" / "ghost"
+    ghost_home.mkdir(parents=True)  # a real profile dir with NO state.db
+    monkeypatch.setattr(
+        "hermes_cli.profiles.get_profile_dir",
+        lambda name: ghost_home if name == "ghost" else tmp_path / "homes" / "missing" / name,
+    )
+
+    with _serving_launch_profile(launch_home, monkeypatch):
+        result = _call("projects.tree", {"profile": "ghost", "session_limit": 50})
+        assert result == {"projects": [], "active_id": None, "scoped_session_ids": []}
+        assert not slc.PROJECTS_TREE._entries  # a transient answer is never cached
+
+
 def test_tree_cold_and_warm_payloads_are_identical(tmp_path, monkeypatch):
     """Parity (t_2e52e27b hard requirement #3): the cache MEMOIZES, never transforms —
     the warm payload must be equal to the cold one, key for key."""
