@@ -2,6 +2,11 @@
 the deployer seat instead of completing it, and a ``pr-merged`` contract only
 completes once GitHub reports the named PR's ``mergedAt`` non-null.
 
+The hand-off lane is gated on the card carrying a PR-shaped contract
+(``pr-merged``, ``OWNER/REPO``, or an exact PR URL): a ``local-only`` card
+has no PR for ops to merge, so its review completion stays terminal
+(t_d182d502).
+
 Fixture model follows ``test_kanban_review_lifecycle_complete.py``. The seat
 table itself lives in the base-home config; tests redirect
 ``reviewer_roles.base_home_config_path`` at a tmp file so nothing here ever
@@ -66,9 +71,14 @@ def _payload(ev):
     return json.loads(p) if isinstance(p, str) else (p or {})
 
 
-def _claimed_review(conn, *, title="Ship the thing"):
-    """builder implements -> review requested -> reviewer claims (running)."""
-    tid = kb.create_task(conn, title=title, assignee="builder")
+def _claimed_review(conn, *, title="Ship the thing", completion_contract="local-only"):
+    """builder implements -> review requested -> reviewer claims (running).
+
+    ``completion_contract`` defaults to the production default (a bare card is
+    local-only); seat-chain tests must name their PR contract explicitly
+    (t_d182d502: only PR-shaped cards may enter the deployer lane)."""
+    tid = kb.create_task(conn, title=title, assignee="builder",
+                         completion_contract=completion_contract)
     kb.add_comment(conn, tid, "builder", "deliverable: none")
     kb.claim_task(conn, tid, claimer="builder:1")
     task = kb.get_task(conn, tid)
@@ -128,7 +138,7 @@ def test_without_seat_table_reviewer_completion_is_terminal(conn, no_seat):
 
 
 def test_verdict_go_hands_off_to_deployer(conn, seat):
-    tid, run_id = _claimed_review(conn)
+    tid, run_id = _claimed_review(conn, completion_contract="pr-merged")
     summary = "[principal-engineer] VERDICT: go\nAll acceptance criteria verified green."
     assert kb.complete_task(conn, tid, summary=summary, expected_run_id=run_id) is True
     task = kb.get_task(conn, tid)
@@ -149,14 +159,14 @@ def test_verdict_go_hands_off_to_deployer(conn, seat):
 
 
 def test_approve_word_is_also_a_hand_off(conn, seat):
-    tid, run_id = _claimed_review(conn)
+    tid, run_id = _claimed_review(conn, completion_contract="pr-merged")
     summary = "[principal-engineer] VERDICT: approve\nshould-fix items filed as follow-ups."
     assert kb.complete_task(conn, tid, summary=summary, expected_run_id=run_id) is True
     assert kb.get_task(conn, tid).assignee == "ops"
 
 
 def test_missing_verdict_line_refuses_then_retry_lands(conn, seat):
-    tid, run_id = _claimed_review(conn)
+    tid, run_id = _claimed_review(conn, completion_contract="pr-merged")
     with pytest.raises(kb.DeployerSeatVerdictError) as exc:
         kb.complete_task(conn, tid, summary="All checks pass, ship it.",
                          expected_run_id=run_id)
@@ -172,7 +182,7 @@ def test_missing_verdict_line_refuses_then_retry_lands(conn, seat):
 
 
 def test_prose_mention_of_verdict_does_not_count(conn, seat):
-    tid, run_id = _claimed_review(conn)
+    tid, run_id = _claimed_review(conn, completion_contract="pr-merged")
     with pytest.raises(kb.DeployerSeatVerdictError):
         kb.complete_task(
             conn, tid,
@@ -182,14 +192,14 @@ def test_prose_mention_of_verdict_does_not_count(conn, seat):
 
 
 def test_wrong_tag_does_not_count(conn, seat):
-    tid, run_id = _claimed_review(conn)
+    tid, run_id = _claimed_review(conn, completion_contract="pr-merged")
     with pytest.raises(kb.DeployerSeatVerdictError):
         kb.complete_task(conn, tid, summary="[builder] VERDICT: go\nship",
                          expected_run_id=run_id)
 
 
 def test_nogo_refuses_and_request_changes_routes_to_author(conn, seat):
-    tid, run_id = _claimed_review(conn)
+    tid, run_id = _claimed_review(conn, completion_contract="pr-merged")
     with pytest.raises(kb.DeployerSeatVerdictError) as exc:
         kb.complete_task(
             conn, tid, summary="[principal-engineer] VERDICT: no-go\nmust-fix: red test",
@@ -214,14 +224,23 @@ def test_decider_ready_lane_run_is_not_a_review(conn, seat):
 
 
 def test_force_bypasses_the_seat(conn, seat):
-    tid, run_id = _claimed_review(conn)
-    assert kb.complete_task(conn, tid, summary="operator override",
+    """``force=True`` is the operator override on the seat fence itself. The
+    card is local-only with an explicit ``no-go`` first line — the strongest
+    seat refusal shape off the ship chain (see
+    test_local_only_explicit_nogo_still_refuses); force closes it anyway,
+    exactly the legacy terminal close. A PR-shaped card is NOT used here:
+    force skips the seat but not the PR-acceptance machinery, which owns that
+    lane separately."""
+    tid, run_id = _claimed_review(conn, title="Delete a local directory")
+    assert kb.complete_task(conn, tid,
+                            summary="[principal-engineer] VERDICT: no-go\n"
+                                    "operator rules the deletion accepted",
                             expected_run_id=run_id, force=True) is True
     assert kb.get_task(conn, tid).status == "done"
 
 
 def test_handoff_pr_url_recorded_in_metadata(conn, seat):
-    tid, run_id = _claimed_review(conn)
+    tid, run_id = _claimed_review(conn, completion_contract="pr-merged")
     assert kb.complete_task(
         conn, tid,
         summary=f"[principal-engineer] VERDICT: go\nShip {PR_URL}; green at head.",
@@ -229,6 +248,90 @@ def test_handoff_pr_url_recorded_in_metadata(conn, seat):
     raw_meta = kb.latest_run(conn, tid).metadata
     meta = json.loads(raw_meta) if isinstance(raw_meta, str) else (raw_meta or {})
     assert meta["deployer_handoff"]["pr_url"] == PR_URL
+
+
+# ------------------------------------------------- local-only: never in the chain
+
+
+def test_local_only_card_completes_without_deployer_handoff(conn, seat):
+    """t_d182d502 (live: t_68121194, t_f26e65f7). A ``local-only`` card has no
+    PR for the deployer seat to merge, so the ship chain must not claim it:
+    the decider's ``VERDICT: go`` review-lane completion closes the card
+    in place — no ``deployer_handoff`` event, no reassign, and therefore no
+    deployer run for the dispatcher to spawn. Before the fix this landed the
+    card on ``ops`` at ``ready`` with a merge leg that could never be
+    satisfied; only a prose override from the reviewer ever closed it."""
+    tid, run_id = _claimed_review(conn, title="Delete a local directory")
+    summary = "[principal-engineer] VERDICT: go\nApproved as-is; no deploy gate."
+    assert kb.complete_task(conn, tid, summary=summary, expected_run_id=run_id) is True
+    task = kb.get_task(conn, tid)
+    assert task.status == "done"
+    assert task.assignee == "principal-engineer"  # never left the reviewer's hands
+    assert _event(kb.list_events(conn, tid), "deployer_handoff") is None
+
+
+def test_local_only_review_completion_needs_no_verdict_line(conn, seat):
+    """The corollary pin: the verdict-line ritual is the deployer hand-off's
+    record — deploy_gate reads it off the board before merging. A local-only
+    card is outside the chain, so the decider closes it with ordinary prose
+    (t_d182d502: before the fix the same refusal fired here too, stranding
+    the card in ``running`` with nothing to hand off to — the same dead end,
+    one step earlier)."""
+    tid, run_id = _claimed_review(conn, title="Prune stale worktrees")
+    assert kb.complete_task(conn, tid, summary="Reviewed; pruned clean.",
+                            expected_run_id=run_id) is True
+    task = kb.get_task(conn, tid)
+    assert task.status == "done"
+    assert _event(kb.list_events(conn, tid), "deployer_handoff") is None
+    assert _event(kb.list_events(conn, tid), "deployer_handoff_refused") is None
+
+
+def test_local_only_explicit_nogo_still_refuses(conn, seat):
+    """Guard pin for the other side of the gate: being off the ship chain
+    relaxes the go-side ritual, never the no-go-side fence. A summary whose
+    first line is the reviewer's explicit ``VERDICT: no-go`` is a rejection,
+    not an approval — closing the card on it would complete work the reviewer
+    just refused. Refusal + ``kanban_request_changes`` redirect, card stays
+    ``running``."""
+    tid, run_id = _claimed_review(conn, title="Delete a local directory")
+    with pytest.raises(kb.DeployerSeatVerdictError) as exc:
+        kb.complete_task(
+            conn, tid,
+            summary="[principal-engineer] VERDICT: no-go\ndeleted the wrong dir",
+            expected_run_id=run_id)
+    assert "kanban_request_changes" in str(exc.value)
+    task = kb.get_task(conn, tid)
+    assert task.status == "running" and task.current_run_id == run_id
+    assert _event(kb.list_events(conn, tid), "deployer_handoff_refused") is not None
+
+
+def test_legacy_null_contract_stays_out_the_chain(conn, seat):
+    """Rows predating the ``completion_contract`` column carry NULL — an
+    unknown contract must never route into the deployer lane (fail-closed
+    away from the merge leg, the same polarity as validate_contract's
+    NULL -> local-only normalisation)."""
+    tid, run_id = _claimed_review(conn, title="Old card, no contract column value")
+    conn.execute("UPDATE tasks SET completion_contract = NULL WHERE id = ?", (tid,))
+    assert kb.complete_task(conn, tid, summary="Reviewed; fine as-is.",
+                            expected_run_id=run_id) is True
+    assert kb.get_task(conn, tid).status == "done"
+    assert _event(kb.list_events(conn, tid), "deployer_handoff") is None
+
+
+@pytest.mark.parametrize("contract", ["elight/hermes-agent", PR_URL])
+def test_publication_contracts_still_hand_off(conn, seat, contract):
+    """The gate admits every PR-shaped contract (ask: ``pr-merged``,
+    ``OWNER/REPO``, exact PR URL) — gating on the literal string
+    ``"pr-merged"`` would strand publication-contract cards exactly like
+    local-only cards were stranded, one lane over."""
+    tid, run_id = _claimed_review(conn, title="Ship behind the PR",
+                                  completion_contract=contract)
+    assert kb.complete_task(
+        conn, tid, summary="[principal-engineer] VERDICT: go\ngreen at head",
+        expected_run_id=run_id) is True
+    task = kb.get_task(conn, tid)
+    assert task.status == "ready" and task.assignee == "ops"
+    assert _event(kb.list_events(conn, tid), "deployer_handoff") is not None
 
 
 # ------------------------------------------------------------ pr-merged

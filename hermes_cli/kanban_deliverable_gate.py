@@ -122,6 +122,7 @@ def gate_deliverable(
     Raises :class:`NoDeliverableError` on refusal — before any state change.
     """
     from hermes_cli.kanban_db import write_txn  # lazy: kanban_db imports this module
+    from hermes_cli.kanban_pr_acceptance import is_pr_contract
 
     row = conn.execute(
         "SELECT status, body, workspace_path, current_run_id, started_at, created_at, "
@@ -129,8 +130,7 @@ def gate_deliverable(
     ).fetchone()
     if row is None or force:
         return metadata
-    contract = (row["completion_contract"] or "").strip()
-    if contract and contract != "local-only" and verb == "complete":
+    if is_pr_contract(row["completion_contract"]) and verb == "complete":
         # PR-acceptance contract: prepare_acceptance/record_acceptance own
         # this transition (exact-head CI evidence, else False + a retry
         # receipt) — a stronger, machine-verified requirement than the floor.

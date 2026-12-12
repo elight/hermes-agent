@@ -44,7 +44,8 @@ def _deployer_seat_plan(
 ) -> Optional[dict]:
     """Is this completing run the decider seat's review run? ``None`` if not.
 
-    A plan (seat profiles, run id, parsed verdict) exists only when ALL hold:
+    A plan (seat profiles, run id, parsed verdict, PR-lane eligibility) exists
+    only when ALL hold:
     the live ``kanban.reviewer_roles`` table names distinct ``decider`` and
     ``deployer`` profiles; the card is ``running`` under exactly this run; the
     run was a review-lane run (its ``claimed`` event carries
@@ -54,7 +55,9 @@ def _deployer_seat_plan(
     agents, never a human's explicit override. The verdict is parsed from the
     summary's FIRST line only, per the contract line rule in
     :mod:`hermes_cli.pr_pipeline` — prose mentioning a verdict never plans a
-    hand-off.
+    hand-off. ``pr_contract`` says whether the card's ``completion_contract``
+    is PR-shaped; the hand-off itself is gated on it in
+    :func:`try_decider_handoff`.
     """
     from hermes_cli.kanban_db import _latest_event
     if expected_run_id is None or force:
@@ -65,7 +68,8 @@ def _deployer_seat_plan(
     if not decider:
         return None
     row = conn.execute(
-        "SELECT status, assignee, current_run_id FROM tasks WHERE id = ?", (task_id,),
+        "SELECT status, assignee, current_run_id, completion_contract "
+        "FROM tasks WHERE id = ?", (task_id,),
     ).fetchone()
     if row is None or row["status"] != "running" or row["current_run_id"] != int(expected_run_id):
         return None
@@ -78,6 +82,7 @@ def _deployer_seat_plan(
     claimed = _latest_event(conn, task_id, "claimed", int(expected_run_id))
     if not claimed or _json_dict(_row_get(claimed, "payload")).get("source_status") != "review":
         return None  # a ready-lane run of the same profile is not a review
+    from hermes_cli.kanban_pr_acceptance import is_pr_contract
     from hermes_cli.pr_pipeline import _GO_WORDS, verdict_from_first_line
 
     raw = verdict_from_first_line(summary, decider)
@@ -87,6 +92,10 @@ def _deployer_seat_plan(
         "run_id": int(expected_run_id),
         # deploy_gate's own vocabulary: approve and go both mean hand-off.
         "verdict": "go" if raw in _GO_WORDS else raw,
+        # Ship-chain eligibility: only a PR-shaped contract gives the deployer
+        # a real merge leg. local-only/NULL cards never enter the lane
+        # (t_d182d502); see try_decider_handoff.
+        "pr_contract": is_pr_contract(row["completion_contract"]),
     }
 
 
@@ -178,10 +187,26 @@ def try_decider_handoff(
 ) -> Optional[bool]:
     """``complete_task``'s decider-seat hook. Returns the completion's return
     value when this run is the decider's review run (hand-off landed or
-    refusal raised); ``None`` when the legacy terminal path applies."""
+    refusal raised); ``None`` when the legacy terminal path applies.
+
+    The ship chain is a PR-deliverable machine: the hand-off fires only when
+    the card actually carries a PR-shaped contract (``pr-merged``,
+    ``OWNER/REPO``, or an exact PR URL). A ``local-only`` card has no PR for
+    the deployer seat to merge, so handing it off parks that seat on a merge
+    leg that can never be satisfied and whose deploy steps do not exist
+    (t_d182d502: t_68121194, t_f26e65f7 — closed only because the reviewer
+    improvised a prose override). Such completions stay terminal, verdict
+    ritual included — except an explicit ``no-go`` first line, which is a
+    rejection wherever it appears and must travel back to the author via
+    ``kanban_request_changes``, never through a completion.
+    """
     seat = _deployer_seat_plan(conn, task_id, expected_run_id, force=force, summary=summary)
     if seat is None:
         return None
+    if not seat["pr_contract"]:
+        if seat["verdict"] == "no-go":
+            _refuse_decider_completion(conn, task_id, seat)
+        return None  # off the ship chain: ordinary terminal close, no deployer
     if seat["verdict"] != "go":
         _refuse_decider_completion(conn, task_id, seat)
     return _apply_deployer_handoff(
