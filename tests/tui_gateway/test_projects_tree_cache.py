@@ -127,7 +127,7 @@ def test_repeated_tree_poll_builds_once(tmp_path, monkeypatch):
         assert "s1" in _tree_session_ids(first)
 
 
-def test_tree_picks_up_a_new_session_at_the_ttl_crossing(tmp_path, monkeypatch):
+def test_tree_picks_up_a_new_session_next_poll(tmp_path, monkeypatch):
     home = tmp_path / "launch"
     home.mkdir(parents=True)
     repo = tmp_path / "repo"
@@ -138,13 +138,11 @@ def test_tree_picks_up_a_new_session_at_the_ttl_crossing(tmp_path, monkeypatch):
         _call("projects.tree", {"session_limit": 50})
 
         _seed_session(home, "s2", repo)
-        # The write landed inside the racy mtime window: the previous tree serves
-        # (bounded staleness), no rebuild, and s2 is not yet visible.
-        stale = _call("projects.tree", {"session_limit": 50})
-        assert len(builds) == 1
-        assert "s2" not in _tree_session_ids(stale)
-
-        _expire_tree_entries()
+        # 8915 v3: the create committed a tombstone, and the deltas gate — not
+        # state.db's racy stat — decides the rebuild. The new session is visible on
+        # the NEXT poll even while the state.db write is still inside the racy mtime
+        # window (the 8919 "bounded stale until the crossing" era is over: membership
+        # never waits for the backstop).
         fresh = _call("projects.tree", {"session_limit": 50})
         assert len(builds) == 2
         assert {"s1", "s2"} <= _tree_session_ids(fresh)

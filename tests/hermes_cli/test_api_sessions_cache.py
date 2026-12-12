@@ -1,8 +1,10 @@
-"""``/api/sessions`` response cache (card 8919): the single-profile twin of the fan-out
-cache. Same contract — repeat poll opens nothing; a settled store write invalidates;
-a racy write serves bounded-stale until the TTL crossing; errors never cached; TTL 0
-disables. The wall-clock ``is_active`` stamp is served at most TTL-stale (the sidebar
-does exactly this with the same 5.0 s value).
+"""``/api/sessions`` response cache — single-profile twin of the fan-out cache (8919
+machinery, 8915 v3 deltas-gate invalidation). Same contract: repeat poll opens
+nothing; a membership commit (its tombstone) invalidates IMMEDIATELY, inside the
+racy mtime window; a message storm never invalidates anything; audit drift (no
+tombstone) is bounded by the backstop TTL; errors never cached; TTL 0 disables.
+The wall-clock ``is_active`` stamp is restamped on every response from the cached
+row fields, so the long backstop window cannot freeze an active dot.
 """
 
 from __future__ import annotations
@@ -85,19 +87,38 @@ def test_repeated_poll_opens_no_store(client, home, open_counts):
     assert "chat-1" in _ids(first)
 
 
-def test_new_session_picked_up_at_ttl_crossing(client, home, open_counts):
+def test_new_session_picked_up_next_poll(client, home, open_counts):
     _seed(home, "chat-1")
     assert "chat-1" in _ids(client.get("/api/sessions").json())
 
     _seed(home, "chat-2")
-    stale = client.get("/api/sessions").json()  # racy write: bounded stale, no open
-    assert "chat-2" not in _ids(stale)
+    # 8915 v3: the create's commit wrote a tombstone; the gate — not state.db's stat
+    # — invalidates. Even inside the racy mtime window the NEXT poll rebuilds.
+    fresh = client.get("/api/sessions").json()
+    assert {"chat-1", "chat-2"} <= _ids(fresh)
+    assert open_counts["n"] == 2
+
+
+def test_lost_tombstone_picked_up_at_ttl_crossing(client, home, open_counts):
+    """The ONLY staleness class left: a write whose site forgot its tap (audit drift).
+    The gate cannot see it; the backstop TTL bounds it to one TTL + one poll."""
+    _seed(home, "chat-1")
+    assert "chat-1" in _ids(client.get("/api/sessions").json())
+
+    import sqlite3
+    raw = sqlite3.connect(home / "state.db")   # a writer that declared nothing
+    raw.execute("INSERT INTO sessions (id, source, started_at, message_count) "
+                "VALUES ('drifted', 'cli', 1, 0)")
+    raw.commit()
+    raw.close()
+    stale = client.get("/api/sessions").json()  # gate blind by design: cached serve
+    assert "drifted" not in _ids(stale)
     assert open_counts["n"] == 1
 
     _expire_entries()
     fresh = client.get("/api/sessions").json()
     assert open_counts["n"] == 2
-    assert {"chat-1", "chat-2"} <= _ids(fresh)
+    assert "drifted" in _ids(fresh)
 
 
 def test_distinct_params_get_distinct_entries(client, home, open_counts):

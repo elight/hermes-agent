@@ -415,13 +415,13 @@ def get_profiles_sessions(
     targets = ([_cron_profile_home(profile)] if profile and profile != "all"
                else _profile_targets("GET /api/profiles/sessions"))
 
-    # Bounded-staleness response cache (8919): the fan-out opens every profile's store
-    # and the GIL turns that Python into seconds per poll. A repeat poll inside the TTL
-    # with provably-unchanged store signatures copies the assembled response and opens
-    # nothing; a settled write invalidates immediately; a racy write serves bounded-stale
-    # until the crossing. Failed scans (errors non-empty) are never cached — sidebar
-    # doctrine. Per-profile granularity lives in _profile_session_slice: when this entry
-    # expires, only profiles whose signature moved are re-read.
+    # Bounded-staleness response cache (8919 machinery, 8915 v3 invalidation): the
+    # gate is each profile's deltas-DB observation, NOT state.db's stat — a message
+    # storm leaves every signature byte-identical and this entry serves with zero
+    # store opens; a membership/identity/first-message commit moves exactly one
+    # profile's gate and only that profile rebuilds. Failed scans (errors non-empty)
+    # are never cached — sidebar doctrine. The wall-clock is_active rides the copy
+    # restamp below, so the long backstop TTL cannot freeze the active dot.
     from tui_gateway import session_list_cache
     # The store identities ride in the KEY as well as the signature: two different
     # stores must never answer for each other's entry (a process relaunch, a test
@@ -429,15 +429,37 @@ def get_profiles_sessions(
     key = (limit, offset, min_messages, archived, order, profile,
            source, sources, exclude_sources, full,
            tuple((name, str(home)) for name, home in targets))
-    signature = tuple((name, session_list_cache.store_signature(home))
-                      for name, home in targets)
-    return session_list_cache.PROFILES_SESSIONS.get_or_compute(
+    signature = tuple((name, _profile_gate_sig(home)) for name, home in targets)
+    response = session_list_cache.PROFILES_SESSIONS.get_or_compute(
         key, signature,
         lambda: _profiles_sessions_scan(
             targets, limit=limit, offset=offset, min_messages=min_messages,
             archived=archived, order=order, source=source, sources=sources,
             exclude_sources=exclude_sources, full=full),
         cacheable=lambda response: not response["errors"])
+    _restamp_active(response["sessions"], time.time())
+    return response
+
+
+def _profile_gate_sig(home) -> Optional[tuple]:
+    """8915 v3 per-profile gate component: the deltas-DB observation for this
+    profile's store (consume + re-stat when it moved, one ``stat()`` when settled).
+    None when the profile has no ``state.db`` — the never-cache-without-a-store rule."""
+    from tui_gateway import session_list_cache
+    db = _profile_state_db(home)
+    return session_list_cache.observe_gate(db) if db is not None else None
+
+
+def _restamp_active(sessions: list[dict], now: float) -> None:
+    """Re-derive the 300 s ``is_active`` heuristic from cached row fields plus wall-clock
+    ``now``, after the response-cache copy. The 8919 5 s TTL re-derived it by
+    recomputing; the deltas gate lets settled rows serve across the backstop window,
+    so this per-response restamp is what keeps an ended/aged-out session's dot honest."""
+    for s in sessions:
+        s["is_active"] = (
+            s.get("ended_at") is None
+            and (now - s.get("last_active", s.get("started_at", 0))) < 300
+        )
 
 
 def _profiles_sessions_scan(targets, *, limit, offset, min_messages, archived, order,
@@ -583,7 +605,7 @@ def _profile_session_slice(name, home, errors, *, filters, per_profile, order, f
             per_profile=per_profile, order=order, full=full), errors)
 
     return session_list_cache.PROFILES_SESSION_ROWS.get_or_compute(
-        key, (session_list_cache.store_signature(home),), _read,
+        key, (_profile_gate_sig(home),), _read,
         cacheable=lambda slice_: slice_ is not None)
 
 
@@ -604,7 +626,7 @@ def _fan_out_slices(targets, errors, *, filters, per_profile, order, full):
     misses: list = []  # (index, name, home, key, sig, request)
     for index, (name, home) in enumerate(targets):
         key, scoped, count_query = _slice_plan(name, home, filters, per_profile, order, full)
-        sig = (session_list_cache.store_signature(home),)
+        sig = (_profile_gate_sig(home),)
         hit = session_list_cache.PROFILES_SESSION_ROWS.peek(key, sig)
         if hit is not session_list_cache.MISS:
             results[index] = hit

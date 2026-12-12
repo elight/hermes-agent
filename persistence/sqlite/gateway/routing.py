@@ -197,6 +197,9 @@ class SQLiteRoutingRepository:
                     (session_id, source, source, user_id, session_key, chat_id, chat_type, thread_id, display_name,
                      origin_json, self._own_profile_name(), transport_profile, time.time()),
                 )
+                # 8915 v3 membership tap: a routing-side first-birth (messaging lane
+                # seen for the first time) puts a NEW row on the list.
+                holder.note_list_mutation(session_id)
         with translated():
             holder = self._store.holder()
             holder._execute_write(_do)

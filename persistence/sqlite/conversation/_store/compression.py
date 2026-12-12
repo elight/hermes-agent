@@ -379,6 +379,15 @@ def _publish_compression_child_on_conn(
     owner and the worker/canonical-mutation verbs share this one body so they cannot drift."""
     from persistence.sqlite._state.errors import CompressionSessionBusyError
     from persistence.sqlite.conversation._store.sessions import _unarchive_auto_archived_lineage
+    # 8915 v3 membership taps: the rotation compound emits EXACTLY its two
+    # membership ids — the ended parent and the new child ROW (this transaction
+    # inserts the child directly, so it must declare it: relying on the cloned
+    # messages' counter bump would miss a zero-message publish). The cloned
+    # messages declare nothing here: they are not the first messages of either row
+    # (INSERT OR IGNORE dedups the two declarations per id regardless).
+    # The whole list sees the rotation as one flip.
+    holder.note_list_mutation(parent_session_id)
+    holder.note_list_mutation(child_session_id)
     if require_lease_refresh and compression_lock_holder:
         conn.execute(
             "UPDATE compression_locks SET expires_at = ? WHERE session_id = ? AND holder = ?",

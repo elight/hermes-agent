@@ -5,6 +5,7 @@
 import atexit
 import concurrent.futures
 import threading
+from pathlib import Path
 
 from .method_ctx import HandlerRegistry, bind_module
 from ._env import env_int
@@ -153,7 +154,10 @@ def _(rid, params: dict) -> dict:
     session_limit = int(params.get("session_limit") or 2000)
     key = (str(home), preview_limit, session_limit,
            _repo_discovery_policy_key(_repo_discovery_policy()))
-    signature = (session_list_cache.store_signature(home),
+    # 8915 v3: sessions are gated by the profile's deltas DB (the tree reads state.db
+    # through the same holder taps); the projects sidecar keeps its file signature —
+    # project association lives there and message traffic never moves it.
+    signature = (session_list_cache.observe_gate(Path(home) / "state.db"),
                  session_list_cache.file_signature(pdb.projects_db_path()))
     opened = {"store": False}
 
