@@ -260,7 +260,9 @@ class ResponseCache:
 
     def _kick_refresh(self, key, compute, cacheable, signature_fn, signature) -> None:
         """One background recompute per key (roster shape): acquire the slot without
-        blocking, revalidate under a CURRENT signature, and store only while the bust
+        blocking, stamp the signature captured BEFORE the read (optimistic concurrency:
+        a settled write landing inside the compute window must leave the entry
+        provably stale, not fresh-with-old-payload), and store only while the bust
         epoch is unmoved. Exceptions are logged, never propagated: the stale entry
         keeps serving within the cap and the next poll retries the leg."""
         slot = self._refresh_lock(key)
@@ -271,12 +273,12 @@ class ResponseCache:
 
         def _refresh() -> None:
             try:
-                payload = compute()
-                if cacheable is not None and not cacheable(payload):
-                    return
                 current = signature_fn() if signature_fn is not None else signature
                 if current is None:
                     return  # never cache what the signatures cannot vouch for
+                payload = compute()
+                if cacheable is not None and not cacheable(payload):
+                    return
                 self._store_if_current(key, current, copy.deepcopy(payload), epoch)
             except Exception:  # health: allow BLE001 -- deliberate background boundary: the stale entry keeps serving and the next poll retries; the full traceback is logged below
                 _log.exception("session-list cache background refresh failed for %r", key)

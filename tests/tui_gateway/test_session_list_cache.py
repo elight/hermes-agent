@@ -466,6 +466,40 @@ def test_bust_drops_entries_and_guards_the_refresh_from_recaching_pre_write_data
     assert len(calls) == 3     # initial + discarded refresh + rebuild
 
 
+def test_refresh_stamps_the_pre_compute_signature(monkeypatch):
+    # Review r1 finding 2 (OCC ordering): a SETTLED write landing DURING the background
+    # compute must not pair a post-write signature with the pre-write payload — that
+    # would cache the entry as fresh while its data predates a PROVEN write, breaking the
+    # module's own never-serve-a-proven-write-stale promise for one TTL. The refresh
+    # stamps the signature captured BEFORE the read (conservative); the next poll sees
+    # the settled change and rebuilds synchronously.
+    sched = _Scheduler(monkeypatch)
+    cache = slc.ResponseCache()
+    calls, racing = [], [False]
+    version = [b"v1"]
+
+    def sig_fn():
+        return (_sig(version[0]),)
+
+    def compute():
+        calls.append(1)
+        payload = {"n": len(calls)}  # the data as read at the CURRENT version
+        if racing[0]:
+            version[0] = b"v2"       # an out-of-process settled write lands mid-refresh
+        return payload
+
+    cache.get_or_compute(("k",), (_sig(b"v1"),), compute, signature_fn=sig_fn)
+    _Backdate(cache).age(("k",), slc._CACHE_TTL_SECONDS + 0.1)
+    served = cache.get_or_compute(("k",), (_sig(b"v1"),), compute, signature_fn=sig_fn)
+    assert served == {"n": 1} and len(sched.scheduled) == 1  # stale serve, one leg
+    racing[0] = True
+    sched.run_all()                # the refresh races the write mid-compute
+    racing[0] = False
+    out = cache.get_or_compute(("k",), (_sig(b"v2"),), compute, signature_fn=sig_fn)
+    assert out == {"n": 3}         # the proven write rebuilds; the racing payload never served
+    assert len(calls) == 3         # initial + racing refresh + synchronous rebuild
+
+
 def test_sync_compute_started_before_a_bust_does_not_cache(monkeypatch):
     # The pin-race edge: a rebuild is in flight when the SAME process commits a
     # mutation and busts. Caching the pre-write payload would hide the pin for a
