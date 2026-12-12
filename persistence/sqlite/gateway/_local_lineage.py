@@ -39,7 +39,7 @@ def release_receipts(conn, owners):
 _LANE_IDENTITY = 'session_key, source, user_id, chat_id, chat_type, thread_id, display_name, origin_json, transport_profile'
 
 
-def hand_off_conversations(conn, moved):
+def hand_off_conversations(holder, conn, moved):
     """Retire the receipts in *moved* (``moved_receipts``: a messaging lane took over each one's
     current target) and move the rest of each conversation onto that lane with it. Its earlier
     ``/new`` segments take the lane's identity, so they open there as read-only history (a lane
@@ -55,7 +55,16 @@ def hand_off_conversations(conn, moved):
         segments = list(dict.fromkeys([owner, *lineage]))
         conn.execute(f'UPDATE sessions SET ({_LANE_IDENTITY}) = (SELECT {_LANE_IDENTITY} FROM sessions WHERE id=?) '
                      'WHERE id IN (SELECT value FROM json_each(?)) AND id != ?', (target, json.dumps(segments), target))
-        _title_follows_head(conn, owner, _segment_root(conn, segments, target))
+        head = _segment_root(conn, segments, target)
+        _title_follows_head(conn, owner, head)
+        # 8915 v3 membership/identity taps: every handed-off segment took the lane's
+        # identity above, and the conversation's name moved between *owner* and its
+        # head — all list-visible. owner/head are inside ``segments ∪ {target}``
+        # (``_segment_root`` answers one of those), so this declares the full change
+        # set; INSERT OR IGNORE dedups, and lineage ids that never had a row cost a
+        # refetch that simply returns nothing.
+        for sid in (*segments, target):
+            holder.note_list_mutation(sid)
         handed[owner] = (target, source)
     release_receipts(conn, handed)
     return handed

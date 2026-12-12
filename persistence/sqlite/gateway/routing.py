@@ -172,7 +172,7 @@ class SQLiteRoutingRepository:
                 if messaging_lane:
                     moved = {row[0] for row in conn.execute(
                         f"{_COMPRESSION_LINEAGE_CTE} SELECT id FROM compression_lineage", (session_id,))}
-                    hand_off_conversations(conn, moved_receipts(conn, moved))
+                    hand_off_conversations(holder, conn, moved_receipts(conn, moved))
                 return
             # The UPDATE silently no-ops on a missing row: insert it with full identity.
             if conn.execute("SELECT 1 FROM sessions WHERE id = ? LIMIT 1", (session_id,)).fetchone() is None:
