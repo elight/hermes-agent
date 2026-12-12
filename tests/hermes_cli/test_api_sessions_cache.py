@@ -94,14 +94,18 @@ def test_new_session_picked_up_next_poll(client, home, open_counts):
     _seed(home, "chat-2")
     # 8915 v3: the create's commit wrote a tombstone; the gate — not state.db's stat
     # — invalidates. Even inside the racy mtime window the NEXT poll rebuilds.
+    # Under SWR this is the PROVEN-change leg: a settled gate mismatch recomputes
+    # synchronously at ANY age, so the crossing machinery never gates a tapped write.
     fresh = client.get("/api/sessions").json()
     assert {"chat-1", "chat-2"} <= _ids(fresh)
     assert open_counts["n"] == 2
 
 
-def test_lost_tombstone_picked_up_at_ttl_crossing(client, home, open_counts):
+def test_lost_tombstone_picked_up_at_ttl_crossing(client, home, open_counts, monkeypatch):
     """The ONLY staleness class left: a write whose site forgot its tap (audit drift).
-    The gate cannot see it; the backstop TTL bounds it to one TTL + one poll."""
+    The gate cannot see it; the backstop TTL bounds it — TTL plus one background
+    refresh (unconditionally capped at 2 x TTL), the t_2e52e27b SWR shape."""
+    monkeypatch.setattr(slc, "_spawn_refresh", lambda fn: fn())  # deterministic leg
     _seed(home, "chat-1")
     assert "chat-1" in _ids(client.get("/api/sessions").json())
 
@@ -116,9 +120,15 @@ def test_lost_tombstone_picked_up_at_ttl_crossing(client, home, open_counts):
     assert open_counts["n"] == 1
 
     _expire_entries()
+    crossing = client.get("/api/sessions").json()
+    # Contract (t_2e52e27b, folded onto the gate): the crossing serves the previous
+    # answer — the gate is settled-equal, nothing is PROVEN changed — and the re-read
+    # lands on the background leg (inline stand-in), off the response path.
+    assert "drifted" not in _ids(crossing)
+    assert open_counts["n"] == 2  # the leg re-read (inline stand-in)
     fresh = client.get("/api/sessions").json()
-    assert open_counts["n"] == 2
     assert "drifted" in _ids(fresh)
+    assert open_counts["n"] == 2
 
 
 def test_distinct_params_get_distinct_entries(client, home, open_counts):

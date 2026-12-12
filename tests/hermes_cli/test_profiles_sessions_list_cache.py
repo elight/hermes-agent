@@ -163,14 +163,18 @@ def test_new_session_picked_up_next_poll(client, homes, open_counts):
     _seed(homes["default"], "chat-2")
     # 8915 v3: the create's tombstone moved the gate — the next poll rebuilds, even
     # though the state.db write is still inside the racy mtime window (which, under
-    # 8919, used to serve the previous answer until the TTL crossing).
+    # 8919, used to serve the previous answer until the TTL crossing). Under SWR the
+    # moved gate is a PROVEN settled mismatch: synchronous recompute at any age.
     fresh = client.get("/api/profiles/sessions").json()
     assert {"chat-1", "chat-2"} <= _ids(fresh)
 
 
-def test_lost_tombstone_picked_up_at_ttl_crossing(client, homes, open_counts):
+def test_lost_tombstone_picked_up_at_ttl_crossing(client, homes, open_counts, monkeypatch):
     """Audit drift (a write that declared nothing) is the ONLY staleness class left;
-    the backstop TTL bounds it: stale until the crossing, never longer."""
+    the backstop TTL bounds it: stale through the crossing (the crossing serves the
+    previous answer and lands the recompute on ONE background leg, t_2e52e27b shape),
+    fresh the read after — never longer."""
+    monkeypatch.setattr(slc, "_spawn_refresh", lambda fn: fn())  # deterministic leg
     _seed(homes["default"], "chat-1")
     _make_store(homes["worker"])
     assert "chat-1" in _ids(client.get("/api/profiles/sessions").json())
@@ -185,6 +189,8 @@ def test_lost_tombstone_picked_up_at_ttl_crossing(client, homes, open_counts):
     assert "drifted" not in _ids(stale)
 
     _expire_entries(slc.PROFILES_SESSIONS, slc.PROFILES_SESSION_ROWS)
+    crossing = client.get("/api/profiles/sessions").json()
+    assert "drifted" not in _ids(crossing)  # gate settled-equal: stale serve + leg
     fresh = client.get("/api/profiles/sessions").json()
     assert "drifted" in _ids(fresh)
 
