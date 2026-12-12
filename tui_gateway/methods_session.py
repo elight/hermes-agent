@@ -378,16 +378,32 @@ def _create_session(rid, params: dict, *, copy_parent_history: bool = False) -> 
                  "profile_name": _response_profile_name(profile)}})
 
 
+def _bust_tree_cache(params: dict) -> None:
+    """A tree-shape mutation just committed IN this process: drop the affected
+    profile's ``projects.tree`` cache entries during this same request (t_2e52e27b
+    hard requirement #2) — Vory's write path cannot tolerate a tree render fighting
+    the write that just returned success. The next poll rebuilds synchronously (the
+    missing-entry path never stale-serves)."""
+    from tui_gateway.session_list_cache import bust_profile_tree
+    bust_profile_tree(_profile_home((params.get("profile") or "").strip() or None) or _launch_home())
+
+
 @method("session.create")
 def _(rid, params: dict) -> dict:
-    return _create_session(rid, params)
+    out = _create_session(rid, params)
+    if "error" not in out:
+        _bust_tree_cache(params)
+    return out
 
 
 @method("session.branch_stored")
 def _(rid, params: dict) -> dict:
     """Whole-session branch of a stored parent without routing its transcript through the client
     (a distinct method so an older gateway answers "unknown method" instead of an empty branch)."""
-    return _create_session(rid, params, copy_parent_history=True)
+    out = _create_session(rid, params, copy_parent_history=True)
+    if "error" not in out:
+        _bust_tree_cache(params)
+    return out
 
 
 def _unarchive_recoverable(persistence, session_id: str) -> bool:
@@ -1034,6 +1050,7 @@ def _(rid, params: dict) -> dict:
         except ValueError as e:
             return _err(rid, 4017, str(e))
         _emit("session.info", live_sid, _cwd_info(live, target_cwd, branch=branch))
+    _bust_tree_cache(params)  # a re-home moves the session between projects (t_2e52e27b #2)
     return _ok(rid, {"cwd": target_cwd, "branch": branch, "git_repo_root": root})
 
 
@@ -1093,7 +1110,10 @@ def _(rid, params: dict) -> dict:
             return _err(rid, 4023, "cannot delete an active session")
         except Exception as e:
             return _err(rid, 5036, f"delete failed: {e}")
-    return _ok(rid, {"deleted": target}) if deleted else _err(rid, 4007, "session not found")
+    if not deleted:
+        return _err(rid, 4007, "session not found")
+    _bust_tree_cache(params)
+    return _ok(rid, {"deleted": target})
 
 
 def _title_read(session: dict, persistence, key: str) -> str:
@@ -1176,6 +1196,7 @@ def _(rid, params: dict) -> dict:
                     return _err(rid, 4001, "session not found")
                 change = persistence.sessions.set_archived(key, archived)
             emit_session_deleted(persistence.scope.profile_dir, change.archived_ids, reason="archive", primary=key)
+            _bust_tree_cache(params)
             return _ok(rid, {"archived": archived, "session_key": key})
         except Exception as e:
             return _err(rid, 5007, str(e))
@@ -1208,6 +1229,7 @@ def _(rid, params: dict) -> dict:
                 if not (key := persistence.sessions.resolve_id(target)):
                     return _err(rid, 4001, "session not found")
                 persistence.sessions.set_hidden(key, hidden)
+            _bust_tree_cache(params)
             return _ok(rid, {"hidden": hidden, "session_key": key})
         except Exception as e:
             return _err(rid, 5007, str(e))
