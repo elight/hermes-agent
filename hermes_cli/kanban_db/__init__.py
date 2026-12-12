@@ -680,28 +680,6 @@ class Comment:
 
 
 @dataclass
-class Attachment:
-    """In-memory view of a row from the ``task_attachments`` table."""
-
-    id: int
-    task_id: str
-    filename: str
-    stored_path: str
-    content_type: Optional[str]
-    size: int
-    uploaded_by: Optional[str]
-    created_at: int
-
-    @classmethod
-    def from_row(cls, r: sqlite3.Row) -> Attachment:
-        return cls(
-            id=r["id"], task_id=r["task_id"], filename=r["filename"],
-            stored_path=r["stored_path"], content_type=r["content_type"],
-            size=r["size"] or 0, uploaded_by=r["uploaded_by"], created_at=_to_epoch(r["created_at"]) or 0,
-        )
-
-
-@dataclass
 class Event:
     id: int
     task_id: str
@@ -896,7 +874,11 @@ CREATE TABLE IF NOT EXISTS task_attachments (
     content_type TEXT,
     size         INTEGER NOT NULL DEFAULT 0,
     uploaded_by  TEXT,
-    created_at   INTEGER NOT NULL
+    created_at   INTEGER NOT NULL,
+    -- sha256 of the stored bytes (t_c02edf6e): corruption without this was
+    -- only catchable by manual byte-diff against an out-of-band copy. NULL
+    -- means the row predates hashing (or its blob was gone at backfill).
+    content_hash TEXT
 );
 
 -- Subscription from a gateway source (platform + chat + thread) to a
@@ -1650,119 +1632,6 @@ def list_comments_after(
 
 
 # --- Attachments ---
-
-class AttachmentTooLarge(ValueError):
-    """Attachment over the size cap. A ``ValueError`` so generic 400 handlers
-    still catch it while the tool/CLI can give a 413-style message."""
-
-
-def _safe_attachment_name(raw: str) -> str:
-    """Client filename -> safe basename: strip directories (both separators),
-    control chars and leading dots (no dotfiles, no traversal); ValueError when
-    nothing usable remains. Only ever joined under the per-task attachments dir."""
-    name = (raw or "").replace("\\", "/").split("/")[-1].strip()
-    name = "".join(ch for ch in name if ch.isprintable() and ch not in "\x00").strip()
-    name = name.lstrip(".").strip()
-    if not name:
-        raise ValueError("invalid attachment filename")
-    return name[:200]
-
-
-def _collision_free_path(dest_dir: Path, safe_name: str) -> Path:
-    """``foo.pdf`` -> ``foo.pdf``, ``foo (1).pdf``, ... first one that doesn't exist."""
-    stem, dot, ext = safe_name.partition(".")
-    candidate = safe_name
-    n = 1
-    while (dest_dir / candidate).exists():
-        candidate = f"{stem} ({n}){dot}{ext}"
-        n += 1
-    return dest_dir / candidate
-
-
-def store_attachment_bytes(
-    conn: sqlite3.Connection, task_id: str, filename: str, data: bytes, *,
-    content_type: Optional[str] = None, uploaded_by: Optional[str] = None,
-    board: Optional[str] = None, max_bytes: Optional[int] = None,
-) -> int:
-    """Single attachment write path (dashboard, tools, CLI): size cap, safe
-    basename, collision-free blob under :func:`task_attachments_dir`, then the
-    metadata row. Raises :class:`AttachmentTooLarge` / ``ValueError``; a blob
-    whose row insert fails is removed before re-raising. Returns the new id."""
-    if max_bytes is None:
-        max_bytes = KANBAN_ATTACHMENT_MAX_BYTES
-    if len(data) > max_bytes:
-        raise AttachmentTooLarge(f"attachment exceeds {max_bytes // (1024 * 1024)} MB limit")
-    safe_name = _safe_attachment_name(filename)
-    dest_dir = task_attachments_dir(task_id, board=board)
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    dest_path = _collision_free_path(dest_dir, safe_name)
-    dest_path.write_bytes(data)
-    try:
-        return add_attachment(
-            conn, task_id, filename=dest_path.name, stored_path=str(dest_path.resolve()),
-            content_type=content_type, size=len(data), uploaded_by=uploaded_by,
-        )
-    except Exception:
-        # Don't leave an orphan blob if the metadata insert fails (most
-        # commonly: the task id doesn't exist).
-        with contextlib.suppress(OSError):
-            dest_path.unlink(missing_ok=True)
-        raise
-
-
-def add_attachment(
-    conn: sqlite3.Connection, task_id: str, *, filename: str, stored_path: str,
-    content_type: Optional[str] = None, size: int = 0, uploaded_by: Optional[str] = None,
-) -> int:
-    """Record the metadata row (+ ``attached`` event) for a blob the caller already wrote."""
-    if not filename or not filename.strip():
-        raise ValueError("attachment filename is required")
-    if not stored_path or not stored_path.strip():
-        raise ValueError("attachment stored_path is required")
-    now = int(time.time())
-    with write_txn(conn):
-        _require_task(conn, task_id)
-        cur = conn.execute(
-            "INSERT INTO task_attachments "
-            "(task_id, filename, stored_path, content_type, size, uploaded_by, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (task_id, filename.strip(), stored_path, content_type, int(size), uploaded_by, now),
-        )
-        _append_event(
-            conn, task_id, "attached",
-            {"filename": filename.strip(), "size": int(size), "by": uploaded_by},
-        )
-        return int(cur.lastrowid or 0)
-
-
-def list_attachments(conn: sqlite3.Connection, task_id: str) -> list[Attachment]:
-    return [Attachment.from_row(r) for r in _task_rows(conn, "task_attachments", task_id, "created_at ASC, id ASC")]
-
-
-def get_attachment(conn: sqlite3.Connection, attachment_id: int) -> Optional[Attachment]:
-    r = conn.execute("SELECT * FROM task_attachments WHERE id = ?", (attachment_id,)).fetchone()
-    return None if r is None else Attachment.from_row(r)
-
-
-def delete_attachment(conn: sqlite3.Connection, attachment_id: int) -> Optional[Attachment]:
-    """Delete the row (source of truth) and best-effort its blob; None when no row matched."""
-    with write_txn(conn):
-        att = get_attachment(conn, attachment_id)
-        if att is None:
-            return None
-        conn.execute("DELETE FROM task_attachments WHERE id = ?", (attachment_id,))
-        has_remaining_blob_reference = conn.execute(
-            "SELECT 1 FROM task_attachments WHERE stored_path = ? LIMIT 1",
-            (att.stored_path,),
-        ).fetchone() is not None
-        _append_event(conn, att.task_id, "attachment_removed", {"filename": att.filename})
-    if not has_remaining_blob_reference:
-        with contextlib.suppress(OSError):
-            p = Path(att.stored_path)
-            if p.is_file():
-                p.unlink()
-    return att
-
 
 def list_events(conn: sqlite3.Connection, task_id: str) -> list[Event]:
     return [Event.from_row(r) for r in _task_rows(conn, "task_events", task_id, "created_at ASC, id ASC")]
@@ -2576,7 +2445,13 @@ def complete_task(
         if conn.execute(sql, params).rowcount != 1:
             return False
         if isinstance(metadata, dict):
-            _stage_completion_artifacts(conn, task_id, metadata, now)
+            # Stamp the active run that is about to close (the status UPDATE
+            # above preserves current_run_id; _end_run clears it later), so
+            # kernel-staged attaches are attributed, not NULL like an
+            # out-of-band write (t_c02edf6e).
+            _stage_completion_artifacts(
+                conn, task_id, metadata, now, run_id=_current_run_id(conn, task_id),
+            )
         run_id = _end_run(
             conn, task_id, outcome="completed", status="done", summary=handoff_summary,
             metadata=metadata,
@@ -2671,23 +2546,6 @@ def _gate_empty_completion(
             },
         )
     raise EmptyCompletionError(task_id)
-
-
-def _stage_completion_artifacts(
-    conn: sqlite3.Connection, task_id: str, metadata: dict, now: int, *,
-    uploaded_by: str = "kanban_complete",
-) -> list[Path]:
-    """Copy scratch artifacts to the attachments dir and record each as an
-    attachment row; returns the copies so the caller can discard them if its
-    transaction rolls back."""
-    _persist_scratch_completion_artifacts(conn, task_id, metadata)
-    staged = [Path(stored_path) for stored_path in metadata.pop("_staged_artifacts", [])]
-    for path in staged:
-        _insert_completion_attachment(
-            conn, task_id, filename=path.name, stored_path=str(path),
-            size=path.stat().st_size, created_at=now, uploaded_by=uploaded_by,
-        )
-    return staged
 
 
 def _cleaned_artifact_paths(metadata: Any) -> list[str]:
@@ -2882,20 +2740,6 @@ def _copy_capped(src: Path, dest: Path, artifact: str) -> None:
                     f"declared scratch artifact grew beyond the size limit: {artifact}"
                 )
             destination_file.write(chunk)
-
-
-def _insert_completion_attachment(
-    conn: sqlite3.Connection, task_id: str, *, filename: str, stored_path: str, size: int,
-    created_at: int, uploaded_by: str = "kanban_complete",
-) -> None:
-    """Record a worker-produced artifact in the existing attachment table."""
-    conn.execute(
-        "INSERT INTO task_attachments "
-        "(task_id, filename, stored_path, content_type, size, uploaded_by, created_at) "
-        "VALUES (?, ?, ?, NULL, ?, ?, ?)",
-        (task_id, filename, stored_path, size, uploaded_by, created_at),
-    )
-    _append_event(conn, task_id, "attached", {"filename": filename, "size": size, "by": uploaded_by})
 
 
 def _unique_attachment_path(directory: Path, filename: str, used: set[Path]) -> Path:
@@ -3253,7 +3097,15 @@ def request_review(
                     False, "task is not in running/ready (or expected_run_id did not match the current run)",
                 )
             if isinstance(metadata, dict):
-                staged_copies = _stage_completion_artifacts(conn, task_id, metadata, now, uploaded_by="kanban_request_review")
+                # On an unclaimed task there is no live run yet, so these
+                # ``attached`` events stamp run_id NULL; the run synthesized
+                # below (by _end_or_synthesize_run) is created AFTER the
+                # attach and is not retro-stamped. NULL here means "attached
+                # outside a live run", which is exactly true (review note 3).
+                staged_copies = _stage_completion_artifacts(
+                    conn, task_id, metadata, now, uploaded_by="kanban_request_review",
+                    run_id=_current_run_id(conn, task_id),
+                )
             # t_9dbdf1af: a dispatcher-authored route books its run
             # dispatcher-origin (synthetic), never under a profile that never
             # executed; worker-driven calls get the caller's fields untouched.
@@ -4114,4 +3966,27 @@ from hermes_cli.kanban_db_kickback import (
     _RUN_OUTCOME_TERMINAL_STATUS,
     _retry_status_for_run,
     goal_run_status,
+)
+
+
+# Attachment surface (t_c02edf6e round 1): the definitions live in
+# ``kanban_db/attachments.py``; this facade keeps ``kb.store_attachment_bytes``
+# / ``kb.Attachment`` / ``kb.backfill_attachment_hashes`` as the canonical
+# attribute paths for callers, plugin/CLI/tool from-imports, and patched
+# tests. The moved code resolves facade-owned helpers late-bound, so both
+# cold import orders work and origin-module patches stay effective.
+from hermes_cli.kanban_db.attachments import (
+    Attachment,
+    AttachmentTooLarge,
+    _collision_free_path,
+    _insert_completion_attachment,
+    _safe_attachment_name,
+    _sha256_file,
+    _stage_completion_artifacts,
+    add_attachment,
+    backfill_attachment_hashes,
+    delete_attachment,
+    get_attachment,
+    list_attachments,
+    store_attachment_bytes,
 )

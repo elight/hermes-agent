@@ -969,6 +969,16 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
     # Same ordering rule as the ``tasks`` indexes above: index after column.
     conn.execute("CREATE INDEX IF NOT EXISTS idx_events_run ON task_events(run_id, id)")
 
+    # task_attachments.content_hash (t_c02edf6e): blobs had nothing to verify
+    # against, so corruption only surfaced via manual byte-diff. Historical
+    # rows stay NULL — catch-up hashing is an explicit operator action
+    # (``/kanban attach-backfill``), never an implicit connect-time rewrite:
+    # a blob-missing row must remain visibly unhashable.
+    if _table_exists(conn, "task_attachments"):
+        _add_column_if_missing(
+            conn, "task_attachments", "content_hash", "content_hash TEXT",
+        )
+
     if _table_exists(conn, "kanban_notify_subs"):
         notify_cols = _column_names(conn, "kanban_notify_subs")
         for name, ddl in _NOTIFY_SUB_COLUMNS:

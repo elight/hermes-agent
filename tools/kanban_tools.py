@@ -515,7 +515,7 @@ _RUN_FIELDS = tuple("id profile status outcome summary error metadata started_at
 _COMMENT_FIELDS = ("author", "body", "created_at")
 _EVENT_FIELDS = ("kind", "payload", "created_at", "run_id")
 _ATTACHMENT_FIELDS = tuple(
-    "id filename content_type size uploaded_by stored_path created_at".split())
+    "id filename content_type size uploaded_by stored_path created_at content_hash".split())
 _CREATED_FIELDS = ("status", "workspace_kind", "workspace_path", "project_id")
 
 
@@ -1128,7 +1128,11 @@ def _store_attachment(board, tid, filename, data, content_type) -> str:
     with _board(board) as (kb, conn):
         att_id = kb.store_attachment_bytes(
             conn, tid, str(filename), data,
-            content_type=content_type, uploaded_by="agent", board=board)
+            content_type=content_type, uploaded_by="agent", board=board,
+            # The tool path knows its admitted run; stamp it so the attach is
+            # attributable. A worker without run env legitimately records NULL
+            # (out-of-band by definition, t_c02edf6e).
+            run_id=_worker_run_id(tid))
         return _ok(task_id=tid, attachment_id=att_id, size=len(data))
 
 
