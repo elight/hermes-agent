@@ -477,7 +477,9 @@ def build_seat_env(
 def _restart_safe_seat_argv(task_id: str, role: str, attempt: int, argv: list[str]) -> list[str]:
     """Seats must outlive a gateway restart (a restart mid-review must not
     burn a retry): same restart-safe scope as kanban workers."""
-    from tools.process_registry import restart_safe_gateway_child_argv
+    # Helper lives in gateway.systemd_scope on nmm (not re-exported from
+    # tools.process_registry — t_d41ffe85); same redirect as worker_argv.py.
+    from gateway.systemd_scope import restart_safe_gateway_child_argv
     return restart_safe_gateway_child_argv(
         argv,
         unit_suffix=f"review-{task_id}-{role}-a{attempt}",

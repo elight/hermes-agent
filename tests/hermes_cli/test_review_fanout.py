@@ -360,3 +360,23 @@ def test_seat_session_source_is_a_create_surface(kanban_home, tmp_path):
                             task_id="t_seat_source", board="hermes-agent",
                             workspace=str(workspace))
     assert env["HERMES_SESSION_SOURCE"] in SURFACES
+
+
+# ---------------------------------------------------------------------------
+# Real _restart_safe_seat_argv body must resolve the systemd helper (t_d41ffe85)
+# ---------------------------------------------------------------------------
+
+def test_restart_safe_seat_argv_real_body(dispatch_baseline_env):
+    """Calls the REAL ``_restart_safe_seat_argv`` — no stub anywhere in sight.
+
+    Every other test monkeypatches this function away, so none of them ever
+    executes its late ``from ... import restart_safe_gateway_child_argv``.
+    nmm moved that helper to ``gateway.systemd_scope`` (it is NOT re-exported
+    from ``tools.process_registry``), so a stale old-path import raises
+    ImportError at the real seat spawn while every stubbed test stays green.
+    Outside a managed systemd user bus — ``dispatch_baseline_env`` scrubs
+    ``INVOCATION_ID`` — the helper takes its ``in_process`` mode and returns
+    the argv unchanged: same list object, no systemd-run wrapper."""
+    argv = ["hermes", "chat", "--cli", "--oneshot", "-p", "reviewer"]
+    result = rf._restart_safe_seat_argv("t_realbody", "reviewer", 1, argv)
+    assert result is argv
