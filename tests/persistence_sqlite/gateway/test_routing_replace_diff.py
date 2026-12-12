@@ -44,7 +44,7 @@ def test_a_mixed_delta_save_writes_only_what_changed(backend, scope_a):
     assert set(after) == set(wanted)
     # Every surviving payload is byte-identical to what the caller sent.
     assert {key: after[key][0] for key in after} == wanted
-    # Differential proof: the 197 untouched rows were never written, so their stamps are unchanged.
+    # Differential proof: the 198 untouched rows were never written, so their stamps are unchanged.
     untouched = {key for key in before if key not in (changed, removed)}
     assert all(after[key][1] == before[key][1] for key in untouched)
     # The rows the save did write carry a fresh stamp.
