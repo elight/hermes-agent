@@ -1143,8 +1143,11 @@ def test_create_subscribes_tui_session_via_session_key(monkeypatch, worker_env):
     """TUI / desktop sessions don't have a platform/chat_id (single
     local channel), but the parent process exports HERMES_SESSION_KEY.
     We should still auto-subscribe, with platform='tui' and
-    chat_id=<key>."""
+    chat_id=<key>. The key names a live session: its ``sessions`` row exists."""
+    from hermes_constants import get_hermes_home
+    from tests.fixtures.storage_seed import seed_session
     from tools import kanban_tools as kt
+    seed_session(storage_handle(get_hermes_home()), "tui-session-abc", "tui")
     monkeypatch.delenv("HERMES_SESSION_PLATFORM", raising=False)
     monkeypatch.delenv("HERMES_SESSION_CHAT_ID", raising=False)
     monkeypatch.delenv("HERMES_SESSION_THREAD_ID", raising=False)
@@ -1259,10 +1262,113 @@ def test_live_tui_session_key_fails_open_to_original_key(monkeypatch):
     monkeypatch.setattr(persistence_assembly, "open_persistence", _boom)
     assert kt._live_tui_session_key("stale-key", "default") == "stale-key"
     assert kt._live_tui_session_key("stale-key", None) == "stale-key"
-    # An unresolvable profile also falls through to the default store path.
+    # An unresolvable profile fails open before any store is opened (round 2, defect 2).
     import hermes_cli.profiles as profiles_mod
     monkeypatch.setattr(profiles_mod, "profile_exists", lambda name: False)
     assert kt._live_tui_session_key("stale-key", "ghost-profile") == "stale-key"
+
+
+def test_live_tui_session_key_default_profile_reads_default_root_store(worker_env, tmp_path):
+    """t_aa2a1803 review round 1, defect 1: a profile-routed subagent runs with its own
+    home bound context-locally while its live parent's notifier profile is "default".
+    The store must be resolved from the notifier profile's NAME (default root), never
+    from the ambient home: rows missing from ANOTHER profile's openable store are not
+    proof of death, and refusing there fails a live session closed — the parent silently
+    loses every kanban notification. Red on 8e649e65 (ambient-home resolution returns
+    None here)."""
+    from hermes_constants import (
+        get_default_hermes_root,
+        reset_hermes_home_override,
+        set_hermes_home_override,
+    )
+    from tests.fixtures.storage_seed import seed_session
+    from tools import kanban_tools as kt
+
+    key = "20261130_141934_live_parent"
+    seed_session(storage_handle(get_default_hermes_root()), key, "tui")
+
+    routed = tmp_path / "profiles" / "teamx"  # the subagent's bound home: openable, empty
+    routed.mkdir(parents=True)
+    storage_handle(routed)
+
+    token = set_hermes_home_override(routed)
+    try:
+        assert kt._live_tui_session_key(key, "default") == key
+    finally:
+        reset_hermes_home_override(token)
+
+
+def test_live_tui_session_key_unresolvable_profile_fails_open(worker_env, tmp_path, monkeypatch):
+    """t_aa2a1803 review round 2, defect 2: when the notifier profile name does not
+    resolve to a real profile, no named store exists to settle death against, and the
+    ambient store belongs to whichever process happens to run — a row missing there
+    proves nothing. The branch must fail open with the inherited key and never refuse
+    on the ambient store (PE probe case H: key live in the default-root store, ambient
+    home overridden to an openable EMPTY store, unknown profile name).
+    Red on 8c90f4a182: the ambient ``profile_scope()`` path opened the override's
+    empty store there and returned None."""
+    from hermes_cli import profiles as profiles_mod
+    from hermes_constants import (
+        get_default_hermes_root,
+        reset_hermes_home_override,
+        set_hermes_home_override,
+    )
+    from tests.fixtures.storage_seed import seed_session
+    from tools import kanban_tools as kt
+
+    key = "20261130_141934_live_parent"
+    seed_session(storage_handle(get_default_hermes_root()), key, "tui")  # live, "elsewhere"
+
+    ambient = tmp_path / "profiles" / "ghostbound"  # openable, EMPTY: not the notifier's store
+    ambient.mkdir(parents=True)
+    storage_handle(ambient)
+
+    monkeypatch.setattr(profiles_mod, "profile_exists", lambda name: False)
+
+    token = set_hermes_home_override(ambient)
+    try:
+        assert kt._live_tui_session_key(key, "ghost-profile") == key
+        # Same branch catches a missing (None) profile name: no name, no named store.
+        assert kt._live_tui_session_key(key, None) == key
+    finally:
+        reset_hermes_home_override(token)
+
+
+def test_live_tui_session_key_returns_none_for_deleted_session(worker_env):
+    """t_aa2a1803: the inherited HERMES_SESSION_KEY can name a session whose row was deleted
+    (the gateway's retired legacy TUI identity). An OPENABLE store that has no row for the key
+    or its resolved tip is positive proof of death: return None so the caller refuses the
+    subscription, never echo the dead key."""
+    from hermes_constants import get_hermes_home
+    from tools import kanban_tools as kt
+
+    storage_handle(get_hermes_home())  # openable store, no sessions row anywhere
+    assert kt._live_tui_session_key("20261006_231643_d06939", "default") is None
+
+
+def test_create_refuses_tui_subscription_under_dead_chat_id(monkeypatch, worker_env):
+    """t_aa2a1803 leak: a dispatched worker inherited the gateway's retired legacy TUI key
+    (a deleted session id). kanban_create must report ``subscribed=False`` and write NO row —
+    a tui sub whose chat_id names no live session can never be polled, and every create
+    through that identity minted another dead row the notifier rescans forever."""
+    from hermes_constants import get_hermes_home
+    from tools import kanban_tools as kt
+
+    storage_handle(get_hermes_home())  # openable but empty: the dead key names no row
+    monkeypatch.delenv("HERMES_SESSION_PLATFORM", raising=False)
+    monkeypatch.delenv("HERMES_SESSION_CHAT_ID", raising=False)
+    monkeypatch.setenv("HERMES_SESSION_KEY", "20261006_231643_d06939")
+    monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
+    monkeypatch.setenv("HERMES_PROFILE", "default")
+
+    out = kt._handle_create({
+        "title": "ghost sub refused",
+        "assignee": "peer",
+    })
+    d = json.loads(out)
+    assert d["ok"] is True
+    assert d["subscribed"] is False, d
+    assert _list_subs_for_task(d["task_id"]) == []
 
 
 def test_create_respects_auto_subscribe_on_create_false(monkeypatch, worker_env, tmp_path):

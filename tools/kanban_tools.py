@@ -1421,12 +1421,30 @@ def _handle_create(args: dict, **kw) -> str:
                    subscribed=_maybe_auto_subscribe(conn, new_tid))
 
 
-def _live_tui_session_key(session_key: str, profile: Optional[str]) -> str:
-    """Re-resolve a TUI session key at subscribe time: the inherited ``HERMES_SESSION_KEY``
-    can name a session already superseded by a compaction fork, and a subscription bound to
-    the dead key silently drops every later completion notification (#110068). Maps the key
-    to its continuation tip via the session store's lineage walk. Best-effort, fail-open:
-    any error (or an unresolvable key) returns *session_key* unchanged."""
+def _live_tui_session_key(session_key: str, profile: Optional[str]) -> Optional[str]:
+    """Resolve a TUI chat id at subscribe time, or refuse it. Two failure modes of the
+    inherited ``HERMES_SESSION_KEY`` are settled here against the notifier profile's session
+    store (the TUI poller delivers against that profile's ``state.db``):
+
+    * Stale after a compaction fork (#110068): the key names a session already superseded by
+      a continuation child. Resolve it to the live tip and bind the sub to the tip.
+    * Retired/deleted (t_aa2a1803): a long-lived gateway's legacy TUI identity can outlive its
+      own sessions row, and dispatched workers inherit that key — every auto-subscribe under
+      it minted a dead-on-arrival row no poller could ever claim. A store that opens and has
+      no row for the key OR its resolved tip is positive proof of death: return ``None`` and
+      let the caller skip the subscription.
+
+    Fails OPEN (returns *session_key*) whenever liveness cannot be settled — store missing,
+    locked, unreadable, any exception during the read, or no notifier profile name that
+    resolves to a real profile (the ambient store belongs to whoever runs the process; a
+    row missing there proves nothing) — so a transient storage problem never silently
+    drops notifications for a live session.
+
+    The store is chosen by the notifier profile's NAME, never by the ambient home: a
+    profile-routed subagent runs with its own home bound context-locally while its live
+    parent's notifier profile is e.g. "default", and rows missing from that OTHER profile's
+    openable store are not proof of death (t_aa2a1803 review round 1, defect 1).
+    """
     home = None
     if profile and profile != "default":
         try:
@@ -1436,11 +1454,28 @@ def _live_tui_session_key(session_key: str, profile: Optional[str]) -> str:
                 home = Path(get_profile_dir(profile))
         except Exception:
             home = None
+    if profile != "default" and home is None:
+        # No notifier store identified by name: the profile name is missing, or does
+        # not resolve to a real profile. The ambient home's store belongs to whichever
+        # process happens to run — a row missing THERE is not proof of death, and
+        # refusing a live parent's subscription on that miss fails it closed. This
+        # branch fails open with the inherited key and must never return None
+        # (t_aa2a1803 review round 2, defect 2 / PE probe case H).
+        return session_key
     try:
         from persistence_assembly import open_persistence, profile_scope
-        persistence = open_persistence(profile_scope(home=home))
+        # "default" must reach the default root even when the process's own home is
+        # another profile's (profile_scope maps the name there; home=... is used only
+        # for a named profile that exists and was validated by get_profile_dir).
+        scope = profile_scope(home=home) if home is not None else profile_scope(profile="default")
+        persistence = open_persistence(scope)
         try:
-            return persistence.lineage.resolve_resume_target(session_key) or session_key
+            resolved = persistence.lineage.resolve_resume_target(session_key) or session_key
+            if persistence.sessions.get(resolved) is not None:
+                return resolved
+            if resolved != session_key and persistence.sessions.get(session_key) is not None:
+                return session_key
+            return None
         finally:
             persistence.close()
     except Exception:
@@ -1470,7 +1505,15 @@ def _resolve_notify_target() -> Optional[dict[str, Any]]:
     if platform == "tui":
         # The inherited key can be stale after a compaction fork (#110068): bind the
         # subscription to the live continuation tip, not the key the process started with.
+        # A key naming no live session at all (retired legacy identity, deleted session)
+        # resolves to None: refuse the subscribe instead of minting a dead row (t_aa2a1803).
+        legacy_key = chat_id
         chat_id = _live_tui_session_key(chat_id, notifier_profile)
+        if chat_id is None:
+            logger.warning(
+                "kanban auto-subscribe refused: TUI key %r (profile=%r) names no live session",
+                legacy_key, notifier_profile)
+            return None
     delivery_metadata: dict[str, Any] = {
         k: v for k, v in (
             ("thread_id", thread_id), ("chat_type", chat_type),
