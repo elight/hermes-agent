@@ -169,6 +169,11 @@ entries:
     intent: managed worker reports owner-wire loss as exit 79 instead of a silent death
     area: kanban-dispatch
     date: 2026-12-05
+  - path: hermes_cli/kanban_db_dispatch/worker_argv.py
+    card: t_5fb601f5
+    intent: worker spawn argv built once, cwd kept off the child's sys.path (-P)
+    area: kanban-dispatch
+    date: 2026-12-11
 
   # ── healer (t_6e91f690) — crash-loop recognition with an evidence-gated owner-fault
   #    verdict; incidents route to ops and auto-release on clear.

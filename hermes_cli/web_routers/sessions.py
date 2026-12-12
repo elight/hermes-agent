@@ -250,14 +250,20 @@ def get_sessions(
     from tui_gateway import session_list_cache
     key = (limit, offset, min_messages, archived, order, source, sources,
            exclude_sources, cwd_prefix, full, profile, str(db_path))
-    signature = (session_list_cache.store_signature(db_path.parent),)
-    return session_list_cache.API_SESSIONS.get_or_compute(
+    # 8915 v3: the gate is the profile's deltas-DB observation, never state.db's stat;
+    # is_active is wall-clock, so it is restamped on every response below — which is
+    # what lets the settled-gate entry serve across the minutes-long backstop TTL.
+    signature = (session_list_cache.observe_gate(db_path),)
+    data = session_list_cache.API_SESSIONS.get_or_compute(
         key, signature,
         lambda: _api_sessions_scan(
             db_path, profile=profile, profile_name=profile_name, limit=limit,
             offset=offset, min_messages=min_messages, archived=archived, order=order,
             source=source, sources=sources, exclude_sources=exclude_sources,
             cwd_prefix=cwd_prefix, full=full))
+    for s in data.get("sessions") or []:
+        s["is_active"] = _is_active(s, time.time())
+    return data
 
 
 def _api_sessions_scan(db_path, *, profile, profile_name, limit, offset, min_messages,

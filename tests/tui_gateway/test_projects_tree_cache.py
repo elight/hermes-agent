@@ -93,13 +93,28 @@ def _seed_session(home: Path, session_id: str, cwd: Path) -> None:
         seed_messages(db, session_id, {"role": "user", "content": f"hello from {session_id}"})
 
 
-def _tree_session_ids(payload) -> set:
-    """Session ids the tree surfaces: the per-project previews (lanes carry no rows
-    on this hydrate=False path) plus any lane rows."""
-    return {s["id"] for p in payload["projects"]
+def _tree_session_rows(payload) -> dict:
+    """The session rows the tree surfaces, by id: the per-project previews (lanes carry
+    no rows on this hydrate=False path) plus any lane rows."""
+    return {s["id"]: s for p in payload["projects"]
             for s in (p.get("previewSessions") or [])
             + [s for r in p.get("repos") or [] for g in r.get("groups") or []
                for s in g.get("sessions") or []]}
+
+
+def _tree_session_ids(payload) -> set:
+    return set(_tree_session_rows(payload))
+
+
+def _settle_store(home: Path) -> None:
+    """Backdate the store files' mtimes past the racy window: the last write becomes a
+    SETTLED (provable) signature change — the same os.utime seam as
+    test_session_list_cache.TestFileSignature, deterministic without wall-clock sleep."""
+    past = (int(time.time()) - 60) * 1_000_000_000
+    for name in ("state.db", "state.db-wal", "projects.db"):
+        path = home / name
+        if path.exists():
+            os.utime(path, ns=(past, past))
 
 
 def _expire_tree_entries() -> None:
@@ -127,7 +142,7 @@ def test_repeated_tree_poll_builds_once(tmp_path, monkeypatch):
         assert "s1" in _tree_session_ids(first)
 
 
-def test_tree_picks_up_a_new_session_at_the_ttl_crossing(tmp_path, monkeypatch):
+def test_tree_picks_up_a_new_session_next_poll(tmp_path, monkeypatch):
     home = tmp_path / "launch"
     home.mkdir(parents=True)
     repo = tmp_path / "repo"
@@ -135,18 +150,58 @@ def test_tree_picks_up_a_new_session_at_the_ttl_crossing(tmp_path, monkeypatch):
     _seed_session(home, "s1", repo)
 
     with _serving_launch_profile(home, monkeypatch) as builds:
+        _settle_store(home)  # the entry must be stored under a SETTLED signature
         _call("projects.tree", {"session_limit": 50})
 
         _seed_session(home, "s2", repo)
-        # The write landed inside the racy mtime window: the previous tree serves
-        # (bounded staleness), no rebuild, and s2 is not yet visible.
-        stale = _call("projects.tree", {"session_limit": 50})
-        assert len(builds) == 1
-        assert "s2" not in _tree_session_ids(stale)
-
-        _expire_tree_entries()
+        # 8915 v3: the create committed a tombstone, and the deltas gate — not
+        # state.db's racy stat — decides the rebuild. The new session is visible on
+        # the NEXT poll even while the state.db write is still inside the racy mtime
+        # window (the 8919 "bounded stale until the crossing" era is over: membership
+        # never waits for the backstop; under SWR the moved gate is a PROVEN settled
+        # mismatch, so the synchronous rebuild happens at ANY age).
         fresh = _call("projects.tree", {"session_limit": 50})
         assert len(builds) == 2
+        assert {"s1", "s2"} <= _tree_session_ids(fresh)
+
+
+def test_tree_ttl_crossing_under_drift_serves_stale_then_refreshes(tmp_path, monkeypatch):
+    """The SWR crossing leg on the GATE design (folded from t_2e52e27b's churn test):
+    the store-stat churn that forced the background refresh can no longer reach this
+    path — the tree does not ride state.db's stat. The same shape REMAINS for the
+    audit-drift class: a write that declared no tombstone leaves the gate
+    settled-equal, nothing is PROVEN changed, the crossing RESPONSE is the previous
+    tree, and the recompute lands on the background leg (inline in the test — the
+    request served before it ran)."""
+    home = tmp_path / "launch"
+    home.mkdir(parents=True)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _seed_session(home, "s1", repo)
+    monkeypatch.setattr(slc, "_spawn_refresh", lambda fn: fn())  # deterministic leg
+
+    with _serving_launch_profile(home, monkeypatch) as builds:
+        _call("projects.tree", {"session_limit": 50})
+        import sqlite3
+        raw = sqlite3.connect(home / "state.db")  # a writer that declared NOTHING
+        raw.execute(
+            "INSERT INTO sessions (id, source, started_at, message_count, cwd) "
+            "VALUES ('s2', 'cli', 1, 1, ?)", (str(repo),),
+        )
+        raw.execute(
+            "INSERT INTO messages (session_id, role, content, timestamp) "
+            "VALUES ('s2', 'user', 'drifted', 1.0)"
+        )
+        raw.commit()
+        raw.close()
+
+        _expire_tree_entries()
+        crossing = _call("projects.tree", {"session_limit": 50})
+        assert "s2" not in _tree_session_ids(crossing)  # gate settled: served stale
+        assert len(builds) == 2  # the leg ran off the response path (inline stand-in)
+
+        fresh = _call("projects.tree", {"session_limit": 50})
+        assert len(builds) == 2  # served from the refreshed entry — no third build
         assert {"s1", "s2"} <= _tree_session_ids(fresh)
 
 
@@ -178,9 +233,11 @@ def test_tree_cache_kill_switch_ttl_zero(tmp_path, monkeypatch):
         assert not slc.PROJECTS_TREE._entries
 
 
-def test_tree_projects_db_write_invalidates_after_ttl(tmp_path, monkeypatch):
-    """The tree reads ``projects.db`` too: a settled project write must not hide behind
-    the session-store signature."""
+def test_tree_projects_db_write_shows_on_the_next_poll(tmp_path, monkeypatch):
+    """The tree reads ``projects.db`` too, and a projects mutation THIS process served
+    BUSTS the profile's cache entries (t_2e52e27b hard requirement #2): the write is
+    visible on the very next poll — no TTL wait, because Vory's write path cannot
+    tolerate fighting a ghost."""
     home = tmp_path / "launch"
     home.mkdir(parents=True)
     repo = tmp_path / "repo"
@@ -191,7 +248,93 @@ def test_tree_projects_db_write_invalidates_after_ttl(tmp_path, monkeypatch):
         first = _call("projects.tree", {"session_limit": 50})
         _call("projects.create", {"name": "Demo", "folders": [str(repo)], "use": True})
 
-        _expire_tree_entries()
+        second = _call("projects.tree", {"session_limit": 50})
+        assert len(builds) == 2  # bust forced a synchronous rebuild inside the poll
+        assert [p["id"] for p in second["projects"]] != [p["id"] for p in first["projects"]]
+
+
+def test_session_archive_shows_on_the_next_poll(tmp_path, monkeypatch):
+    """A session mutation THIS process served busts the tree the same way: archive ->
+    the next poll is without it (and unarchive would put it back; same seam)."""
+    home = tmp_path / "launch"
+    home.mkdir(parents=True)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _seed_session(home, "s1", repo)
+
+    with _serving_launch_profile(home, monkeypatch) as builds:
+        first = _call("projects.tree", {"session_limit": 50})
+        assert "s1" in _tree_session_ids(first)
+
+        _call("session.archive", {"session_id": "s1", "archived": True})
         second = _call("projects.tree", {"session_limit": 50})
         assert len(builds) == 2
-        assert [p["id"] for p in second["projects"]] != [p["id"] for p in first["projects"]]
+        assert "s1" not in _tree_session_ids(second)
+
+
+def test_session_title_rename_shows_on_the_next_poll(tmp_path, monkeypatch):
+    """Review r1 finding 1: ``title`` IS tree content (the live fleet ROWKEYS carry it),
+    so the legacy direct-RPC rename surface must bust the same request like every other
+    tree-shape mutator (t_2e52e27b hard requirement #2). The canonical ``session.mutate``
+    rename already busted via ``_TREE_SHAPE_OPS``; ``session.title`` was the hole."""
+    home = tmp_path / "launch"
+    home.mkdir(parents=True)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _seed_session(home, "s1", repo)
+
+    with _serving_launch_profile(home, monkeypatch) as builds:
+        first = _call("projects.tree", {"session_limit": 50})
+        assert _tree_session_rows(first)["s1"]["title"] != "Renamed"
+
+        # session.title is session-scoped: it resolves the LIVE runtime id. Same
+        # injection seam as test_tui_gateway_server's title tests — the write below
+        # still goes through the real persistence into the store the tree reads.
+        server._sessions["s1"] = {"session_key": "s1"}
+        try:
+            _call("session.title", {"session_id": "s1", "title": "Renamed"})
+        finally:
+            server._sessions.pop("s1", None)
+
+        second = _call("projects.tree", {"session_limit": 50})
+        assert len(builds) == 2  # the bust forces a synchronous rebuild inside the poll
+        assert _tree_session_rows(second)["s1"]["title"] == "Renamed"
+
+
+def test_tree_treats_an_unopenable_profile_store_as_transient(tmp_path, monkeypatch):
+    """Parity (t_2e52e27b hard requirement #3): the old seam answered an unopenable
+    profile store with the transient empty-tree payload (``_profile_db`` caught the
+    open failure and yielded None; the desktop reads that as ``not ready yet``).
+    The browse-reader swap raises the typed ``StoreUnavailable`` — same bucket: a
+    transient error shape, never an RPC error, and never cached (the signature
+    cannot vouch for a store it could not open)."""
+    launch_home = tmp_path / "launch"
+    launch_home.mkdir()
+    ghost_home = tmp_path / "homes" / "ghost"
+    ghost_home.mkdir(parents=True)  # a real profile dir with NO state.db
+    monkeypatch.setattr(
+        "hermes_cli.profiles.get_profile_dir",
+        lambda name: ghost_home if name == "ghost" else tmp_path / "homes" / "missing" / name,
+    )
+
+    with _serving_launch_profile(launch_home, monkeypatch):
+        result = _call("projects.tree", {"profile": "ghost", "session_limit": 50})
+        assert result == {"projects": [], "active_id": None, "scoped_session_ids": []}
+        assert not slc.PROJECTS_TREE._entries  # a transient answer is never cached
+
+
+def test_tree_cold_and_warm_payloads_are_identical(tmp_path, monkeypatch):
+    """Parity (t_2e52e27b hard requirement #3): the cache MEMOIZES, never transforms —
+    the warm payload must be equal to the cold one, key for key."""
+    home = tmp_path / "launch"
+    home.mkdir(parents=True)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _seed_session(home, "s1", repo)
+    _seed_session(home, "s2", repo)
+
+    with _serving_launch_profile(home, monkeypatch) as builds:
+        cold = _call("projects.tree", {"session_limit": 50})
+        warm = _call("projects.tree", {"session_limit": 50})
+        assert len(builds) == 1
+        assert warm == cold

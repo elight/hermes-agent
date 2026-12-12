@@ -1,19 +1,22 @@
-"""``/api/profiles/sessions`` response cache (card 8919) — per-profile granularity.
+"""``/api/profiles/sessions`` response cache — per-profile granularity (8919 gate
+machinery, 8915 v3 deltas-gate invalidation).
 
 The handler fans out over EVERY profile's state.db; under GIL contention one fan-out
 costs tens of seconds. The contract these tests pin (house pattern: sidebar
 single-flight + roster signature cache):
 
 * a repeat poll is served from the assembled-response cache — no store is opened;
-* the assembled cache keeps serving while every store signature is unchanged or racy
-  (bounded staleness), and a settled write invalidates immediately;
-* when the assembled entry expires, ONLY profiles whose signature moved are re-read —
-  one churning store must not poison the other profiles' reads;
-* a failed profile scan (errors[]) is never cached (sidebar doctrine: caching it parks
-  an empty list in front of a store that has recovered);
+* the gate is each profile's DELTAS DB: a membership/identity/first-message commit
+  invalidates that profile IMMEDIATELY (the 8919 racy-window staleness era is over —
+  the dirty probe inside the racy window costs a µs, not a scan);
+* a MESSAGE storm moves no gate at all: an expired response reassembles from warm
+  slices with ZERO store opens (the card's steady-state acceptance);
+* when the assembled entry expires, ONLY profiles whose gate moved are re-read;
+* an audit drift (a write that declared no tombstone) is the only staleness class
+  left, bounded by the backstop TTL (180 s — deliberately no longer the sidebar's
+  5 s scan cadence, which the sidebar keeps for its own fingerprint);
+* a failed profile scan (errors[]) is never cached (sidebar doctrine);
 * TTL 0 disables everything.
-
-TTL is ``profiles._SIDEBAR_CACHE_TTL_SECONDS`` (5.0 s) — no new invention.
 """
 
 from __future__ import annotations
@@ -131,7 +134,12 @@ def _ids(payload) -> set:
 
 
 def test_ttl_matches_the_sidebar_constant():
-    assert slc._DEFAULT_TTL_SECONDS == profiles_routes._SIDEBAR_CACHE_TTL_SECONDS == 5.0
+    """8915 v3 deliberately UN-coupled these two: the sidebar still scans on its own
+    5 s fingerprint (unchanged doctrine), while the session-list TTL became the
+    AUDIT-DRIFT backstop — the deltas gate settles invalidation outright, so the TTL
+    only bounds a writer site that forgot its tap. The card's band: 120-300 s."""
+    assert slc._DEFAULT_TTL_SECONDS == 180.0
+    assert profiles_routes._SIDEBAR_CACHE_TTL_SECONDS == 5.0
 
 
 def test_repeated_poll_opens_no_store_and_matches(client, homes, open_counts):
@@ -147,24 +155,44 @@ def test_repeated_poll_opens_no_store_and_matches(client, homes, open_counts):
     assert "chat-1" in _ids(first)
 
 
-def test_new_session_picked_up_at_ttl_crossing(client, homes, open_counts):
+def test_new_session_picked_up_next_poll(client, homes, open_counts):
     _seed(homes["default"], "chat-1")
     _make_store(homes["worker"])
     assert "chat-1" in _ids(client.get("/api/profiles/sessions").json())
 
     _seed(homes["default"], "chat-2")
-    # Write landed inside the racy mtime window: bounded staleness serves the previous
-    # assembled answer; no store opens.
-    before = dict(open_counts)
-    stale = client.get("/api/profiles/sessions").json()
-    assert "chat-2" not in _ids(stale)
-    assert open_counts == before
-
-    # Crossing the TTL (both layers) re-reads: a write can hide for at most one TTL
-    # plus one poll — the dashboard's visibility budget.
-    _expire_entries(slc.PROFILES_SESSIONS, slc.PROFILES_SESSION_ROWS)
+    # 8915 v3: the create's tombstone moved the gate — the next poll rebuilds, even
+    # though the state.db write is still inside the racy mtime window (which, under
+    # 8919, used to serve the previous answer until the TTL crossing). Under SWR the
+    # moved gate is a PROVEN settled mismatch: synchronous recompute at any age.
     fresh = client.get("/api/profiles/sessions").json()
     assert {"chat-1", "chat-2"} <= _ids(fresh)
+
+
+def test_lost_tombstone_picked_up_at_ttl_crossing(client, homes, open_counts, monkeypatch):
+    """Audit drift (a write that declared nothing) is the ONLY staleness class left;
+    the backstop TTL bounds it: stale through the crossing (the crossing serves the
+    previous answer and lands the recompute on ONE background leg, t_2e52e27b shape),
+    fresh the read after — never longer."""
+    monkeypatch.setattr(slc, "_spawn_refresh", lambda fn: fn())  # deterministic leg
+    _seed(homes["default"], "chat-1")
+    _make_store(homes["worker"])
+    assert "chat-1" in _ids(client.get("/api/profiles/sessions").json())
+
+    import sqlite3
+    raw = sqlite3.connect(homes["default"] / "state.db")  # writer without a tap
+    raw.execute("INSERT INTO sessions (id, source, started_at, message_count) "
+                "VALUES ('drifted', 'cli', 1, 0)")
+    raw.commit()
+    raw.close()
+    stale = client.get("/api/profiles/sessions").json()
+    assert "drifted" not in _ids(stale)
+
+    _expire_entries(slc.PROFILES_SESSIONS, slc.PROFILES_SESSION_ROWS)
+    crossing = client.get("/api/profiles/sessions").json()
+    assert "drifted" not in _ids(crossing)  # gate settled-equal: stale serve + leg
+    fresh = client.get("/api/profiles/sessions").json()
+    assert "drifted" in _ids(fresh)
 
 
 def test_expiring_entry_with_quiet_stores_reassembles_without_opens(client, homes, open_counts):
@@ -232,3 +260,24 @@ def test_kill_switch_opens_every_poll(client, homes, open_counts, monkeypatch):
     client.get("/api/profiles/sessions").json()
     assert sum(open_counts.values()) == 2 * first_total
     assert not slc.PROFILES_SESSIONS._entries and not slc.PROFILES_SESSION_ROWS._entries
+
+
+def test_message_storm_reloads_no_profile(client, homes, open_counts):
+    """8915 v3 acceptance (router level): message traffic moves NO gate — a 100-message
+    storm across both profiles leaves every slice warm: the expired response
+    reassembles with ZERO new store opens. Under 8919's state.db gate this was the
+    storm that re-scanned everything every 5 s."""
+    _seed(homes["default"], "chat-a")
+    _seed(homes["worker"], "chat-b")
+    client.get("/api/profiles/sessions").json()
+
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_messages
+    for home, sid in ((homes["default"], "chat-a"), (homes["worker"], "chat-b")):
+        with open_persistence(profile_scope(home=home)) as db:
+            seed_messages(db, sid, *[{"role": "user", "content": f"m{i}"} for i in range(50)])
+
+    before = dict(open_counts)
+    _expire_entries()                       # only the assembled entry expires
+    client.get("/api/profiles/sessions").json()
+    assert open_counts == before            # zero profile re-reads

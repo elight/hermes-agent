@@ -243,97 +243,34 @@ def _corrupt_profile_stores(targets) -> dict[str, str]:
             if storage_health(profile_scope(home=Path(home))).storage_state() is StorageState.CORRUPT}
 
 
-# Sidebar scan cache TTL: short enough that the UI never shows meaningfully stale data, long
-# enough to coalesce the desktop's reconnect/focus/change poll bursts into one scan.
+# Sidebar route-local kill switch (t_15ff704c). The caching itself moved onto the
+# shared bounded-staleness cache (tui_gateway.session_list_cache: store signatures,
+# stale-while-revalidate, per-key single flight, bust epoch, and the fleet-wide
+# HERMES_SESSION_LIST_CACHE_TTL_S kill switch). Setting this constant to 0 bypasses
+# BOTH sidebar layers for this process — the seam the immediacy suites (browse schema
+# drift, isolated-scope listing, persistence seam) monkeypatch when a test genuinely
+# IS about read-after-write immediacy. TTL semantics: session_list_cache module.
 _SIDEBAR_CACHE_TTL_SECONDS = 5.0
-_SIDEBAR_CACHE_MAX_ENTRIES = 32
-_SIDEBAR_PROFILE_CACHE_MAX_ENTRIES = 256
-_SIDEBAR_PROFILE_CACHE = OrderedDict()
-_SIDEBAR_PROFILE_CACHE_LOCK = threading.Lock()
+#: Entry bound for :func:`_polled_fanout_cache` below (the retired sidebar decorator,
+#: kept only for its one remaining consumer).
+_POLLED_FANOUT_CACHE_MAX_ENTRIES = 32
 
 
-def _stat_fingerprint(path: Path):
-    """Return identity + mutation metadata without opening the file."""
-    try:
-        stat = path.stat()
-    except OSError:
-        return None
-    return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+def _polled_fanout_cache(func):
+    """Coalesce concurrent polled fan-out scans and briefly reuse their response.
 
+    This is the sidebar's retired single-flight decorator (t_15ff704c moved the
+    sidebar onto the shared bounded-staleness cache in ``tui_gateway.session_list_cache``
+    — signatures, stale-while-revalidate, normalized keys, bust coverage). It remains
+    ONLY for ``GET /api/profiles/projects/tree``, whose fold belongs to the sibling
+    projects.tree cache lane, not here. Do not add new users: polled session-list
+    surfaces go to ``session_list_cache``.
 
-def _sidebar_db_fingerprint(db_path: Path):
-    """Track SQLite content changes through the main DB and its WAL."""
-    return (_stat_fingerprint(db_path), _stat_fingerprint(Path(f"{db_path}-wal")))
-
-
-def _sidebar_profile_cache_get(key):
-    with _SIDEBAR_PROFILE_CACHE_LOCK:
-        value = _SIDEBAR_PROFILE_CACHE.get(key)
-        if value is None:
-            return None
-        _SIDEBAR_PROFILE_CACHE.move_to_end(key)
-        return copy.deepcopy(value)
-
-
-def _sidebar_profile_cache_put(key, value):
-    db_path, fingerprint = key[:2]
-    snapshot = copy.deepcopy(value)
-    with _SIDEBAR_PROFILE_CACHE_LOCK:
-        # A changed DB/WAL obsoletes every older parameter variant for that profile; drop
-        # them eagerly rather than waiting for LRU pressure.
-        for existing in [k for k in _SIDEBAR_PROFILE_CACHE
-                         if k[0] == db_path and k[1] != fingerprint]:
-            _SIDEBAR_PROFILE_CACHE.pop(existing, None)
-        _SIDEBAR_PROFILE_CACHE[key] = snapshot
-        _SIDEBAR_PROFILE_CACHE.move_to_end(key)
-        while len(_SIDEBAR_PROFILE_CACHE) > _SIDEBAR_PROFILE_CACHE_MAX_ENTRIES:
-            _SIDEBAR_PROFILE_CACHE.popitem(last=False)
-
-
-def _sidebar_profile_cache_clear():
-    with _SIDEBAR_PROFILE_CACHE_LOCK:
-        _SIDEBAR_PROFILE_CACHE.clear()
-
-
-def _profile_state_db(home) -> Optional[Path]:
-    return store_location(profile_scope(home=Path(home)))
-
-
-def _no_store_file(name: str, errors: Optional[list[dict[str, str]]]) -> None:
-    if errors is not None:
-        errors.append({"profile": name, "error": "the sidebar reads a profile's session store file, and this "
-                                                 "profile's store has no file"})
-
-
-def _slice_has_rows(slices: dict[str, Any]) -> bool:
-    return any(slices.get(key) for key in ("recents", "cron", "messaging"))
-
-
-def _retryable_profile_errors(errors: list[dict[str, str]], scanned) -> list[dict[str, str]]:
-    """Scan failures Retry can re-attempt. A latched corrupt store has its own notice."""
-    corrupt = set(_corrupt_profile_stores(scanned))
-    return [dict(err) for err in errors if err.get("profile") not in corrupt]
-
-
-def _failed_load_slice(errors: list[dict[str, str]], **extra) -> dict[str, Any]:
-    """Failed load: no ``sessions`` key. An empty list would read as data loss."""
-    return {"failed": True, "retry": True, "errors": [dict(err) for err in errors], **extra}
-
-
-def _profiles_failed(errors: list[dict[str, str]]) -> dict[str, dict[str, Any]]:
-    return {
-        err["profile"]: {"failed": True, "retry": True, "error": err.get("error", "")}
-        for err in errors if err.get("profile")
-    }
-
-
-def _sidebar_singleflight_cache(func):
-    """Coalesce concurrent sidebar scans and briefly reuse their response.
-
-    Every uncached refresh opens every profile database; desktop poll bursts overlap identical
-    scans in AnyIO worker threads, starving the uvicorn loop for the GIL. The TTL bounds UI
-    staleness; the single-flight lock guarantees one expensive scan at a time. Cached values
-    are copied on store and hit so serialization or a caller cannot mutate shared state.
+    Every uncached refresh opens every profile database; desktop poll bursts overlap
+    identical scans in AnyIO worker threads, starving the uvicorn loop for the GIL.
+    The TTL bounds UI staleness; the single-flight lock guarantees one expensive scan
+    at a time. Cached values are copied on store and hit so serialization or a caller
+    cannot mutate shared state.
     """
     signature = inspect.signature(func)
     cache = OrderedDict()
@@ -378,17 +315,49 @@ def _sidebar_singleflight_cache(func):
                 return result
             try:
                 snapshot = copy.deepcopy(result)
-            except Exception:
-                _log.exception("sidebar response could not be cached")
+            except Exception:  # health: allow BLE001 -- deepcopy fails only on exotic payloads; the uncached response must still return unscathed and the next poll retries
+                _log.exception("polled fan-out response could not be cached")
                 return result
             with cache_lock:
                 cache[key] = (time.monotonic() + ttl, snapshot)
                 cache.move_to_end(key)
-                while len(cache) > _SIDEBAR_CACHE_MAX_ENTRIES:
+                while len(cache) > _POLLED_FANOUT_CACHE_MAX_ENTRIES:
                     cache.popitem(last=False)
             return result
 
     return wrapped
+
+
+def _profile_state_db(home) -> Optional[Path]:
+    return store_location(profile_scope(home=Path(home)))
+
+
+def _no_store_file(name: str, errors: Optional[list[dict[str, str]]]) -> None:
+    if errors is not None:
+        errors.append({"profile": name, "error": "the sidebar reads a profile's session store file, and this "
+                                                 "profile's store has no file"})
+
+
+def _slice_has_rows(slices: dict[str, Any]) -> bool:
+    return any(slices.get(key) for key in ("recents", "cron", "messaging"))
+
+
+def _retryable_profile_errors(errors: list[dict[str, str]], scanned) -> list[dict[str, str]]:
+    """Scan failures Retry can re-attempt. A latched corrupt store has its own notice."""
+    corrupt = set(_corrupt_profile_stores(scanned))
+    return [dict(err) for err in errors if err.get("profile") not in corrupt]
+
+
+def _failed_load_slice(errors: list[dict[str, str]], **extra) -> dict[str, Any]:
+    """Failed load: no ``sessions`` key. An empty list would read as data loss."""
+    return {"failed": True, "retry": True, "errors": [dict(err) for err in errors], **extra}
+
+
+def _profiles_failed(errors: list[dict[str, str]]) -> dict[str, dict[str, Any]]:
+    return {
+        err["profile"]: {"failed": True, "retry": True, "error": err.get("error", "")}
+        for err in errors if err.get("profile")
+    }
 
 
 def _csv_list(value: Optional[str]) -> list[str]:
@@ -415,13 +384,13 @@ def get_profiles_sessions(
     targets = ([_cron_profile_home(profile)] if profile and profile != "all"
                else _profile_targets("GET /api/profiles/sessions"))
 
-    # Bounded-staleness response cache (8919): the fan-out opens every profile's store
-    # and the GIL turns that Python into seconds per poll. A repeat poll inside the TTL
-    # with provably-unchanged store signatures copies the assembled response and opens
-    # nothing; a settled write invalidates immediately; a racy write serves bounded-stale
-    # until the crossing. Failed scans (errors non-empty) are never cached — sidebar
-    # doctrine. Per-profile granularity lives in _profile_session_slice: when this entry
-    # expires, only profiles whose signature moved are re-read.
+    # Bounded-staleness response cache (8919 machinery, 8915 v3 invalidation): the
+    # gate is each profile's deltas-DB observation, NOT state.db's stat — a message
+    # storm leaves every signature byte-identical and this entry serves with zero
+    # store opens; a membership/identity/first-message commit moves exactly one
+    # profile's gate and only that profile rebuilds. Failed scans (errors non-empty)
+    # are never cached — sidebar doctrine. The wall-clock is_active rides the copy
+    # restamp below, so the long backstop TTL cannot freeze the active dot.
     from tui_gateway import session_list_cache
     # The store identities ride in the KEY as well as the signature: two different
     # stores must never answer for each other's entry (a process relaunch, a test
@@ -429,15 +398,37 @@ def get_profiles_sessions(
     key = (limit, offset, min_messages, archived, order, profile,
            source, sources, exclude_sources, full,
            tuple((name, str(home)) for name, home in targets))
-    signature = tuple((name, session_list_cache.store_signature(home))
-                      for name, home in targets)
-    return session_list_cache.PROFILES_SESSIONS.get_or_compute(
+    signature = tuple((name, _profile_gate_sig(home)) for name, home in targets)
+    response = session_list_cache.PROFILES_SESSIONS.get_or_compute(
         key, signature,
         lambda: _profiles_sessions_scan(
             targets, limit=limit, offset=offset, min_messages=min_messages,
             archived=archived, order=order, source=source, sources=sources,
             exclude_sources=exclude_sources, full=full),
         cacheable=lambda response: not response["errors"])
+    _restamp_active(response["sessions"], time.time())
+    return response
+
+
+def _profile_gate_sig(home) -> Optional[tuple]:
+    """8915 v3 per-profile gate component: the deltas-DB observation for this
+    profile's store (consume + re-stat when it moved, one ``stat()`` when settled).
+    None when the profile has no ``state.db`` — the never-cache-without-a-store rule."""
+    from tui_gateway import session_list_cache
+    db = _profile_state_db(home)
+    return session_list_cache.observe_gate(db) if db is not None else None
+
+
+def _restamp_active(sessions: list[dict], now: float) -> None:
+    """Re-derive the 300 s ``is_active`` heuristic from cached row fields plus wall-clock
+    ``now``, after the response-cache copy. The 8919 5 s TTL re-derived it by
+    recomputing; the deltas gate lets settled rows serve across the backstop window,
+    so this per-response restamp is what keeps an ended/aged-out session's dot honest."""
+    for s in sessions:
+        s["is_active"] = (
+            s.get("ended_at") is None
+            and (now - s.get("last_active", s.get("started_at", 0))) < 300
+        )
 
 
 def _profiles_sessions_scan(targets, *, limit, offset, min_messages, archived, order,
@@ -583,7 +574,7 @@ def _profile_session_slice(name, home, errors, *, filters, per_profile, order, f
             per_profile=per_profile, order=order, full=full), errors)
 
     return session_list_cache.PROFILES_SESSION_ROWS.get_or_compute(
-        key, (session_list_cache.store_signature(home),), _read,
+        key, (_profile_gate_sig(home),), _read,
         cacheable=lambda slice_: slice_ is not None)
 
 
@@ -604,7 +595,7 @@ def _fan_out_slices(targets, errors, *, filters, per_profile, order, full):
     misses: list = []  # (index, name, home, key, sig, request)
     for index, (name, home) in enumerate(targets):
         key, scoped, count_query = _slice_plan(name, home, filters, per_profile, order, full)
-        sig = (session_list_cache.store_signature(home),)
+        sig = (_profile_gate_sig(home),)
         hit = session_list_cache.PROFILES_SESSION_ROWS.peek(key, sig)
         if hit is not session_list_cache.MISS:
             results[index] = hit
@@ -629,7 +620,6 @@ def _fan_out_slices(targets, errors, *, filters, per_profile, order, full):
 
 
 @sessions_router.get("/api/profiles/sessions/sidebar")
-@_sidebar_singleflight_cache
 def get_profiles_sessions_sidebar(
     recents_profile: str = "all", recents_limit: int = 20, recents_exclude: str | None = None,
     cron_limit: int = 50, messaging_limit: int = 100, messaging_exclude: str | None = None):
@@ -642,18 +632,68 @@ def get_profiles_sessions_sidebar(
     scope, so a concrete profile must never show another profile's Telegram threads or
     cronjobs; ``all`` asks for everything.
 
+    Bounded-staleness cache (t_15ff704c): the poll rides the shared response cache
+    (``tui_gateway.session_list_cache`` — ``SIDEBAR`` assembled + ``SIDEBAR_SLICES``
+    per profile, sibling of ``PROFILES_SESSIONS``/``PROFILES_SESSION_ROWS``). A fresh
+    entry copies; a TTL crossing with nothing PROVEN changed serves the previous
+    answer while ONE background leg per key lands the recompute (this replaced the
+    hand-rolled decorator whose blocking refresh measured mean 19.9 s / p95 >= 30 s);
+    a settled write is visible on the very next poll; ``bust_profile_tree`` covers
+    both sidebar layers; failed scans (errors[]) are never cached. The key is the
+    NORMALIZED request — sorted/deduped excludes, clamped caps, ``""``/``"all"``
+    collapsed, store identities attached — so poll variants asking the same question
+    share one entry instead of each paying its own cold scan.
+
     See #42651, #65710, #70629.
     """
+    scope = (recents_profile or "all").strip() or "all"
+    recents_ex = _normalized_exclude_list(recents_exclude)
+    messaging_ex = _normalized_exclude_list(messaging_exclude)
+    caps = (min(max(recents_limit, 1), 500), min(max(cron_limit, 1), 500),
+            min(max(messaging_limit, 1), 500))
     targets = _profile_targets("GET /api/profiles/sessions/sidebar")
+    scanned = [(name, home) for name, home in targets if scope == "all" or name == scope]
 
-    recents_scope = (recents_profile or "all").strip() or "all"
-    recents_exclude_list = [s for s in (recents_exclude or "").split(",") if s.strip()]
-    messaging_exclude_list = [s for s in (messaging_exclude or "").split(",") if s.strip()]
+    if _SIDEBAR_CACHE_TTL_SECONDS <= 0:
+        return _sidebar_scan(scope, caps, recents_ex, messaging_ex, scanned)
+
+    from tui_gateway import session_list_cache
+    # The store IDENTITIES ride in the key beside the signatures (8919 trap #1: a
+    # params-only key answers across different homes). A profile appearing or going
+    # moves the signature tuple's length, which the cache reads as a proven change
+    # of the answer's shape — roster churn needs no extra machinery.
+    key = (scope, caps, recents_ex, messaging_ex,
+           tuple((name, str(home)) for name, home in scanned))
+    signature = tuple((name, session_list_cache.store_signature(home))
+                      for name, home in scanned)
+    return session_list_cache.SIDEBAR.get_or_compute(
+        key, signature,
+        lambda: _sidebar_scan(scope, caps, recents_ex, messaging_ex, scanned),
+        cacheable=lambda response: not response.get("errors"))
+
+
+def _normalized_exclude_list(value: Optional[str]) -> tuple[str, ...]:
+    """CSV source-exclusion scope, normalized: stripped, deduplicated, sorted.
+
+    The SQL filter is set-valued (``NOT IN``), so this is semantics-preserving; it
+    is what lets two poll variants that differ only in exclusion order, spacing or
+    duplication share ONE cache entry instead of each paying a cold scan."""
+    return tuple(sorted({s.strip() for s in (value or "").split(",") if s.strip()}))
+
+
+def _sidebar_scan(scope, caps, recents_ex, messaging_ex, scanned):
+    """The uncached sidebar fan-out behind the shared cache: one per-profile slice
+    (recents / usage / cron / messaging) per profile, merged, sorted and windowed.
+
+    Inputs are already normalized (sorted/deduped excludes, clamped caps, scope
+    filtered). Each profile's slice rides ``SIDEBAR_SLICES`` keyed by the profile
+    HOME first — so ``bust_profile_tree`` reaches it and one churning store costs
+    one profile re-read, the ``PROFILES_SESSION_ROWS`` granularity."""
+    from tui_gateway import session_list_cache
+    cap = {"recents": caps[0], "cron": caps[1], "messaging": caps[2]}
     # (source, exclude) per slice; ``source=cron`` is the implicit cron taxonomy.
-    slice_scope = {"recents": (None, recents_exclude_list), "cron": ("cron", None),
-                   "messaging": (None, messaging_exclude_list)}
-    cap = {"recents": min(max(recents_limit, 1), 500), "cron": min(max(cron_limit, 1), 500),
-           "messaging": min(max(messaging_limit, 1), 500)}
+    slice_scope = {"recents": (None, list(recents_ex)), "cron": ("cron", None),
+                   "messaging": (None, list(messaging_ex))}
     rows: dict[str, list[dict[str, Any]]] = {k: [] for k in slice_scope}
     recents_truncated: dict[str, bool] = {}
     profile_totals: dict[str, dict[str, float]] = {}
@@ -672,39 +712,42 @@ def get_profiles_sessions_sidebar(
             order_by_last_active=True, compact_rows=True, include_pinned=True,
             include_subagents=include_subagents)
 
-    def _build_slices(store, cache_key, recents_subagents):
+    def _build_slices(store, recents_subagents):
         # ``usage`` is aggregated in SQL rather than over the recents window: the window is a
         # page, and a total that shrank when you scrolled would be worse than no total at all.
         recents = _slice(store, "recents", recents_subagents)
         usage = store.usage.usage_totals()
-        slices = {"recents": recents, "usage": {"tokens": usage.tokens, "cost_usd": usage.cost_usd},
-                  "cron": _slice(store, "cron"), "messaging": _slice(store, "messaging")}
-        _sidebar_profile_cache_put(cache_key, slices)
-        return slices
+        return {"recents": recents, "usage": {"tokens": usage.tokens, "cost_usd": usage.cost_usd},
+                "cron": _slice(store, "cron"), "messaging": _slice(store, "messaging")}
 
-    scanned = []
     contributed: set = set()
-    for name, home in targets:
-        if recents_scope != "all" and name != recents_scope:
-            continue
-        scanned.append((name, home))
+    for name, home in scanned:
         db_path = _profile_state_db(home)
         if db_path is None:
             _no_store_file(name, errors)
             continue
         if not db_path.exists():
             continue
-        recents_subagents = subagent_listing_scope(home, exclude_sources=recents_exclude_list or None)
-        profile_cache_key = (str(db_path), _sidebar_db_fingerprint(db_path), cap["recents"],
-                             tuple(recents_exclude_list), cap["cron"], cap["messaging"],
-                             tuple(messaging_exclude_list), recents_subagents[0])
-        slices = _sidebar_profile_cache_get(profile_cache_key)
+        recents_subagents = subagent_listing_scope(home, exclude_sources=list(recents_ex) or None)
+
+        def _read(profile_home=home, subagents=recents_subagents):
+            return _read_profile_db(
+                name, profile_home, errors, lambda store: _build_slices(store, subagents))
+
+        # The per-profile slice layer (t_15ff704c, replacing the fingerprint-keyed
+        # dict): store signature replaces the dev/ino/mtime fingerprint, a settled
+        # change re-reads synchronously, churn stale-serves, and a failed read (None)
+        # is never cached (sidebar doctrine). The route-local kill switch bypasses
+        # this layer too — an immediacy suite must read the store NOW.
+        if _SIDEBAR_CACHE_TTL_SECONDS > 0:
+            slices = session_list_cache.SIDEBAR_SLICES.get_or_compute(
+                (str(home), "sidebar", caps, recents_ex, messaging_ex, recents_subagents[0]),
+                session_list_cache.store_signature(home), _read,
+                cacheable=lambda slice_: slice_ is not None)
+        else:
+            slices = _read()
         if slices is None:
-            slices = _read_profile_db(
-                name, home, errors,
-                lambda store: _build_slices(store, profile_cache_key, recents_subagents))
-            if slices is None:
-                continue
+            continue
         if _slice_has_rows(slices):
             contributed.add(name)
         # A full window means more rows remain on disk — all "load more" needs, at no cost
@@ -728,12 +771,12 @@ def get_profiles_sessions_sidebar(
     corrupt = set(storage)
     live = [name for name, _home in scanned if name not in corrupt]
     scoped_failed = (
-        recents_scope != "all"
-        and recents_scope in failed_names
-        and recents_scope not in contributed
+        scope != "all"
+        and scope in failed_names
+        and scope not in contributed
     )
     all_failed = (
-        recents_scope == "all"
+        scope == "all"
         and bool(live)
         and not contributed
         and all(name in failed_names for name in live)
@@ -829,7 +872,7 @@ def _merge_profile_tree(
 
 
 @sessions_router.get("/api/profiles/projects/tree")
-@_sidebar_singleflight_cache
+@_polled_fanout_cache
 def get_profiles_projects_tree(preview_limit: int = 3, session_limit: int = 2000, profile: Optional[str] = None):
     """Project tree for every profile at once, for the all-profiles sidebar.
 
