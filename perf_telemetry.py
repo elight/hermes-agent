@@ -55,6 +55,17 @@ _installed = False
 # Counts swallowed emit failures (never logged: see emit's last-resort except). Read by tests/diagnostics.
 _EMIT_FAILED = 0
 
+# ── long-poll declaration contract (card 8959) ───────────────────────────────
+# A handler that parks on purpose (long-poll: answers once work arrives, e.g. the conduit
+# plugin's /pc/next) declares it on the RESPONSE: ``X-Hermes-Perf-Kind: long-poll``. The
+# dashboard middleware then records the exchange in the stream-aggregate family
+# (finish_http's long_poll branch) instead of the request-duration histogram — a by-design
+# wait is not a slow request. The header survives the plugin-host forward (which drops only
+# Set-Cookie/content-length/transfer-encoding/connection), so hosted plugins opt in with a
+# plain ``response.headers[...]`` assignment.
+PERF_KIND_HEADER = "x-hermes-perf-kind"
+PERF_KIND_LONG_POLL = "long-poll"
+
 # ── op normalization (part of the contract) ─────────────────────────────────
 # Query strings never ride (auth/session tokens live in them); high-cardinality path segments
 # fold to "*" so route cardinality cannot eat the file's cap.
@@ -62,8 +73,15 @@ _QUERY_SPLIT = re.compile(r"[?#]")
 _PROFILE_PREFIX_RE = re.compile(r"^/p/[^/]+(?=/|$)")
 _MODEL_SLUG_RE = re.compile(r"^(/v1/models)/[^/]+")
 # Numeric ids, hex/uuid-ish tokens (>=16 chars of hex/dash), minted session keys
-# (``\d{8}_\d{6}_[0-9a-f]{6}``), and opaque relay/turn hex ids all read as dynamic.
-_DYNAMIC_SEGMENT_RE = re.compile(r"^(?:\d+|[0-9a-fA-F][0-9a-fA-F-]{15,}|\d{8}_\d{6}_[0-9a-f]{6})$")
+# (``\d{8}_\d{6}_[0-9a-f]{6}``), opaque relay/turn hex ids, and base64url-opaque tokens
+# (>=20 chars of ``[A-Za-z0-9_-]`` — the ``secrets.token_urlsafe`` alphabet, e.g. the 22-char
+# OAuth session keys riding ``/oauth/{provider}/poll/{sid}`` and ``/oauth/sessions/{sid}``)
+# all read as dynamic. The 20-char floor is above every literal route segment live on the
+# dashboard as of 2026-12-11 (route-table census: longest is 19, ``gateway-connections``),
+# so route names keep their spelling (card t_d3ed71a9).
+_DYNAMIC_SEGMENT_RE = re.compile(
+    r"^(?:\d+|[0-9a-fA-F][0-9a-fA-F-]{15,}|\d{8}_\d{6}_[0-9a-f]{6}|[A-Za-z0-9_-]{20,})$"
+)
 
 
 def normalize_op(path: str) -> str:
@@ -312,15 +330,28 @@ def finish_pool(t0_submit: float | None, method: str, transport: Any, resp: Any)
 
 
 def finish_http(t0: float | None, *, surface: str, path: str, route: str | None,
-                conn: str, status: Any, streaming: bool = False,
+                conn: str, status: Any, streaming: bool = False, long_poll: bool = False,
                 proto: str = "http") -> None:
     """ASGI (dashboard/uvicorn) request closed. Streaming responses (SSE push lanes) are counted,
-    never timed at header time — an SSE response returning fast says nothing about the stream."""
+    never timed at header time — an SSE response returning fast says nothing about the stream.
+
+    A ``long_poll`` response (declared via :data:`PERF_KIND_HEADER`) is a deliberate park that
+    answers once work arrives: Decision-2 stream semantics apply — ONE timed aggregate at close
+    (kind=stream, duration only; a long-poll delivers one body, so ttfb_ms/frames would read
+    as noise), never a request-duration observation. Deliberate waits belong in the stream
+    family, not the request histogram (card 8959: /pc/next's by-design 25 s park was 6% of
+    gateway service-time). ``streaming`` wins: an SSE lane that also declares long-poll keeps
+    the out-of-scope rule.
+    """
     if t0 is None:
         return
     op = route if route else normalize_op(path)
     if streaming:
         emit(proto=proto, surface=surface, op=op, conn=conn, kind="event-count", status=status)
+        return
+    if long_poll:
+        emit(proto=proto, surface=surface, op=op, conn=conn, kind="stream",
+             ms=(time.monotonic() - t0) * 1000.0, status=status)
         return
     emit(proto=proto, surface=surface, op=op, conn=conn,
          ms=(time.monotonic() - t0) * 1000.0, status=status)
