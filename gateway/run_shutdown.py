@@ -1391,6 +1391,14 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             watcher_env = host_gateway_child_env()
         else:
             watcher_env = gateway_child_env(home)
+            # The relaunched `hermes gateway restart` carries this gateway's profile by
+            # the HERMES_HOME export in that env — the same trusted-pin contract unit
+            # files and wrappers have (#22502). Strip THIS gateway's session markers:
+            # they are residue of its own session bridge, and left in the child env the
+            # CLI startup gate reads the whole env as inherited and scrubs the pin, so
+            # /restart would restart the DEFAULT profile's gateway instead (t_2e83bf2b).
+            from hermes_cli._startup_fast import strip_inherited_session_env
+            strip_inherited_session_env(watcher_env)
         watcher_env = drop_bridged_env(watcher_env)
         watcher_env.pop("_HERMES_GATEWAY", None)
         from gateway.restart_watcher_env import keep_running_checkout_importable
