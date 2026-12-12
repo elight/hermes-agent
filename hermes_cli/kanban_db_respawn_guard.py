@@ -18,6 +18,8 @@ from typing import Any
 from typing import Iterator
 from typing import Optional
 
+from hermes_cli.kanban_worker_error import is_drain_window_error
+
 # ---------------------------------------------------------------------------
 # Respawn guard constants
 # ---------------------------------------------------------------------------
@@ -27,9 +29,11 @@ from typing import Optional
 # The auth family is a curated list, not an open `auth\w*` stem: that stem
 # also matched ordinary English words like "author"/"authored"/"authoring"/
 # "authoritative" in worker progress prose, parking a healthy card forever
-# (#117009).
+# (#117009). 401/402 joined the code family (t_517e3b60): the card-level
+# contract is that genuine credential/billing refusals still trip the guard,
+# and a bare "HTTP 401 from provider" tail carries no curated word.
 _RESPAWN_BLOCKER_RE = re.compile(
-    r"\b(quota|rate[\s_\-]?limit|429|403|"
+    r"\b(quota|rate[\s_\-]?limit|429|403|401|402|"
     r"auth|authenticat(?:e|es|ed|ing|ion)|authoriz(?:e|es|ed|ing|ation)|"
     r"authoris(?:e|es|ed|ing|ation)|authz|"
     r"unauthorized|forbidden|billing|subscription|"
@@ -40,6 +44,22 @@ _RESPAWN_BLOCKER_RE = re.compile(
 
 # Within this window a completed run counts as "recent proof"; don't re-spawn.
 _RESPAWN_GUARD_SUCCESS_WINDOW = 3600  # 1 hour
+
+# house: t_517e3b60 — a stale auth stamp must not hold a ready card forever.
+# The stamp is evidence about the attempt that produced it, and evidence goes
+# stale: the 2026-11-20 restart wave stamped transient admission deaths into
+# ``last_failure_error``, the auth regex read the result as a credentials
+# problem, and the dispatcher held every board's ready queue for 16+ ticks
+# ("0 workers spawned ... blocker_auth=*** — a class with no self-clear
+# path (``unblock`` refuses non-blocked rows; the island board recovered only
+# via manual DB-adjacent unblock, t_cf2d484b). Once the run that produced the
+# stamp is older than this, the guard allows one probe: if the wall is real the
+# attempt restamps and the clock restarts; if the stamp was a mislabeled
+# artifact the queue drains on its own. ``HERMES_KANBAN_AUTH_BLOCKER_TTL_SECONDS``
+# overrides; <= 0 disables expiry (legacy hold-forever behaviour). The audited
+# manual shortcut is ``hermes kanban clear-failure`` (t_517e3b60).
+DEFAULT_AUTH_BLOCKER_TTL_SECONDS = 24 * 3600
+AUTH_BLOCKER_TTL_ENV = "HERMES_KANBAN_AUTH_BLOCKER_TTL_SECONDS"
 
 # Within this window a GitHub PR URL in a comment blocks re-spawn.
 _RESPAWN_GUARD_PR_WINDOW = 86400  # 24 hours
@@ -171,13 +191,17 @@ def check_respawn_guard(
 
     Called per ready/review row before any claim attempt. Priority order:
     ``"infrastructure_cooldown"`` (latest run is a ``spawn_failed`` the host
-    refused — no restart-safe scope — within the cooldown; never counted),
+    refused — no restart-safe scope — or a gateway update/drain-window
+    ``crashed``/``reclaimed`` booking (t_f686a76e), within the cooldown;
+    never counted),
     ``"rate_limit_cooldown"`` (latest run ``rate_limited`` within the cooldown;
     checked BEFORE ``blocker_auth`` because the requeue stamps a quota-flavored
     ``last_failure_error`` that would otherwise park the task forever — that
     path never increments ``consecutive_failures``), ``"blocker_auth"``
     (quota/auth pattern not yet retired by a superseding successful-handoff
-    latest run; the breaker still trips eventually). The deployer seat
+    latest run, admission/drain-stamped text excluded (the host's voice is not
+    this card's wall — t_517e3b60), and only while the stamping run is younger
+    than the auth-blocker TTL; the breaker still trips eventually). The deployer seat
     releases BOTH ready-lane holds below (t_9dbdf1af,
     :func:`_deployer_seat_active`): a card whose newest ``deployer_handoff``
     names its current assignee IS the seat that must merge that open PR, so
@@ -217,14 +241,21 @@ def check_respawn_guard(
     #    in seconds — which is exactly the stampede this spacing exists to prevent.
     rl_cooldown = _kb._resolve_rate_limit_cooldown_seconds()
     latest_run = conn.execute(
-        "SELECT outcome, ended_at, metadata FROM task_runs "
+        "SELECT outcome, ended_at, metadata, error FROM task_runs "
         "WHERE task_id = ? AND ended_at IS NOT NULL "
         "ORDER BY ended_at DESC, id DESC LIMIT 1",  # runs end on whole seconds: the later insert wins a tie
         (task_id,),
     ).fetchone()
     infrastructure = (latest_run is not None
                       and latest_run["outcome"] in ("spawn_failed", "crashed")
-                      and bool(_kb._json_dict(latest_run["metadata"]).get("infrastructure")))
+                      and bool(_kb._json_dict(latest_run["metadata"]).get("infrastructure"))) or (
+        # Drain-window crash/reclaim bookings share the cooldown (t_f686a76e):
+        # the road was closed; the card did not fail. The text classifier covers
+        # the bookings that carry no infrastructure metadata flag (owner-recovery
+        # reclaim rows), which the flag branch above cannot see.
+        latest_run is not None
+        and latest_run["outcome"] in ("crashed", "reclaimed")
+        and is_drain_window_error(latest_run["error"] or ""))
     ended_at = _kb._to_epoch(latest_run["ended_at"]) if latest_run is not None and infrastructure else None
     if rl_cooldown > 0 and ended_at is not None and (now - ended_at) < rl_cooldown:
         return "infrastructure_cooldown"
@@ -252,10 +283,26 @@ def check_respawn_guard(
     # non-blocked statuses (t_b13a4839). An infrastructure spawn refusal is
     # never blocker_auth either: its text is the host's deferral, not this
     # card's wall (#114720) — it retries on the shared cooldown above.
+    #
+    # t_517e3b60 closes the remaining two leaks:
+    # * An admission/drain-stamped text is ALWAYS the host's voice, whatever
+    #   else the captured tail says (the 2026-11-20 restart wave rode
+    #   ``... Gateway starting: deadline`` into the auth regex and held ready
+    #   queues fleet-wide; ``missing_gateway_token`` did the same mid-boot).
+    #   The owner never returns provider auth codes, so the admission stamp
+    #   outranks the regex — the card retries on the cooldown above, not here.
+    # * A genuine auth stamp is only evidence while fresh: past the TTL the
+    #   guard allows one probe, so a mislabeled artifact can never hold the
+    #   ready queue forever (a real wall restamps and restarts the clock).
     err = _kb._lossy_text(row["last_failure_error"])
     latest_outcome = latest_run["outcome"] if latest_run is not None else None
     if (err and latest_outcome not in _RESPAWN_STAMP_SUPERSEDED and not infrastructure
+            and not is_drain_window_error(err)
             and _RESPAWN_BLOCKER_RE.search(err)):
+        ttl = _kb._env_int(AUTH_BLOCKER_TTL_ENV, DEFAULT_AUTH_BLOCKER_TTL_SECONDS)
+        stamp_at = _kb._to_epoch(latest_run["ended_at"]) if latest_run is not None else None
+        if ttl > 0 and stamp_at is not None and (now - stamp_at) > ttl:
+            return None  # stale stamp: allow one probe (see AUTH_BLOCKER_TTL_ENV above)
         return "blocker_auth"
 
     # Review-lane spawns stop here: a recent completed run and a fresh PR URL

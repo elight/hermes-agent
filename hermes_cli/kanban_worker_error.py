@@ -89,6 +89,59 @@ def _wrapper_parts(wrapper: str) -> tuple[str, str]:
     return parts["death"], parts["note"] or ""
 
 
+# --- gateway admission/drain-window classifier (t_f686a76e; admission scope t_517e3b60) ---------
+# While the gateway drains or restarts for an update, workers die in flight
+# (rc=130 with the owner's ``[owner admission settled interrupted]`` receipt)
+# or their admission is refused (``Kanban owner refused: Kanban owner silent
+# for 190s: Gateway draining: not_ready`` / ``Gateway starting: deadline``).
+# Island board burned three cards to ``gave_up`` in the 2026-12-04
+# 06:10-06:20 window this way. None of it is the card's fault, so the
+# dispatcher books these as infrastructure (precedent 88a1c1f4b1).
+#
+# The t_517e3b60 wave widened the class past drain itself: every stamp the
+# owner/kernel writes when the HOST could not place or keep the attempt —
+# a lost execution lookup, a mid-boot spawn without a token, a unit-identity
+# flap. Levi's steering (t_517e3b60, verified at cd0ecb58): these outcomes
+# settle as infra cooldown requeues, never failure-counter ticks, never the
+# limit-1 give_up. The gateway owner never returns provider auth codes, so an
+# admission stamp always outranks auth-flavoured prose riding in the tail.
+# NOT signatures: the ``[managed worker lost: ...]`` booking note — it names
+# the recovery PATH, not a cause (the module docstring's own rule). Generic
+# lost-worker deaths (stall, OOM, kill) must keep charging the breaker; the
+# drain-window ones already carry a host signature or a client refusal verb.
+_DRAIN_WRAPPER_SIGNATURES = (
+    "gateway draining",                      # Gateway draining: update_paused / not_ready
+    "gateway starting",                      # Gateway starting: deadline
+    "owner admission settled interrupted",   # owner's restart receipt, spliced as note
+    "kanban execution unknown",              # owner's execution lookup failed (12-worker wave)
+    "service_identity_unverified",           # unit-identity flap makes the owner unreachable
+    "missing_gateway_token",                 # mid-boot spawn: no token to attach with
+)
+# A worker tail qualifies ONLY on the gateway client's own refusal verbs. The
+# tail is the worker's own words: a card whose work is quoting drain logs must
+# not be able to launder its real crash into infrastructure.
+_DRAIN_TAIL_SIGNATURES = ("kanban owner refused", "kanban owner silent")
+
+
+def is_drain_window_error(error_text: str) -> bool:
+    """True when a dead-worker booking says the gateway/host closed the road,
+    not that the card failed. See the signatures above for who writes what:
+    wrapper evidence (death clause, spliced owner note) and headless
+    spawn/admission refusals match on any signature; the worker's tail must
+    carry the client's refusal verbs.
+    """
+    wrapper, tail = split_worker_error(error_text)
+    if not wrapper:
+        low = error_text.lower()
+        return any(s in low for s in _DRAIN_WRAPPER_SIGNATURES + _DRAIN_TAIL_SIGNATURES)
+    death, note = _wrapper_parts(wrapper)
+    low = f"{death} {note}".lower()
+    if any(s in low for s in _DRAIN_WRAPPER_SIGNATURES):
+        return True
+    tail_low = tail.lower()
+    return any(s in tail_low for s in _DRAIN_TAIL_SIGNATURES)
+
+
 def error_fingerprint(error_text: str) -> str:
     """Normalize an error message (strip PIDs, timestamps, session tokens)
     so same-root-cause errors group; see module docstring for the grammar.

@@ -547,7 +547,7 @@ def test_respawn_guard_ignores_auth_words_in_crashed_worker_output(kanban_home):
         conn.commit()
 
         assert kbd.check_respawn_guard(conn, crashed_id) is None
-        assert kbd.check_respawn_guard(conn, spawn_failed_id) == "blocker_auth"
+        assert kbd.check_respawn_guard(conn, spawn_failed_id, now=5_000_000 + 60) == "blocker_auth"
 
 
 def test_infrastructure_spawn_refusal_never_charges_the_card(
