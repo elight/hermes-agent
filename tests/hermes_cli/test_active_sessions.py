@@ -43,6 +43,35 @@ def test_resolve_max_concurrent_sessions_values():
     assert active_sessions.resolve_max_concurrent_sessions({"max_concurrent_sessions": "many"}) is None
 
 
+def test_resolve_max_concurrent_sessions_concurrency_block():
+    """t_80b1723d: the concurrency block decides when present — sub-key, else
+    budget x multiplier — and anything inside it beats legacy keys. An absent
+    or wholly-invalid block leaves the legacy resolution untouched."""
+    from hermes_cli.concurrency_config import SESSION_SURFACE_MULTIPLIER as M
+
+    # Sub-key wins over everything.
+    assert active_sessions.resolve_max_concurrent_sessions(
+        {"concurrency": {"budget": 2, "max_concurrent_sessions": 12},
+         "max_concurrent_sessions": 5}
+    ) == 12
+    # Budget derives a generous surface cap (surfaces are cheap, workers aren't).
+    assert active_sessions.resolve_max_concurrent_sessions(
+        {"concurrency": {"budget": 4}, "max_concurrent_sessions": 5}
+    ) == 4 * M
+    # 0 inside the block = explicit disable, even next to legacy values.
+    assert active_sessions.resolve_max_concurrent_sessions(
+        {"concurrency": {"budget": 4, "max_concurrent_sessions": 0},
+         "max_concurrent_sessions": 9}
+    ) is None
+    # Absent / invalid block: legacy keys decide, unchanged.
+    assert active_sessions.resolve_max_concurrent_sessions(
+        {"concurrency": {}, "max_concurrent_sessions": 5}
+    ) == 5
+    assert active_sessions.resolve_max_concurrent_sessions(
+        {"concurrency": {"budget": "banana"}, "gateway": {"max_concurrent_sessions": 4}}
+    ) == 4
+
+
 
 
 

@@ -252,7 +252,7 @@ class GatewayKanbanWatchersMixin:
         else:
             logger.warning("kanban dispatcher: advisory lock unavailable at %s; proceeding "
                            "on config control alone.", _lock_path)
-        return _load_config, _kb, kanban_cfg
+        return _load_config, _kb, kanban_cfg, cfg
 
     async def _kanban_dispatcher_watcher(self) -> None:
         """Embedded kanban dispatcher — one tick every `dispatch_interval_seconds`.
@@ -266,8 +266,8 @@ class GatewayKanbanWatchersMixin:
         boot = self._kanban_dispatcher_boot()
         if boot is None:
             return
-        _load_config, _kb, kanban_cfg = boot
-        settings = _resolve_dispatcher_settings(kanban_cfg, _kb)
+        _load_config, _kb, kanban_cfg, full_cfg = boot
+        settings = _resolve_dispatcher_settings(kanban_cfg, _kb, full_cfg)
         interval = settings.interval
 
         # Initial delay so adapters are wired before workers spawn (matches the notifier).

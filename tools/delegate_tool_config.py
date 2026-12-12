@@ -96,10 +96,25 @@ def _get_prefix_stagger_seconds() -> float:
 
 
 def _get_max_concurrent_children() -> int:
-    """delegation.max_concurrent_children > DELEGATION_MAX_CONCURRENT_CHILDREN env > 10.
+    """concurrency block > delegation.max_concurrent_children >
+    DELEGATION_MAX_CONCURRENT_CHILDREN env > 10.
 
-    Floor of 1 is the only bound enforced; there is no ceiling.
+    Precedence (t_80b1723d): anything inside the ``concurrency:`` block beats
+    anything outside it, env included — ``concurrency.max_concurrent_children``,
+    else ``concurrency.budget`` 1:1 (a child is exactly the worker the budget
+    counts). Absent/malformed block: the legacy path, untouched.
+    Floor of 1 is the only bound enforced; there is no ceiling. At capacity a
+    dispatch REJECTS (does not queue).
     """
+    block_cap = _concurrency_block_children()
+    if block_cap is not None:
+        result = max(1, block_cap)
+        if result > 10:
+            _warn_once(
+                "_HIGH_CONCURRENCY_WARNED", "concurrency block max_concurrent_children/budget=%d: each child "
+                "consumes API tokens independently. High values multiply cost linearly.", result,
+            )
+        return result
     result = _knob(
         "max_concurrent_children", "DELEGATION_MAX_CONCURRENT_CHILDREN", lambda v: max(1, int(v)),
         _DEFAULT_MAX_CONCURRENT_CHILDREN,
@@ -111,6 +126,19 @@ def _get_max_concurrent_children() -> int:
             "independently. High values multiply cost linearly.", result,
         )
     return result
+
+def _concurrency_block_children() -> Optional[int]:
+    """Delegation cap from the top-level ``concurrency:`` block, or None when
+    it must not decide (no block / malformed / HERMES_IGNORE_USER_CONFIG=1,
+    where the legacy loader stays authoritative)."""
+    if os.environ.get("HERMES_IGNORE_USER_CONFIG") == "1":
+        return None
+    try:
+        from hermes_cli.config import load_config_readonly
+        from hermes_cli.concurrency_config import derive_max_concurrent_children
+        return derive_max_concurrent_children(load_config_readonly())
+    except Exception:
+        return None
 
 def _get_independent_completions() -> bool:
     """delegation.independent_completions (bool, default False): split a background call into per-task / per-group
