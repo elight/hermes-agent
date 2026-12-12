@@ -1282,17 +1282,6 @@ def _link(conn: sqlite3.Connection, parent_id: str, child_id: str) -> None:
     )
 
 
-def _missing_task_ids(conn: sqlite3.Connection, ids: Iterable[str]) -> list[str]:
-    """Subset of ``ids`` (order kept) with no ``tasks`` row."""
-    ids = list(ids)
-    if not ids:
-        return []
-    placeholders = ",".join("?" * len(ids))
-    rows = conn.execute(f"SELECT id FROM tasks WHERE id IN ({placeholders})", ids).fetchall()
-    present = {r["id"] for r in rows}
-    return [p for p in ids if p not in present]
-
-
 def _inherit_notify_subs(
     conn: sqlite3.Connection, child_id: str, parents: Iterable[str], *,
     created_at: Optional[int] = None,
@@ -1487,7 +1476,9 @@ def link_tasks(
         raise ValueError("a task cannot depend on itself")
     gated = False
     with write_txn(conn):
-        missing = _missing_task_ids(conn, [parent_id, child_id])
+        # Links are per-board rows: a fleet-resolved foreign parent would be an
+        # edge this board cannot enforce, so link keeps own-board-only (t_2d88ece9).
+        missing = _missing_task_ids(conn, [parent_id, child_id], own_board_only=True)
         if missing:
             raise ValueError(f"unknown task(s): {', '.join(missing)}")
         child = conn.execute(
@@ -2407,72 +2398,6 @@ def reassign_task(
         return False
 
 
-def _verify_created_cards(
-    conn: sqlite3.Connection, completing_task_id: str, claimed_ids: Iterable[str],
-) -> tuple[list[str], list[str]]:
-    """Partition ``claimed_ids`` into (verified, phantom). Verified = the row
-    exists AND ``created_by`` is the completing task's assignee or id, OR the
-    card is linked as its child (created elsewhere, attached by the worker).
-    Never mutates."""
-    ordered = list(dict.fromkeys(str(x).strip() for x in (claimed_ids or []) if str(x).strip()))
-    if not ordered:
-        return [], []
-
-    row = conn.execute("SELECT assignee FROM tasks WHERE id = ?", (completing_task_id,)).fetchone()
-    if row is None:
-        # Completing task not found — nothing resolves.
-        return [], ordered
-    completing_assignee = row["assignee"]
-
-    # Batch-fetch existence + created_by in one query.
-    placeholders = ",".join(["?"] * len(ordered))
-    rows = conn.execute(
-        f"SELECT id, created_by FROM tasks WHERE id IN ({placeholders})", tuple(ordered),
-    ).fetchall()
-    found = {r["id"]: r["created_by"] for r in rows}
-
-    # Pull the set of cards linked as children of the completing task.
-    # Cheap: one query, indexed on parent_id.
-    linked_children: set[str] = set(child_ids(conn, completing_task_id))
-
-    verified: list[str] = []
-    phantom: list[str] = []
-    for cid in ordered:
-        created_by = found.get(cid)
-        trusted = created_by is not None and (
-            (completing_assignee and created_by == completing_assignee)
-            or created_by == completing_task_id
-            or cid in linked_children
-        )
-        (verified if trusted else phantom).append(cid)
-    return verified, phantom
-
-
-# Matches ``kanban_create`` (12 hex) and ``_new_task_id`` (8 hex) ids; 8+ for forward compat.
-_TASK_ID_PROSE_RE = re.compile(r"\bt_[a-f0-9]{8,}\b")
-
-
-def _scan_prose_for_phantom_ids(conn: sqlite3.Connection, text: str) -> list[str]:
-    """``t_<hex>`` references in ``text`` that don't resolve to a task (deduped; advisory)."""
-    if not text:
-        return []
-    return _missing_task_ids(conn, dict.fromkeys(_TASK_ID_PROSE_RE.findall(text)))
-
-
-class HallucinatedCardsError(ValueError):
-    """``complete_task`` refused: ``created_cards`` has ids that don't exist or
-    weren't created by this worker (``.phantom``). A ``ValueError`` so tool
-    error handlers treat it as recoverable."""
-
-    def __init__(self, phantom: list[str], completing_task_id: str):
-        self.phantom = list(phantom)
-        self.completing_task_id = completing_task_id
-        super().__init__(
-            f"completion blocked: claimed created_cards that do not exist "
-            f"or were not created by this worker: {', '.join(phantom)}"
-        )
-
-
 class EmptyCompletionError(ValueError):
     """``complete_task`` refused: no substantive ``result``, ``summary``, or
     stored result. A ``ValueError`` so tool error handlers treat it as
@@ -2612,29 +2537,6 @@ def complete_task(
 _REVIEW_APPROVED_NOTE = "Review approved without additional evidence."
 
 
-def _gate_created_cards(
-    conn: sqlite3.Connection, task_id: str, created_cards: Optional[Iterable[str]], preview_text: Optional[str],
-) -> list[str]:
-    """Verify ``created_cards`` BEFORE the main write txn; returns the verified
-    ids. A phantom id is recorded in its own tiny txn (auditable) then raised
-    as :class:`HallucinatedCardsError` without touching task state."""
-    if not created_cards:
-        return []
-    verified_cards, phantom_cards = _verify_created_cards(conn, task_id, created_cards)
-    if phantom_cards:
-        with write_txn(conn):
-            _append_event(
-                conn, task_id, "completion_blocked_hallucination",
-                {
-                    "phantom_cards": phantom_cards,
-                    "verified_cards": verified_cards,
-                    "summary_preview": _first_line(preview_text, 200) or None,
-                },
-            )
-        raise HallucinatedCardsError(phantom_cards, task_id)
-    return verified_cards
-
-
 def _substantive_text(value: Optional[str]) -> bool:
     return bool(value is not None and str(value).strip())
 
@@ -2723,25 +2625,6 @@ def _completed_event_payload(
         if cleaned:
             payload["artifacts"] = cleaned
     return payload
-
-
-def _flag_phantom_prose_refs(
-    conn: sqlite3.Connection, task_id: str, run_id: Optional[int],
-    summary: Optional[str], result: Optional[str], verified_cards: list[str],
-) -> None:
-    """Advisory post-commit scan of summary+result for unresolvable ``t_<hex>``
-    references; emits ``suspected_hallucinated_references`` in its own txn so
-    the completion is already durable. Never blocks."""
-    scan_text = " ".join(filter(None, [summary, result]))
-    if not scan_text:
-        return
-    phantom_refs = [p for p in _scan_prose_for_phantom_ids(conn, scan_text) if p not in set(verified_cards)]
-    if phantom_refs:
-        with write_txn(conn):
-            _append_event(
-                conn, task_id, "suspected_hallucinated_references",
-                {"phantom_refs": phantom_refs, "source": "completion_summary"}, run_id=run_id,
-            )
 
 
 def _merge_completion_prose_artifacts(
@@ -4114,4 +3997,21 @@ from hermes_cli.kanban_db_kickback import (
     _RUN_OUTCOME_TERMINAL_STATUS,
     _retry_status_for_run,
     goal_run_status,
+)
+
+
+# Hallucination guard (t_2d88ece9): the definitions live in
+# ``kanban_db/hallucination_guard.py`` (fleet-wide id existence + truncated-id
+# rule); this facade keeps ``kb._missing_task_ids`` / ``kb.HallucinatedCardsError``
+# / the gate+scan helpers the canonical attribute paths for callers and
+# patched tests (same pattern as the kickback block above).
+from hermes_cli.kanban_db.hallucination_guard import (
+    _TASK_ID_PROSE_RE,
+    _classify_truncated_ids,
+    _flag_phantom_prose_refs,
+    _gate_created_cards,
+    _missing_task_ids,
+    _scan_prose_for_phantom_ids,
+    _verify_created_cards,
+    HallucinatedCardsError,
 )
