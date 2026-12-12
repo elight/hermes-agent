@@ -336,6 +336,10 @@ def _publish_child_session_row(holder: StoreHolder, conn, parent, *, parent_sess
             (parent["archived"] or 0) if continuation else 0,
             (parent["auto_archived"] or 0) if continuation else 0),
     )
+    # 8915 v3 membership tap: this INSERT is the child's birth ROW for every publisher
+    # (compression, the canonical branch/reset verbs, local /new) — declared here so no
+    # caller can forget it. INSERT OR IGNORE dedups a publisher that also declares it.
+    holder.note_list_mutation(child_session_id)
 
 
 def publish_compression_child(
@@ -379,6 +383,11 @@ def _publish_compression_child_on_conn(
     owner and the worker/canonical-mutation verbs share this one body so they cannot drift."""
     from persistence.sqlite._state.errors import CompressionSessionBusyError
     from persistence.sqlite.conversation._store.sessions import _unarchive_auto_archived_lineage
+    # 8915 v3 membership tap: the ended-parent leg of the rotation compound (the new
+    # child ROW is declared by _publish_child_session_row itself, which every publisher
+    # passes through). The cloned messages declare nothing here: they are not the first
+    # messages of either row. The whole list sees the rotation as one flip.
+    holder.note_list_mutation(parent_session_id)
     if require_lease_refresh and compression_lock_holder:
         conn.execute(
             "UPDATE compression_locks SET expires_at = ? WHERE session_id = ? AND holder = ?",
