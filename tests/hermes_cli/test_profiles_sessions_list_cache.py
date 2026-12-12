@@ -147,7 +147,8 @@ def test_repeated_poll_opens_no_store_and_matches(client, homes, open_counts):
     assert "chat-1" in _ids(first)
 
 
-def test_new_session_picked_up_at_ttl_crossing(client, homes, open_counts):
+def test_new_session_picked_up_at_ttl_crossing(client, homes, open_counts, monkeypatch):
+    monkeypatch.setattr(slc, "_spawn_refresh", lambda fn: fn())  # deterministic leg
     _seed(homes["default"], "chat-1")
     _make_store(homes["worker"])
     assert "chat-1" in _ids(client.get("/api/profiles/sessions").json())
@@ -160,9 +161,14 @@ def test_new_session_picked_up_at_ttl_crossing(client, homes, open_counts):
     assert "chat-2" not in _ids(stale)
     assert open_counts == before
 
-    # Crossing the TTL (both layers) re-reads: a write can hide for at most one TTL
-    # plus one poll — the dashboard's visibility budget.
+    # Contract change (t_2e52e27b): the crossing serves the previous assembled answer
+    # (unprovable move) and the re-read lands on the background leg — a write can
+    # still hide for at most one TTL plus one leg plus one poll, inside the
+    # dashboard's visibility budget.
     _expire_entries(slc.PROFILES_SESSIONS, slc.PROFILES_SESSION_ROWS)
+    crossing = client.get("/api/profiles/sessions").json()
+    assert "chat-2" not in _ids(crossing)
+    assert open_counts != before  # the leg re-read the moving store off the response
     fresh = client.get("/api/profiles/sessions").json()
     assert {"chat-1", "chat-2"} <= _ids(fresh)
 
