@@ -314,7 +314,7 @@ class SessionBindingRepository(Protocol):
         ...
 
     def validate_lineage(self, receipt: SessionBinding) -> SessionId:
-        """Validate the passed receipt against the rows and return its tip: the id must be the local identity (or the legacy binding must match), the lineage non-empty, duplicate-free, from the root to ``entry['session_id']``, each hop a reset continuation or the compression chain step, and the tip without a chain step; anything else is ``storage_unavailable``."""
+        """Validate the passed receipt against the rows and return its tip: the id must be the local identity (or the legacy binding must match), the lineage non-empty, duplicate-free, from the root to ``entry['session_id']``, each hop a reset continuation (proved by the child's ``_reset_from``; a parent end_reason mis-stamped by an older build does not outweigh the proof) or the compression chain step, and the tip without a chain step; anything else is ``storage_unavailable``."""
         ...
 
     def compression_adoptable(self, receipt: SessionBinding) -> bool:

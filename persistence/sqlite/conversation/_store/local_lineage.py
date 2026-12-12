@@ -25,8 +25,17 @@ def validate_local_lineage(conn, receipt):
         child = conn.execute('SELECT parent_session_id,model_config FROM sessions WHERE id=?', (child_id,)).fetchone()
         if parent is None or child is None or child['parent_session_id'] != parent_id:
             raise AuthorityRefusal('storage_unavailable')
+        # The child's ``_reset_from`` IS the reset-link proof. An older build stamped the
+        # parent's end_reason ``tui_close`` where the real transition was a session_reset
+        # (t_fcc0463e, 2026-11-20), and the mismatch permanently bricked owner recovery
+        # with a retryable-looking storage_unavailable — the mis-stamp must not outweigh
+        # the proof the child carries. Both rows live in this same local db: a writer that
+        # could plant a forged _reset_from already owns the store, so this is leniency
+        # toward our own history, not an authority boundary.
+        if json.loads(child['model_config'] or '{}').get('_reset_from') == parent_id:
+            continue
         if parent['end_reason'] == 'session_reset':
-            valid = json.loads(child['model_config'] or '{}').get('_reset_from') == parent_id
+            valid = False  # reset semantics require the child proof above; nothing else links them
         else:
             tip = conn.execute(_CHAIN_STEP_SQL, (parent_id,)).fetchone()
             valid = parent['end_reason'] == 'compression' and tip is not None and tip['id'] == child_id
