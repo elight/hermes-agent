@@ -1,0 +1,6 @@
+[
+ {"__REALTIME_TIMESTAMP": "1796103100000000", "SYSLOG_IDENTIFIER": "kernel", "PRIORITY": "4", "MESSAGE": "Memory cgroup out of memory: Killed process 3748900 (python) total-vm:8388608kB"},
+ {"__REALTIME_TIMESTAMP": "1796103100100000", "SYSLOG_IDENTIFIER": "systemd", "PRIORITY": "3", "_SYSTEMD_USER_UNIT": "hermes-gateway.service", "MESSAGE": "hermes-gateway.service: Main process exited, code=killed, status=9/KILL"},
+ {"__REALTIME_TIMESTAMP": "1796103100200000", "SYSLOG_IDENTIFIER": "systemd", "PRIORITY": "3", "_SYSTEMD_USER_UNIT": "hermes-gateway.service", "MESSAGE": "hermes-gateway.service: Failed with result 'oom-kill'."},
+ {"__REALTIME_TIMESTAMP": "1796103110000000", "SYSLOG_IDENTIFIER": "systemd", "PRIORITY": "5", "_SYSTEMD_USER_UNIT": "hermes-gateway.service", "MESSAGE": "hermes-gateway.service: Scheduled restart job, restart counter is at 3."}
+]
