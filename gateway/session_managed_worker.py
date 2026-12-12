@@ -18,6 +18,7 @@ from agent.managed_worker import ACTIVITY_FRAME, accept_result, activity_interva
 from gateway.session_worker_reservation import owner_worker_subject, reserve_admission_worker
 from hermes_cli.owner_wire_loss import OWNER_WIRE_LOSS_REASONS
 from persistence.core.errors import AuthorityRefusal
+import turn_legs
 
 # The interpreter only imports psutil before it introduces itself; a child silent this long
 # is wedged (loader/stdio stall), not slow.
@@ -565,6 +566,66 @@ def _compression_ancestors(store, session_id):
     return ancestors[::-1]
 
 
+def ready_frame_legs(frame, pid) -> dict | None:
+    """The boot legs a ``ready`` frame carries, or None when this is not a valid ``ready``.
+
+    The worker-to-owner frame grammar is exact-key on purpose: an unexpected key means the
+    child and the owner disagree about the wire, and guessing would run a turn nobody
+    authorises. ``t_e4c49984`` widens ``ready`` by exactly one key (``legs``, the numbers a
+    one-turn worker cannot write to the collector itself); nothing else is admitted, and an
+    old worker that sends no ``legs`` still reads as ready.
+    """
+    if not isinstance(frame, dict) or frame.get('type') != 'ready':
+        return None
+    if frame.get('pid') != pid or not set(frame) <= {'type', 'pid', 'legs'}:
+        return None
+    legs = frame.get('legs', {})
+    return legs if isinstance(legs, dict) else {}
+
+
+def _owner_profile_label(authority) -> str:
+    """The profile this turn's worker runs FOR, read from the authority's own home.
+
+    Never ``os.environ`` and never the launch profile: one gateway multiplexes profiles, so an
+    ambient read would label every routed turn with whoever started the daemon
+    (gateway/AGENTS.md § Profile scope). ``""`` lets ``turn_legs`` fold it to ``unknown``
+    instead of inventing an owner.
+    """
+    from hermes_constants import profile_name_for_home
+    return profile_name_for_home(authority.profile_id) or ""
+
+
+def _consume_legs_frame(frame, pid, spawn_t0, profile, model, platform) -> bool:
+    """Book the turn-leg frames a worker sends (t_e4c49984). True = the frame is fully handled.
+
+    Owns both leg-carrying shapes: ``ready`` (boot legs, and the spawn→ready measurement the
+    owner alone can take) and ``legs`` (in-turn legs, shipped when they complete). Kept out of
+    ``execute_managed`` so the frame loop stays at its complexity cap; the exact-key grammar
+    lives in :func:`ready_frame_legs` and refuses everything the wire does not define.
+    """
+    ready_legs = ready_frame_legs(frame, pid)
+    if ready_legs is not None:
+        turn_legs.observe("worker_spawn", time.monotonic() - spawn_t0)
+        turn_legs.ingest(ready_legs, profile=profile, model=model, surface=platform)
+        return True
+    if frame.get('type') == 'legs' and set(frame) == {'type', 'legs'}:
+        turn_legs.ingest(frame['legs'], profile=profile, model=model, surface=platform)
+        return True
+    return False
+
+
+def _note_first_delta(box) -> None:
+    """Observe ``first_token_wait`` exactly once, at the first text delta (t_e4c49984).
+
+    The one-element list is the once-per-turn latch, kept out of ``execute_managed``'s own
+    state (complexity cap): it starts as ``[monotonic t0]`` and this helper empties it on
+    use, so every later delta costs one call that does nothing.
+    """
+    if box and box[0] is not None:
+        turn_legs.observe("first_token_wait", time.monotonic() - box[0])
+        box[0] = None
+
+
 def _mark_spawning(authority, ref, row):
     """Mark the generation pre-worker: until the worker registers, a gateway stop has nothing to
     signal, so it latches for this generation instead (#134889 GW-22). Set before ``@`` expansion,
@@ -755,6 +816,14 @@ async def execute_managed(authority, ref, row, policy):
         worker.secrets.extend(v for v in (frame['api_key'], scope['secret']) if isinstance(v, str) and v)
         await asyncio.to_thread(worker.send, frame)
         worker.writer.start()
+        # Turn-build legs (t_e4c49984): the owner is the only party that knows which profile,
+        # model and surface this worker is building a turn for, and it is the only one of the
+        # pair with a metrics identity, so it books its own legs and the child's alike.
+        turn_legs.bind_turn(profile=_owner_profile_label(authority), model=policy.model,
+                            surface=policy.platform)
+        _spawn_t0 = time.monotonic()
+        # One-element latch: emptied on the first text delta (see _note_first_delta).
+        _first_delta = [time.monotonic()]
         while True:
             frame = await worker.next_frame(None, ack=STOP_ACK_SECONDS)
             # The claim's execution stamp, not a ledger read per frame (publish_execution fences the same way).
@@ -769,9 +838,13 @@ async def execute_managed(authority, ref, row, policy):
                 # dispatcher books the card as infrastructure instead of charging it a failure.
                 raise AuthorityRefusal(worker_error)
             kind = frame.get('type')
-            if kind == 'ready' and set(frame) == {'type', 'pid'} and frame['pid'] == scope['pid']:
+            if _consume_legs_frame(frame, scope['pid'], _spawn_t0, _owner_profile_label(authority),
+                                   policy.model, policy.platform):
                 continue
             if kind == 'delta' and set(frame) == {'type', 'text'} and isinstance(frame['text'], str):
+                # The user's "it has started thinking" moment, measured where they actually
+                # wait for it: the owner's wire, not the child's callback.
+                _note_first_delta(_first_delta)
                 authority.publish_execution(ref.session_id, row['generation'], 'message.delta', {'text': frame['text']})
                 continue
             if publish_worker_tool_event(authority, ref.session_id, row['generation'], frame):
