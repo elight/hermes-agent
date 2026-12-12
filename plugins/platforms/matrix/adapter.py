@@ -97,7 +97,7 @@ from plugins.platforms.matrix.media_download import MatrixMediaTooLarge, downloa
 from plugins.platforms.matrix.adapter_html import _latex_to_tokens, _pre_sanitize_matrix_markdown, _sanitize_matrix_html
 from plugins.platforms.matrix.session_proxy import matrix_redaction_proxy
 from plugins.platforms.matrix.voice_mention import ParkedVoices, VoiceGate, has_voice_marker, is_voice_event
-from plugins.platforms.matrix import echo_guard as _echo_guard
+from plugins.platforms.matrix import echo_guard as _echo_guard, mautrix_compat as _mc
 
 logger = logging.getLogger(__name__)
 
@@ -2989,19 +2989,19 @@ class MatrixAdapter(BasePlatformAdapter):
         return None
 
     async def _get_room_member_count(self, room_id: str) -> Optional[int]:
-        """state_store first (cached), then a direct joined_members API query."""
+        """state_store first (cached), then a direct get_joined_members API query."""
         state_store = getattr(self._client, "state_store", None) if self._client else None
         if state_store:
             with suppress(Exception):
                 members = await state_store.get_members(room_id)
                 if members is not None:
                     return len(members)
-        client = getattr(self, "_client", None)  # object.__new__-built test doubles may lack it
-        if client is not None and hasattr(client, "joined_members"):
+        method = _mc.joined_members_method(getattr(self, "_client", None))  # object.__new__-built doubles may lack it
+        if method is not None:
             with suppress(Exception):
-                resp = await client.joined_members(room_id)
-                if getattr(resp, "members", None) is not None:
-                    return len(resp.members)
+                ids = _mc.joined_member_ids(await method(room_id))
+                if ids is not None:
+                    return len(ids)
         return None
 
     async def _get_room_state_value(self, room_id: str, event_type: str, key: str) -> Optional[str]:
@@ -3161,15 +3161,15 @@ class MatrixAdapter(BasePlatformAdapter):
             return cached_map
         by_localpart: dict[str, list[str]] = {}
         fetched = False
-        client = getattr(self, "_client", None)
-        if client is not None and hasattr(client, "joined_members"):
+        method = _mc.joined_members_method(client := getattr(self, "_client", None))
+        if method is not None:
             try:
-                resp = await client.joined_members(room_id)
+                resp = await method(room_id)
                 fetched = True
             except Exception:
-                logger.exception("matrix: joined_members failed for %s; keeping cached members", room_id)
+                logger.exception("matrix: joined members lookup failed for %s; keeping cached members", room_id)
                 resp = None
-            for mxid in (getattr(resp, "members", None) or {}) if fetched else ():
+            for mxid in (_mc.joined_member_ids(resp) or ()) if fetched else ():
                 localpart, sep, _domain = str(mxid)[1:].partition(":")
                 if sep and mxid != self._user_id and mxid != getattr(client, "mxid", None):
                     by_localpart.setdefault(localpart.lower(), []).append(str(mxid))
