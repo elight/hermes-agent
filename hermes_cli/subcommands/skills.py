@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Callable
 
+from hermes_cli.agent_lane import guarded_install_verb, mutates_skills
 from hermes_cli.subcommands._shared import add_json_flag, add_yes_flag
 
 
@@ -174,4 +175,5 @@ def build_skills_parser(subparsers, *, cmd_skills: Callable) -> None:
     skills_subparsers.add_parser(
         "config", help="Interactive skill configuration — enable/disable individual skills")
 
-    skills_parser.set_defaults(func=cmd_skills)
+    skills_parser.set_defaults(
+        func=guarded_install_verb("hermes skills (mutating verbs)", mutates_skills)(cmd_skills))
