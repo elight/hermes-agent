@@ -87,6 +87,20 @@ def fast_forward_missed_recurring(d: Any, grace: int) -> bool:
 
     if _elapsed_seconds(d.scan.now, d.next_run_dt) <= grace:
         return False
+    # A failure-path planner's parked instant is not a schedule slot, so there is no accumulated
+    # lattice to fast-forward past, and re-anchoring here would silently cancel the automatic
+    # re-run the failed run just scheduled (a ladder rung the machine slept through, a quota
+    # recovery fire). Same doctrine as ``cron.jobs._reanchor_stale_cron``: these instants
+    # authorize one fire and fall through (at-most-once holds — completion re-anchors).
+    from cron.quota_hold import is_recovery_fire
+    from cron.unreachable_retry import is_retry_fire
+
+    if is_recovery_fire(d.job, d.next_run) or is_retry_fire(d.job, d.next_run):
+        logger.info(
+            "Job '%s' fired its parked off-lattice instant %s %.0fs late "
+            "(grace=%ds) instead of fast-forwarding it away.",
+            d.label, d.next_run, _elapsed_seconds(d.scan.now, d.next_run_dt), grace)
+        return False
     new_next = d.recompute_next()
     if not new_next:
         return False

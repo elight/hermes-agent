@@ -120,6 +120,16 @@ def clear_state(job: dict[str, Any]) -> None:
     job.pop(STATE_KEY, None)
 
 
+def retire_rung(job: dict[str, Any], **fields: Any) -> dict[str, Any]:
+    """Retire a rung whose parked instant is being re-anchored away (a direct ``jobs.json``
+    schedule edit; see ``cron.jobs._reanchor_stale_cron``): clears the ladder on *job* and folds
+    the store field that clears it into *fields* for the same write. Leaving the state behind is
+    a phantom — a record naming an instant that can never fire, whose ``attempt`` would start
+    the next ladder one rung late."""
+    clear_state(job)
+    return {**fields, STATE_KEY: None}
+
+
 def is_retry_fire(job: dict[str, Any], next_run: str) -> bool:
     """True for the exact ladder instant parked by ``plan_retry`` (off the cron lattice).
 
