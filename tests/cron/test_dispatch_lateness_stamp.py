@@ -49,12 +49,12 @@ def _daily_job(jid, next_run_dt, **extra):
     return job
 
 
-def _interval_job(jid, next_run_dt, **extra):
+def _interval_job(jid, next_run_dt, minutes=60, **extra):
     job = {
         "id": jid,
         "name": jid,
         "prompt": "x",
-        "schedule": {"kind": "interval", "minutes": 60},
+        "schedule": {"kind": "interval", "minutes": minutes},
         "next_run_at": next_run_dt.isoformat(),
         "last_run_at": None,
         "enabled": True,
@@ -140,6 +140,40 @@ class TestDueScanDispatchStamp:
         assert stamp["scheduled_at"] == scheduled.isoformat()
 
 
+class TestCadenceLateKind:
+    """Lateness >= one whole job period reads as `late` even inside the fixed 300s
+    ticker tolerance (card t_fded46dd). Under the pre-grid ticker's alternating-skip
+    beat a 1-minute job fired ~60s late every sweep and was stamped on_time — the
+    blindness that hid the fleet-wide slip in `hermes cron runs`."""
+
+    def test_sub_cadence_lateness_stays_on_time(self, cron_store):
+        # 45s late on a 1-minute job: under one period, inside both windows.
+        save_jobs([_interval_job("minutely", FIXED_NOW - timedelta(seconds=45), minutes=1)])
+
+        due = get_due_jobs()
+
+        stamp = due[0]["last_dispatch"]
+        assert stamp["kind"] == "on_time"
+        assert stamp["lateness_seconds"] == pytest.approx(45, abs=1)
+
+    def test_lateness_at_least_cadence_is_late(self, cron_store):
+        # 65s late on a 1-minute job: well under the 300s tolerance, >= one full
+        # cadence — stamped on_time before this change.
+        save_jobs([_interval_job("minutely", FIXED_NOW - timedelta(seconds=65), minutes=1)])
+
+        due = get_due_jobs()
+
+        assert due[0]["last_dispatch"]["kind"] == "late"
+
+    def test_lateness_beyond_grace_is_still_catch_up(self, cron_store):
+        # grace for interval=60s is the 120s floor: 121s outranks the cadence branch.
+        save_jobs([_interval_job("minutely", FIXED_NOW - timedelta(seconds=121), minutes=1)])
+
+        due = get_due_jobs()
+
+        assert due[0]["last_dispatch"]["kind"] == "catch_up"
+
+
 class TestClassifyDispatchLateness:
     def test_within_tolerance_is_on_time(self):
         assert _classify_dispatch_lateness(0, 7200) == "on_time"
@@ -151,3 +185,15 @@ class TestClassifyDispatchLateness:
 
     def test_beyond_grace_is_catch_up(self):
         assert _classify_dispatch_lateness(7201, 7200) == "catch_up"
+
+    def test_cadence_escalation(self):
+        # Card t_fded46dd: >= one whole cadence is late even under the 300s tolerance.
+        assert _classify_dispatch_lateness(45, 120, 60) == "on_time"
+        assert _classify_dispatch_lateness(60, 120, 60) == "late"
+        assert _classify_dispatch_lateness(65, 120, 60) == "late"
+        assert _classify_dispatch_lateness(121, 120, 60) == "catch_up"
+        # cadence None (croniter missing / malformed expr): behavior unchanged
+        assert _classify_dispatch_lateness(65, 120, None) == "on_time"
+        # daily cadence >> tolerance: behavior unchanged
+        assert _classify_dispatch_lateness(300, 7200, 86400) == "on_time"
+        assert _classify_dispatch_lateness(301, 7200, 86400) == "late"
