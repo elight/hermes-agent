@@ -651,6 +651,27 @@ class SessionAuthority:
         try:
             payload = reconcile_native_retry(store, principal_id=principal_id, session_id=session_id,
                                              request_id=request_id, payload=payload, raw=raw)
+            if rewrite is None:
+                # Lock-recovery replay gate (t_b720aa06): a redelivered event whose admission in a
+                # DIFFERENT session already delivered it — claimed, left unknown by boot recovery, or
+                # settled completed — is dropped here, never admitted into the fresh session a rotated
+                # route now names (that is how an already-answered turn resurrects as a sibling with a
+                # duplicate receipt). Delivery identity is (principal, request_id); a /retry re-send
+                # (rewrite in hand) is deliberate, a same-session replay resolves to its own row above,
+                # and rows that answered no one (queued, failed, cancelled, …) still admit — retry
+                # semantics stand. A row of a session this store no longer knows (deleted with its
+                # chat, or a reset route's fresh session reuses the seq-0 message id) is not evidence
+                # this delivery answered anyone. `admit_message` turns the refusal into a silent drop.
+                delivered = [row for row in store.admissions.match(principal_id=principal_id, request_id=request_id)
+                             if row.target_session_id != session_id
+                             and (row.status in ('started', 'unknown')
+                                  or (row.status == 'terminal' and row.outcome == 'completed'))
+                             and store.sessions.get(row.target_session_id) is not None]
+                if delivered:
+                    prior = delivered[-1]
+                    raise AuthorityRefusal(
+                        'already_delivered', field='request_id',
+                        detail=f'admission {prior.admission_id} delivered it in session {prior.target_session_id}')
             # A /retry re-send's rewrite runs inside the admission's own write; an exact replay runs no rewrite.
             row, created = store.admissions.admit(epoch=self.epoch, principal_id=principal_id, session_id=session_id,
                                                   request_id=request_id, payload=payload, gate=self.gate_refusal(fence),

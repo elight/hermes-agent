@@ -78,6 +78,14 @@ async def admit_message(authority, event):
             logger.warning('Native message %s refused: its id is already admitted with other content',
                            getattr(event, 'message_id', None))
             return ALREADY_ADMITTED_REPLY
+        if exc.reason == 'already_delivered':
+            # t_b720aa06: the retry-after-lock-recovery family re-submits an event this gateway already
+            # delivered — admitted, run, or answered — in a session the chat has since moved past. The
+            # delivery is idempotent per event id: drop it silently (log only). A second receipt in the
+            # thread, or a sibling session re-answering a closed problem, is the defect this answers.
+            logger.info('Native redelivery of message %s dropped: already delivered (%s)',
+                        getattr(event, 'message_id', None), exc.detail or exc.field)
+            return None
         if exc.reason != 'queue_full':
             raise
         # Nothing was committed (main's busy-queue cap): say so instead of a generic turn error.
