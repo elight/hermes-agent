@@ -11,6 +11,7 @@
     "hermes_cli/linux_desktop_entry.py": 1,
     "hermes_cli/main.py": 1,
     "hermes_cli/source_completion.py": 1,
+    "hermes_cli/update_cmd_posix_pause.py": 2,
     "hermes_cli/update_handoff.py": 1,
     "hermes_cli/update_host_obligation.py": 1,
     "hermes_cli/update_lock.py": 1,
@@ -21,7 +22,6 @@
     "pm/launch.py": 1,
     "pm/paths.py": 1,
     "pm/worker.py": 1,
-    "tools/bot_mode_dm.py": 1,
     "tools/environments/local.py": 1
   },
   "module_sys_path": {
@@ -47,6 +47,7 @@
     "hermes_cli/linux_desktop_entry.py": "keeps the unresolved path so shim text matches the installer on symlinked homes",
     "hermes_cli/main.py": "bootstrap that puts the root on sys.path before the first import",
     "hermes_cli/source_completion.py": "run as a script across the update swap",
+    "hermes_cli/update_cmd_posix_pause.py": "the paused-update replay pins the launch contract to the checkout this updater module itself was loaded from",
     "hermes_cli/update_handoff.py": "run by the old updater across the code swap",
     "hermes_cli/update_host_obligation.py": "run by the old updater across the code swap",
     "hermes_cli/update_lock.py": "loaded by path across the update swap",
@@ -60,7 +61,6 @@
     "pm/launch.py": "pm must not import hermes_cli",
     "pm/paths.py": "pm must not import hermes_cli; the Docker tool stage ships without it",
     "pm/worker.py": "pm must not import hermes_cli",
-    "tools/bot_mode_dm.py": "__main__ block run by path: needs the root on sys.path before it can import Hermes",
     "tools/environments/local.py": "keeps the unresolved spelling for Windows path aliases"
   }
 }

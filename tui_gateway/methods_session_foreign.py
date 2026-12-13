@@ -45,3 +45,9 @@ def _foreign_import(rid, params):
 
 def register(server):
     bind_module(globals(), server)
+    # The server's import tail registers this module AFTER methods_profiles installed the
+    # roster-preview wraps, so that sweep could not have seen session.foreign.import. It opens
+    # the profile store as WRITER and imports rows — a preview-mutating success by the
+    # frozenset's own rule — so self-wrap it (t_bd031f52 review round 2).
+    from tui_gateway.profile_roster_cache import wrap_preview_mutating
+    wrap_preview_mutating(server, "session.foreign.import")

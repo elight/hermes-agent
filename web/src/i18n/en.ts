@@ -112,6 +112,11 @@ export const en: Translations = {
       "Your agent's disk is filling up. Consider clearing old sessions or expanding its storage.",
     multiplexStandaloneBanner:
       "Your gateway serves only one profile. Not served: {profiles}. Why: {reason}. Fix: hermes gateway migrate --multiplex",
+    providerPathsLockedBanner:
+      "Provider paths are locked after a provider refused for good (a spend cap, exhausted credits). Requests there stop immediately instead of retrying. Reopen one only when its provider is healthy again.",
+    providerPathReopen: "Reopen",
+    providerPathReopenCliHint:
+      "Terminal: hermes providers (list) — hermes providers --reopen <path>",
     dismiss: "Dismiss",
     sharedMetricsTitle: "Help improve Hermes?",
     sharedMetricsBody:

@@ -14,6 +14,7 @@ astral character advances it by the same amount on both sides.
 
 from __future__ import annotations
 
+import time
 import uuid
 from typing import Any
 
@@ -23,18 +24,30 @@ def _utf16_len(text: str) -> int:
 
 
 class TurnSegments:
-    """The segment cursor of one turn: created at ``message.start``, advanced by every delta and seal."""
+    """The segment cursor of one turn: created at ``message.start``, advanced by every delta and seal.
+
+    Also carries the ADR-293 stream counters for the turn's ONE aggregate record
+    (``perf_telemetry.note_turn_stream_closed`` at cursor pop): the per-delta cost is one int
+    increment plus a monotonic read on the FIRST delta only — the record itself is built once,
+    at turn end, never per frame (Decision 2).
+    """
 
     def __init__(self) -> None:
         self.turn_id = uuid.uuid4().hex
         self.segment = 0
         self.offset = 0
+        self.t0_s = time.monotonic()
+        self.first_delta_s: float | None = None
+        self.deltas = 0
 
     def start(self) -> dict[str, Any]:
         return {"turn_id": self.turn_id}
 
     def delta(self, text: Any) -> dict[str, Any]:
         stamp = {"turn_id": self.turn_id, "segment": self.segment, "offset": self.offset}
+        if self.first_delta_s is None:
+            self.first_delta_s = time.monotonic()
+        self.deltas += 1
         if isinstance(text, str):
             self.offset += _utf16_len(text)
         return stamp

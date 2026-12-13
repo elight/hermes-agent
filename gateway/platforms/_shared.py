@@ -729,3 +729,17 @@ def coerce_port(value: Any, default: int) -> int:
         return int(value)
     except (TypeError, ValueError, OverflowError):
         return default
+
+
+def csv_set(raw: Any) -> set[str]:
+    """Normalize a comma-separated string or list into a set of stripped tokens."""
+    if isinstance(raw, list):
+        return {str(r).strip() for r in raw if str(r).strip()}
+    return {r.strip() for r in str(raw).split(",") if r.strip()}
+
+
+def extra_csv_set(config: Any, key: str, env_name: str) -> set[str]:
+    """List resolution: scoped env var -> config.extra[key] -> empty. Blank YAML/'' env
+    mean unset (blank_is_unset=False): a deliberately emptied list must NOT spring back
+    from the bridged environment."""
+    return csv_set(extra_or_secret(config.extra, key, env_name, "", blank_is_unset=False))

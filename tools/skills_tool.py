@@ -44,6 +44,12 @@ _SIGNATURE_MAX_DEPTH = 6
 def clear_skills_cache() -> None:
     """Drop the scanned catalog so the next listing re-scans (explicit reloads must not wait out the TTL)."""
     _SKILLS_CACHE.clear()
+    # The slash-command signature cache (agent.skill_commands, t_4cab1969) keys the same trees;
+    # an explicit reload must not wait out its recompute floor either. Lazy import: that module
+    # imports this one, and tests patch either side.
+    with suppress(Exception):
+        from agent.skill_commands import invalidate_skill_sig_cache
+        invalidate_skill_sig_cache()
 
 
 def _dir_tree_signature(root, sig, depth=_SIGNATURE_MAX_DEPTH) -> None:

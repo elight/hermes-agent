@@ -16,6 +16,7 @@ import time
 
 from agent.managed_worker import ACTIVITY_FRAME, accept_result, activity_interval, encode_frame, read_frame
 from gateway.session_worker_reservation import owner_worker_subject, reserve_admission_worker
+from hermes_cli.owner_wire_loss import OWNER_WIRE_LOSS_REASONS
 from persistence.core.errors import AuthorityRefusal
 
 # The interpreter only imports psutil before it introduces itself; a child silent this long
@@ -31,6 +32,27 @@ LOSS_RECORD_WAIT_S = 10
 # _die_with_owner); on Windows it exits itself.
 # detached-spawn: ok — covered: the worker kills its own group when its owner dies (_die_with_owner)
 WORKER_POPEN = {'start_new_session': True, 'close_fds': True}
+
+# The reasons an ``error`` frame may carry. The frame loop compares the frame exactly, so this set IS
+# the grammar: an unknown reason, an extra key (a traceback), a non-string reason, or a missing one
+# is not an accepted error and falls through to ``invalid_worker_frame``. ``owner_wire_loss`` was
+# added for t_fce58510 — the worker naming a host fault so the dispatcher never has to guess from
+# crash text — and lives in the taxonomy leaf beside the exception that raises it.
+WORKER_ERROR_REASONS = frozenset({'managed_worker_failed'}) | OWNER_WIRE_LOSS_REASONS
+
+
+def worker_error_reason(frame) -> str | None:
+    """The accepted reason of a worker's ``error`` frame, or None when this is not one.
+
+    Same closed-set discipline the loop used to apply inline with
+    ``frame == {'type': 'error', 'reason': 'managed_worker_failed'}``: exact key set, string value,
+    known reason only. Adding a reason here is a deliberate act — every one of them ends with a run
+    being settled as unknown, which is exactly the charge this file must not hand out lightly."""
+    if isinstance(frame, dict) and set(frame) == {'type', 'reason'} and frame['type'] == 'error':
+        reason = frame['reason']
+        if isinstance(reason, str) and reason in WORKER_ERROR_REASONS:
+            return reason
+    return None
 
 
 class ManagedExecutionUnknown(RuntimeError):
@@ -297,8 +319,13 @@ class ManagedWorker:
             stopper.cancel()
             arrived.cancel()
 
-    def interrupt(self):
-        self.control({'type': 'stop'})
+    def interrupt(self, message=None, *, tool_reason=None):
+        # interrupt_compat delivers a profile Stop positionally (message, tool_reason=...); the
+        # worker's real interruption path is the control Stop. A queue-backpressure refusal has
+        # already latched ``stop`` (the read loop escalates on the latch alone) and a closed
+        # worker has nothing left to stop, so neither may raise through teardown (t_960da3ad).
+        with suppress(AuthorityRefusal):
+            self.control({'type': 'stop'})
 
     def respond(self, kind, prompt_id, value):
         self.control({'type': kind, 'prompt_id': prompt_id, 'value': value})
@@ -736,8 +763,11 @@ async def execute_managed(authority, ref, row, policy):
             with authority.sessions[ref.session_id].event_stream.lock:
                 if _prompt_frame(authority, ref, row, worker, frame):
                     continue
-            if frame == {'type': 'error', 'reason': 'managed_worker_failed'}:
-                raise AuthorityRefusal('managed_worker_failed')
+            if (worker_error := worker_error_reason(frame)) is not None:
+                # The reason the worker chose (see ``death_frame``): 'managed_worker_failed' is
+                # today's generic death, 'owner_wire_loss' names the host losing the wire so the
+                # dispatcher books the card as infrastructure instead of charging it a failure.
+                raise AuthorityRefusal(worker_error)
             kind = frame.get('type')
             if kind == 'ready' and set(frame) == {'type', 'pid'} and frame['pid'] == scope['pid']:
                 continue

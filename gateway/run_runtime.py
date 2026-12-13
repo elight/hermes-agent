@@ -143,6 +143,21 @@ def park_profile(runner, name, reason):
     _record_parked_profiles(parked)
 
 
+# The reason prefix of the one park class the periodic profile watcher re-offers: a serve that
+# failed while an earlier serve's writer was still live. That writer may settle later, and
+# ``serve_profile_runtime`` re-drives its retirement with a fresh ``TURN_SETTLE_SECONDS`` grace on
+# every re-offer, so the park converges without a control-socket command. Every other park reason
+# names a terminal verdict (config refusal, unusable store, home owned by another gateway) and is
+# re-offered only by an explicit control-socket rescan. ``park_profile`` truncates at 500 chars;
+# the classifier reads the front of the string, which truncation can never reach.
+STUCK_STOP_PARK_REASON = 'stopping after a failed serve; ownership retained'
+
+
+def is_stuck_stop_park(reason) -> bool:
+    """True for the transient park class the periodic watcher re-offers (see STUCK_STOP_PARK_REASON)."""
+    return str(reason).startswith(STUCK_STOP_PARK_REASON)
+
+
 def unpark_profile(runner, name):
     parked = parked_profile_map(runner)
     if parked.pop(name, None) is not None:
@@ -328,6 +343,16 @@ def managed_turn_count(runner):
     return uncounted_runtime_work(runner)
 
 
+def active_async_delegation_count() -> int:
+    """Process-local async delegations that a graceful restart must not amputate. A module
+    function, not a mixin method: every stop-path double gets it without a stub."""
+    try:
+        from tools.async_delegation import active_count
+        return active_count()
+    except Exception:  # health: allow BLE001 -- a count probe on the stop path must never raise
+        return 0
+
+
 def stop_authority_turns(authority, *, in_process=False, reason=None):
     """Cooperative Stop for every turn *authority* is executing: the control a user's Stop sends to a
     managed worker (acknowledged, or terminated within STOP_ACK_SECONDS, and the admission settles
@@ -476,9 +501,12 @@ async def serve_profile_runtime(runner, name, home):
     existing = registry.for_home(home)
     if existing is not None and getattr(existing, 'retiring', False):
         # An earlier failed attempt kept this authority because its writer outlived Stop. It refuses
-        # every admission, so serving it would start adapters on a dead profile: finish its
-        # retirement without waiting, or refuse (the caller parks and keeps the reservation).
-        if not await _retire_profile_authority(existing, timeout=0):
+        # every admission, so serving it would start adapters on a dead profile: give the writer one
+        # more full settle window (a turn that missed the first deadline may have finished since),
+        # or refuse — the caller parks the profile and the watcher re-offers this class every tick,
+        # so each re-drive spends at most one grace and a wedged turn delays recovery, never
+        # forfeits it.
+        if not await _retire_profile_authority(existing, timeout=TURN_SETTLE_SECONDS):
             raise ProfileOwnershipRetained(f'an earlier serve of {home} is still stopping')
         registry.remove(home)
     elif existing is not None:
