@@ -1,38 +1,40 @@
-"""Regression tests for the per-instance metrics slot contract (t_df4963a6).
+"""Process-level regression tests for the per-instance metrics slot contract
+(t_df4963a6; implementation t_30e37ab3, incident t_1bc34b75).
 
-Incident (t_1bc34b75): PR #341 gave each PROCESS TYPE its own textfile
-``hermes-perf-<proc>.prom``, but the slot name keys on the TYPE, not the instance.
-A review/deploy validation ``python -m gateway.run`` booted from a #341 checkout
-resolved to the SAME slot as the production gateway; as holders died and restarted
-each one rewrote the shared file with ITS OWN registry, and Prometheus served a
-histogram that flipped between machines (one series oscillated count
-4 -> 45 -> 4 -> 103 between 03:38Z and 13:02Z on 2026-12-12) while every series
-carried ``proc="gateway"`` so nobody could tell the writers apart.
+The 2026-12-12 collision: #341 keyed the textfile on the PROCESS TYPE
+(``hermes-perf-gateway.prom``), so a review/deploy validation ``gateway run``
+process and the production gateway shared ONE slot — the exported histogram
+flipped between their registries (one series oscillated count 4 -> 45 -> 4 ->
+103 over ~9 h) and every series was labelled proc="gateway", so nobody could
+tell the writers apart.
 
-The contract under test (per-instance slots, t_30e37ab3):
-  * every process INSTANCE gets its own textfile — the name carries the instance
-    (pid + boot id), so two ``gateway run`` processes can never share a slot and
-    neither can silence the other;
-  * ``HERMES_PERF_PROC`` overrides the ``proc`` label: validation spawns boot as
-    ``gateway-validation`` and their traffic is separable from production's;
-  * a normal exit removes ONLY the exiting process's own file — nothing else in
-    the collector directory (clearing other slots is the boot sweep's job);
-  * the boot sweep removes slot files whose pid/boot_id are dead and never
-    touches a live holder's file.
+These are the BLACK-BOX counterpart to tests/unit/test_perf_metrics_slots.py:
+every writer here is a REAL subprocess booted with the gateway unit's ExecStart
+argv (liveness and elections must be the kernel's answer, not a monkeypatched
+one), and file ownership is proven from CONTENT — each writer observes an op
+embedding its pid (``op="pid-<pid>"``) so which registry landed in which file
+is verifiable, which is exactly what the incident's flip destroyed. The
+contract under test (t_30e37ab3):
 
-Every writer here is a REAL subprocess — pid/boot_id liveness must be the
-kernel's answer, not a monkeypatched one — pointed at a tmp collector directory.
-The live gateway's collector dir and production Prometheus are never touched:
-the writers' ``_OUT_DEFAULT`` is repinned to ``tmp_path`` before their first
-observation. Each writer observes an op embedding its own pid (``op="pid-<pid>"``),
-so a file's owner is provable from CONTENT, not from name guessing.
+  * slots are per INSTANCE — ``hermes-perf-<proc>.<pid>.<boot>.prom``; two
+    processes are physically unable to share a file;
+  * one live writer per lane (``proc`` value) wins the lane election flock;
+    the loser exports nothing while a live holder owns the lane; after the
+    holder DIES the lane is winnable — no permanent blackout;
+  * ``HERMES_PERF_PROC`` renames the lane, never opens one: a validation
+    spawn reports ``gateway-validation`` in both its slot name and its
+    ``proc`` label, and coexists with production's ``gateway`` lane;
+  * a normal exit removes ONLY the exiter's own slot;
+  * the boot sweep removes stamped slots whose pid/boot_id prove the writer
+    dead and never touches a live holder's file.
 
-Expectations against the shared-slot code (origin/main at split time): ALL FIVE are
-RED — that is the reproduction the card asks for, one leg each: two live instances
-cannot both export; the override knob does not exist; a planned exit removes nothing;
-a dead slot and a live slot SHARE ONE NAME so the dead can never be reaped apart from
-the live (the incident's flip); the name carries no instance to judge liveness from.
-Against the per-instance contract every one passes.
+Every writer is pointed at a tmp_path collector directory — the live gateway's
+collector dir and production Prometheus are never touched.
+
+Pre-fix expectations (origin/main at split): all process-level legs are RED —
+the slot name carries no pid (identity unreadable), the knob does not exist,
+exit removes nothing, and a dead generation's slot and the live one share one
+name so the dead can never be reaped apart from the live (the flip).
 """
 
 from __future__ import annotations
@@ -53,10 +55,8 @@ pytestmark = pytest.mark.skipif(
     reason="POSIX flock/pid liveness semantics (matches the t_e6042319 sweep tests)")
 
 _ROOT = str(Path(perf_metrics.__file__).resolve().parent)
-# Both colliding writers in the incident booted with the gateway unit's ExecStart
-# argv shape (measured live from /proc, t_e6042319) — see _WRITER_SCRIPT.
-# Subprocess interpreter boot + import + first 0.05 s writer tick; load only
-# stretches it. Every wait below is deadline-bounded on a condition.
+# Subprocess interpreter boot + import + first writer tick; load only stretches
+# it. Every wait below is deadline-bounded on a condition.
 _DEADLINE_S = 20.0
 
 _WRITER_SCRIPT = """
@@ -81,8 +81,8 @@ def _spawn_writer(collector: Path, life_s: float, proc: str | None = None,
     The env is scrubbed the way ``dispatch_baseline_env`` scrubs it (no
     ``PYTEST_CURRENT_TEST`` marker — the harness suppresses the writer thread —
     and no ambient Hermes/systemd context); ``HERMES_PERF_PROC`` is then set only
-    for the override test. The pid/boot_id the contract keys on are this child's
-    real kernel identity.
+    for the validation-lane tests. The pid/boot the contract keys on are this
+    child's real kernel identity.
     """
     env = {k: v for k, v in os.environ.items()
            if k != "PYTEST_CURRENT_TEST"
@@ -100,9 +100,8 @@ def _spawn_writer(collector: Path, life_s: float, proc: str | None = None,
 
 @pytest.fixture
 def writers():
-    """Reap every spawned writer: kill (normal-exit tests exit by themselves)
-    then confirm death, so no child outlives the test and none of them ever
-    points at the real collector directory."""
+    """Reap every spawned writer (normal-exit tests exit by themselves) so no
+    child outlives the test and none ever points at the real collector dir."""
     procs: list[subprocess.Popen] = []
     yield procs
     for proc in procs:
@@ -118,10 +117,9 @@ def _collector(tmp_path: Path) -> Path:
 
 
 def _prom_files(collector: Path) -> list[Path]:
-    # iterdir + endswith, not glob: the per-instance name may be dot-prefixed
-    # (``.hermes-perf-<proc>.<pid>.<boot_id>.prom``) and pathlib glob patterns
-    # that do not start with a dot must not be relied on to see those. Atomic
-    # rewrites publish via os.replace, so a listed ``*.prom`` is always whole.
+    # iterdir + endswith, not glob: keeps working whatever prefix the slot name
+    # carries. Atomic rewrites publish via os.replace, so a listed ``*.prom``
+    # is always whole (tmp names end ``.tmp`` and are skipped here).
     return sorted(p for p in collector.iterdir() if p.name.endswith(".prom"))
 
 
@@ -129,9 +127,9 @@ def _wait_slot_of(collector: Path, pid: int, deadline: float = _DEADLINE_S,
                   ) -> tuple[Path | None, str | None]:
     """The slot file whose CONTENT proves writer ``pid`` exported into it.
 
-    Ownership is content-proven (``op="pid-<pid>"`` is unique per writer process),
-    never inferred from the file name — so the same helper works for the
-    shared-slot code under test-as-is and the per-instance contract.
+    Ownership is content-proven (``op="pid-<pid>"`` is unique per writer
+    process), never inferred from the name — so the same helper observes both
+    the shared-slot code under test-as-is and the per-instance contract.
     """
     end = time.monotonic() + deadline
     while time.monotonic() < end:
@@ -162,56 +160,104 @@ def _series_pairs(path: Path) -> set[str]:
             if line and not line.startswith("#")}
 
 
-def test_two_gateway_run_instances_never_share_a_slot(tmp_path, writers):
-    # THE flip regression (t_1bc34b75). Two live ``gateway run`` processes MUST
-    # each export their own registry, to their own file. RED pre-fix: both
-    # identities resolve to hermes-perf-gateway.prom; the second live writer
-    # loses the per-file flock and its exchanges NEVER reach Prometheus at all
-    # (the blackout half), while holder death/rotation flips the one file's
-    # registry between machines (the flip half).
-    collector = _collector(tmp_path)
+def _pairs_unique_across(files: list[Path]) -> tuple[bool, list[str]]:
+    """The one-gather precondition over the WHOLE directory: no metric+label
+    pair may appear in two files, live OR dead — node_exporter reads every
+    ``*.prom``, it does not know which writer died."""
+    seen: dict[str, str] = {}
+    dupes: list[str] = []
+    for path in files:
+        for pair in _series_pairs(path):
+            if pair in seen:
+                dupes.append(f"{pair} in {seen[pair]} AND {path.name}")
+            else:
+                seen[pair] = path.name
+    return (not dupes), dupes
+
+
+def _boot_holder_and_loser(collector: Path, writers):
+    """Holder W1 exporting, loser W2 booted against the SAME lane, both alive."""
     w1 = _spawn_writer(collector, life_s=300.0)
     writers.append(w1)
-    f1, _t1 = _wait_slot_of(collector, w1.pid)
+    f1, _ = _wait_slot_of(collector, w1.pid)
     assert f1 is not None, "first gateway.run writer never produced a textfile"
-
     w2 = _spawn_writer(collector, life_s=300.0)
     writers.append(w2)
-    f2, _t2 = _wait_slot_of(collector, w2.pid)
-    assert f2 is not None, (
-        "a second live gateway.run instance exported NOTHING — the shared-slot "
-        "lockout the per-instance contract forbids (incident: validation process "
-        "silenced the production gateway's registry)")
-    assert f1 != f2, f"both instances wrote the same slot file: {f1.name}"
+    time.sleep(1.0)  # health: allow HX013 -- LOSING is unobservable positively: the
+    # loser exports nothing ever, so "gave it several election ticks" is a fixed
+    # settle, not a missing-condition wait (precedent: SSE distributed sleeps)
+    return w1, f1, w2
 
-    # The instance is readable from the name (card: .hermes-perf-<proc>.<pid>.
-    # <boot_id>.prom). RED pre-fix: the name carries only the process TYPE.
-    assert str(w1.pid) in f1.name, f1.name
-    assert str(w2.pid) in f2.name, f2.name
 
-    # No flip: each file carries its own writer's registry and not the other's.
+def test_two_gateway_run_processes_do_not_share_a_slot(tmp_path, writers):
+    # THE collision, content-level. (a) The slot name carries the INSTANCE pid —
+    # identity is readable (RED pre-fix: the name is the process TYPE only).
+    # (b) While holder and loser are both alive the directory holds exactly ONE
+    # gateway-lane file, and the loser's registry is nowhere: no sharing, no
+    # silent clobber, no flip — the loser can neither corrupt nor replace the
+    # holder's exported registry while it lives.
+    # (c) After the holder DIES the loser's lane becomes winnable: it eventually
+    # exports to a slot NAMED WITH ITS OWN PID, different from the dead slot
+    # (RED pre-fix: it would take over the dead process's name — the same
+    # identity two processes just shared).
+    collector = _collector(tmp_path)
+    w1, f1, w2 = _boot_holder_and_loser(collector, writers)
+    assert str(w1.pid) in f1.name, f"slot name carries no instance pid: {f1.name}"
+
+    lane_files = _prom_files(collector)
+    assert [p.name for p in lane_files] == [f1.name], (
+        f"two gateway.run processes produced {len(lane_files)} files: a shared or "
+        f"squatted slot is exactly what the per-instance contract forbids")
     assert f'op="pid-{w1.pid}"' in f1.read_text(encoding="utf-8")
-    assert f'op="pid-{w2.pid}"' not in f1.read_text(encoding="utf-8")
-    assert f'op="pid-{w2.pid}"' in f2.read_text(encoding="utf-8")
-    assert {f1, f2} == set(_prom_files(collector))  # exactly two slots, no clobber
+    assert all(f'op="pid-{w2.pid}"' not in p.read_text(encoding="utf-8")
+               for p in _prom_files(collector)), (
+        "the losing writer wrote its registry somewhere — the lane election must "
+        "exclude it entirely while a live holder owns the lane")
 
-    # Scrape safety (the #341 docstring's HARD precondition, now across per-
-    # instance files): while both writers are live, the directory must still
-    # gather — no metric+label pair may repeat across their files. Shared
-    # single-series families (last_write/failures/folds) are what force the
-    # slot identity into the label set; pinning it here is what keeps N live
-    # instances from poisoning the whole textfile gather.
-    overlap = _series_pairs(f1) & _series_pairs(f2)
-    assert not overlap, f"pairs repeated across two live slot files: {sorted(overlap)}"
+    w1.kill()
+    w1.wait(timeout=10)  # kernel-released election lock
+    f2, _ = _wait_slot_of(collector, w2.pid)
+    assert f2 is not None, (
+        "after the holder died the loser never took over — permanent blackout of "
+        "the whole lane (the t_e6042319 trade was unexported-while-held, not dead-forever)")
+    assert f2 != f1
+    assert str(w2.pid) in f2.name, f"takeover slot carries no instance pid: {f2.name}"
+    assert f'op="pid-{w2.pid}"' in f2.read_text(encoding="utf-8")
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="FINDING (t_df4963a6 -> t_30e37ab3 review): an ALREADY-RUNNING loser wins "
+           "the lane after the holder crashes WITHOUT a boot sweep (the sweep runs "
+           "once, at its own boot, when the holder was still alive). The dead "
+           "holder's stamped slot then coexists with the winner's fresh slot in the "
+           "directory node_exporter reads — same proc lane, identical singleton "
+           "series (last_write/folds/failures) -> duplicate pairs -> client_golang "
+           "fails the WHOLE textfile gather, which is strictly worse than the flip. "
+           "Fix shape: re-run the sweep on winning the election, or refuse takeover "
+           "by long-lived losers. Review lane decides severity; unxfail when fixed.")
+def test_takeover_by_a_running_loser_keeps_the_directory_gatherable(tmp_path, writers):
+    # The one-gather precondition covers DEAD files too: node_exporter globs
+    # every *.prom regardless of which writer died. After a crash-takeover the
+    # directory must still carry no duplicated metric+label pair.
+    collector = _collector(tmp_path)
+    w1, _f1, w2 = _boot_holder_and_loser(collector, writers)
+    w1.kill()
+    w1.wait(timeout=10)
+    f2, _ = _wait_slot_of(collector, w2.pid)
+    assert f2 is not None
+    unique, dupes = _pairs_unique_across(_prom_files(collector))
+    assert unique, f"pairs repeat across files after takeover: {dupes}"
 
 
 def test_proc_override_yields_gateway_validation(tmp_path, writers):
     # The card's override leg: HERMES_PERF_PROC=gateway-validation must land in
     # BOTH the slot name and the rendered proc label, while a production writer
-    # (no override, same argv) keeps proc="gateway" and its own slot. RED
-    # pre-fix: the knob does not exist — the validation process resolves to the
-    # production gateway's slot and, production being alive, exports nothing (or
-    # worse, impersonates prod after a rotation).
+    # (no override, same argv) keeps proc="gateway" and its own lane — the two
+    # COEXIST (separate elections), which is the whole point: validation traffic
+    # becomes separable instead of impersonating or queueing behind production.
+    # RED pre-fix: the knob does not exist — the validation process resolves to
+    # the production gateway's lane and, production being alive, exports nothing.
     collector = _collector(tmp_path)
     prod = _spawn_writer(collector, life_s=300.0)
     writers.append(prod)
@@ -222,35 +268,33 @@ def test_proc_override_yields_gateway_validation(tmp_path, writers):
     writers.append(val)
     f_val, t_val = _wait_slot_of(collector, val.pid)
     assert f_val is not None, (
-        "the gateway-validation writer exported nothing — pre-fix it resolves "
-        "to the production gateway's slot and loses it")
+        "the gateway-validation writer exported nothing — pre-fix it resolves to "
+        "the production gateway's lane and loses the election to it")
     assert f_val != f_prod
     assert "gateway-validation" in f_val.name, f_val.name
     assert 'proc="gateway-validation"' in t_val
     assert 'proc="gateway"' not in t_val  # validation traffic is never prod-labelled
-    # Production's slot is untouched by the validation boot: its file still
-    # carries its own registry and the production label.
     t_prod_now = f_prod.read_text(encoding="utf-8")
     assert f'op="pid-{prod.pid}"' in t_prod_now and 'proc="gateway"' in t_prod_now
-    # And the pair-uniqueness precondition holds across production + validation.
-    overlap = _series_pairs(f_val) & _series_pairs(f_prod)
-    assert not overlap, f"pairs repeated across live slot files: {sorted(overlap)}"
+    unique, dupes = _pairs_unique_across(_prom_files(collector))
+    assert unique, f"pairs repeat across the two live lanes: {dupes}"
 
 
 def test_normal_exit_removes_only_own_file(tmp_path, writers):
-    # Exit leg of the contract: a PLANNED exit (not a kill) removes exactly one
-    # file — the exiter's own slot. It must not touch a live holder's file, and
-    # must not clear a dead ghost either (that is the boot sweep's job, not the
-    # exit path's). RED pre-fix: normal exit removes nothing — the slot waits
-    # for some future boot sweep, so the directory serves a stale registry as
-    # if live until then.
+    # Exit leg: a PLANNED exit (not a kill) removes exactly one file — the
+    # exiter's own slot. Not the live holder's; not a dead ghost either (clearing
+    # others is the boot sweep's job, not the exit path's). RED pre-fix: normal
+    # exit removes nothing AND (env ignored) the exiter could not even open a
+    # slot while the live holder owns the gateway lane — hence it boots on its
+    # own validation lane so the pre-fix failure lands on the EXIT leg, not the
+    # election leg.
     collector = _collector(tmp_path)
     live = _spawn_writer(collector, life_s=300.0)
     writers.append(live)
     f_live, _ = _wait_slot_of(collector, live.pid)
     assert f_live is not None
 
-    exiting = _spawn_writer(collector, life_s=0.5)  # exits by itself, cleanly
+    exiting = _spawn_writer(collector, life_s=0.5, proc="gateway-validation")
     writers.append(exiting)
     f_exit, _ = _wait_slot_of(collector, exiting.pid)
     assert f_exit is not None, "exiting writer never produced its slot file"
@@ -261,7 +305,7 @@ def test_normal_exit_removes_only_own_file(tmp_path, writers):
 
     assert exiting.wait(timeout=_DEADLINE_S) == 0  # planned exit, not killed
     assert _wait_gone(f_exit), (
-        "normal exit left the writer's own slot file behind — the directory keeps "
+        "normal exit left the writer's own slot behind — the directory keeps "
         "exporting a dead registry until some later boot sweep")
     assert f_live.exists(), "exit cleanup deleted a live holder's slot"
     assert f'op="pid-{live.pid}"' in f_live.read_text(encoding="utf-8")
@@ -270,11 +314,13 @@ def test_normal_exit_removes_only_own_file(tmp_path, writers):
 
 
 def test_boot_sweep_removes_dead_slots_and_skips_live_holders(tmp_path, writers):
-    # Sweep leg with REAL process liveness: a SIGKILLed writer's slot (no exit
-    # cleanup ran) is residue — a later boot must take it while never touching a
-    # live holder's file. RED pre-fix for the incident's own reason: the dead
-    # writer and the live one SHARE one slot name, so the dead slot is not
-    # reaped apart from the live one at all (registry flip on every rotation).
+    # Sweep leg with REAL process liveness. A SIGKILLed writer's slot (no exit
+    # cleanup ran) is residue: the NEXT boot's sweep must take it while never
+    # touching the live holder's stamped slot. A loser's boot sweeps too — it
+    # cannot export (holder alive) yet its sweep must still run, proven by a
+    # planted un-stamped ghost that only a boot sweep removes. RED pre-fix: the
+    # dead writer's slot and the live one SHARE ONE NAME, so the dead slot can
+    # never be reaped apart from the live one (the incident's flip, in one file).
     collector = _collector(tmp_path)
     dead = _spawn_writer(collector, life_s=300.0)
     writers.append(dead)
@@ -292,25 +338,26 @@ def test_boot_sweep_removes_dead_slots_and_skips_live_holders(tmp_path, writers)
         "dead and live writers share ONE slot name — the dead slot can never be "
         "reaped without clobbering the live one (the incident's flip)")
     assert _wait_gone(f_dead), "a dead writer's slot survived the next instance's boot"
-    assert f_live.exists(), "the booting live instance's own slot vanished"
 
-    sweeper = _spawn_writer(collector, life_s=300.0)
-    writers.append(sweeper)
-    f_sweep, _ = _wait_slot_of(collector, sweeper.pid)
-    assert f_sweep is not None, "booting sweeper writer never exported"
-    assert not f_dead.exists()
-    assert f_live.exists(), "boot sweep deleted a live holder's slot"
+    # A LOSER boots: it never exports (live holder owns the lane) but its sweep
+    # must run anyway. The ghost only matches a sweep — nothing else deletes it.
+    ghost = collector / "hermes-perf-ghost.prom"
+    ghost.write_text("dead generation\n", encoding="utf-8")
+    loser = _spawn_writer(collector, life_s=300.0)
+    writers.append(loser)
+    assert _wait_gone(ghost), "a booting loser ran no sweep — its ghost survives"
+    assert f_live.exists(), "the loser's boot sweep deleted the live holder's slot"
     assert f'op="pid-{live.pid}"' in f_live.read_text(encoding="utf-8")
-    assert live.poll() is None and sweeper.poll() is None  # distinct instances, both live
+    assert live.poll() is None and loser.poll() is None  # both still alive, distinct
 
 
 def test_sweep_judges_liveness_from_the_slot_name(tmp_path, writers):
-    # The sweep must read INSTANCE liveness, not just lock state: a slot file
-    # that names a DEAD pid (copied from a live slot, so its boot_id is current
-    # and its flock is free) is residue and goes; the live pid's own file stays.
-    # RED pre-fix: the slot name carries no pid at all, so this identity is not
-    # even readable. The dead pid is a freshly reaped child — the standard
-    # certainly-dead pid; reuse inside this window is not a practical risk.
+    # The sweep must read INSTANCE liveness from the name: a stamped slot naming
+    # a DEAD pid (copied from the live slot, so its boot stamp is CURRENT and its
+    # own sidecar flock is free) is residue and goes; the live pid's slot stays.
+    # RED pre-fix: the slot name carries no pid at all — the identity this leg
+    # judges does not exist to be read. The dead pid is a freshly reaped child:
+    # the standard certainly-dead pid, reuse inside this window is not practical.
     collector = _collector(tmp_path)
     live = _spawn_writer(collector, life_s=300.0)
     writers.append(live)
@@ -324,15 +371,13 @@ def test_sweep_judges_liveness_from_the_slot_name(tmp_path, writers):
     fake_name = re.sub(pid_token, str(dead_pid), f_live.name, count=1)
     assert fake_name != f_live.name
     f_fake = collector / fake_name
-    f_fake.write_text(t_live, encoding="utf-8")  # same boot_id, DEAD pid in the name
+    f_fake.write_text(t_live, encoding="utf-8")  # current boot, DEAD pid in the name
 
-    sweeper = _spawn_writer(collector, life_s=300.0)
-    writers.append(sweeper)
-    f_sweep, _ = _wait_slot_of(collector, sweeper.pid)
-    assert f_sweep is not None, "booting sweeper writer never exported"
+    booter = _spawn_writer(collector, life_s=300.0)  # its sweep runs (loser or not)
+    writers.append(booter)
     assert _wait_gone(f_fake), (
-        f"boot sweep kept slot {f_fake.name} naming dead pid — liveness is not "
-        "being judged from the instance in the name")
+        f"boot sweep kept slot {f_fake.name} naming dead pid {dead_pid} — liveness "
+        "is not being judged from the instance stamps in the name")
     assert f_live.exists(), "boot sweep deleted the live holder's own slot"
     assert f'op="pid-{live.pid}"' in f_live.read_text(encoding="utf-8")
 
