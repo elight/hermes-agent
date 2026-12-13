@@ -38,6 +38,21 @@ def _refusal_data(exc: AuthorityRefusal) -> dict:
     return data
 
 
+# The private envelope key the ws read loop (``tui_gateway/ws.py``) stamps onto ``prompt.submit``
+# requests with a fresh corr id at socket receipt, and the shape it mints (t_23753f55, wiki
+# voice-gap-server-side-2026-12-09 fix 3). The admission line repeats the id so the receipt
+# line and this line split the voice lane's dead gap into renderer / ws-hop+queue / turn-build.
+_WS_CORR_KEY = '_ws_corr'
+_WS_CORR_SHAPE = re.compile(r'[0-9a-f]{10}')
+
+
+def _ws_corr_for_log(corr) -> str:
+    """The corr id for the admission line: the ws stamp when this submit rode a stamped frame,
+    else ``-``. Only the minted shape logs — a hand-built request elsewhere in the process
+    cannot forge content into the log line with a free-form ``_ws_corr``."""
+    return corr if isinstance(corr, str) and _WS_CORR_SHAPE.fullmatch(corr) else '-'
+
+
 def _profile_label(profile_id) -> str:
     """The profile as a log line should carry it: a named profile by name, a root profile (keyed by its
     home path) by its name, never the path itself."""
@@ -333,6 +348,12 @@ class AuthorityConnection:
             # Every handler indexes params as a mapping; refuse the frame before ``.get``.
             return {'jsonrpc': '2.0', 'id': rid, 'error': {
                 'code': 4001, 'message': 'invalid_params', 'data': {'reason': 'invalid_params'}}}
+        # The private envelope key the ws read loop stamps at socket receipt (t_23753f55, wiki
+        # voice-gap-server-side-2026-12-09 fix 3). It rides the JSON-RPC envelope, never params:
+        # the closed canonical param contract keeps refusing ``_ws_corr`` inside params (only the
+        # ws loop mints it, AFTER parse, overwriting any client value), so the stored admission
+        # payload cannot carry it. The admission line below is its only reader.
+        ws_corr = request.get(_WS_CORR_KEY)
         from gateway.drain_control import ws_method_refused_while_draining
         if self._operator is True and ws_method_refused_while_draining(getattr(self.authority, 'runner', None), method):
             # An interactive socket reaches a draining owner only in a restart's after-turn wait:
@@ -405,6 +426,14 @@ class AuthorityConnection:
                         'data': {'reason': 'unknown_method'}}}
                 else:
                     result = await handlers[method](ref, params)
+                    if method == 'prompt.submit' and isinstance(result, dict) and 'admission_id' in result:
+                        # The admission half of the ws-receipt pair (t_23753f55): corr names the
+                        # receipt line the frame logged at socket arrival; the pair splits the
+                        # voice lane's dead gap. The user's words never ride the line, and the
+                        # voice-stopped answer (no admission) does not log.
+                        logger.info('prompt.submit admitted corr=%s session=%s admission=%s status=%s',
+                                    _ws_corr_for_log(ws_corr), ref.session_id,
+                                    result['admission_id'], result['status'])
                     if isinstance(result, DeferredReply):  # answered off the serial dispatch
                         check_params_accepted(contract, original_params)
                         return result.start(self, rid, partial(check_result, contract))
