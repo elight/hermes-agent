@@ -101,6 +101,14 @@ def _pool(tmp_path, settings=None, spawn=None):
     return pool, home
 
 
+@pytest.fixture(autouse=True)
+def _profiles_root_is_tmp(tmp_path, monkeypatch):
+    # sweep() re-resolves configured names against the profiles root every pass; in tests the
+    # homes live under tmp_path, so the root follows them there.
+    from hermes_cli import profiles
+    monkeypatch.setattr(profiles, '_get_profiles_root', lambda: tmp_path)
+
+
 def _warm(pool, home, times=1):
     for _ in range(times):
         pool._warm_one(str(home))
@@ -213,3 +221,27 @@ def test_note_demand_warms_after_a_cold_spawn(tmp_path):
     pool.note_demand(str(home))
     assert wait_until(lambda: len([s for s in pool._spares.get(str(home), []) if s.alive()]) >= 1,
                       timeout=5.0)
+
+
+def test_profile_created_after_boot_gets_spares_on_the_next_sweep(tmp_path):
+    # 'alpha' has no home yet at start: the configured name is skipped, not fatal.
+    pool = WarmWorkerPool(_settings(), tmp_path, spawn=lambda argv, **kw: FakeWarmChild(argv, **kw))
+    pool.start()
+    assert pool._homes == {}
+    home = tmp_path / 'alpha'
+    home.mkdir(parents=True)
+    (home / 'config.yaml').write_text(json.dumps({'model': {'default': 'm'}}), encoding='utf-8')
+    pool.sweep()  # the create lands; the next sweep resolves it and warms on sight
+    assert wait_until(lambda: len([s for s in pool._spares.get(str(home), []) if s.alive()]) >= 1,
+                      timeout=5.0)
+    pool.stop()
+
+
+def test_name_dropped_from_the_config_list_drains_its_spares(tmp_path):
+    pool, home = _pool(tmp_path)
+    _warm(pool, home)
+    spare = pool._spares[str(home)][0]
+    pool._settings['profiles'] = []  # operator edited warm_workers.profiles; the next sweep obeys
+    pool.sweep()
+    assert pool._spares.get(str(home), []) == [] or [s for s in pool._spares[str(home)] if s.alive()] == []
+    assert spare.process.returncode == 0

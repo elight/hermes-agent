@@ -179,17 +179,24 @@ class WarmWorkerPool:
         return bool(self._settings['enabled'])
 
     def _resolve_homes(self):
+        """(Re)map configured names to homes that exist right now. Rebuilt whole, so a home
+        deleted (or a name dropped from the config) since the last pass falls OUT of the map —
+        that absence is the sweeper's eviction signal. A profile created after the gateway
+        started appears on the next sweep; nobody has to restart anything."""
         from hermes_cli.profiles import _get_profiles_root
         root = _get_profiles_root()
+        resolved = {}
         for name in self._settings['profiles']:
             if not isinstance(name, str) or not name or Path(name).name != name:
                 logger.warning('warm_workers: ignoring malformed profile entry %r', name)
                 continue
             home = root / name
             if home.is_dir():
-                self._homes[str(home)] = name
-            else:
+                resolved[str(home)] = name
+            elif str(home) not in getattr(self, '_missing_warned', ()):
+                self._missing_warned = getattr(self, '_missing_warned', set()) | {str(home)}
                 logger.warning('warm_workers: profile %s has no home at %s; skipping', name, home)
+        self._homes = resolved
 
     def configured_for(self, home: str) -> bool:
         return self.enabled and str(home) in self._homes
@@ -368,11 +375,17 @@ class WarmWorkerPool:
                 logger.warning('warm worker pool: sweep failed: %s', exc)
 
     def sweep(self):
-        """Reap: dead spares, spares whose profile home is gone (the delete path's proof leg —
-        `hermes profile delete` removes the home; the spare must follow), and idle spares past
-        ``idle_seconds`` (low-demand profiles stop paying their memory)."""
+        """Reap: dead spares, spares whose profile home is gone or whose name left the config
+        list (the delete path's proof leg — `hermes profile delete` removes the home; the spare
+        must follow), and idle spares past ``idle_seconds`` (low-demand profiles stop paying
+        their memory). Also follows the box the other way: a profile CREATED since the last
+        sweep gets its spares here, no restart needed."""
         now = time.monotonic()
         idle_seconds = float(self._settings['idle_seconds'])
+        before = dict(self._homes)
+        self._resolve_homes()
+        new_homes = [home for home in self._homes if home not in before]
+        homes = set(self._homes)
         with self._lock:
             evicted = []
             for home, spares in list(self._spares.items()):
@@ -380,9 +393,9 @@ class WarmWorkerPool:
                     if not spare.alive():
                         spares.remove(spare)
                         continue
-                    if not Path(home).is_dir():
+                    if home not in homes or not Path(home).is_dir():
                         spares.remove(spare)
-                        evicted.append((spare, 'profile home removed (deleted?)'))
+                        evicted.append((spare, 'profile left the warm list (deleted?)'))
                     elif now - spare.warmed_at > idle_seconds:
                         spares.remove(spare)
                         evicted.append((spare, 'idle past warm_workers.idle_seconds'))
@@ -391,6 +404,8 @@ class WarmWorkerPool:
             home = spare.home
             if reason.startswith('idle') and now - self._demand_at.get(home, 0.0) < idle_seconds:
                 self._schedule(home, delay=float(self._settings['refill_after_seconds']))
+        for home in new_homes:  # created after the gateway started: warm on sight
+            self._schedule(home, delay=0.0)
 
 
 # ---- module surface (one pool per gateway process) -----------------------------------------
