@@ -639,8 +639,12 @@ async def _spawn_registered_worker(authority, ref, row, policy=None):
     spare = take_warm_spare(authority, policy)
     if spare is not None:
         try:
-            worker = ManagedWorker(spare.process)
-            if spare.log_path is not None:
+            # One handle per process, per stderr pipe: the pool created the handle and started
+            # the bounded log drain at warm time (an undrained idle pipe can fill and stall the
+            # child mid-import); a spare warmed without an absolute home attaches its drain
+            # here, exactly as the cold spawn does right after Popen.
+            worker = spare.worker or ManagedWorker(spare.process)
+            if spare.worker is None and spare.log_path is not None:
                 worker.drain_stderr(spare.log_path)
             workers = getattr(authority, '_managed_workers', None)
             if workers is None:

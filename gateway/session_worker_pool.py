@@ -132,13 +132,21 @@ class WarmSpare:
     the binding it may never be re-bound from. Single-use by construction: ``taken`` flips once
     and the pool drops the object at take."""
 
-    def __init__(self, process, home: str, config_json: str, sha: str, hello: dict, log_path):
+    def __init__(self, process, home: str, config_json: str, sha: str, hello: dict, log_path,
+                 worker=None):
         self.process = process
         self.home = home
         self.config_json = config_json
         self.config_sha = sha
         self.hello = hello
         self.log_path = log_path
+        # Owner-side handle created WITH the process: a warm spare idles holding a stderr pipe,
+        # and a full pipe blocks the child's writes. Draining from the first moment (into the
+        # profile's bounded managed-worker log) is the only shape that cannot stall the spare
+        # mid-import while nobody is watching. The take path inherits this handle — one reader
+        # per pipe, and the sink's scrub lambda keeps reading ``secrets`` after the session
+        # extends it with the assignment's api_key.
+        self.worker = worker
         self.warmed_at = time.monotonic()
         self.taken = False
 
@@ -281,7 +289,12 @@ class WarmWorkerPool:
         except BaseException:
             self._retire_process(process)  # a half-warm process is a dead process
             raise
-        return WarmSpare(process, str(home_path), config_json, sha, hello, log_path)
+        spare = WarmSpare(process, str(home_path), config_json, sha, hello, log_path)
+        if log_path is not None:
+            from gateway.session_managed_worker import ManagedWorker
+            spare.worker = ManagedWorker(process)
+            spare.worker.drain_stderr(log_path)
+        return spare
 
     # ---- use -------------------------------------------------------------------------
 
@@ -326,23 +339,23 @@ class WarmWorkerPool:
             self._retire(spare, 'gateway stopping')
 
     def _retire(self, spare: WarmSpare, reason: str):
-        if not spare.alive():
-            self._retire_process(spare.process, drain=True)
-            return
         logger.info('warm worker pool: retiring spare pid %s (%s)', spare.pid, reason)
-        self._retire_process(spare.process, drain=True)
+        self._retire_process(spare.process, drain=True, worker=spare.worker)
 
-    def _retire_process(self, process, drain: bool = False):
+    def _retire_process(self, process, drain: bool = False, worker=None):
         """warm-quit first (clean exit 0); ManagedWorker.close only if it is still alive after
-        the grace window. The 5s wait matches close()'s own grace, then close() signals."""
+        the grace window. The 5s wait matches close()'s own grace, then close() signals.
+        The spare's own handle (when it has one) is closed, never a fresh one: two readers on
+        one stderr pipe would race the warm drain thread."""
         if drain or process.poll() is None:
             try:
                 process.stdin.write(encode_frame({'type': 'warm-quit'}))
                 process.stdin.flush()
             except OSError:
                 pass  # pipe already closed: the process is gone or going
-        from gateway.session_managed_worker import ManagedWorker
-        worker = ManagedWorker(process)
+        if worker is None:
+            from gateway.session_managed_worker import ManagedWorker
+            worker = ManagedWorker(process)
         worker.close()  # warm spares lead their own group (WORKER_POPEN): close() SIGTERMs it
 
     # ---- sweeper -----------------------------------------------------------------------

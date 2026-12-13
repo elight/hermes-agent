@@ -36,10 +36,19 @@ class FakeWarmChild:
         self.received = []
         self._ir, self._iw = os.pipe()  # owner -> child
         self._or, self._ow = os.pipe()  # child -> owner
+        self._er, self._ew = os.pipe()  # child stderr -> the pool's warm-time log drain
         self.stdin = os.fdopen(self._iw, 'wb')
         self.stdout = os.fdopen(self._or, 'rb')
-        self.stderr = None
+        self.stderr = os.fdopen(self._er, 'rb')
         threading.Thread(target=self._serve, daemon=True).start()
+
+    def _hang_up_stderr(self):
+        # The child is gone: its stderr write end must reach EOF, or the pool's warm drain
+        # thread sits in ManagedWorker.close()'s join(timeout=5) for every retired spare.
+        try:
+            os.close(self._ew)
+        except OSError:
+            pass
 
     def _serve(self):
         reader = os.fdopen(self._ir, 'rb')
@@ -58,6 +67,8 @@ class FakeWarmChild:
                     return
         except (EOFError, OSError, ValueError):
             self.returncode = 0 if self.returncode is None else self.returncode
+        finally:
+            self._hang_up_stderr()
 
     def poll(self):
         return self.returncode
