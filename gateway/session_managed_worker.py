@@ -646,6 +646,7 @@ async def _spawn_registered_worker(authority, ref, row, policy=None):
             worker = spare.worker or ManagedWorker(spare.process)
             if spare.worker is None and spare.log_path is not None:
                 worker.drain_stderr(spare.log_path)
+            worker.prime(spare.hello)  # the pool read this hello off the pipe at warm time
             workers = getattr(authority, '_managed_workers', None)
             if workers is None:
                 workers = authority._managed_workers = {}
@@ -765,7 +766,7 @@ async def execute_managed(authority, ref, row, policy):
     spawned = await _spawn_registered_worker(authority, ref, row, policy)
     if spawned is None:
         return ''
-    worker, process, spare = spawned
+    worker, process, _spare = spawned
     workers = authority._managed_workers
     # A Stop acknowledged during the env/spawn awaits found no worker and was latched for this
     # generation; consume it in the same step that makes the worker reachable to interrupt_managed.
@@ -774,9 +775,9 @@ async def execute_managed(authority, ref, row, policy):
     scope = None
     try:
         # The interpreter behind the handle introduces itself first; the owner verifies that
-        # identity (alive, same birth, descends from the handle) before reserving for it.
-        if spare is not None:
-            worker.prime(spare.hello)  # the pool read this hello off the pipe at warm time
+        # identity (alive, same birth, descends from the handle) before reserving for it. A
+        # warm spare's hello was already consumed at warm time and re-primed at take (see
+        # _spawn_registered_worker), so the first next_frame returns it from the queue.
         hello = await worker.next_frame(HELLO_SECONDS, ack=0)
         if worker.stop.is_set():
             # Stopped before the child could receive controls: hello raced the latch; never bootstrap.

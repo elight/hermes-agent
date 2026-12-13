@@ -116,6 +116,10 @@ def _read_frame_deadline(stream, seconds: float):
         except BaseException as exc:  # health: allow BLE001 -- relayed to the caller unchanged
             box.append(exc)
 
+    # HX012 advisory taken on purpose: a bare Thread starts with CLEAN context vars, which is
+    # exactly right here — the reader serves whichever spare is handshaking, and inheriting a
+    # caller's profile scope (spawn_context_thread) could leak one profile's context into the
+    # read of another's spawn (the store-leak class this pool exists to prevent).
     thread = threading.Thread(target=_reader, name='warm-spare-read', daemon=True)
     thread.start()
     thread.join(seconds)
@@ -215,6 +219,8 @@ class WarmWorkerPool:
             for _ in range(int(self._settings['spares_per_profile'])):
                 self._schedule(home, delay=stagger)
                 stagger += 1.0  # flatten the boot import stampede, one spawn per second
+        # HX012 advisory taken on purpose: the sweeper serves every profile at once; a bare
+        # Thread keeps it out of any single profile's context (see _read_frame_deadline).
         self._sweeper = threading.Thread(target=self._sweep_loop, name='warm-pool-sweeper', daemon=True)
         self._sweeper.start()
         logger.info('warm worker pool: warming %d profile(s): %s',
@@ -277,7 +283,8 @@ class WarmWorkerPool:
         config_json = json.dumps(warm_binding_config(home_path))
         sha = config_sha(json.loads(config_json))
         env = _worker_env(SimpleNamespace(profile_id=home_path))  # profile scope or None (launch inherit)
-        cwd = Path(__file__).resolve().parents[1]
+        from hermes_cli._startup_fast import project_root_str
+        cwd = project_root_str()  # the checkout the gateway itself runs from, per the lint
         log_path = worker_log_path(home_path)
         process = self._spawn([sys.executable, '-m', 'agent.warm_worker', '--home', str(home_path)],
                               cwd=str(cwd), stdin=subprocess.PIPE, env=env, stdout=subprocess.PIPE,
