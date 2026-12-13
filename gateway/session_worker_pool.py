@@ -44,6 +44,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -171,7 +172,11 @@ class WarmWorkerPool:
         self._spares: dict[str, list[WarmSpare]] = {}
         self._homes = {}  # profile name -> absolute home str, resolved once (stale names skipped)
         self._demand_at: dict[str, float] = {}
-        self._timers: list[threading.Timer] = []
+        # Bookkeeping only (nothing reads it back): bounded so a gateway that lives for weeks
+        # and takes a session an hour does not grow one dead threading.Timer per schedule.
+        # maxlen covers every in-flight timer any legitimate config can stage at once
+        # (profiles x spares-per-profile from start(), plus staggered refills).
+        self._timers: deque[threading.Timer] = deque(maxlen=256)
         self._stop = threading.Event()
         self._sweeper: threading.Thread | None = None
         self._warm_failures: dict[str, int] = {}
@@ -367,12 +372,31 @@ class WarmWorkerPool:
             try:
                 process.stdin.write(encode_frame({'type': 'warm-quit'}))
                 process.stdin.flush()
+                self._await_grace(process)
             except OSError:
                 pass  # pipe already closed: the process is gone or going
         if worker is None:
             from gateway.session_managed_worker import ManagedWorker
             worker = ManagedWorker(process)
-        worker.close()  # warm spares lead their own group (WORKER_POPEN): close() SIGTERMs it
+        # The bounded fallback: after the grace it normally sees a dead process and only
+        # tears down the handle; it signals (worker's own group, WORKER_POPEN) a spare that
+        # ignored warm-quit past the grace.
+        worker.close()
+
+    @staticmethod
+    def _await_grace(process) -> None:
+        """Wait out ``RETIRE_WAIT_SECONDS`` for a warm-quit'd spare to actually exit.
+        A real child needs real time after READING the frame — wake from a blocked read,
+        unwind main(), shut the interpreter down — and close() SIGTERMs the instant it sees
+        ``poll()`` None. Skipping this wait makes every retire a signal death (exit -15):
+        the archived signal-death class at the gateway stop/update seam, back through the
+        side door. Poll (not ``wait(timeout=)``) so any handle that reports state through
+        poll() gets the same grace. On expiry we return; close() below owns the fallback."""
+        deadline = time.monotonic() + float(RETIRE_WAIT_SECONDS)
+        while process.poll() is None:
+            if time.monotonic() >= deadline:
+                return
+            time.sleep(0.05)
 
     # ---- sweeper -----------------------------------------------------------------------
 

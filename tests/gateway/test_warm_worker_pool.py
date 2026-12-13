@@ -10,6 +10,8 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
+import sys
 import threading
 import time
 
@@ -26,14 +28,23 @@ _next_pid = [999000]
 
 class FakeWarmChild:
     """Speaks the warm grammar over real pipes: answers hello/warm-ready for whatever
-    warm-init it is sent, records the frames it receives, exits clean on warm-quit."""
+    warm-init it is sent, records the frames it receives, exits clean on warm-quit.
 
-    def __init__(self, argv, **popen_kwargs):
+    ``quit_latency`` is the time between READING warm-quit and being gone. A real
+    interpreter needs milliseconds-to-seconds there (frame wake, main() unwind,
+    interpreter shutdown), so the default is not zero: a retire path that signals
+    without waiting out the grace must not be able to win this fake by luck.
+    ``terminations`` counts signal attempts while alive — a clean drain shows zero."""
+
+    def __init__(self, argv, quit_latency=0.05, **popen_kwargs):
         self.argv = argv
+        self.quit_latency = float(quit_latency)
+        self.terminations = 0
         _next_pid[0] += 1
         self.pid = _next_pid[0]
         self.returncode = None
         self.received = []
+        self._dead = threading.Event()  # set the instant a signal lands: a real child is gone
         self._ir, self._iw = os.pipe()  # owner -> child
         self._or, self._ow = os.pipe()  # child -> owner
         self._er, self._ew = os.pipe()  # child stderr -> the pool's warm-time log drain
@@ -63,7 +74,10 @@ class FakeWarmChild:
                     os.write(self._ow, encode_frame({'type': 'warm-ready', 'pid': self.pid,
                                                      'config_sha': sha, 'imports_s': 0.1}))
                 elif frame.get('type') == 'warm-quit':
-                    self.returncode = 0
+                    # Dying takes real time after the frame is read. If a signal lands
+                    # during that window the child is gone with it: the -15 stands.
+                    if not self._dead.wait(self.quit_latency):
+                        self.returncode = 0
                     return
         except (EOFError, OSError, ValueError):
             self.returncode = 0 if self.returncode is None else self.returncode
@@ -77,7 +91,10 @@ class FakeWarmChild:
         return self.returncode if self.returncode is not None else 0
 
     def terminate(self):
-        self.returncode = self.returncode if self.returncode is not None else -15
+        self.terminations += 1
+        if self.returncode is None:
+            self.returncode = -15  # faithful: SIGTERM kills a live child mid-frame-read
+            self._dead.set()
 
     def kill(self):
         self.terminate()
@@ -178,7 +195,8 @@ def test_idle_cap_drains_low_demand_spares(tmp_path):
     _warm(pool, home)
     spare = pool._spares[str(home)][0]
     assert wait_until(lambda: not pool._spares[str(home)], timeout=5.0)
-    assert spare.process.returncode == 0
+    # the retire runs on the sweeper thread AFTER the list empties; the verdict follows the child
+    assert wait_until(lambda: spare.process.returncode == 0, timeout=5.0)
 
 
 def test_memory_ceiling_blocks_warming_over_budget(monkeypatch, tmp_path):
@@ -199,6 +217,52 @@ def test_stop_drains_every_spare_with_warm_quit(tmp_path):
         # the fake child consumes warm-quit on its own thread: wait for the receipt, then verdict
         assert wait_until(lambda sp=spare: any(f.get('type') == 'warm-quit' for f in sp.process.received)
                           and sp.process.returncode == 0, timeout=3.0)
+
+
+def test_stop_waits_out_the_grace_and_never_signals_a_slow_child(tmp_path):
+    """Review round 1 (blocking): a real child needs real time AFTER reading warm-quit to
+    shut down. The old retire SIGTERMs microseconds after the flush — poll() is still None,
+    close() signals, and every spare dies -15 at every gateway stop/update seam: the exact
+    signal-death class the card forbids. With a child that dies slowly, stop() must wait
+    out the grace (RETIRE_WAIT_SECONDS) and hand close() an already-dead process:
+    exit 0, zero signal attempts. No timing to wait for on the green path — _retire is
+    synchronous, so one assert after stop() is the whole verdict."""
+    pool, home = _pool(tmp_path, spawn=lambda argv, **kw: FakeWarmChild(argv, quit_latency=0.3, **kw))
+    _warm(pool, home, times=2)
+    spares = list(pool._spares[str(home)])
+    pool.stop()
+    for spare in spares:
+        assert spare.process.terminations == 0, 'retire must wait the grace before close() signals'
+        assert spare.process.returncode == 0, 'a slow-exiting spare still drains clean, never -15'
+
+
+def test_real_subprocess_gets_its_grace_and_exits_zero(tmp_path):
+    """The same contract over a REAL process (review round 1): the fake can only be as
+    faithful as its author; this leg needs no faith. A child that reads the repo's frame
+    codec and sleeps 0.25 s after warm-quit (interpreter shutdown is not instantaneous)
+    must exit 0 through _retire_process. A retire that signals without waiting reads as
+    exit -15 — measured 6/6 at the review head on the shipped pool."""
+    repo_root = Path(__file__).resolve().parents[2]
+    child = (
+        'import sys, time\n'
+        f'sys.path.insert(0, {str(repo_root)!r})\n'
+        'from agent.managed_worker import read_frame\n'
+        'while True:\n'
+        '    frame = read_frame(sys.stdin.buffer)\n'
+        "    if frame.get('type') == 'warm-quit':\n"
+        '        time.sleep(0.25)  # die the way a real interpreter dies: not instantly\n'
+        '        raise SystemExit(0)\n'
+    )
+    pool, _home = _pool(tmp_path)
+    process = subprocess.Popen([sys.executable, '-c', child], stdin=subprocess.PIPE,
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        pool._retire_process(process, drain=True)  # the real gateway-stop leg, real child
+        assert process.returncode == 0, f'spare signal-died at retire: exit {process.returncode}'
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
 
 
 def test_unconfigured_and_malformed_knobs_never_arm_a_pool(tmp_path):
