@@ -126,7 +126,8 @@ def run():
         env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home),
                    PYTHONPATH=str(ROOT), PYTHONUNBUFFERED='1', HERMES_PYTHON=sys.executable,
                    HERMES_PYTHON_SRC_ROOT=str(ROOT), TERM='xterm-256color',
-                   OPENAI_API_KEY='loopback-only', OPENAI_BASE_URL=model_url)
+                   OPENAI_API_KEY='loopback-only', OPENAI_BASE_URL=model_url,
+                   HERMES_PERF_PROC='gateway-validation')  # validation lane, never production's (t_30e37ab3)
         children = []
         daemon = None
         ensured_pid = None
