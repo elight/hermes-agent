@@ -206,6 +206,19 @@ def enabled_selection(*, proposed_home=None, enabled=None, disabled=None, instal
     return out
 
 
+def broken_secondary_homes() -> list[Path]:
+    """Live secondary homes whose selection cannot be read — exactly the homes
+    :func:`enabled_selection` skips under ``skip_invalid_secondary``. The default home is
+    never listed: an unreadable own selection refuses the graph, here as everywhere else."""
+    broken = []
+    for home in dependency_homes()[1:]:
+        try:
+            read_home_selection(home)
+        except ValueError:
+            broken.append(home)
+    return broken
+
+
 def _provider_from_config(home: Path, config: dict[str, Any], *, installing: Path | None = None) -> Optional[str]:
     """The ``memory.provider`` key of an already-parsed config, when its
     plugin dir exists (no dir = not a member) and plugins.disabled does not park it."""
