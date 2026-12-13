@@ -314,6 +314,40 @@ def test_a_refresh_spawn_that_fails_serves_stale(tmp_path, monkeypatch):
                       what="re-kick after a failed refresh spawn")
 
 
+def test_a_settled_change_past_the_floor_serves_previous_and_refreshes(tmp_path, monkeypatch):
+    """The serve-side p95 leg (t_9424a122): the case VOLATILE never covered. A store that
+    settles between write bursts shows a TRUSTED new signature, and at a 5s poll the 2s
+    floor hides only a slice of those observations — the 2026-12-13 fleet probe measured
+    ~24 settled-changed transitions/min, each forcing a synchronous state.db re-read ON
+    THE REQUEST THREAD. That leg is the p95 1.9 s tail. Past the floor, ANY changed
+    signature is stale-while-revalidate: the poll returns the previous value at once and
+    the one kicked background refresh lands the new one."""
+    monkeypatch.setattr(cache, "_MIN_RECOMPUTE_SECONDS", 0.05)
+    _settle(tmp_path)  # store idle long ago: the signature is TRUSTED, not VOLATILE
+    started, gate = threading.Event(), threading.Event()
+    calls = []
+
+    def compute():
+        calls.append(1)
+        if len(calls) > 1:  # the settled-store re-read went slow (cold page cache, WAL replay)
+            started.set()
+            gate.wait(5)
+        return {"n": len(calls)}
+
+    assert cache.cached_session_fields(tmp_path, compute) == {"n": 1}  # cold: computed inline
+
+    _settle(tmp_path)  # a burst landed and settled: signature moved, still TRUSTED
+    _expire_entries()  # past the tiny floor by stamp (HX013): the stale-serving window is open
+    t0 = time.monotonic()
+    assert cache.cached_session_fields(tmp_path, compute) == {"n": 1}  # previous value, at once
+    assert time.monotonic() - t0 < 0.5, "the reader paid for the settled-change recompute"
+    assert started.wait(5), "a settled-change signature kicked no background refresh"
+    assert len(calls) == 2
+    gate.set()
+    assert wait_until(lambda: cache.cached_session_fields(tmp_path, compute)["n"] >= 2,
+                      what="the settled-change background refresh to land")
+
+
 def test_an_invalidate_between_the_guard_check_and_the_store_is_undone(tmp_path, monkeypatch):
     """D3 (review round 1): the refresh's generation CHECK and its cache STORE are not atomic
     against invalidate() (a different lock). The shipped sibling test lands the invalidation
@@ -429,6 +463,32 @@ def test_a_write_inside_the_floor_shows_up_after_it(home, monkeypatch):
 
     cache.invalidate()
     assert _row("bob")["last_session"]["title"] == "second chat"
+
+
+def test_a_foreign_write_becomes_visible_by_the_poll_after_the_refresh_lands(home, monkeypatch):
+    """The accepted staleness, restated for out-of-process writes (t_9424a122). A settled
+    foreign write no longer makes any poll pay for the store read: the first poll to see
+    the moved signature paints the PREVIOUS preview and kicks the one refresh, and a
+    later poll reflects the write. The invalidation seam (writes THIS process made) and
+    the cold first read stay synchronous — invalidate() remains the beat-the-floor path."""
+    monkeypatch.setattr(cache, "_MIN_RECOMPUTE_SECONDS", 0.05)
+    # Outer roster walk cache OFF (roster.list_cache_ttl_s <= 0): this pins the INNER
+    # session-field contract; the walk cache's own SWR is pinned in its own suite.
+    (home / "config.yaml").write_text("roster:\n  list_cache_ttl_s: 0\n", encoding="utf-8")
+    bob = home / "profiles" / "bob"
+    _seed(bob, "20261213_000001_a", "first chat")
+    assert _row("bob")["last_session"]["title"] == "first chat"
+
+    _seed(bob, "20261213_000002_b", "second chat")
+    past = int((time.time() - 60) * 1_000_000_000)
+    for name in ("state.db", "state.db-wal"):  # the foreign burst has SETTLED (probe: ~24/min)
+        p = bob / name
+        if p.exists():
+            os.utime(p, ns=(past, past))
+    _expire_entries()
+    assert _row("bob")["last_session"]["title"] == "first chat"  # SWR: the poll never pays the read
+    assert wait_until(lambda: _row("bob")["last_session"]["title"] == "second chat",
+                      what="the kicked background refresh to land the foreign write")
 
 
 def test_polling_a_profile_without_a_store_creates_no_files(home):

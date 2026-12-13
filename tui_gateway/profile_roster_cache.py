@@ -39,7 +39,7 @@ deliberately NOT dropped by these seams: a session write changes no column of th
 (name/path/model/liveness), only this profile's derived fields, so dropping it would re-walk every
 profile to update one row.
 
-**Stale-while-revalidate for untrustworthy signatures** (t_defe0b51). The floor alone still paid
+**Stale-while-revalidate for every changed signature** (t_defe0b51, t_9424a122). The floor alone still paid
 the recompute ON the request path once it expired, and on the Dec-11 telemetry window a hot store's
 re-read costs 0.7 s warm and tens of seconds cold (multi-GB ``state.db`` + WAL replay under write
 churn) — with single-flight waiters piling behind it, ``profiles.list`` mean sat at 11.9 s with p95
@@ -49,14 +49,16 @@ immediately and the recompute runs on a background thread — at most one per ke
 FLIGHT (every expired read kicks a thread; the losers bounce off the per-key non-blocking
 lock, so that is a concurrency bound, not a rate);
 that is the same serve-last-known/refresh-off-request shape ``lazy_skill_count`` uses. Freshness for
-a churning store is now bounded by one floor PLUS one in-flight recompute instead of requiring a
-request to pay for one. A settled (trustworthy) signature that changed still recomputes
-synchronously — including the churn-to-settled transition, so a settled store's new data shows on
-the very next poll — and a missing entry, including every entry dropped by the invalidation seams,
-still computes synchronously, so a write THIS process made is
-never hidden behind a background refresh. A floor <= 0 opts OUT of stale serving entirely
-(synchronous recompute, immediate freshness) — the same contract ttl <= 0 gives the whole-roster
-cache, and what the zero-floor test fixtures rely on.
+any out-of-process write is bounded by one floor PLUS one in-flight recompute instead of requiring a
+request to pay for one. The 2026-12-13 tail cut (t_9424a122) extends stale-while-revalidate past the
+floor to EVERY changed signature, SETTLED included: VOLATILE never covered the churn-to-settled
+slice — the fleet probe measured ~24 settled-changed transitions/min, each forcing a synchronous
+store re-read ON the request thread, which is where the serve-side p95 of 1.9 s lived (the 5 s poll
+almost always catches a store settled, not mid-write: the racy window is 2 s). A missing entry,
+including every entry dropped by the invalidation seams, still computes synchronously, so a write
+THIS process made is never hidden behind a background refresh. A floor <= 0 opts OUT of stale
+serving entirely (synchronous recompute, immediate freshness) — the same contract ttl <= 0 gives the
+whole-roster cache, and what the zero-floor test fixtures rely on.
 
 Only DERIVED values live here. The raw readers keep their uncached contract: ``_read_profile_yaml``
 is also used by the ui_meta CAS writer, which reads that document, mutates it and writes it back, and
@@ -203,9 +205,11 @@ def _cached(cache: dict, key, signature: Optional[tuple], compute: Callable[[], 
     moving) for up to *floor* seconds. No signature — no store to key on — means no cache:
     the read is nearly free and a store created later must not hide behind the floor.
 
-    Stale-while-revalidate: a VOLATILE signature with an existing entry serves the previous value
-    and refreshes in the background (a poll never waits on a churning store); a settled signature
-    that changed, or a missing entry, still recomputes on this thread. A floor <= 0 opts OUT of
+    Stale-while-revalidate: ANY changed signature with an existing entry past the floor serves
+    the previous value and refreshes in the background — VOLATILE (churning) or settled, because
+    a 5 s poll mostly catches stores settled and the churn-to-settled re-read was the p95 tail
+    (t_9424a122, module docstring). A missing entry (cold boot, or dropped by an invalidation
+    seam) still computes on this thread. A floor <= 0 opts OUT of
     stale serving (synchronous recompute, the zero-floor fixtures' immediate-freshness contract) —
     same shape as ttl<=0 disabling the roster cache."""
     if signature is None:
@@ -215,7 +219,7 @@ def _cached(cache: dict, key, signature: Optional[tuple], compute: Callable[[], 
     if hit is not None:
         if _usable(hit, signature, fl, time.monotonic()):
             return copier(hit[1])
-        if signature == VOLATILE and fl > 0:
+        if fl > 0:  # past the floor with a moved signature: serve previous, refresh off-path
             _schedule_refresh(cache, key, sig_fn, compute, copier, signature)
             return copier(hit[1])
     with _flight_lock(cache, key):
@@ -224,7 +228,7 @@ def _cached(cache: dict, key, signature: Optional[tuple], compute: Callable[[], 
         if hit is not None:
             if _usable(hit, signature, fl, time.monotonic()):
                 return copier(hit[1])
-            if signature == VOLATILE and fl > 0:
+            if fl > 0:
                 _schedule_refresh(cache, key, sig_fn, compute, copier, signature)
                 return copier(hit[1])
         fields = compute()
