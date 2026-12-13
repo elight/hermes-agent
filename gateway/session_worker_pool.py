@@ -477,9 +477,14 @@ def take_warm_spare(authority, policy) -> WarmSpare | None:
     different policy class, not a config value."""
     pool = current_pool()
     if pool is None or policy is None or policy.safe_mode or policy.ignore_user_config:
+        logger.info('warm worker pool: take refused before the gate (pool=%s policy=%s bypass=%s)',
+                    pool is not None, policy is not None,
+                    bool(policy and (policy.safe_mode or policy.ignore_user_config)))
         return None
     home = str(authority.profile_id)
     if not pool.configured_for(home):
+        logger.info('warm worker pool: take refused, %s is not a served home (%s)',
+                    home, sorted(pool._homes))
         return None
     spare = pool.take(home)
     if spare is None:
