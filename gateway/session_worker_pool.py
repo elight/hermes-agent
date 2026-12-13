@@ -329,6 +329,8 @@ class WarmWorkerPool:
             spare.taken = True
             if len([s for s in spares if s.alive()]) < int(self._settings['spares_per_profile']):
                 self._schedule(home, delay=float(self._settings['refill_after_seconds']))
+        logger.info('warm worker pool: spare pid %s handed to the session for %s (single-use)',
+                    spare.pid, self._homes.get(home, home))
         return spare
 
     # ---- teardown / lifecycle --------------------------------------------------------
