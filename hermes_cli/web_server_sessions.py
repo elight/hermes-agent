@@ -322,6 +322,24 @@ _SCHEMA_UNAVAILABLE = (
     "gateway to reconcile it; if it persists, run `hermes doctor` for diagnosis. "
     "Browsing does not repair the store.")
 
+# Declared tables whose absence a read-only browse serves without: each is additive-only
+# analytics whose readers already answer "no rows" from the sessions aggregation (#71778), no
+# user history lives in them, and the owner adds the table on its next writable open. Any other
+# drift keeps the reconcile-or-named-503 path — browse never assumes drift is harmless.
+_BROWSE_TOLERABLE_DRIFT_TABLES = frozenset({"session_model_usage"})
+
+
+def _browse_tolerable_drift_gap(db_path: Path, drift_text: str) -> Optional[str]:
+    """The tolerable missing table when the store's entire probe drift is that table; else None."""
+    from persistence_assembly import declared_schema_drift_gaps
+
+    if not any(table in drift_text for table in _BROWSE_TOLERABLE_DRIFT_TABLES):
+        return None
+    gaps = declared_schema_drift_gaps(db_path)
+    if gaps is None or not gaps <= _BROWSE_TOLERABLE_DRIFT_TABLES:
+        return None
+    return next(iter(gaps))
+
 
 def _open_session_db_at_path(db_path: Path, *, read_only: bool):
     """A storage interface handle on ``db_path``, which the caller closes. Browsing never initializes or repairs
@@ -339,7 +357,7 @@ def _open_session_db_at_path(db_path: Path, *, read_only: bool):
     from fastapi import HTTPException
     from hermes_cli.web_routers._common import is_transient_store_error
     from persistence.core.errors import CorruptStoreError, DeclarativeDrift, PersistenceError, StoreReplaced
-    from persistence_assembly import open_persistence, open_persistence_reader, open_store_admin, profile_scope
+    from persistence_assembly import open_browse_reader, open_persistence, open_store_admin, profile_scope
     from storage_errors import is_malformed_db_error
 
     if not read_only:
@@ -354,23 +372,35 @@ def _open_session_db_at_path(db_path: Path, *, read_only: bool):
             status_code=503,
             detail="Session store is not initialized. Start this profile's gateway to initialize it.")
 
-    def reader():
-        # The drift probe runs on the reader's own connection as it opens: one connection per browse.
+    def reader(check_drift: bool = True):
+        # The browse pool hands out serve's open read-only handle while the store keeps its inode
+        # and its schema cookie, so the drift probe runs on the first open after a change instead
+        # of on every browse; every typed error (replacement, drift, contention) still raises here
+        # at acquisition, exactly as when each browse opened its own connection. A caller that has
+        # already classified the drift (the tolerable-gap path below) passes check_drift=False and
+        # gets a plain uncached open, because the pooled door always probes.
         context = ExitStack()
-        store = context.enter_context(open_persistence_reader(db_path, check_drift=True))
+        store = context.enter_context(open_browse_reader(db_path, check_drift=check_drift))
         try:
             store.ready()
         except BaseException:
             context.close()
             raise
-        # The reader stays open while its handle lives; the handle's ``close`` releases it.
+        # The store stays open while the pool holds it; closing this handle returns its borrow.
         store._context = context
         return store
 
     try:
         try:
             return reader()
-        except DeclarativeDrift:
+        except DeclarativeDrift as drift:
+            # A store from before #71778's session_model_usage keeps every session and message,
+            # and the analytics read path answers from the sessions aggregation while that table
+            # is absent. Serve such a store read-only instead of 503 — and do not reconcile it
+            # here: a browse read never adds the analytics table; the owner's next writable open
+            # does, exactly as the pre-table release. Any other drift falls on below.
+            if _browse_tolerable_drift_gap(db_path, str(drift)) is not None:
+                return reader(check_drift=False)
             # A missing declared table/column is upgrade drift, not corruption (#140315): catch
             # an unowned store up once under its runtime lock, refuse by name when a gateway
             # owns it. Never destructive: additive DDL only, no repair from browse.

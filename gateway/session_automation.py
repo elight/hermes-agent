@@ -956,11 +956,19 @@ async def admit_route_wake(runner, adapter, source, text, producer, metadata=Non
     that names its own ``request_id`` (a plugin card's id) gets the admission's replay dedupe and
     reads created-versus-existing from the ``AdmissionReplay`` it passes as ``replay``."""
     from gateway.session_authorities import active_authority
-    from gateway.session_local_recovery import restore_completion_route
+    from gateway.session_local_recovery import restore_completion_route, permanent_receipt_refusal
     from gateway.session_detached import detached_live, detached_route_of, route_entry
     authority = active_authority(runner)
     key = runner._session_key_for_source(source)
     restore_completion_route(runner, key)  # a closed local session boot left unrestored has no store entry yet
+    if source.platform == Platform.LOCAL:
+        refused = permanent_receipt_refusal(source.chat_id)
+        if refused is not None:
+            # The receipt was refused by a check whose failure is FINAL (t_a4202026): this
+            # destination can never be admitted again, so the producer must SEE the refusal
+            # (WakeNotAccepted.permanent) instead of a False that falls through to the synthetic
+            # path and rewinds the notification cursor forever.
+            raise refused
     entry = route_entry(authority, key) if authority is not None else None
     if authority is None or entry is None:
         return False

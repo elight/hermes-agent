@@ -151,6 +151,14 @@ class StoreAdmin(Protocol):
         """What the optimize-storage notice reads, on one read-only connection that never creates or migrates the file: ``drift`` (as :meth:`fts_layout_drift`), ``legacy_inline`` (whether the index still stores message text inline) and ``interrupted`` (whether an optimize or its trash tables were left unfinished). Read errors raise the typed store errors."""
         ...
 
+    def estimate_reasoning_duplicates(self) -> dict[str, Any]:
+        """Count the duplicate ``reasoning_content`` column copies left by pre-dedup writers (read-only): ``rows``, UTF-8 ``bytes``, and the ``min_id``/``max_id`` id span. ``rows`` of 0 means the store is already on the one-copy encoding."""
+        ...
+
+    def reclaim_reasoning_duplicates(self, *, batch_rows: int = 5000) -> dict[str, Any]:
+        """NULL the duplicate ``reasoning_content`` copies under the exact write-encoding predicate (asymmetric pairs — provider pads, differing carrier text — stay verbatim); returns ``rows_reclaimed``, ``bytes_reclaimed``, ``batches``. Batches are independent write transactions: an interrupted run leaves a consistent store and a re-run finishes it; a finished store reclaims 0 rows. Readers re-derive the duplicate key from ``reasoning``, so every view, resume and export is unchanged."""
+        ...
+
     def vacuum(self) -> int:
         """Rewrite the file to reclaim free pages; returns the number of search indexes optimized first."""
         ...

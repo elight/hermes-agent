@@ -176,7 +176,10 @@ KANBAN_BLOCK_SCHEMA = _schema(
         "``reason`` is shown to the human on the board. If a task keeps "
         "getting unblocked and re-blocked for the same reason, it is "
         "auto-escalated to triage. Use for genuine blockers only — don't "
-        "block on things you can resolve yourself."
+        "block on things you can resolve yourself. If YOUR OWN run blocked "
+        "this card and the stored reason has since gone stale, call again "
+        "with the corrected reason (same or no ``kind``): it amends the "
+        "reason in place without re-blocking or re-typing the card."
     ),
     {
         "task_id": _prop("string", _DESC_TASK_ID_DEFAULT),
@@ -420,6 +423,14 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "Optional namespace for multi-project isolation. "
                 "Defaults to HERMES_TENANT env if set."
         )),
+        "feature": _prop("string", (
+                "Short feature slug (e.g. 'changelog') naming the feature "
+                "this card builds, so a feature's cards and PRs group "
+                "together. Children inherit the parent's feature unless it "
+                "is set here; a card whose two parents carry different "
+                "features is rejected with both tags named. Lowercase "
+                "[a-z0-9._-], max 64 chars."
+        )),
         "priority": _prop("integer", (
                 "Dispatcher tiebreaker. Higher = picked sooner "
                 "when multiple ready tasks share an assignee."
@@ -493,8 +504,10 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "work. Defaults to false (classic single-shot worker)."
         )),
         "completion_contract": _prop("string", (
-            "Declare at creation: local-only (default), OWNER/REPO for PR publication, or an exact GitHub PR URL. "
-            "PR tasks cannot complete until repository-required exact-head CI passes. On publication pass metadata.published_pr."
+            "Declare at creation: local-only (default), pr-merged (ops merges the named PR via the deploy gate; "
+            "completion refuses until GitHub reports mergedAt non-null), OWNER/REPO for PR publication, or an exact "
+            "GitHub PR URL. PR tasks cannot complete until repository-required exact-head CI passes. On publication "
+            "pass metadata.published_pr."
         )),
         "goal_max_turns": _prop("integer", (
                 "Turn budget for goal_mode workers. Caps how many "
