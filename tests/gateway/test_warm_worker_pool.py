@@ -236,6 +236,23 @@ def test_stop_waits_out_the_grace_and_never_signals_a_slow_child(tmp_path):
         assert spare.process.returncode == 0, 'a slow-exiting spare still drains clean, never -15'
 
 
+def test_retire_falls_back_to_the_signal_once_the_grace_expires(tmp_path, monkeypatch):
+    """The grace is bounded, not a leash: a spare that IGNORES warm-quit must still die at
+    the stop seam. Shorten RETIRE_WAIT_SECONDS, retire a child that never exits on its own,
+    and pin the old fallback fires — exactly one signal, the child ends dead."""
+    import gateway.session_worker_pool as pool_module
+    monkeypatch.setattr(pool_module, 'RETIRE_WAIT_SECONDS', 0.3)
+    pool, home = _pool(tmp_path, spawn=lambda argv, **kw: FakeWarmChild(argv, quit_latency=999.0, **kw))
+    _warm(pool, home)
+    spare = pool._spares[str(home)][0]
+    t0 = time.monotonic()
+    pool._retire(spare, 'grace-expiry drill')
+    elapsed = time.monotonic() - t0
+    assert spare.process.returncode == -15, 'the bounded signal fallback must still kill a deaf spare'
+    assert spare.process.terminations == 1
+    assert 0.3 <= elapsed < 5.0, f'grace waited {elapsed:.1f}s; must cost ~0.3s, never hang'
+
+
 def test_real_subprocess_gets_its_grace_and_exits_zero(tmp_path):
     """The same contract over a REAL process (review round 1): the fake can only be as
     faithful as its author; this leg needs no faith. A child that reads the repo's frame
