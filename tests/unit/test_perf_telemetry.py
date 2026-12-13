@@ -263,9 +263,10 @@ def test_error_code_never_invents_one_and_never_rides_ok_records(capture):
 
 
 def test_error_code_stays_off_the_always_on_metrics_half(capture, monkeypatch):
-    # ADR-293 pins the metric labels to proto/surface/op/status_class/proc: the code must
-    # ride the RAW line only. Pin the exact kwargs observe() may receive — an err_code
-    # sneaking into the always-on half would grow the label set and break the contract.
+    # ADR-293 + card t_640f07b4 pin the metric labels to proto/surface/op/status_class/
+    # error_kind/proc: the exact code must ride the RAW line only (unbounded values never
+    # touch Prometheus). Pin the exact kwargs observe() may receive — an err_code sneaking
+    # into the always-on half would grow the label set and break the contract.
     seen = []
     monkeypatch.setattr(perf_telemetry.perf_metrics, "observe",
                         lambda **kw: seen.append(kw))
@@ -274,7 +275,256 @@ def test_error_code_stays_off_the_always_on_metrics_half(capture, monkeypatch):
                              _Transport())
     assert seen and "err_code" not in seen[0], seen
     assert set(seen[0]) <= {"kind", "proto", "surface", "op", "ms", "status",
-                            "ttfb_ms", "frames"}, seen
+                            "ttfb_ms", "frames", "error_kind"}, seen
+
+
+# ── error_kind taxonomy (card t_640f07b4) ────────────────────────────────────
+# Before this card a refusal, a crash and a give-up all read `status=error`, so the
+# 168 session.resume errors in three hours could not be classified at all: the payload
+# already named the class (AuthorityRefusal reasons, JSON-RPC wire codes) and every bit
+# of it was thrown away. `error_kind` is the BOUNDED answer that rides both artefacts;
+# the exact wire code stays on the raw line only.
+#
+# The six values (card ruling, at most six — there is no seventh bucket, so every input
+# must land in one of them): ok, refusal, crash, invalid, timeout, peer_gone.
+
+_KIND_RE = re.compile(r"\berror_kind=(\S+)")
+
+
+def _kind_of(line: str) -> str:
+    match = _KIND_RE.search(line)
+    assert match, line
+    return match.group(1)
+
+
+def test_refusal_and_crash_are_different_kinds(capture, monkeypatch):
+    # THE acceptance check: a forced AuthorityRefusal and a forced exception must not
+    # answer the same class. Resume-shaped frames, the codes live resume answers with.
+    seen = []
+    monkeypatch.setattr(perf_telemetry.perf_metrics, "observe",
+                        lambda **kw: seen.append(kw))
+
+    # A refusal: the store's own AuthorityRefusal reason reaches the wire as a 4xxx
+    # contract code (session.resume answers 4007 not-found, 4130 too-large, 5035 draining).
+    perf_telemetry.finish_ws(perf_telemetry.now(),
+                             {"id": 1, "method": "session.resume",
+                              "params": {"session_id": _RESUME_SID}},
+                             {"error": {"code": 4007, "message": "session not found"}},
+                             _Transport())
+    # A crash: the dispatch boundary wraps an escaping exception as -32603 (ws.py's
+    # `_error(-32603, "internal error")` on a dispatch crash), the pool lane as -32000.
+    perf_telemetry.finish_ws(perf_telemetry.now(),
+                             {"id": 2, "method": "session.resume",
+                              "params": {"session_id": _RESUME_SID}},
+                             {"error": {"code": -32603, "message": "internal error"}},
+                             _Transport())
+    lines = capture.lines()
+    assert len(lines) == 2, lines
+    assert _kind_of(lines[0]) == "refusal", lines[0]
+    assert _kind_of(lines[1]) == "crash", lines[1]
+    # Both still read status=error — the old field keeps its meaning, nothing re-labelled.
+    assert "status=error" in lines[0] and "status=error" in lines[1], lines
+    # The code stays raw-only; the bounded class is what the metrics half gets.
+    assert "err_code=4007" in lines[0] and "err_code=-32603" in lines[1], lines
+    assert [kw["error_kind"] for kw in seen] == ["refusal", "crash"], seen
+    assert all("err_code" not in kw for kw in seen), seen
+
+
+def test_every_wire_code_lands_in_one_of_the_six_kinds(capture):
+    # The taxonomy the 24 h census measured, end to end through the real envelope shape.
+    # AuthorityRefusal reasons carry 4xxx/5xxx codes; the JSON-RPC layer's own codes name
+    # the transport-level classes (parse, unknown method, the two crash wraps).
+    cases = [
+        (4007, "refusal"),      # session not found
+        (4130, "refusal"),      # transcript too large
+        (4132, "refusal"),      # kanban refusal
+        (5035, "refusal"),      # backend retiring (runtime_draining)
+        (4009, "refusal"),      # permission_denied family
+        (-32603, "crash"),      # ws dispatch crash wrap
+        (-32000, "crash"),      # pool handler crash wrap
+        (-32601, "invalid"),    # unknown method
+        (-32700, "invalid"),    # parse error
+        (-32600, "invalid"),    # invalid request / invalid params
+    ]
+    for code, expected in cases:
+        perf_telemetry.finish_ws(perf_telemetry.now(),
+                                 {"id": 1, "method": "session.resume"},
+                                 {"error": {"code": code, "message": "x"}}, _Transport())
+        line = capture.lines()[-1]
+        assert _kind_of(line) == expected, (code, line)
+        assert "status=error" in line, line
+
+
+def test_ok_exchanges_read_ok_not_a_failure_class(capture):
+    for fn, args in (
+        ("finish_ws", (perf_telemetry.now(), {"id": 1, "method": "ping"}, {"result": {}},
+                       _Transport())),
+        ("finish_stdio", (perf_telemetry.now(), {"id": 1, "method": "ping"}, {"result": {}})),
+        ("finish_pool", (perf_telemetry.now(), "ping", _Transport(), {"result": {}})),
+    ):
+        getattr(perf_telemetry, fn)(*args)
+    lines = capture.lines()
+    assert len(lines) == 3, lines
+    for line in lines:
+        assert _kind_of(line) == "ok", line
+        assert "status=ok" in line, line
+
+
+def test_http_status_codes_classify_without_inventing_a_seventh_kind(capture, metrics):
+    # HTTP has no error envelope, so its class comes from the status code. Anything the
+    # bounded set cannot name (a 418, a 599) must fold into an existing value rather than
+    # mint a label: the whole point of the card is that Prometheus never sees a new value.
+    cases = [
+        (200, "ok"), (301, "ok"), (404, "refusal"), (400, "invalid"),
+        (401, "refusal"), (403, "refusal"), (422, "invalid"), (429, "refusal"),
+        (408, "timeout"), (499, "peer_gone"), (504, "timeout"), (503, "refusal"),
+        (502, "crash"), (500, "crash"), (418, "refusal"), (599, "crash"),
+    ]
+    for code, expected in cases:
+        perf_telemetry.finish_http(perf_telemetry.now(), surface="dashboard",
+                                   path=f"/api/__perf_kind_{code}", route=None,
+                                   conn="127.0.0.1", status=code)
+        line = capture.lines()[-1]
+        assert _kind_of(line) == expected, (code, line)
+    # A raised handler is recorded with the bare word status="error": that is a crash.
+    perf_telemetry.finish_http(perf_telemetry.now(), surface="dashboard",
+                               path="/api/__perf_kind_raised", route=None,
+                               conn="127.0.0.1", status="error")
+    assert _kind_of(capture.lines()[-1]) == "crash", capture.lines()[-1]
+
+
+def test_relay_classes_name_the_peer_gone_and_timeout_give_ups(capture):
+    class _R:
+        _platform = "telegram"
+        _bot_id = "b"
+
+    for status, expected in (("ok", "ok"), ("timeout", "timeout"), ("error", "crash")):
+        perf_telemetry.finish_relay(perf_telemetry.now(), _R(), {"op": "send_message"},
+                                    status)
+        assert _kind_of(capture.lines()[-1]) == expected, (status, capture.lines()[-1])
+    # The socket dying before the ack is the peer leaving, not our crash: the call site
+    # that knows which says so (ws_transport's except branch), and the derivation never
+    # has to guess. Same for the connector answering success:False = a refusal.
+    perf_telemetry.finish_relay(perf_telemetry.now(), _R(), {"op": "send_message"},
+                                "error", error_kind="peer_gone")
+    assert _kind_of(capture.lines()[-1]) == "peer_gone", capture.lines()[-1]
+    perf_telemetry.finish_relay(perf_telemetry.now(), _R(), {"op": "send_message"},
+                                "error", error_kind="refusal")
+    assert _kind_of(capture.lines()[-1]) == "refusal", capture.lines()[-1]
+
+
+def test_streams_carry_a_kind_too(capture):
+    perf_telemetry.finish_stream(perf_telemetry.now(), proto="ws", surface="tui_gateway.turn",
+                                 op="turn", conn="sess-1", first_byte_s=0.05, frames=3,
+                                 status="ok")
+    perf_telemetry.finish_stream(perf_telemetry.now(), proto="ws", surface="tui_gateway.turn",
+                                 op="turn", conn="sess-2", first_byte_s=0.05, frames=1,
+                                 status="error")
+    ok, failed = capture.lines()
+    assert _kind_of(ok) == "ok" and _kind_of(failed) == "crash", (ok, failed)
+
+
+def test_event_count_lines_carry_no_kind(capture, metrics):
+    # A notification has no outcome to classify: no status, so no error_kind either — and
+    # the events counter must not grow a kind-labelled series (its key stays 3-wide).
+    perf_telemetry.finish_ws(perf_telemetry.now(), {"method": "event.ping"}, None,
+                             _Transport())
+    line = capture.lines()[0]
+    assert "kind=event-count" in line and "error_kind=" not in line, line
+    text = metrics.render()
+    assert "hermes_perf_events_total{" in text and "error_kind" not in text, text
+
+
+def test_error_kind_is_a_bounded_histogram_label(metrics):
+    # The capacity contract: the label is on the histogram, takes at most the six values,
+    # and the exact code NEVER appears in the exposition (unbounded values stay raw-only).
+    for code in (4007, 4130, 5035, -32603, -32601):
+        perf_telemetry.finish_ws(perf_telemetry.now(),
+                                 {"id": 1, "method": "session.resume"},
+                                 {"error": {"code": code, "message": "x"}}, _Transport())
+    text = metrics.render()
+    kinds = set(re.findall(r'error_kind="([^"]*)"', text))
+    assert kinds == {"refusal", "crash", "invalid"}, kinds
+    assert kinds <= set(perf_metrics.ERROR_KINDS), kinds
+    assert len(perf_metrics.ERROR_KINDS) <= 6, perf_metrics.ERROR_KINDS
+    for code in ("4007", "4130", "5035", "-32603", "-32601"):
+        assert f'"{code}"' not in text, code  # no raw code ever becomes a label value
+
+
+def test_unclassifiable_input_folds_to_an_existing_kind(capture):
+    # Fail-closed on the label, never a new value: junk envelopes and junk stamps land in
+    # one of the six, so a hostile or malformed reply cannot grow the series set.
+    for resp in ({"error": {"message": "no code"}}, {"error": {"code": "4007"}},
+                 {"error": "flat string"}, {"error": None}):
+        perf_telemetry.finish_ws(perf_telemetry.now(), {"id": 1, "method": "x"}, resp,
+                                 _Transport())
+    for status in ("", "banana", 0, [500]):
+        perf_telemetry.finish_http(perf_telemetry.now(), surface="dashboard",
+                                   path="/api/__perf_kind_junk", route=None,
+                                   conn="c", status=status)
+    lines = capture.lines()
+    assert len(lines) == 8, lines
+    assert all(_KIND_RE.search(ln) for ln in lines), lines
+    assert {_kind_of(ln) for ln in lines} <= set(perf_metrics.ERROR_KINDS), lines
+    assert all("err_code=" not in ln for ln in lines), lines
+
+
+def test_error_kind_does_not_change_the_observation_count(capture, metrics):
+    # Decision 7's cost ceiling: the class rides the ONE observe() call every exchange
+    # already makes. Five refusals bump ONE series five times — a second registry call
+    # per exchange would read 10 here, and a per-code series would read 5 series.
+    for _ in range(5):
+        perf_telemetry.finish_ws(perf_telemetry.now(), {"id": 1, "method": "session.resume"},
+                                 {"error": {"code": 4007}}, _Transport())
+    assert _count(metrics.render(), "hermes_perf_request_duration_seconds",
+                  [("proto", "ws"), ("surface", "tui_gateway.rpc"),
+                   ("op", "session.resume"), ("status_class", "error"),
+                   ("error_kind", "refusal")]) == 5
+
+
+def test_error_kind_is_never_the_exact_wire_code(capture, metrics):
+    # The card's hard rule, pinned on the exposition text: bounded label on the metric,
+    # exact code on the record. A hostile method name is already escaped; a code is simply
+    # never looked at by the metrics half.
+    perf_telemetry.finish_ws(perf_telemetry.now(),
+                             {"id": 1, "method": "session.resume"},
+                             {"error": {"code": 4007, "message": "no"}}, _Transport())
+    assert "err_code=4007" in capture.lines()[0]
+    assert "4007" not in metrics.render()
+
+
+def test_real_pool_refusal_and_crash_report_different_kinds(monkeypatch, capture):
+    # Wiring receipt through the REAL pool seam: rpc_dispatch's worker writes the reply and
+    # closes the record, so both classes must survive the thread hop — the resume incident
+    # was a POOL-lane burst, and an inline-lane-only derivation would have proved nothing.
+    from concurrent.futures import ThreadPoolExecutor
+
+    from tui_gateway import server
+
+    monkeypatch.setattr(server, "_LONG_HANDLERS", {"test.refuse", "test.crash"})
+
+    def refuser(rid, params):
+        return {"jsonrpc": "2.0", "id": rid,
+                "error": {"code": 4007, "message": "session not found"}}
+
+    def crasher(rid, params):
+        raise RuntimeError("forced boom")
+
+    monkeypatch.setitem(server._methods, "test.refuse", refuser)
+    monkeypatch.setitem(server._methods, "test.crash", crasher)
+    transport = _Transport()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        monkeypatch.setattr(server, "_pool", pool)
+        for method in ("test.refuse", "test.crash"):
+            assert server.dispatch({"id": method, "method": method}, transport) is None
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and len(capture.lines()) < 2:
+            time.sleep(0.01)
+    lines = capture.lines()
+    assert len(lines) == 2, lines
+    by_op = {re.search(r"\bop=(\S+)", ln).group(1): ln for ln in lines}
+    assert _kind_of(by_op["test.refuse"]) == "refusal", by_op["test.refuse"]
+    assert _kind_of(by_op["test.crash"]) == "crash", by_op["test.crash"]
 
 
 # ── session attribution (card t_e145383a, requested on t_96e93eed) ──────────
@@ -401,7 +651,7 @@ def test_session_id_stays_off_the_always_on_metrics_half(capture, monkeypatch):
     for kw in seen:
         assert "session_id" not in kw, kw
         assert set(kw) <= {"kind", "proto", "surface", "op", "ms", "status",
-                           "ttfb_ms", "frames"}, kw
+                           "ttfb_ms", "frames", "error_kind"}, kw
 
 
 def test_real_pool_dispatch_forwards_params_session_id(monkeypatch, capture):
@@ -760,7 +1010,7 @@ def test_long_poll_moves_the_metric_to_the_stream_family(capture, metrics):
                                conn="10.0.0.9", status=200, long_poll=True)
     text = perf_metrics.render()
     labels = (f'proto="http",surface="dashboard",op="{probe_op}",status_class="ok",'
-              f'proc="{_FIXTURE_PROC}"')
+              f'error_kind="ok",proc="{_FIXTURE_PROC}"')
     assert f'hermes_perf_stream_total_seconds_count{{{labels}}}' in text
     assert f'hermes_perf_request_duration_seconds_count{{{labels}}}' not in text
 
@@ -893,9 +1143,11 @@ def test_records_land_in_their_own_file_with_logfmt_fields(tmp_path, monkeypatch
 #
 # The knob NEVER gates the registry (Evan 2026-12-09: correlation against the other
 # hermes_* series is worthless if the metric exists only inside a manual window).
-# Labels are exactly proto/surface/op/status_class/proc (proc added 2026-12-11 by
-# t_e6042319 — it is the ONLY thing distinguishing the two daemons' series, and what
-# keeps the client_golang one-file-per-dir precondition true across per-daemon files).
+# Labels are exactly proto/surface/op/status_class/error_kind/proc (proc added 2026-12-11
+# by t_e6042319 — it is the ONLY thing distinguishing the two daemons' series, and what
+# keeps the client_golang one-file-per-dir precondition true across per-daemon files;
+# error_kind added 2026-12-14 by t_640f07b4 — bounded to six values, the audit's capacity
+# math says worst-case +4k series on 30,569, fine; the exact wire code stays raw-only).
 # The conn tag the raw log carries is deliberately absent. Buckets are the fixed
 # 1 ms..30 s ladder; the op cap is 500 with the tail folded into "unmatched"; the
 # textfile lands atomically in the collector dir.
@@ -952,15 +1204,18 @@ def test_metrics_always_on_with_knob_unset(off, metrics, monkeypatch):
     text = metrics.render()
     assert _count(text, "hermes_perf_request_duration_seconds",
                   [("proto", "ws"), ("surface", "tui_gateway.rpc"),
-                   ("op", "ping"), ("status_class", "ok")]) == 1
+                   ("op", "ping"), ("status_class", "ok"), ("error_kind", "ok")]) == 1
     assert _count(text, "hermes_perf_request_duration_seconds",
                   [("proto", "http"), ("surface", "api_server"),
-                   ("op", "/v1/chat/completions"), ("status_class", "error")]) == 1
+                   ("op", "/v1/chat/completions"), ("status_class", "error"),
+                   ("error_kind", "crash")]) == 1
 
 
 def test_status_class_label_is_bounded_ok_or_error(metrics):
     # 4xx is client-caused and reads ok (the server completed the exchange); 5xx, the RPC
     # error dict and the relay timeout/error words read error. Only these two values exist.
+    # error_kind is the SECOND, orthogonal question (what the exchange said): a 404 is a
+    # completed exchange (status_class=ok) that REFUSED (error_kind=refusal).
     t0 = time.monotonic() - 0.01
     for status in (200, 404, 500, "error"):
         perf_telemetry.finish_http(t0, surface="dashboard", path="/api/x",
@@ -973,13 +1228,16 @@ def test_status_class_label_is_bounded_ok_or_error(metrics):
     perf_telemetry.finish_relay(t0, _R(), {"op": "send_message"}, "timeout")
     text = metrics.render()
     assert set(re.findall(r'status_class="([^"]+)"', text)) == {"ok", "error"}
-    for code, klass in (("200", "ok"), ("404", "ok"), ("500", "error"), ("error", "error")):
+    for code, klass, kind in (("200", "ok", "ok"), ("404", "ok", "refusal"),
+                              ("500", "error", "crash"), ("error", "error", "crash")):
         assert _count(text, "hermes_perf_request_duration_seconds",
                       [("proto", "http"), ("surface", "dashboard"),
-                       ("op", f"/api/x/{code}"), ("status_class", klass)]) == 1, code
+                       ("op", f"/api/x/{code}"), ("status_class", klass),
+                       ("error_kind", kind)]) == 1, code
     assert _count(text, "hermes_perf_request_duration_seconds",
                   [("proto", "relay"), ("surface", "relay"),
-                   ("op", "send_message"), ("status_class", "error")]) == 1
+                   ("op", "send_message"), ("status_class", "error"),
+                   ("error_kind", "timeout")]) == 1
 
 
 def test_exposition_shape_and_fixed_bucket_ladder(metrics):
@@ -1012,7 +1270,7 @@ def test_stream_families_get_one_observation_per_stream(metrics):
     perf_telemetry.finish_stream(t0, proto="ws", surface="tui_gateway.turn", op="turn",
                                  conn="sess-1", first_byte_s=0.05, frames=12)
     key = [("proto", "ws"), ("surface", "tui_gateway.turn"),
-           ("op", "turn"), ("status_class", "ok")]
+           ("op", "turn"), ("status_class", "ok"), ("error_kind", "ok")]
     text = metrics.render()
     for family in ("hermes_perf_stream_ttfb_seconds", "hermes_perf_stream_total_seconds",
                    "hermes_perf_stream_frames"):
@@ -1026,7 +1284,7 @@ def test_stream_families_get_one_observation_per_stream(metrics):
     perf_telemetry.finish_stream(t1, proto="http", surface="api_server", op="/v1/x", conn="c",
                                  first_byte_s=None, frames=0)
     key_h = [("proto", "http"), ("surface", "api_server"),
-             ("op", "/v1/x"), ("status_class", "ok")]
+             ("op", "/v1/x"), ("status_class", "ok"), ("error_kind", "ok")]
     text = metrics.render()
     assert _count(text, "hermes_perf_stream_ttfb_seconds", key_h) is None
     assert _count(text, "hermes_perf_stream_total_seconds", key_h) == 1
@@ -1061,7 +1319,7 @@ def test_op_cap_folds_lowest_count_tail_into_unmatched(metrics, caplog):
     assert 'op="op500"' in text and 'op="unmatched"' in text
     assert _count(text, "hermes_perf_request_duration_seconds",
                   [("proto", "ws"), ("surface", "s"),
-                   ("op", "op0"), ("status_class", "ok")]) == 5  # the standout survived
+                   ("op", "op0"), ("status_class", "ok"), ("error_kind", "ok")]) == 5  # the standout survived
     total = sum(int(ln.rsplit(" ", 1)[1]) for ln in text.splitlines()
                 if ln.startswith("hermes_perf_request_duration_seconds_count{"))
     assert total == 505  # totals are conserved across the fold
@@ -1179,7 +1437,7 @@ def test_observe_swallows_junk_and_counts_the_failure(metrics):
     assert f'hermes_perf_metrics_failures_total{{proc="{_FIXTURE_PROC}"}} 1' in text  # junk counted; bogus kind ignored
     assert _count(text, "hermes_perf_request_duration_seconds",
                   [("proto", "ws"), ("surface", "s"),
-                   ("op", "ping"), ("status_class", "ok")]) == 1
+                   ("op", "ping"), ("status_class", "ok"), ("error_kind", "ok")]) == 1
 
 
 def test_label_values_are_escaped(metrics):
