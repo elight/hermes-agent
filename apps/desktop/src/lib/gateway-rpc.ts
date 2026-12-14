@@ -77,16 +77,18 @@ export function isMissingPendingPromptRequest(error: unknown, key: string): bool
 
 /** Refusal code for a `session.resume` targeting a transcript a kanban
  *  dispatcher run owns (`tui_gateway/methods_session.py::_resume_guard` →
- *  `_err(rid, 4132, …)`, doctrine #68779). The refusal is the STEADY STATE
- *  while the run lives — an ordinary resume would be a write-capable second
- *  writer racing the worker — so re-issuing the call on every reconnect can
- *  never succeed and must not be attempted. */
+ *  `_err(rid, 4132, …)`, doctrine #68779). The guard keys on PERSISTED
+ *  kanban provenance, not run liveness, so the verdict stands after the run
+ *  ends — an ordinary resume would be a write-capable second writer racing
+ *  the worker — so re-issuing the call on every reconnect can never succeed
+ *  and must not be attempted. */
 export const KANBAN_WORKER_RESUME_REFUSAL_CODE = 4132
 
-/** True when a resume error is the kanban-ownership refusal: the transcript is
- *  owned by a live dispatcher run and must open as a read-only watch instead of
- *  retrying the guaranteed-to-fail live resume. Code first (the shared client
- *  keeps the JSON-RPC code on the error); the refusal sentence is the fallback
+/** True when a resume error is the kanban-ownership refusal: the transcript
+ *  carries persisted kanban provenance (a dispatcher run owns or owned it) and
+ *  must open as a read-only watch instead of retrying the guaranteed-to-fail
+ *  live resume. Code first (the shared client keeps the JSON-RPC code on the
+ *  error); the refusal sentence is the fallback
  *  for errors flattened across the IPC bridge. Sibling resume guards (4130
  *  runaway transcript, 4007 miss) are ordinary error UX and never match, and a
  *  code is a verdict the message never overrides. */
