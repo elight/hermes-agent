@@ -900,3 +900,16 @@ async def prune_checkpoints(profile: Optional[str] = None):
         log_msg="Failed to spawn checkpoints prune", prefix="Failed to prune checkpoints",
         profile=destructive_profile(profile, "POST /api/ops/checkpoints/prune"),
     )
+
+
+@router.get("/api/ops/fanout-lane")
+async def get_fanout_lane_gauges():
+    """The fan-out lane's self-reporting counters (t_c93037b5): lane in-flight /
+    queue depth / rejections, scan-pool deadline hits and sync fallbacks, and the
+    SWR background-refresh concurrency. Deliberately ``async def`` with zero
+    thread hand-off: reading the gauges of a saturated lane must never itself
+    need a worker thread from that lane. Companion of the rate-limited WARNING
+    journal lines — together they are the "next convoy self-reports" bar."""
+    from hermes_cli import fanout_lane
+
+    return fanout_lane.gauge_snapshot()

@@ -3,11 +3,57 @@
 anchor can still name the wrong, stale row)."""
 
 import contextlib
+import pytest
 import threading
 import types
 
 from persistence.conversation.messages import ConversationMessage, ReplaceResult
 from tui_gateway import server
+
+
+def _threading_shim(thread_factory):
+    """The ``threading`` namespace with ONLY ``Thread`` swapped for ``thread_factory``;
+    every other attribute stays the real thing.
+
+    Install this on the ``tui_gateway.server`` module — never on the SHARED
+    ``threading`` module (t_b38f0229 recipe, carried to the siblings by
+    t_1975c114): the first ``perf_telemetry.emit`` inside a global hijack
+    window boots ``QueueListener.start()``, and an inline fake Thread runs the
+    listener's forever dequeue loop on the test's main thread (the knob-on
+    rc=124 hangs pinned in the t_1975c114 base census). Gateway-owned raw
+    spawns resolve ``threading`` through ``server``'s globals
+    (``method_ctx.bind_module`` rebinds the RPC bodies), so the
+    server-namespace shim inlines exactly the spawns the old global hijack did.
+    """
+    return types.SimpleNamespace(**{**vars(threading), "Thread": thread_factory})
+
+
+@pytest.fixture(autouse=True)
+def _telemetry_off(monkeypatch):
+    """Hermetic telemetry knob: the deployed gateway env exports
+    HERMES_PERF_TELEMETRY=1 and every kanban worker shell inherits it, so
+    "offline" must be a fixture guarantee, not runner luck (t_b38f0229 pin).
+    """
+    import perf_telemetry
+
+    monkeypatch.setattr(perf_telemetry, "ENABLED", False)
+
+
+def _inline_spawn_context_thread(target, *, name, daemon=True, args=(), kwargs=None):
+    """Stand-in for ``agent.memory_provider.spawn_context_thread`` returning a
+    thread that runs the body inline on the calling thread. Used only by the
+    confirm-empty test whose turn body must complete (the never-run sites above
+    install their own matching never-run seam — each site keeps its own
+    semantics, mirroring what the old global hijack did per window
+    — t_b38f0229 recipe, t_1975c114).
+    """
+    return types.SimpleNamespace(
+        name=name,
+        daemon=daemon,
+        start=lambda: target(*args, **(kwargs or {})),
+        is_alive=lambda: False,
+        join=lambda timeout=None: None,
+    )
 
 _NO_LEDGER_WORK = types.SimpleNamespace(pending_ledger_status=lambda _key: None)  # no ledger holds work
 
@@ -50,7 +96,12 @@ def test_prompt_submit_refuses_deep_truncation_without_confirm(monkeypatch):
     _use_messages(monkeypatch, _FakeMessages())
     monkeypatch.setattr(server, "_start_agent_build", lambda *a, **k: None)
     # The confirmed submit starts a turn; never run it on a real thread (it would leak).
-    monkeypatch.setattr(server.threading, "Thread", lambda *a, **k: types.SimpleNamespace(start=lambda: None))
+    monkeypatch.setattr(server, "threading", _threading_shim(lambda *a, **k: types.SimpleNamespace(start=lambda: None)))
+    import agent.memory_provider as _memory_provider  # t_b38f0229 seam: turn body must not run here
+    monkeypatch.setattr(_memory_provider, "spawn_context_thread",
+                        lambda target, **_kw: types.SimpleNamespace(start=lambda: None,
+                                                                   is_alive=lambda: False,
+                                                                   join=lambda timeout=None: None))
 
     def _submit(**extra):
         return server.handle_request({"id": "1", "method": "prompt.submit", "params": {
@@ -104,7 +155,12 @@ def test_deep_truncate_counts_every_durable_row_a_merged_carrier_holds(monkeypat
     server._sessions["deep-carrier-sid"] = sess
     _use_messages(monkeypatch, _FakeMessages())
     monkeypatch.setattr(server, "_start_agent_build", lambda *a, **k: None)
-    monkeypatch.setattr(server.threading, "Thread", lambda *a, **k: types.SimpleNamespace(start=lambda: None))
+    monkeypatch.setattr(server, "threading", _threading_shim(lambda *a, **k: types.SimpleNamespace(start=lambda: None)))
+    import agent.memory_provider as _memory_provider  # t_b38f0229 seam: turn body must not run here
+    monkeypatch.setattr(_memory_provider, "spawn_context_thread",
+                        lambda target, **_kw: types.SimpleNamespace(start=lambda: None,
+                                                                   is_alive=lambda: False,
+                                                                   join=lambda timeout=None: None))
     try:
         refused = server.handle_request({"id": "1", "method": "prompt.submit", "params": {
             "session_id": "deep-carrier-sid", "text": "a", "truncate_before_row_id": 101,
@@ -161,7 +217,9 @@ def test_prompt_submit_empty_truncation_allowed_with_confirm(monkeypatch):
     )
 
     try:
-        monkeypatch.setattr(server.threading, "Thread", _ImmediateThread)
+        monkeypatch.setattr(server, "threading", _threading_shim(_ImmediateThread))
+        import agent.memory_provider as _memory_provider  # t_b38f0229 seam: run the turn body inline
+        monkeypatch.setattr(_memory_provider, "spawn_context_thread", _inline_spawn_context_thread)
         monkeypatch.setattr(server, "_get_usage", lambda _a: {})
         monkeypatch.setattr(server, "render_message", lambda _t, _c: "")
         monkeypatch.setattr(server, "_emit", lambda *a: None)
@@ -229,7 +287,12 @@ def test_unconfirmed_deep_truncation_is_warn_only_this_release(monkeypatch, capl
     server._sessions["warn-only-sid"] = _session(history=list(history))
     _use_messages(monkeypatch, _FakeMessages())
     monkeypatch.setattr(server, "_start_agent_build", lambda *a, **k: None)
-    monkeypatch.setattr(server.threading, "Thread", lambda *a, **k: types.SimpleNamespace(start=lambda: None))
+    monkeypatch.setattr(server, "threading", _threading_shim(lambda *a, **k: types.SimpleNamespace(start=lambda: None)))
+    import agent.memory_provider as _memory_provider  # t_b38f0229 seam: turn body must not run here
+    monkeypatch.setattr(_memory_provider, "spawn_context_thread",
+                        lambda target, **_kw: types.SimpleNamespace(start=lambda: None,
+                                                                   is_alive=lambda: False,
+                                                                   join=lambda timeout=None: None))
     try:
         with caplog.at_level(logging.WARNING):
             result = server.handle_request({"id": "1", "method": "prompt.submit", "params": {
