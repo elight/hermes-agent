@@ -1189,7 +1189,7 @@ class SessionPersistenceMixin(SessionStoreHost):
                     if repaired:
                         return False
                 return True
-            except Exception as exc:
+            except Exception as exc:  # health: allow BLE001 -- per-entry fallback boundary (late-fence island): one key's save failure must not abort the batch; the warning carries the cause and the full-rewrite path still runs
                 logger.warning(
                     "gateway.session: single-entry routing save failed for %r (%s); falling back "
                     "to full index rewrite", session_key, exc)
@@ -1304,7 +1304,7 @@ class SessionPersistenceMixin(SessionStoreHost):
                     if repaired:
                         return False
                 return True
-            except Exception as exc:
+            except Exception as exc:  # health: allow BLE001 -- per-entry fallback boundary (late-fence island): one key's save failure must not abort the batch; the warning carries the cause and the full-rewrite path still runs
                 logger.warning(
                     "gateway.session: single-entry routing save failed for %r (%s); falling back "
                     "to full index rewrite", session_key, exc)
