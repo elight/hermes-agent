@@ -138,7 +138,7 @@ earlier history.
   code; the existing move tests (3+1+2) still pass per-file. (Card
   `t_8fe6583c`; PR
   [#404](https://github.com/elight/hermes-agent/pull/404), merged as
-  `0afd519a9cc9d322bf535901c7bff7b15d944cdb` on 2026-12-14.)
+  `0afd519a9cc9d322bf535901c7bff7b15d944cdb` on 2026-12-13.)
 
 ### Docs
 
