@@ -198,14 +198,32 @@ def decompose_triage_task(
             _insert_decomposed_child(conn, task_id, root_row, child, author, now)
             for child in children
         ]
-        # Sibling edges within the decomposed graph.
+        # Sibling edges within the decomposed graph. A child->child edge is the
+        # same relation ``link_tasks`` enforces, so it gets the same feature
+        # check (card t_6abdbfc2): validate every edge with ``resolve_feature``
+        # over the child's post-link parent set — the children are rows this
+        # txn just inserted, so their sibling edges are their entire parent
+        # set. A disagreement raises before the edge lands and ``write_txn``
+        # rolls the whole fan-out back: no half-written graph.
         for idx, child in enumerate(children):
+            child_id = child_ids[idx]
+            child_feature = conn.execute(
+                "SELECT feature FROM tasks WHERE id = ?", (child_id,),
+            ).fetchone()["feature"]
+            parents_after: list[str] = []
             for p_idx in child.get("parents") or []:
-                parent_id, child_id = child_ids[p_idx], child_ids[idx]
+                parent_id = child_ids[p_idx]
+                if parent_id not in parents_after:
+                    parents_after.append(parent_id)
+                # Same shape as link_tasks: raises naming both tags when this
+                # edge would leave the child under disagreeing parents.
+                resolve_feature(conn, tuple(parents_after), child_feature)
                 _link(conn, parent_id, child_id)
                 _append_event(conn, child_id, "linked", {"parent": parent_id, "child": child_id})
         # Root waits for the whole graph: link it under EVERY child (simpler
         # than computing leaves; cycle-free since the root is only ever a child).
+        # Feature exemption (card t_6abdbfc2): raw _link on purpose — the root
+        # waiting on children of one feature is the intended PR #364 fan-in.
         for cid in child_ids:
             _link(conn, cid, task_id)
         # Flip the root triage -> todo, assignee -> orchestrator.
