@@ -90,6 +90,34 @@ earlier history.
   [#390](https://github.com/elight/hermes-agent/pull/390), merged as
   `ea6e9cf5d04714759bea16f80b7ac9f7ca73ff94` on 2026-12-13.)
 
+- **Watchdogs: a lost Matrix-liveness state file no longer silences the
+  next outage card.** The liveness watchdog names each outage card's alert
+  key from a counter in its own state file (`matrix-liveness-down`, then
+  `-r2`, `-r3`...). When that file was lost or torn the counter reset to 0,
+  the next outage asked for the bare key, and that key was still held on
+  the board by the old outage's card — done or archived, and `alertcards`
+  counts a closed card as "already carded". Nothing was filed, and the job
+  delivers locally, so the `[HELD] … already carded — no re-mint` line it
+  printed reached nobody: a silent-outage class. The filing key is now
+  picked with the board as truth (elight/ops-scripts): intact state floors
+  the walk at `ep_n` (a repeat outage files `-rN` beside the still-open old
+  card), lost or torn state walks from 0, rotates past keys held by
+  resolved cards, adopts a key held by an unresolved one (that card IS
+  this episode — attested DOWN-again comment instead of a twin), and files
+  on the first free key; `ep_n` is set from the slot landed on, the walk is
+  capped at 64 slots, and an unreadable board falls back to the old floor
+  key with `alertcards`' `[UNVERIFIED]` line announcing. The walk is the
+  shape already reviewed on the sibling watcher `llmbox_models_watch.py`
+  (`t_2b74f6fa`), so the two watchers stay alike. Acceptance measured:
+  torn state plus a seeded done card on the bare key now files `-r2` —
+  red on the pre-fix bytes, which print the blackout verbatim (exactly 12
+  new-assertion failures, zero unrelated), and 61/61 green at head; merged
+  and deployed the same evening, live bytes cmp-identical to `origin/main`
+  and the watchdog ticking ok-200 on them as of 2026-12-14. (Card
+  `t_73e5a9ab`; PR
+  [elight/ops-scripts#74](https://github.com/elight/ops-scripts/pull/74),
+  merged as `e0dc963c0a08c841183ddc1f7ceb4e61c9c6a7aa` on 2026-12-13.)
+
 ### Docs
 
 - **Fork-sync names the upstream release machinery and CI robots dormant: do
