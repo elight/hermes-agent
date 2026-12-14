@@ -20,16 +20,6 @@
     "kind": "bare_which"
   },
   {
-    "path": "tools/env_probe.py",
-    "symbol": "_build_probe_line",
-    "kind": "bare_which"
-  },
-  {
-    "path": "tools/env_probe.py",
-    "symbol": "_py_out",
-    "kind": "bare_which"
-  },
-  {
     "path": "tools/environments/docker.py",
     "symbol": "find_docker",
     "kind": "bare_which"
@@ -37,6 +27,11 @@
   {
     "path": "tools/environments/local.py",
     "symbol": "_resolve_hermes_bin_dir",
+    "kind": "bare_which"
+  },
+  {
+    "path": "tools/environments/local.py",
+    "symbol": "LocalEnvironment._force_kill_process",
     "kind": "bare_which"
   },
   {
@@ -70,7 +65,7 @@
     "kind": "bare_which"
   },
   {
-    "path": "tools/read_extract.py",
+    "path": "tools/builtin/files/extract.py",
     "symbol": "_pdf_page_texts",
     "kind": "bare_which"
   },
@@ -110,6 +105,11 @@
     "kind": "bare_which"
   },
   {
+    "path": "tools/bot_desktop/browser.py",
+    "symbol": "_system_executable",
+    "kind": "bare_which"
+  },
+  {
     "path": "tools/bot_desktop/install.py",
     "symbol": "_run",
     "kind": "bare_which"
@@ -131,7 +131,7 @@
   },
   {
     "path": "tools/file_operations_lint.py",
-    "symbol": "LintMixin._run_managed_node_linter",
+    "symbol": "Linter._run_managed_node_linter",
     "kind": "bare_which"
   }
 ]

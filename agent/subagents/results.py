@@ -181,7 +181,7 @@ def _spill_summary_to_file(task_index: int, summary: str) -> Optional[str]:
         cache_dir = get_hermes_dir("cache/delegation", "delegation_cache")
         cache_dir.mkdir(parents=True, exist_ok=True)
         path = cache_dir / f"subagent-summary-{task_index}-{_dt.datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.txt"
-        from tools.spill_safety import write_text_exclusive
+        from utils.spill_safety import write_text_exclusive
         # Exclusive symlink-refusing create; not private because cache/delegation is bind-mounted read-only into
         # remote backends whose container UID must be able to read it.
         # ``summary`` is already the forced, structure-preserving projection (_trim_summary_with_footer); a
@@ -204,7 +204,7 @@ def _trim_summary_with_footer(summary: str, cap: int, task_index: int) -> tuple[
     spill_path = _spill_summary_to_file(task_index, forced)
     if spill_path:
         # Agent-visible path: the parent's read_file runs inside the active backend (#81984, #77015).
-        from tools.credential_files import to_agent_visible_cache_path
+        from terminal_backends.credential_files import to_agent_visible_cache_path
         spill_path = to_agent_visible_cache_path(spill_path)
     model_text = _head_tail_with_footer(str(summary), cap, spill_path)
     return parent_copy(model_text, _head_tail_with_footer(forced, cap, spill_path)), spill_path
@@ -279,10 +279,22 @@ def _parent_summary_char_budget(parent_agent, n_summaries: int) -> Optional[int]
         logger.debug("Summary budget computation failed", exc_info=True)
         return None
 
+def _shared_summary_cap(lengths: list[int], share: int, ceiling: int) -> int:
+    """Largest common cap fitting the old batch allowance, before footers (share <= ceiling)."""
+    budget = len(lengths) * share
+    lo, hi = share, ceiling
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if sum(min(size, mid) for size in lengths) <= budget:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
 def _apply_summary_budget(results: list[dict[str, Any]], parent_agent) -> None:
-    """Trim subagent summaries in-place so a batch can't overflow the parent's context window (full text spilled to
-    disk). Per-summary cap = MIN(dynamic headroom budget, static ``delegation.max_summary_chars`` ceiling; 0 =
-    disabled); over-cap summaries become head+tail plus a pointer to the spill file."""
+    """Share unused headroom within this batch, never exceeding the configured per-summary ceiling.
+    Over-cap summaries become head+tail plus a pointer to the spill file."""
     summaries = [r for r in results if isinstance(r, dict) and isinstance(r.get("summary"), str) and r["summary"]]
     if not summaries:
         return
@@ -294,6 +306,12 @@ def _apply_summary_budget(results: list[dict[str, Any]], parent_agent) -> None:
     if not candidates:
         return  # both disabled / unknown → leave summaries untouched
     cap = min(candidates)
+    # The minimum can exceed actual headroom. Never lend it to a sibling.
+    if len(summaries) > 1 and cap > _MIN_SUMMARY_CHARS and (static_ceiling <= 0 or cap < static_ceiling):
+        lengths = [len(entry["summary"]) for entry in summaries]
+        upper = min(max(lengths), static_ceiling) if static_ceiling > 0 else max(lengths)
+        if min(lengths) < cap < upper:
+            cap = _shared_summary_cap(lengths, cap, upper)
     for entry in summaries:
         summary = entry["summary"]
         if len(summary) <= cap:
@@ -315,13 +333,13 @@ _CHILD_CONSTRUCTION_LOCK = threading.RLock()
 def _build_child_preserving_parent_tools(**kwargs):
     """Build a child without leaking its resolved toolset into the parent."""
     from agent.subagents.spawn import _build_child_agent
-    import model_tools
+    from tools import schemas as tool_schemas
     with _CHILD_CONSTRUCTION_LOCK:
-        parent_tool_names = list(model_tools._last_resolved_tool_names)
+        parent_tool_names = list(tool_schemas._last_resolved_tool_names)
         try:
             child = _build_child_agent(**kwargs)
         finally:
-            model_tools._last_resolved_tool_names = parent_tool_names
+            tool_schemas._last_resolved_tool_names = parent_tool_names
     child._delegate_saved_tool_names = parent_tool_names
     return child
 

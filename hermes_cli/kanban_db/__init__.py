@@ -42,7 +42,9 @@ from hermes_cli.kanban_db.microhelpers import (  # facade surface: callers use k
 from hermes_cli.kanban_db.self_closed import (
     CLOSE_CAS_CLAUSE, amend_blocked_reason, owns_self_closed_block,
 )
-from hermes_cli.kanban_db_project_link import project_from_source_task
+from hermes_cli.kanban_db_project_link import board_project_link, lookup_project, project_from_source_task
+# Facade surface (upstream's flat module exposed it at module level).
+from tools.toolsets import get_toolset_names
 from hermes_cli.kanban_db.deployer_seat import (  # facade surface: callers use kb.DeployerSeatVerdictError
     DeployerSeatVerdictError, try_decider_handoff, synthetic_route_run_fields,
     _prior_reviewer,
@@ -590,6 +592,7 @@ class Task:
     block_recurrences: int = 0               # unblock-loop counter, see BLOCK_RECURRENCE_LIMIT
     completion_contract: Optional[str] = None
     feature: Optional[str] = None            # short slug grouping one feature's cards; see kanban_db_graph
+    scheduled_until: Optional[int] = None    # epoch wake deadline of a ``scheduled`` park
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> Task:
@@ -613,7 +616,7 @@ _TASK_REQUIRED_COLUMNS = (
     "id", "title", "body", "assignee", "status", "priority", "created_by",
     "workspace_kind", "workspace_path", "claim_lock",
 )
-_TASK_EPOCH_COLUMNS = ("created_at", "started_at", "completed_at", "claim_expires", "last_heartbeat_at")
+_TASK_EPOCH_COLUMNS = ("created_at", "started_at", "completed_at", "claim_expires", "last_heartbeat_at", "scheduled_until")
 # Later-added columns read as NULL when absent from the row.
 _TASK_OPTIONAL_COLUMNS = (
     "branch_name", "project_id", "tenant", "result", "idempotency_key", "worker_pid",
@@ -822,7 +825,11 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- ``blocked`` so a cron can't spin it forever. Reset to 0 only on a
     -- successful completion — NOT on unblock (resetting on unblock is exactly
     -- the amnesia that let the loop run unbounded).
-    block_recurrences    INTEGER NOT NULL DEFAULT 0
+    block_recurrences    INTEGER NOT NULL DEFAULT 0,
+    -- Wake deadline (epoch) set by ``schedule_task`` from ``--until`` / a
+    -- SCHEDULED_UNTIL marker; the dispatcher tick wakes due parks. NULL =
+    -- event-park, woken only by unblock.
+    scheduled_until      INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS task_links (
@@ -997,7 +1004,7 @@ def _canonical_assignee(assignee: Optional[str]) -> Optional[str]:
 
 def _resolve_project_link(
     conn: sqlite3.Connection, project_id: Optional[str], project_source_task_id: Optional[str],
-    workspace_kind: str, workspace_path: Optional[str],
+    workspace_kind: str, workspace_path: Optional[str], owner: Optional[str] = None,
 ) -> tuple[Optional[str], Any, Optional[str], str]:
     """``(project_id, project_obj, project_repo, workspace_kind)`` for ``create_task``.
 
@@ -1013,11 +1020,7 @@ def _resolve_project_link(
     from hermes_cli import projects_db as _pdb
 
     project_repo: Optional[str] = None
-    try:
-        with _pdb.connect_closing() as _pconn:
-            project_obj = _pdb.get_project(_pconn, project_id)
-    except Exception:
-        project_obj = None
+    project_obj = lookup_project(_pdb, project_id, owner)
     if project_obj is None and project_source_task_id:
         project_obj, project_repo = project_from_source_task(
             get_task(conn, str(project_source_task_id)), _pdb, project_id,
@@ -1080,7 +1083,8 @@ def create_task(
     dependency edges; an explicit ``session_id`` still wins.
     ``project_source_task_id``: cross-profile fallback when ``project_id`` is not
     in the active profile's projects.db — see ``_resolve_project_link``.
-    ``workspace_kind=None`` (omitted) inherits a project-scoped board's project;
+    ``workspace_kind=None`` (omitted) inherits a project-scoped board's project,
+    resolved in the agent that owns it when the board recorded one;
     an explicit ``"scratch"`` or ``project_id=""`` is a request for no project.
     """
     from hermes_cli.kanban_db_graph import (
@@ -1100,11 +1104,9 @@ def create_task(
     # (deterministic worktree + branch) without each surface repeating it.
     # An explicit ``scratch`` (or ``project_id=""``) is a request for no project:
     # it must not be upgraded to a worktree in the board's repo (#106342).
+    board_project_id, project_owner = board_project_link(_board_meta_for, board)
     if project_id is None and workspace_kind != "scratch":
-        try:
-            project_id = (_board_meta_for(board).get("project_id") or "").strip() or None
-        except Exception:
-            pass
+        project_id = board_project_id
     if workspace_kind is None:
         workspace_kind = "scratch"
     if workspace_kind not in VALID_WORKSPACE_KINDS:
@@ -1118,8 +1120,8 @@ def create_task(
         raise ValueError("branch_name is only valid for worktree workspaces")
 
     project_id, project_obj, project_repo, workspace_kind = _resolve_project_link(
-        conn, project_id, project_source_task_id, workspace_kind, workspace_path
-    )
+        conn, project_id, project_source_task_id, workspace_kind, workspace_path,
+        owner=project_owner if project_id and project_id == board_project_id else None)
     parents = tuple(p for p in parents if p)
     feature = resolve_feature(conn, parents, feature)  # inherit or reject ambiguity
     skills_list = _normalize_task_skills(skills)
@@ -1944,8 +1946,9 @@ def _resume_status_from_events(conn: sqlite3.Connection, task_id: str) -> str:
 
 
 def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) -> int:
-    """Promote ``todo``/``blocked`` tasks whose parents are all done/archived;
-    returns the count. Opens its own IMMEDIATE txn — call OUTSIDE any write txn.
+    """Wake due ``scheduled`` parks, then promote ``todo``/``blocked`` tasks whose
+    parents are all done/archived; returns the count. Opens its own IMMEDIATE
+    txn — call OUTSIDE any write txn.
 
     ``blocked`` is skipped when sticky (explicit ``kanban_block``) or when
     ``consecutive_failures`` reached the limit (else the breaker could never
@@ -1959,6 +1962,8 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
         failure_limit = DEFAULT_FAILURE_LIMIT
     promoted = 0
     with write_txn(conn):
+        # Before the todo scan so a wake landing in ``todo`` is promoted this call.
+        promoted += wake_due_scheduled(conn, int(time.time()))
         todo_rows = conn.execute(
             "SELECT id, status, consecutive_failures, max_retries "
             "FROM tasks WHERE status IN ('todo', 'blocked')"
@@ -3440,7 +3445,7 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
         # (the dispatcher's spawn/crash counter) IS reset — a deliberate unblock
         # is a fresh start for the retry budget.
         cur = conn.execute(
-            "UPDATE tasks SET status = ?, current_run_id = NULL, "
+            "UPDATE tasks SET status = ?, current_run_id = NULL, scheduled_until = NULL, "
             "consecutive_failures = 0, last_failure_error = NULL "
             "WHERE id = ? AND status IN ('blocked', 'scheduled')", (new_status, task_id),
         )
@@ -3707,35 +3712,6 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None) -> b
     return True
 
 
-def schedule_task(
-    conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
-    expected_run_id: Optional[int] = None,
-) -> bool:
-    """Park in ``scheduled`` (waiting on time, not a human; not dispatchable)
-    until ``unblock_task`` re-gates it."""
-    with write_txn(conn):
-        params: list[Any] = [task_id]
-        sql = """
-            UPDATE tasks
-               SET status       = 'scheduled',
-                   claim_lock   = NULL,
-                   claim_expires= NULL,
-                   worker_pid   = NULL
-             WHERE id = ?
-               AND status IN ('todo', 'ready', 'running', 'blocked')
-        """
-        if expected_run_id is not None:
-            sql += " AND current_run_id = ?"
-            params.append(int(expected_run_id))
-        if conn.execute(sql, params).rowcount != 1:
-            return False
-        run_id = _end_or_synthesize_run(
-            conn, task_id, outcome="scheduled", status="scheduled", summary=reason, synthesize=bool(reason),
-        )
-        _append_event(conn, task_id, "scheduled", {"reason": reason}, run_id=run_id)
-        return True
-
-
 # --- Worker context builder (what a spawned worker sees) ---
 
 def build_worker_context(conn: sqlite3.Connection, task_id: str) -> str:
@@ -3834,7 +3810,7 @@ def task_age(task: Task) -> dict:
     return {
         "created_age_seconds": now - _c if _c is not None else None,
         "started_age_seconds": now - _s if _s is not None else None,
-        "time_to_complete_seconds": _co - (_s or _c) if _co is not None else None,
+        "time_to_complete_seconds": (_co - _base) if (_co is not None and (_base := _s if _s is not None else _c) is not None) else None,
     }
 
 
@@ -4063,6 +4039,7 @@ from hermes_cli.kanban_db_workspace import (
     _managed_scratch_path_info,
     _scratch_workspace,
 )
+from hermes_cli.kanban_db_schedule import schedule_task, wake_due_scheduled
 from hermes_cli.kanban_db_dispatch import (
     DEFAULT_FAILURE_LIMIT,
     DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS,

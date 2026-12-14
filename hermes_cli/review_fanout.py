@@ -429,7 +429,7 @@ def build_seat_env(
     seat can never see another board, TERMINAL_CWD pinned to the workspace."""
     from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
     from agent.secret_scope import is_multiplex_active
-    from tools.environments.local import _is_routed_home, build_subprocess_env
+    from terminal_backends.local import _is_routed_home, build_subprocess_env
     from hermes_cli import kanban_db as kb
 
     profile_arg = normalize_profile_name(profile)
@@ -469,7 +469,7 @@ def build_seat_env(
     env.pop("HERMES_TUI", None)
     from cron.scheduler_worker_env import pin_hermes_tree_on_pythonpath
     env = pin_hermes_tree_on_pythonpath(env, Path(project_root_str()))
-    from tools.process_registry import systemd_user_bus_env
+    from terminal_backends.process_registry import systemd_user_bus_env
     env = systemd_user_bus_env(env)
     return env
 
@@ -477,7 +477,7 @@ def build_seat_env(
 def _restart_safe_seat_argv(task_id: str, role: str, attempt: int, argv: list[str]) -> list[str]:
     """Seats must outlive a gateway restart (a restart mid-review must not
     burn a retry): same restart-safe scope as kanban workers."""
-    from tools.process_registry import restart_safe_gateway_child_argv
+    from terminal_backends.process_registry import restart_safe_gateway_child_argv
     return restart_safe_gateway_child_argv(
         argv,
         unit_suffix=f"review-{task_id}-{role}-a{attempt}",

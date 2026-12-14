@@ -8,7 +8,7 @@ do not swap them (t_10dffc0c ruling R2).
 
 import time
 
-from tools.process_registry import ProcessSession
+from terminal_backends.process_registry import ProcessSession
 
 def _make_session(
     sid="proc_test123",

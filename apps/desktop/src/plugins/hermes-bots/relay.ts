@@ -29,6 +29,11 @@ import type { ProfileRoute, RosterRow } from './types'
 //    sender gateway (bot_relay.reply) where a waiter wakes the sender.
 // Older backends WITHOUT the RPCs (JSON-RPC -32601) fail per-call and are
 // skipped — the relay degrades to whatever subset of connections supports it.
+// bots/relay.py ROSTER_FRESH_SECONDS (600 s) counts a roster this loop has not
+// refreshed for that long as "no Desktop relays here" and refuses DMs to its
+// targets, so this cadence must stay well inside it. relay.test.ts ('never
+// conflates a transient fetch failure with an empty connection') runs this loop
+// on fake timers and expects the next roster.sync 60 s after the first.
 // A CURRENT backend REFUSING (4001 invalid_params, profile_mismatch, …) is not
 // an older backend: it answers no on every attempt. Incident 8939: that
 // distinction was invisible — a catch-all read the refusals as "older
@@ -311,7 +316,7 @@ function peerCount(connections: RelayConnection[]): number {
 
 /** Human label per connection id, from the registry — the only place that has one.
  *  A `host.profileRoutes()` route carries identity alone, so without this the roster a
- *  peer gateway shows its bots ("@chii on 127-0-0-1-9119", tools/bot_mode_probe.py) and
+ *  peer gateway shows its bots ("@chii on 127-0-0-1-9119", bots/roster_probe.py) and
  *  its refusal text name machines by raw connection id. A build with no registry rejects
  *  the call, and ids stay. */
 async function connectionLabels(): Promise<Map<string, string>> {
@@ -838,9 +843,43 @@ function scheduleRelayPushDrain() {
   }, RELAY_PUSH_DEBOUNCE_MS)
 }
 
+function isRelayedBrowserSecondaryWindow(): boolean {
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return false
+  }
+
+  const globals = window as Window & {
+    __HERMES_AUTH_REQUIRED__?: boolean
+    __HERMES_UI_SURFACE__?: string
+    hermesDesktop?: unknown
+  }
+
+  const isBrowserHost =
+    document.documentElement?.dataset?.hermesDesktopHost === 'browser' ||
+    (!globals.hermesDesktop && (globals.__HERMES_AUTH_REQUIRED__ === true || globals.__HERMES_UI_SURFACE__ === 'webapp'))
+
+  if (!isBrowserHost) {
+    return false
+  }
+
+  const params = new URLSearchParams(window.location.search)
+  const connectionId = params.get('connectionId')?.trim()
+
+  return params.get('win') === 'secondary' && Boolean(connectionId && connectionId !== 'local')
+}
+
 export function startBotRelay() {
   relay.disposed = false
   relay.rosterClearedFor = null
+
+  // A relayed Webapp session pop-out tab connects only to its pinned gateway
+  // through the hub's /api/relay/<id> proxy and must not start the hub-wide
+  // cross-connection bot relay (which dials the hub's local /api/ws). Native
+  // Electron secondary windows still run the relay so closing the main window
+  // does not halt cross-machine bot delivery in surviving pop-outs.
+  if (isRelayedBrowserSecondaryWindow()) {
+    return
+  }
 
   // Source-shape test harnesses evaluate plugin.js without DOM timers —
   // the relay only runs where a real event loop exists.

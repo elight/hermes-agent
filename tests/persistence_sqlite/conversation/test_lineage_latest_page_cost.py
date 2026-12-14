@@ -1,29 +1,23 @@
-"""The newest page of a rotated lineage does not run the whole-lineage read (upstream #164919, card 8916).
+"""The newest page of a rotated lineage does not run the whole-lineage read (#164919).
 
-Opening a chat reads the compression lineage (``get_messages(..., include_compacted=True, latest=True,
-include_ancestors=True)``). That read ran the display dedupe over every row of every segment before
-keeping one page, so a 34-segment chat took seconds per page and a burst of opens held the gateway's
-default executor for minutes. The latest page is now read from the newest segments only
-(``lineage_tail``), and it must still be the page the whole-lineage read cuts.
-
-Port of upstream 32ca0c45/5e0384bc's cost test, adapted to this tree: lineage pages are walked by
-offset (this fork has no transcript cursors), and the read is ``get_messages`` rather than upstream's
-``transcript_paging.get_messages_page``.
+Desktop opens a chat with ``GET /api/sessions/{id}/messages?include_compacted=true&limit=120&order=latest``,
+which reads the compression lineage. That read ran the display dedupe over every row of every
+segment before keeping one page, so a 34-segment chat took seconds per page and a burst of opens
+held the gateway's default executor for minutes. The latest page is now read from the newest
+segments only, and it must still be the page the whole-lineage read cuts.
 """
 
 from contextlib import contextmanager
 
 import pytest
 
+from persistence.conversation.messages import TranscriptView
 from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store import lineage_tail
 from persistence.sqlite.conversation._store.compression import publish_compression_child
-from persistence.sqlite.conversation._store.messages import (
-    append_messages_batch,
-    deactivate_message,
-    get_messages,
-)
+from persistence.sqlite.conversation._store import transcript_paging
+from persistence.sqlite.conversation._store.messages import append_messages_batch, deactivate_message
 from persistence.sqlite.conversation._store.sessions import create_session
+from persistence.sqlite.conversation._store.transcript_paging import get_messages_page
 
 SEGMENTS = 6
 TIP_ROWS = 40
@@ -54,13 +48,9 @@ def _seed(db: StoreHolder, ancestor_rows: int) -> str:
     return sid
 
 
-def _page(db: StoreHolder, tip: str, offset: int = 0) -> list[dict]:
-    return get_messages(db, tip, include_compacted=True, limit=PAGE, latest=True,
-                        offset=offset, include_ancestors=True)
-
-
-def _whole(db: StoreHolder, tip: str) -> list[dict]:
-    return get_messages(db, tip, include_compacted=True, include_ancestors=True)
+def _page(db: StoreHolder, tip: str, before_cursor=None):
+    return get_messages_page(db, tip, view=TranscriptView.DISPLAY, limit=PAGE, latest=True, include_ancestors=True,
+                             before_cursor=before_cursor)
 
 
 def _vm_steps(db: StoreHolder, read) -> int:
@@ -75,8 +65,8 @@ def _vm_steps(db: StoreHolder, read) -> int:
     borrow = db._read_ctx
 
     @contextmanager
-    def counted_read(*, reopen: bool = True, pooled_only: bool = False):
-        with borrow(reopen=reopen, pooled_only=pooled_only) as conn:
+    def counted_read(*, reopen: bool = True):
+        with borrow(reopen=reopen) as conn:
             conn.set_progress_handler(tick, 1)
             try:
                 yield conn
@@ -104,25 +94,24 @@ def test_latest_page_does_not_run_the_whole_lineage_read(lineage):
     db, tip = lineage
 
     def latest_page():
-        rows = _page(db, tip)
-        assert len(rows) == PAGE
+        rows, has_more, _cursor = _page(db, tip)
+        assert len(rows) == PAGE and has_more
 
-    whole = _vm_steps(db, lambda: _whole(db, tip))
+    whole = _vm_steps(db, lambda: get_messages_page(db, tip, view=TranscriptView.DISPLAY, include_ancestors=True))
     # The earlier segments are probed for shared timestamps and uids only, never read and deduped.
     assert _vm_steps(db, latest_page) < 0.5 * whole
 
 
-def test_offset_walk_from_the_tip_is_the_whole_lineage_display(lineage):
+def test_cursor_walk_from_the_tip_is_the_whole_lineage_display(lineage):
     db, tip = lineage
-    whole = _whole(db, tip)
+    whole, _more, _cursor = get_messages_page(db, tip, view=TranscriptView.DISPLAY, include_ancestors=True)
     assert len(whole) == (SEGMENTS - 1) * 400 + TIP_ROWS
-    walked, offset = [], 0
+    walked, cursor = [], None
     while True:
-        rows = _page(db, tip, offset)
-        walked = rows + walked  # latest pages are chronological inside the page
-        if len(rows) < PAGE:
+        rows, has_more, cursor = _page(db, tip, cursor)
+        walked[:0] = rows
+        if not has_more:
             break
-        offset += PAGE
     assert [(row["id"], row["content"]) for row in walked] == [(row["id"], row["content"]) for row in whole]
 
 
@@ -139,8 +128,8 @@ def _carrier_on_a_parent_uid(db: StoreHolder) -> None:
 
 
 def _copies_of_a_rewound_row(db: StoreHolder) -> None:
-    """Two copies of a rewound row's uid: both messages take its durable id, and a copy in the tip
-    stands for a parent-timestamped original."""
+    """Two copies of a rewound row's uid: both messages take its durable id, and a cursor on the newer one
+    stops at the older, which shares a parent timestamp."""
     append_messages_batch(db, "child", [{"role": "user", "content": "rewound", "timestamp": 102.0}])
     uid = _uid(db, "rewound")
     deactivate_message(db, "child", db._read_one("SELECT id FROM messages WHERE content = 'rewound'", ())[0])
@@ -152,14 +141,13 @@ def _copies_of_a_rewound_row(db: StoreHolder) -> None:
 
 
 def _walk(db: StoreHolder) -> list:
-    pages, offset = [], 0
+    pages, cursor = [], None
     while True:
-        rows = get_messages(db, "child", include_compacted=True, limit=2, latest=True,
-                            offset=offset, include_ancestors=True)
-        pages.append([row["content"] for row in rows])
-        if len(rows) < 2 or len(pages) > 8:  # a page that stops stepping back never ends the walk
+        rows, has_more, cursor = get_messages_page(db, "child", view=TranscriptView.DISPLAY, limit=2, latest=True,
+                                                   include_ancestors=True, before_cursor=cursor)
+        pages.append(([row["content"] for row in rows], has_more, cursor and cursor.encode()))
+        if not has_more or len(pages) > 8:  # a cursor that steps back never ends the walk
             return pages
-        offset += 2
 
 
 @pytest.mark.parametrize("shape", [_carrier_on_a_parent_uid, _copies_of_a_rewound_row])
@@ -174,7 +162,7 @@ def test_a_latest_page_walk_is_the_whole_lineage_reads_walk(tmp_path, monkeypatc
                                   require_compression_lease=False)
         shape(db)
         walked = _walk(db)
-        monkeypatch.setattr(lineage_tail, "read_lineage_tail_page", lambda *_args, **_kwargs: None)
+        monkeypatch.setattr(transcript_paging, "read_lineage_tail_page", lambda *_args, **_kwargs: None)
         assert walked == _walk(db)
     finally:
         db.close()

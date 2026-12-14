@@ -175,7 +175,7 @@ describe('JsonRpcGatewayClient heartbeat recovery', () => {
     expect(client.connectionState).toBe('closed')
   })
 
-  // Wiring receipt (#t_18ba3e61): the client must hand `workingSessionCount`
+  // Wiring receipt (#165247): the client must hand `workingSessionCount`
   // down to the channel's stall probe and report `silenceMs` at the close
   // edge. The channel's own stall tests build the channel directly, so ONLY
   // this test reddens if the client option or the getter is dropped — the

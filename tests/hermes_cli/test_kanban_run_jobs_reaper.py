@@ -182,7 +182,7 @@ class TestDispatchTick:
 
 class TestRealKill:
     def test_live_orphan_dies_and_recycled_pid_is_spared(self, conn, tmp_path):
-        from tools.process_registry import ProcessRegistry
+        from terminal_backends.process_registry import ProcessRegistry
 
         home = Path(os.environ["HERMES_HOME"])
         stranger = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"],

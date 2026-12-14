@@ -130,13 +130,23 @@ def _run_main(monkeypatch, exc):
     """Drive the real ``managed_worker.main()`` with only the process plumbing faked."""
     _FakeChannel.sent = []
     monkeypatch.setattr(managed_worker, "WorkerChannel", _FakeChannel)
+    # Fakes cover exactly the process plumbing main() touches, including the stdin control
+    # claim upstream added: main() must not read or reorder the harness's real fds. sys is
+    # faked because pytest's input capture replaces sys.stdin with an object whose fileno()
+    # raises — the claim step must see plumb fds, and the fakes above absorb them.
+    monkeypatch.setattr(managed_worker, "sys", types.SimpleNamespace(
+        stdin=types.SimpleNamespace(fileno=lambda: 0),
+        stdout=types.SimpleNamespace(fileno=lambda: 1),
+        stderr=types.SimpleNamespace(fileno=lambda: 2),
+        platform="linux"))
     monkeypatch.setattr(managed_worker, "os", types.SimpleNamespace(
-        fdopen=lambda *_a, **_k: _FakeStream(), dup=lambda _fd: 42, dup2=lambda *_a: None))
+        fdopen=lambda *_a, **_k: _FakeStream(), dup=lambda _fd: 42, dup2=lambda *_a: None,
+        open=lambda *_a, **_k: 43, devnull="/dev/null", O_RDONLY=0, close=lambda *_a: None))
     monkeypatch.setattr(managed_worker, "hello", lambda: {"pid": 1, "birth": 0.0, "ancestors": []})
     monkeypatch.setattr(managed_worker, "read_frame", lambda _stream: {})
     monkeypatch.setattr(managed_worker, "validate_bootstrap", lambda frame: frame)
 
-    def _execute(frame, channel):
+    def _execute(frame, channel, *_extra):
         raise exc
 
     monkeypatch.setattr(managed_worker, "execute", _execute)
@@ -196,6 +206,9 @@ def _submit_with(monkeypatch, capsys, exc):
         raise exc
 
     monkeypatch.setattr(client, 'run', _refuse)
+    # Pid adoption is plumbing since upstream's adopt-on-reclaim landed; this test's charge is
+    # the refusal classification, so the register step is faked to succeed.
+    monkeypatch.setattr(client, '_register_worker', lambda params, board_db: True)
     code = client._submit()
     return code, capsys.readouterr().err
 

@@ -12,7 +12,7 @@ import time
 import pytest
 
 from tools.registry import registry
-from tools.process_registry import process_registry
+from terminal_backends.process_registry import process_registry
 from tools.process_manage_tool import _handle_process
 
 
@@ -77,7 +77,7 @@ def test_worker_checkpoint_write_adopts_live_no_log_entries_before_merging(tmp_p
     handoffs with adoptable logs, so recovery has to precede the write (review round 1,
     finding 2 — on main the worker adopted at boot before any write)."""
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    from tools import process_registry as pr
+    from terminal_backends import process_registry as pr
     checkpoint = tmp_path / "processes.json"
     monkeypatch.setattr(pr, "_checkpoint_path", lambda: checkpoint)
     gateway_proc = subprocess.Popen(

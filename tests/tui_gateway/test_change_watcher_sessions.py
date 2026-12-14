@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import sqlite3
 import time
+from contextlib import closing
 
 from tui_gateway import change_watcher, server
 
@@ -82,16 +83,19 @@ def test_sessions_signature_sees_a_commit_inside_the_same_mtime_tick(tmp_path, m
     assert server._sessions_sig() != before
 
 
-# ── the epoch fast path vs the digest fallback ───────────────────────────────
+# ── the epoch fast path vs the revision fast path vs the digest fallback ─────
 # The raw stores above carry no bump triggers, so they keep exercising the digest
 # fallback. The reader seam below pins which probe the watcher trusts when.
 
 class _FakeMaintenance:
-    def __init__(self, epoch, digest):
-        self._epoch, self._digest = epoch, digest
+    def __init__(self, epoch, digest, revision=None):
+        self._epoch, self._digest, self._revision = epoch, digest, revision
 
     def session_projection_epoch(self, *, busy_timeout_s=0.05):
         return self._epoch
+
+    def session_projection_revision(self, *, busy_timeout_s=0.05):
+        return self._revision
 
     def session_projection_digest(self, *, busy_timeout_s=0.05):
         if self._digest is None:
@@ -129,3 +133,39 @@ def test_session_rows_sig_falls_back_to_mtime_without_either(tmp_path, monkeypat
     _fake_reader(monkeypatch, _FakeMaintenance(None, None))
     sig, is_fallback = change_watcher._session_rows_sig(tmp_path / "state.db", 77)
     assert sig == (change_watcher._MTIME_FALLBACK, 77) and is_fallback
+
+
+def test_current_store_notifies_on_committed_list_changes_without_scanning_history(tmp_path, monkeypatch):
+    from persistence_assembly import open_persistence, profile_scope
+    from persistence.sqlite.housekeeping.maintenance import SQLiteSessionMaintenance
+
+    def count_digest(self, **kwargs):
+        digests.append(True)
+        return original_digest(self, **kwargs)
+
+    original_digest = SQLiteSessionMaintenance.session_projection_digest
+    digests = []
+    monkeypatch.setattr(SQLiteSessionMaintenance, "session_projection_digest", count_digest)
+    monkeypatch.setattr(server, "_watcher_home", lambda: tmp_path)
+    monkeypatch.setattr(server, "_served_profile_homes", [])
+    with open_persistence(profile_scope(home=tmp_path), eager=True):
+        before = server._sessions_sig()
+        with closing(sqlite3.connect(tmp_path / "state.db")) as writer:
+            writer.execute("INSERT INTO sessions (id, source, started_at) VALUES ('session-1', 'cli', 1)")
+            writer.rollback()
+            assert server._sessions_sig() == before
+            writer.execute("INSERT INTO sessions (id, source, started_at) VALUES ('session-1', 'cli', 1)")
+            writer.commit()
+            added = server._sessions_sig()
+            assert added != before
+            writer.execute("UPDATE sessions SET last_activity_at = 200 WHERE id = 'session-1'")
+            writer.commit()
+            assert server._sessions_sig() == added
+            writer.execute("UPDATE sessions SET title = 'Renamed' WHERE id = 'session-1'")
+            writer.commit()
+            renamed = server._sessions_sig()
+            assert renamed != added
+            writer.execute("DELETE FROM sessions WHERE id = 'session-1'")
+            writer.commit()
+            assert server._sessions_sig() != renamed
+    assert not digests, 'watcher scanned the full session projection on a current schema'

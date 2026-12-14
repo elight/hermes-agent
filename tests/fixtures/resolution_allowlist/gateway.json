@@ -43,5 +43,10 @@
     "path": "gateway/systemd_scope.py",
     "symbol": "_systemd_run_user_scope_available",
     "kind": "bare_which"
+  },
+  {
+    "path": "gateway/systemd_scope.py",
+    "symbol": "list_systemd_user_scope_units",
+    "kind": "bare_which"
   }
 ]

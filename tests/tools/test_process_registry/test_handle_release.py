@@ -3,7 +3,7 @@
 import subprocess
 import sys
 
-from tools.process_registry import FINISHED_TTL_SECONDS
+from terminal_backends.process_registry import FINISHED_TTL_SECONDS
 from tests.tools.test_process_registry._helpers import _make_session
 
 class TestFinishedHandleRelease:

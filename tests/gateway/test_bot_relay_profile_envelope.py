@@ -52,7 +52,7 @@ def test_roster_sync_accepts_the_routed_profile_envelope(home):
     db, authority, _execute, _returned = _authority(home, _Agent())
     try:
         assert _call(authority, 'roster', {'agents': [ROW], 'profile': 'default'}) == {'count': 1}
-        from tools.bot_relay import read_remote_roster
+        from bots.relay import read_remote_roster
         assert [r['connection_id'] for r in read_remote_roster(home)] == ['peer']
     finally:
         db.close()

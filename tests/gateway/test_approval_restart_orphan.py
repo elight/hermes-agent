@@ -78,8 +78,8 @@ def test_track_pending_attaches_an_observer_that_drops(tmp_path, monkeypatch, re
         captured["cb"] = observer
         return True
 
-    import tools.approval
-    monkeypatch.setattr(tools.approval, "observe_gateway_settle", fake_observe)
+    import approval.gate as tools_approval  # moved name (t_2e675bba)
+    monkeypatch.setattr(tools_approval, "observe_gateway_settle", fake_observe)
     monkeypatch.setattr(ledger, "_home", lambda: tmp_path)
     ledger.track_pending("req-o", "s", "matrix", "!r:s", None)
     assert ledger.load_pending(tmp_path)  # recorded

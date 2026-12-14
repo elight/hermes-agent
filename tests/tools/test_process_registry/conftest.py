@@ -8,7 +8,7 @@ ambient-gateway leak that fix closed.
 
 import pytest
 
-from tools.process_registry import ProcessRegistry
+from terminal_backends.process_registry import ProcessRegistry
 
 @pytest.fixture()
 def registry(monkeypatch):
@@ -56,7 +56,7 @@ def _hermetic_payload_probe(tmp_path, monkeypatch):
     """
     from hermes_cli import _startup_fast
     import pm.paths as _pm_paths
-    import tools.environments.local as _local_env
+    import terminal_backends.local as _local_env
 
     fake_root = tmp_path / "payload-probe-root"
     fake_root.mkdir()

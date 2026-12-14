@@ -122,7 +122,7 @@ def runs_under_supervised_gateway() -> bool:
     for memory isolation the enclosing cgroup, not the PID, is the boundary that
     matters — an unscoped job in the gateway's cgroup stalled the gateway for four
     hours while every check believed it was isolated (t_0deb97a1)."""
-    from tools.process_registry import _is_supervised_gateway_process  # health: allow PLC0415 -- upstream merge step (t_4bb51fc3): upstream's import placement kept verbatim in landed payload
+    from terminal_backends.process_registry import _is_supervised_gateway_process  # health: allow PLC0415 -- upstream merge step (t_4bb51fc3): upstream's import placement kept verbatim in landed payload
 
     if _is_supervised_gateway_process():
         return True

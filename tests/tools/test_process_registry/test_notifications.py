@@ -3,7 +3,7 @@
 
 
 from agent.completion_notices.rendering import format_process_notification
-from tools.process_registry import ProcessRegistry
+from terminal_backends.process_registry import ProcessRegistry
 from tests.tools.test_process_registry._helpers import _make_session
 
 # =========================================================================
@@ -41,7 +41,7 @@ def test_drain_notifications_filters_async_delegation_by_session_key():
     Regression test for issue #58684: background delegation results delivered
     to the wrong session when the user switches sessions while a subagent runs.
     """
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
     # Clear the queue first
     while not process_registry.completion_queue.empty():
@@ -97,7 +97,7 @@ def test_drain_notifications_owns_event_callback_beats_key_equality():
     """The positive-proof ownership callback consumes ONLY approved events —
     including across a compression rotation where bare key equality would
     wrongly re-queue the session's own pre-compression dispatch (#55578)."""
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
     while not process_registry.completion_queue.empty():
         process_registry.completion_queue.get_nowait()
@@ -150,7 +150,7 @@ class TestNotificationRedaction:
         """_move_to_finished completion notification redacts API keys."""
         import agent.redact as _r
         monkeypatch.setattr(_r, "_REDACT_ENABLED", True)
-        from tools import process_registry as pr
+        from terminal_backends import process_registry as pr
 
         reg = ProcessRegistry()
         sess = _make_session(sid="proc_notif1", command="env")
@@ -174,7 +174,7 @@ class TestNotificationRedaction:
         """_check_watch_patterns watch_match notification redacts secrets."""
         import agent.redact as _r
         monkeypatch.setattr(_r, "_REDACT_ENABLED", True)
-        from tools import process_registry as pr
+        from terminal_backends import process_registry as pr
 
         reg = ProcessRegistry()
         sess = _make_session(sid="proc_notif2", command="python server.py")

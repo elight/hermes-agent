@@ -8,6 +8,8 @@ it from the SAME process: no restart, no drain, and unscoped secret reads fail c
 import asyncio
 import os
 import shutil
+import threading
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -47,6 +49,40 @@ def standalone_host(tmp_path, monkeypatch):
     from gateway.runtime_ownership import process_ownership
     for profile in (home / "profiles").iterdir():
         process_ownership.release(profile.resolve())
+
+
+async def _rescan(home, runner):
+    """The creator's ``rescan-profiles`` ask. The verb waits 5 s for the reconcile, so on a loaded host it
+    can answer ``pending`` while the reconcile it started still runs (an added profile's startup work
+    included): then await that reconcile's own result, or its error, instead of the 5 s snapshot."""
+    from gateway import control_socket
+    from tests.waiting import async_wait_until
+    real_reconcile = runner.reconcile_served_profiles
+    finished = []
+
+    async def recorded(**kwargs):
+        ours = kwargs.get("reason") == "control-socket"  # not the 30 s watcher's
+        try:
+            result = await real_reconcile(**kwargs)
+        except Exception as exc:
+            if ours:
+                finished.append(exc)
+            raise
+        if ours:
+            finished.append(result)
+        return result
+
+    runner.reconcile_served_profiles = recorded
+    try:
+        answer = await asyncio.to_thread(control_socket.rescan_gateway_profiles, home)
+        if answer.get("pending"):
+            await async_wait_until(lambda: finished, what="the pending rescan's reconcile to finish")
+            if isinstance(finished[0], Exception):
+                raise finished[0]
+            answer = {"multiplex": bool(getattr(runner.config, "multiplex_profiles", False)), **finished[0]}
+    finally:
+        del runner.reconcile_served_profiles
+    return answer
 
 
 def _mkprofile(home, name):
@@ -104,10 +140,7 @@ async def test_profile_created_after_a_single_profile_boot_is_served_without_a_r
 
         bot = _mkprofile(home, "daily-news-bot")
         (bot / ".env").write_text("OPENAI_API_KEY=bot-own-key\n", encoding="utf-8")
-        answer = await _rescan_until_settled(home)
-        # The settled verb answer carries the verb's promises; the reconcile's ``added`` diff is
-        # asserted on the direct-reconcile tests (below and in test_multiplex_hot_serve.py),
-        # where no response budget can drop it.
+        answer = await _rescan(home, runner)
         assert answer["multiplex"] is True
         assert answer["served_profiles"] == ["default", "daily-news-bot"]
         assert restarts == [] and not runner._draining
@@ -132,8 +165,8 @@ async def test_profile_created_after_a_single_profile_boot_is_served_without_a_r
 
         # Deleting it again unserves it in place; the host keeps running.
         shutil.rmtree(bot)
-        answer = await _rescan_until_settled(home)
-        assert answer["multiplex"] is True and answer["served_profiles"] == ["default"]
+        answer = await _rescan(home, runner)
+        assert answer["removed"] == ["daily-news-bot"] and answer["served_profiles"] == ["default"]
         assert restarts == []
     finally:
         await server.stop()
@@ -189,3 +222,32 @@ def test_launch_profile_work_on_a_standalone_host_binds_its_scope_once_a_second_
     activate_multi_profile_hosting()
     with owner_scope(SimpleNamespace(runner=runner, profile_id=str(home))):
         assert get_secret("XAI_API_KEY") is None
+
+
+@pytest.mark.platforms("linux")
+@pytest.mark.asyncio
+async def test_the_single_profile_switch_hashes_the_launch_profile_off_the_loop(standalone_host, monkeypatch):
+    """The switch hashes the launch profile before it arms multiplexing, off the loop (#153063), and
+    counts the profiles (a ``config.yaml`` stat each) off the loop too (#165417)."""
+    from gateway import run_profile_reconcile as reconcile_mod
+    from hermes_cli import profiles
+
+    runner, home, _restarts = standalone_host
+    loop_thread = threading.get_ident()
+    seen = []
+    real = reconcile_mod.profile_serve_signature
+
+    def spy(profile_home):
+        seen.append((threading.get_ident(), profile_home))
+        return real(profile_home)
+
+    monkeypatch.setattr(reconcile_mod, 'profile_serve_signature', spy)
+    real_standalone = profiles.profile_is_standalone
+    monkeypatch.setattr(profiles, 'profile_is_standalone',
+                        lambda h: seen.append((threading.get_ident(), h)) or real_standalone(h))
+    _mkprofile(home, 'daily-news-bot')
+    result = await runner.reconcile_served_profiles(reason='control-socket')
+
+    assert result.get('multiplex', True) and result['added'] == ['daily-news-bot'], result
+    assert any(Path(h).resolve() == home.resolve() for _t, h in seen), 'the launch profile was not hashed'
+    assert all(t != loop_thread for t, _h in seen), 'a profile was hashed or stat()ed on the event loop thread'

@@ -45,7 +45,7 @@ class TestSystemdCgroupIsolation:
         monkeypatch.setattr(
             "gateway.status.get_running_pid", lambda *, cleanup_stale=False: None)
         monkeypatch.setattr(
-            "tools.process_registry_cgroup._cgroup_of", lambda pid=None: "")
+            "terminal_backends.process_registry_cgroup._cgroup_of", lambda pid=None: "")
 
     @pytest.fixture()
     def _gateway_identity(self, monkeypatch):
@@ -87,9 +87,9 @@ class TestSystemdCgroupIsolation:
         wrapped in ``systemd-run --user --scope --unit=hermes-worker-<id>``."""
         fake_popen, captured = self._fake_popen_capture()
 
-        monkeypatch.setattr("tools.process_registry._find_shell", lambda: "/bin/bash")
+        monkeypatch.setattr("terminal_backends.process_registry._find_shell", lambda: "/bin/bash")
         monkeypatch.setattr(
-            "tools.process_registry._systemd_run_user_scope_available",
+            "terminal_backends.process_registry._systemd_run_user_scope_available",
             lambda: True,
         )
         monkeypatch.setattr(
@@ -152,9 +152,9 @@ class TestSystemdCgroupIsolation:
         cgroup)."""
         fake_popen, captured = self._fake_popen_capture()
 
-        monkeypatch.setattr("tools.process_registry._find_shell", lambda: "/bin/bash")
+        monkeypatch.setattr("terminal_backends.process_registry._find_shell", lambda: "/bin/bash")
         monkeypatch.setattr(
-            "tools.process_registry._systemd_run_user_scope_available",
+            "terminal_backends.process_registry._systemd_run_user_scope_available",
             lambda: False,
         )
         monkeypatch.setattr(
@@ -179,9 +179,9 @@ class TestSystemdCgroupIsolation:
         systemd-run is available — isolation is a gateway concern."""
         fake_popen, captured = self._fake_popen_capture()
 
-        monkeypatch.setattr("tools.process_registry._find_shell", lambda: "/bin/bash")
+        monkeypatch.setattr("terminal_backends.process_registry._find_shell", lambda: "/bin/bash")
         monkeypatch.setattr(
-            "tools.process_registry._systemd_run_user_scope_available",
+            "terminal_backends.process_registry._systemd_run_user_scope_available",
             lambda: True,
         )
         monkeypatch.setattr(
@@ -194,7 +194,7 @@ class TestSystemdCgroupIsolation:
         monkeypatch.setattr(
             "gateway.restart.is_supervised_gateway_launch", lambda *a, **k: False)
         monkeypatch.setattr(
-            "tools.process_registry_cgroup._cgroup_of", lambda pid=None: "")
+            "terminal_backends.process_registry_cgroup._cgroup_of", lambda pid=None: "")
 
         with (
             patch("subprocess.Popen", side_effect=fake_popen),
@@ -218,9 +218,9 @@ class TestSystemdCgroupIsolation:
         """
         monkeypatch.setenv("INVOCATION_ID", "herdr-service-inherited-marker")
         monkeypatch.delenv("_HERMES_GATEWAY", raising=False)
-        monkeypatch.setattr("tools.process_registry._find_shell", lambda: "/bin/bash")
+        monkeypatch.setattr("terminal_backends.process_registry._find_shell", lambda: "/bin/bash")
         monkeypatch.setattr(
-            "tools.process_registry._systemd_run_user_scope_available",
+            "terminal_backends.process_registry._systemd_run_user_scope_available",
             lambda: True,
         )
         monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/systemd-run")
@@ -266,12 +266,12 @@ class TestSystemdCgroupIsolation:
         )
         monkeypatch.setattr("gateway.restart.is_supervised_gateway_launch", lambda: True)
         monkeypatch.setattr(
-            "tools.process_registry_cgroup._cgroup_of",
+            "terminal_backends.process_registry_cgroup._cgroup_of",
             lambda pid=None: "/gw.service" if pid else "/other.scope",
         )
-        monkeypatch.setattr("tools.process_registry._find_shell", lambda: "/bin/bash")
+        monkeypatch.setattr("terminal_backends.process_registry._find_shell", lambda: "/bin/bash")
         monkeypatch.setattr(
-            "tools.process_registry._systemd_run_user_scope_available",
+            "terminal_backends.process_registry._systemd_run_user_scope_available",
             lambda: True,
         )
         monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/systemd-run")
@@ -312,9 +312,9 @@ class TestSystemdCgroupIsolation:
         fake_popen, _captured = self._fake_popen_capture()
         fake_proc = fake_popen(["placeholder"])
 
-        monkeypatch.setattr("tools.process_registry._find_shell", lambda: "/bin/bash")
+        monkeypatch.setattr("terminal_backends.process_registry._find_shell", lambda: "/bin/bash")
         monkeypatch.setattr(
-            "tools.process_registry._systemd_run_user_scope_available",
+            "terminal_backends.process_registry._systemd_run_user_scope_available",
             lambda: True,
         )
         monkeypatch.setattr(
@@ -328,7 +328,7 @@ class TestSystemdCgroupIsolation:
 
         with patch("subprocess.Popen", return_value=fake_proc), \
             patch("threading.Thread", return_value=broken_reader), \
-            patch("tools.process_registry_ownership._stop_systemd_unit", return_value=True) as stop_unit, \
+            patch("terminal_backends.process_registry_ownership._stop_systemd_unit", return_value=True) as stop_unit, \
             patch("os.killpg") as killpg, \
             patch.object(registry, "_write_checkpoint"):
             with pytest.raises(RuntimeError, match="reader failed"):
@@ -347,9 +347,9 @@ class TestSystemdCgroupIsolation:
         fake_pty = MagicMock()
         fake_pty.pid = 4321
 
-        monkeypatch.setattr("tools.process_registry._find_shell", lambda: "/bin/bash")
+        monkeypatch.setattr("terminal_backends.process_registry._find_shell", lambda: "/bin/bash")
         monkeypatch.setattr(
-            "tools.process_registry._systemd_run_user_scope_available",
+            "terminal_backends.process_registry._systemd_run_user_scope_available",
             lambda: True,
         )
         monkeypatch.setattr(
@@ -397,9 +397,9 @@ class TestSystemdCgroupIsolation:
             events.append(("pty", None))
             raise RuntimeError("PTY wrapper failed after scope creation")
 
-        monkeypatch.setattr("tools.process_registry._find_shell", lambda: "/bin/bash")
+        monkeypatch.setattr("terminal_backends.process_registry._find_shell", lambda: "/bin/bash")
         monkeypatch.setattr(
-            "tools.process_registry._systemd_run_user_scope_available",
+            "terminal_backends.process_registry._systemd_run_user_scope_available",
             lambda: True,
         )
         monkeypatch.setattr(
@@ -410,7 +410,7 @@ class TestSystemdCgroupIsolation:
 
         with patch.object(PtyProcess, "spawn", side_effect=fail_pty), \
             patch("subprocess.Popen", side_effect=fake_popen), \
-            patch("tools.process_registry._stop_systemd_unit", side_effect=fake_stop), \
+            patch("terminal_backends.process_registry._stop_systemd_unit", side_effect=fake_stop), \
             patch("threading.Thread", return_value=MagicMock()), \
             patch.object(registry, "_write_checkpoint"):
             session = registry.spawn_local("codex", cwd="/tmp", use_pty=True)
@@ -434,9 +434,9 @@ class TestSystemdCgroupIsolation:
         """Do not launch a duplicate command while the failed PTY scope may live."""
         from ptyprocess import PtyProcess
 
-        monkeypatch.setattr("tools.process_registry._find_shell", lambda: "/bin/bash")
+        monkeypatch.setattr("terminal_backends.process_registry._find_shell", lambda: "/bin/bash")
         monkeypatch.setattr(
-            "tools.process_registry._systemd_run_user_scope_available",
+            "terminal_backends.process_registry._systemd_run_user_scope_available",
             lambda: True,
         )
         monkeypatch.setattr(
@@ -450,7 +450,7 @@ class TestSystemdCgroupIsolation:
             "spawn",
             side_effect=RuntimeError("PTY wrapper failed after scope creation"),
         ), patch("subprocess.Popen") as pipe_spawn, patch(
-            "tools.process_registry._stop_systemd_unit", return_value=False
+            "terminal_backends.process_registry._stop_systemd_unit", return_value=False
         ) as stop_unit:
             with pytest.raises(RuntimeError, match="could not be reaped"):
                 registry.spawn_local("codex", cwd="/tmp", use_pty=True)
@@ -508,7 +508,7 @@ class TestSystemdCgroupIsolation:
         terminated = []
         monkeypatch.setattr(registry, "_host_pid_is_ours", lambda pid, start: False)
         monkeypatch.setattr(registry, "_terminate_host_pid", lambda pid, start: terminated.append((pid, start)))
-        monkeypatch.setattr("tools.process_registry._stop_systemd_unit", lambda unit: stopped.append(unit) or True)
+        monkeypatch.setattr("terminal_backends.process_registry._stop_systemd_unit", lambda unit: stopped.append(unit) or True)
 
         with patch.object(registry, "_write_checkpoint"):
             result = registry.kill_process(session.id)

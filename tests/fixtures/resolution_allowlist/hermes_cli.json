@@ -103,6 +103,11 @@
     "kind": "bare_which"
   },
   {
+    "path": "hermes_cli/pr_pipeline.py",
+    "symbol": "_gh_cli_token",
+    "kind": "bare_which"
+  },
+  {
     "path": "hermes_cli/kanban_db_dispatch/__init__.py",
     "symbol": "_resolve_hermes_argv",
     "kind": "bare_which"
@@ -180,11 +185,6 @@
   {
     "path": "hermes_cli/main_tui_launch.py",
     "symbol": "_tui_node_bin",
-    "kind": "bare_which"
-  },
-  {
-    "path": "hermes_cli/mcp_catalog.py",
-    "symbol": "_do_git_install",
     "kind": "bare_which"
   },
   {

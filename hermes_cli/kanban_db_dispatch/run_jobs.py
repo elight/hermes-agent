@@ -248,7 +248,7 @@ def reap_local_run_jobs(ctx: dict, *, kill_fn: Optional[Callable[[dict], Any]] =
         killed = 0
         if kill_fn is None:
             try:
-                from tools.process_registry import process_registry
+                from terminal_backends.process_registry import process_registry
 
                 killed += len(process_registry.kill_run_jobs(task_id=task_id, run_id=run_id))
             except Exception:  # health: allow BLE001 -- best-effort fast path; the dispatcher sweep is the durable authority

@@ -141,20 +141,12 @@ def _deployer_seat_active(conn: sqlite3.Connection, task_id: str,
     return moved is None
 
 
-# Latest-run outcomes that RETIRE a ``last_failure_error`` auth/quota stamp:
-# the run ended with its worker/reviewer having done its job (or crashed, where
-# the stored text is context rather than diagnosis, #117097), so quota/auth
-# text left on the task row by an EARLIER run is superseded history, not the
-# current condition. A superseded stamp guarded healthy review cards forever
-# (gpud t_75c0a3cb / t_d889f53e): no later failure re-stamped the row,
-# ``unblock`` refuses non-blocked statuses, and this guard reason never matches
-# the escalation sentinel, so nothing ever cleared it (t_b13a4839).
-_RESPAWN_STAMP_SUPERSEDED = frozenset({
-    "crashed",
-    "completed",
-    "review_requested",
-    "changes_requested",
-})
+# Latest-run outcomes that RETIRE a ``last_failure_error`` auth/quota stamp: the
+# supersede rule now rides upstream's evidence picker — ``_blocker_evidence``
+# judges the LATEST ended run's own ``error`` (only stamping outcomes fall back
+# to the task stamp), so a quota string left by an earlier run is superseded
+# history without a separate outcome set (upstream #119070; fork history:
+# gpud t_75c0a3cb / t_d889f53e, t_b13a4839).
 
 
 # house: t_fce58510 — owner-wire loss is infrastructure: respawn, never block the card
@@ -173,11 +165,15 @@ def check_respawn_guard(
     ``"infrastructure_cooldown"`` (latest run is a ``spawn_failed`` the host
     refused — no restart-safe scope — within the cooldown; never counted),
     ``"rate_limit_cooldown"`` (latest run ``rate_limited`` within the cooldown;
-    checked BEFORE ``blocker_auth`` because the requeue stamps a quota-flavored
-    ``last_failure_error`` that would otherwise park the task forever — that
+    checked BEFORE ``blocker_auth`` because the run's own recorded error is
+    quota-flavored and would otherwise park the task forever — that
     path never increments ``consecutive_failures``), ``"blocker_auth"``
-    (quota/auth pattern not yet retired by a superseding successful-handoff
-    latest run; the breaker still trips eventually). The deployer seat
+    (the evidence picked by ``_blocker_evidence`` — the latest run's own
+    ``error``, with the task stamp standing in for stamping outcomes — matches
+    a quota/auth pattern while the task's ``last_failure_error`` stamp still
+    stands; NULLing the stamp via ``unblock_task``, ``complete_task`` or
+    ``assign_task`` is the operator's "retry"; the breaker still trips
+    eventually). The deployer seat
     releases BOTH ready-lane holds below (t_9dbdf1af,
     :func:`_deployer_seat_active`): a card whose newest ``deployer_handoff``
     names its current assignee IS the seat that must merge that open PR, so
@@ -217,7 +213,7 @@ def check_respawn_guard(
     #    in seconds — which is exactly the stampede this spacing exists to prevent.
     rl_cooldown = _kb._resolve_rate_limit_cooldown_seconds()
     latest_run = conn.execute(
-        "SELECT outcome, ended_at, metadata FROM task_runs "
+        "SELECT outcome, ended_at, metadata, error FROM task_runs "
         "WHERE task_id = ? AND ended_at IS NOT NULL "
         "ORDER BY ended_at DESC, id DESC LIMIT 1",  # runs end on whole seconds: the later insert wins a tie
         (task_id,),
@@ -241,21 +237,24 @@ def check_respawn_guard(
         # (spaced by the cooldown) until quota returns or a real run supersedes it.
         return None
 
-    # 2. Quota / auth blocker: retrying immediately will not help.  A plain
-    # crash is different: its persisted error includes the worker's last
-    # captured output, which is context rather than a diagnosis and may contain
-    # benign commands such as ``claude auth status`` (#117097). The same holds
-    # for a stamp left by a SUPERSEDED run: once a later run ends as a
-    # successful handoff (completed / review_requested / changes_requested),
-    # the quota condition is history — keeping it parked healthy review cards
-    # forever, because no failure re-stamped the row and ``unblock`` refuses
-    # non-blocked statuses (t_b13a4839). An infrastructure spawn refusal is
-    # never blocker_auth either: its text is the host's deferral, not this
-    # card's wall (#114720) — it retries on the shared cooldown above.
-    err = _kb._lossy_text(row["last_failure_error"])
+    # 2. Quota / auth blocker: retrying immediately will not help. The text
+    #    judged is normally the LATEST ended run's own ``error`` (fallbacks in
+    #    ``_blocker_evidence``), not the task-level ``last_failure_error``: that
+    #    stamp is only written on failures and cleared only on success, unblock,
+    #    a manual reclaim, reassignment or a board transfer, so a later run
+    #    ending ``blocked``/``review_requested``/``changes_requested`` leaves a
+    #    stale quota string parked over evidence that no longer holds it
+    #    (#119070). The stamp still gates the match (``_blocker_evidence``
+    #    returns None while it is NULL) because NULLing it is the operator's
+    #    "retry". A plain crash is different: its persisted error includes the
+    #    worker's last captured output, which is context rather than a diagnosis
+    #    and may contain benign commands such as ``claude auth status``
+    #    (#117097). An infrastructure spawn refusal is never blocker_auth
+    #    either: its text is the host's deferral, not this card's wall
+    #    (#114720) — it retries on the shared cooldown above.
+    err = _blocker_evidence(row["last_failure_error"], latest_run)
     latest_outcome = latest_run["outcome"] if latest_run is not None else None
-    if (err and latest_outcome not in _RESPAWN_STAMP_SUPERSEDED and not infrastructure
-            and _RESPAWN_BLOCKER_RE.search(err)):
+    if err and latest_outcome != "crashed" and not infrastructure and _RESPAWN_BLOCKER_RE.search(err):
         return "blocker_auth"
 
     # Review-lane spawns stop here: a recent completed run and a fresh PR URL
@@ -362,6 +361,26 @@ def _repeated_attach_failure(conn: sqlite3.Connection, task_id: str, now: int) -
 
 
 _GUARD_TIME_COLS = {"task_runs": "ended_at", "task_events": "created_at", "task_comments": "created_at"}
+
+
+# Failing outcomes whose ``_record_task_failure`` path stamps ``last_failure_error`` together
+# with closing the run: when such a run carries no text of its own, the stamp stands in for it.
+_STAMPING_OUTCOMES = frozenset({"spawn_failed", "timed_out", "gave_up"})
+
+
+def _blocker_evidence(stamp: Any, latest_run: Optional[sqlite3.Row]) -> Optional[str]:
+    """Text that may still claim a quota/auth blocker, or None.
+
+    None while the stamp is cleared (the operator's retry latch). Otherwise the latest ended run's
+    own ``error``; the stamp stands in when there is no ended run at all (boards migrated from
+    ``last_spawn_error``) or the latest run is a stamping failure that recorded no text."""
+    if stamp is None:
+        return None
+    if latest_run is None:
+        return _kb._lossy_text(stamp)
+    if latest_run["error"] is not None:
+        return _kb._lossy_text(latest_run["error"])
+    return _kb._lossy_text(stamp) if latest_run["outcome"] in _STAMPING_OUTCOMES else None
 
 
 def _rows_since(conn: sqlite3.Connection, table: str, task_id: str, since: int, where: str = "", *,

@@ -97,12 +97,12 @@ def session(tmp_path, no_build, request):
     # import leaves the module partially initialized in sys.modules while
     # conftest's autouse ``_reset_profile_list_cache`` teardown reads it — a
     # teardown AttributeError racing the daemon thread (t_4cb0b4be).
-    import tools.approval
+    import approval.gate as tools_approval  # moved name (t_2e675bba)
     import hermes_cli.profiles
     import hermes_cli.backend_retirement
     import agent.memory_provider
     import gateway.session_context
-    import tools.process_registry  # the ONLY lazy import in the process.kill body
+    import terminal_backends.process_registry  # the ONLY lazy import in the process.kill body
     yield sid, record
     server._sessions.pop(sid, None)
 
@@ -182,7 +182,7 @@ def test_approval_respond_answers_not_found_while_agent_is_building(session):
 
 def test_approval_received_acks_against_the_key_while_agent_is_building(session, monkeypatch):
     sid, record = session
-    from tools import approval
+    import approval.gate as approval
 
     calls: list = []
     monkeypatch.setattr(
@@ -287,7 +287,7 @@ def test_build_waiting_rpcs_are_pooled_off_the_serial_lane(method):
 def test_cold_rpc_path_keeps_the_4001_and_durable_fallback(no_build, monkeypatch):
     """Not waiting must not weaken session validation: an unknown id still 4001,
     and approval.respond's durable-identity fallback still runs after it."""
-    from tools import approval
+    import approval.gate as approval
 
     # Unknown sid, unknown request_id: 4001 as before.
     response = call("approval.respond",

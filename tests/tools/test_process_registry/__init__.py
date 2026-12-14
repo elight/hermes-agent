@@ -2,7 +2,7 @@
 
 Package split of the former tests/tools/test_process_registry.py monolith so
 each topic module stays under the FILE_LINES cap. Modules mirror the
-tools/process_registry_* source boundaries:
+terminal_backends/process_registry_* source boundaries:
 
 - test_systemd_scope: systemd cgroup isolation for gateway-spawned executors.
 - test_termination: kill/terminate paths, PID-reuse guard, SIGKILL escalation.

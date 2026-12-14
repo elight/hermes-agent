@@ -3,7 +3,7 @@
 import json
 
 from tools import process_manage_tool
-from tools.process_registry import ProcessRegistry
+from terminal_backends.process_registry import ProcessRegistry
 from tests.tools.test_process_registry._helpers import _make_session
 
 class TestHandleProcessRedaction:
@@ -26,7 +26,7 @@ class TestHandleProcessRedaction:
         reg._running.clear()
         reg._finished[sess.id] = sess
         reg._running[sess.id] = sess
-        monkeypatch.setattr("tools.process_registry.process_registry", reg)
+        monkeypatch.setattr("terminal_backends.process_registry.process_registry", reg)
         monkeypatch.setattr(process_manage_tool, "process_registry", reg)
         return process_manage_tool, sess
 
@@ -74,7 +74,7 @@ class TestHandleProcessRedaction:
         sess.exited = True
         sess.exit_code = 0
         reg._running[sess.id] = sess
-        monkeypatch.setattr("tools.process_registry.process_registry", reg)
+        monkeypatch.setattr("terminal_backends.process_registry.process_registry", reg)
         monkeypatch.setattr(process_manage_tool, "process_registry", reg)
         out = json.loads(process_manage_tool._handle_process({"action": "log", "session_id": sess.id}))
         assert "zzzopaque1234567890abcdef" in out["output"]
@@ -95,7 +95,7 @@ class TestHandleProcessTransformHook:
         sess.exited = True
         sess.exit_code = 3
         reg._running[sess.id] = sess
-        monkeypatch.setattr("tools.process_registry.process_registry", reg)
+        monkeypatch.setattr("terminal_backends.process_registry.process_registry", reg)
         monkeypatch.setattr(process_manage_tool, "process_registry", reg)
         return process_manage_tool, sess
 
