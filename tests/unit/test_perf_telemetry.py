@@ -1398,20 +1398,22 @@ def test_textfile_write_is_atomic_rename(metrics, tmp_path, monkeypatch):
 
 def test_textfile_default_path_lands_in_the_collector_dir(metrics, tmp_path, monkeypatch):
     # The collector-directory convention (node_exporter's textfile dir under $HOME), with
-    # no env knob: a retarget for tests is a module-attribute patch, not a deployment
-    # knob. The FILE is per identity (t_e6042319): gateway here, serve under the serve
-    # unit's argv — one daemon can never overwrite the other's export.
+    # no path knob: a retarget for tests is a module-attribute patch, not a deployment
+    # choice. The FILE is per IDENTITY-INSTANCE (t_e6042319 + t_30e37ab3): gateway here,
+    # serve under the serve unit's argv — one daemon can never overwrite the other's
+    # export, and two instances of the SAME identity never share a file either.
     monkeypatch.setattr(perf_metrics, "_OUT_DEFAULT", str(tmp_path / "collector" / "hermes-perf.prom"))
     metrics.observe(kind="event-count", proto="stdio", surface="s", op="ev")
     assert metrics.write_textfile() is True
     assert (f'hermes_perf_events_total{{proto="stdio",surface="s",op="ev",'
             f'proc="{_FIXTURE_PROC}"}} 1') in \
-        (tmp_path / "collector" / "hermes-perf-gateway.prom").read_text(encoding="utf-8")
+        perf_metrics.out_path().read_text(encoding="utf-8")
     # fresh process booting as SERVE: reset drops the memoized identity, the serve
     # unit's argv re-resolves it — the filename follows the identity.
     metrics.reset()
     monkeypatch.setattr(perf_metrics.sys, "argv", list(SERVE_ARGV))
-    assert metrics.out_path().name == "hermes-perf-serve.prom"
+    assert perf_metrics.out_path().name == (
+        f"hermes-perf-serve.{os.getpid()}.{perf_metrics._boot_id()}.prom")
 
 
 def test_writer_thread_starts_on_first_observe(metrics, tmp_path, monkeypatch):
@@ -1421,7 +1423,7 @@ def test_writer_thread_starts_on_first_observe(metrics, tmp_path, monkeypatch):
     monkeypatch.setattr(metrics, "_writer_started", False)
     monkeypatch.setattr(metrics, "_INTERVAL_S", 0.05)
     monkeypatch.setattr(metrics, "_OUT_DEFAULT", str(tmp_path / "hermes-perf.prom"))
-    out = tmp_path / "hermes-perf-gateway.prom"  # per-identity name (fixture argv = gateway)
+    out = perf_metrics.out_path()  # per-instance slot (fixture argv = gateway): <proc>.<pid>.<boot>
     metrics.observe(kind="request", proto="ws", surface="s", op="ping", ms=5.0, status="ok")
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline and not out.exists():
@@ -1526,15 +1528,17 @@ def test_both_registries_export_under_any_lock_interleaving(metrics, tmp_path, m
     metrics.observe(kind="request", proto="http", surface="dashboard",
                     op="/api/plugins/kanban/next", ms=5.0, status="ok")
     assert metrics.write_textfile() is True
+    gw_path = perf_metrics.out_path()
     # ...then a SERVE generation (fresh process => fresh registry) renders the SAME op.
     monkeypatch.setattr(perf_metrics.sys, "argv", list(SERVE_ARGV))
     metrics.reset()
     metrics.observe(kind="request", proto="http", surface="dashboard",
                     op="/api/plugins/kanban/next", ms=5.0, status="ok")
     assert metrics.write_textfile() is True
+    sv_path = perf_metrics.out_path()
 
-    gw = (collector / "hermes-perf-gateway.prom").read_text(encoding="utf-8")
-    sv = (collector / "hermes-perf-serve.prom").read_text(encoding="utf-8")
+    gw = gw_path.read_text(encoding="utf-8")
+    sv = sv_path.read_text(encoding="utf-8")
     assert 'proc="gateway"' in gw and 'op="/api/plugins/kanban/next"' in gw
     assert 'proc="serve"' in sv and 'op="/api/plugins/kanban/next"' in sv
 
@@ -1564,10 +1568,14 @@ def test_both_registries_export_under_any_lock_interleaving(metrics, tmp_path, m
 @pytest.mark.skipif(perf_metrics.fcntl is None, reason="POSIX flock semantics")
 def test_no_metric_labels_pair_repeats_across_the_two_files(metrics, tmp_path, monkeypatch):
     # The client_golang one-file-per-dir precondition (duplicate metric+labels across
-    # files fails the WHOLE textfile gather) now holds BY CONSTRUCTION: proc makes
-    # every pair unique across files — enforced by this test, not by the retired flock.
+    # files fails the WHOLE textfile gather) holds BY CONSTRUCTION: proc makes every
+    # pair unique across files — and the per-instance slots (t_30e37ab3) can only
+    # hold TWO live files at once when their proc values differ (lane elections), so
+    # the construction argument survives the per-instance naming. Enforced by this
+    # test + the elections, not by the retired global flock.
     collector = tmp_path / "collector"
     monkeypatch.setattr(perf_metrics, "_OUT_DEFAULT", str(collector / "hermes-perf.prom"))
+    names = []
     for argv in (GATEWAY_ARGV, SERVE_ARGV):
         monkeypatch.setattr(perf_metrics.sys, "argv", list(argv))
         metrics.reset()
@@ -1575,8 +1583,11 @@ def test_no_metric_labels_pair_repeats_across_the_two_files(metrics, tmp_path, m
                         op="/api/plugins/kanban/next", ms=5.0, status="ok")
         metrics.observe(kind="event-count", proto="ws", surface="s", op="kanban.run")
         assert metrics.write_textfile() is True
+        names.append(perf_metrics.out_path().name)
     files = sorted(collector.glob("*.prom"))
-    assert [p.name for p in files] == ["hermes-perf-gateway.prom", "hermes-perf-serve.prom"]
+    stamp = f"{os.getpid()}.{perf_metrics._boot_id()}"
+    assert names == [f"hermes-perf-gateway.{stamp}.prom", f"hermes-perf-serve.{stamp}.prom"]
+    assert [p.name for p in files] == sorted(names)
 
     def pairs(path):
         # Series identity as client_golang sees it: metric name + full label set.

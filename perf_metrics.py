@@ -15,31 +15,37 @@ buckets are fixed at 1 ms..300 s (never deployment-configurable; ceiling raised 
 30 s by the 2026-12-13 ADR-293 amendment), and above ``_OP_CAP``
 distinct ops the tail folds into ``op="unmatched"`` (top ops kept by count) with ONE
 WARN. Sustained "unmatched" traffic means op normalization failed — fix normalization,
-never the cap. ``proc`` has 2 values and doubles the worst-case series count (see
-``_OP_CAP``; ADR-293's label contract carries ``proc`` since 2026-12-11, t_e6042319).
+never the cap. Production ``proc`` has 2 values and doubles the worst-case series count
+(validation lanes add one operator-named value per explicit ``HERMES_PERF_PROC`` spawn;
+see ``_PROC_NAME_RE``; ADR-293's label contract carries ``proc`` since 2026-12-11,
+t_e6042319).
 
 Transport: the existing textfile pipeline (the one already carrying ``hermes_gateway_cgroup_*``
 from the Hermes VM to Prometheus via node_exporter's ``--collector.textfile.directory``,
 llmbox ``services/hermes-vm/``). Only the two monitored daemons write: ``process_identity``
 maps the argv subcommand (``gateway run`` -> ``gateway``, ``dashboard`` -> ``serve``) and
 EVERY other process — kanban worker, TUI, one-shot CLI — never writes a collector file.
-Each daemon's writer thread rewrites its OWN file ``hermes-perf-<proc>.prom`` every
-``_INTERVAL_S`` (15-30 s band), atomically (tmp + ``os.replace``). Counters are cumulative;
-a reset at process start is contract-acceptable. ``host``/``instance`` come from the node
-scrape config, never from this file.
+``HERMES_PERF_PROC`` RENUMBERS the lane, it never opens one: a review/deploy validation
+spawn sets it to ``gateway-validation`` so its series separate from production's (t_1bc34b75
+caught validation processes squatting the production gateway's series). Each writer owns one
+INSTANCE slot ``hermes-perf-<proc>.<pid>.<boot_id>.prom`` — the pid+boot stamps make two
+processes physically unable to share a file (t_30e37ab3, the slot-name-collision fix), and
+they let the boot sweep prove a leftover file's writer dead (pid gone or another boot)
+without ever touching a live holder's file. Normal exit unlinks exactly its own slot.
 
 ONE FILE PER COLLECTOR DIRECTORY IS A HARD PRECONDITION: two files carrying the same
 metric-name+label-values pair make client_golang's registry fail the WHOLE textfile
-gather (the memory-cage alert family dies with it). It holds by CONSTRUCTION: every
-series carries ``proc``, so no pair can repeat across the per-daemon files (pinned by
-test, not by the flock). The earlier one-shared-file design put the directory behind a
-process-lifetime exclusive ``flock``; every holder switch then silently blacked out the
-loser's WHOLE registry for hours (incident 2026-12-11, RCA t_e6042319 — five holder
-flips in one day made "which Hermes metrics exist in Prometheus" a restart lottery).
-Now each writer flocks only its own lock sidecar (one writer per identity; the kernel
-releases it if the holder dies) and sweeps the directory at boot for files whose flock
-is free — crashed residue and the legacy shared file go, live files never get touched
-(flock-staleness precedent: hermes_cli/plugins_state.py).
+gather (the memory-cage alert family dies with it). With per-instance files the
+guarantee is ELECTIONS, not name uniqueness: a writer must win the per-lane exclusive
+``flock`` ``.hermes-perf-<proc>.lock`` (the same sidecar name t_e6042319 introduced, so
+old-code and new-code writers still exclude each other across the upgrade) before
+writing, and holds it for the process lifetime — exactly ONE live writer per ``proc``
+value at any instant, so no pair can repeat across the live files. A process that
+loses the election never writes (its registry simply stays unexported — the accepted
+t_e6042319 trade); that is why validation spawns carry their OWN lane via
+``HERMES_PERF_PROC`` instead of queueing behind production. The kernel releases the
+flock if the holder dies; the boot sweep then removes the dead generation's slot and
+any orphan sidecar (flock-staleness precedent: hermes_cli/plugins_state.py).
 
 Stdlib only (same doctrine as the cgroup exporter: the instrument must not die because
 a venv is mid-rebuild). Every public entry point swallows its own errors — accounting
@@ -49,9 +55,11 @@ exported, never silent.
 
 from __future__ import annotations
 
+import atexit
 import bisect
 import logging
 import os
+import re
 import sys
 import threading
 import time
@@ -86,8 +94,19 @@ _INTERVAL_S = 20.0
 
 # $HOME, not HERMES_HOME: this is exactly where the node_exporter textfile directory
 # lives on the monitored host (llmbox services/install-hermes-gateway-cgroup-metrics.sh).
-# The BASE name — the writer exports per-daemon files derived from it (see out_path).
+# The BASE name — the writer exports per-instance slots derived from it (see out_path).
 _OUT_DEFAULT = "~/.hermes/metrics/hermes-perf.prom"
+
+# Slot/lane name grammar (t_30e37ab3). A slot name stamps the writer's identity for
+# post-mortem cleanup: hermes-perf-<proc>.<pid>.<boot-id>.prom. ``proc`` accepts the
+# same charset as a validation lane name; the pid/boot stamps are what the boot sweep
+# probes. A name that does NOT parse is a pre-instance-generation file (legacy shared
+# or #341 per-type) — cleaned by the election-flock rule, exactly as before.
+_PROC_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,31}")
+_BOOT_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,63}")
+_SLOT_NAME_RE = re.compile(
+    r"hermes-perf-(?P<proc>[A-Za-z][A-Za-z0-9_-]{0,31})"
+    r"\.(?P<pid>[1-9][0-9]{0,7})\.(?P<boot>[A-Za-z0-9][A-Za-z0-9-]{0,63})\.prom")
 
 
 # ── process identity (which textfile belongs to this process) ────────────────
@@ -122,13 +141,59 @@ def process_identity(argv: list[str] | None = None) -> str | None:
 
 _PROC: str | None = None      # cached identity (argv is frozen for the process lifetime)
 _proc_resolved = False
+_override_warned = False
+_BOOT_ID: str | None = None   # cached kernel boot id (frozen: it cannot change mid-process)
+
+
+def _proc_override(base: str | None) -> str | None:
+    """Apply ``HERMES_PERF_PROC`` to the argv-derived identity.
+
+    The knob RENAMES a writer lane, it never opens one: a non-daemon (``base is None``)
+    stays a non-writer no matter what the env says, and an invalid value falls back to
+    the argv identity with ONE WARN. Validation spawns set ``gateway-validation`` so
+    their series can never be mistaken for the production gateway's (t_1bc34b75).
+    """
+    global _override_warned
+    if base is None:
+        return None
+    # Card t_30e37ab3: per-PROCESS metrics-lane identity set by the spawner before exec;
+    # config.yaml is per-deployment and cannot separate a validation spawn from the
+    # production gateway. Rename-only (never enables a writer), charset-validated.
+    raw = os.environ.get("HERMES_PERF_PROC", "").strip()  # health: allow HX002 -- metrics-lane handoff, sibling precedent HERMES_GUARD_* boot identity handoffs; not a user-facing setting
+    if not raw:
+        return base
+    if _PROC_NAME_RE.fullmatch(raw):
+        return raw
+    if not _override_warned:
+        _override_warned = True
+        logger.warning("HERMES_PERF_PROC=%r rejected (use [%s]); keeping identity %r",
+                       raw, _PROC_NAME_RE.pattern, base)
+    return base
+
+
+def _boot_id() -> str:
+    """The kernel's id for the running boot (Linux), cached; ``"0"`` where unreadable.
+
+    Same source as ``hermes_cli.process_identity._live_boot_id`` (re-implemented
+    instead of imported: this module is stdlib-only by doctrine). A non-Linux box
+    has no textfile pipeline here anyway (the sweep that consumes this needs flock).
+    """
+    global _BOOT_ID
+    if _BOOT_ID is None:
+        try:
+            text = Path("/proc/sys/kernel/random/boot_id").read_text(
+                encoding="utf-8-sig").strip()  # windows-footgun: ok — utf-8-sig also reads plain ASCII
+        except OSError:
+            text = ""
+        _BOOT_ID = text if _BOOT_ID_RE.fullmatch(text) else "0"
+    return _BOOT_ID
 
 
 def resolve_identity() -> str | None:
-    """Cached :func:`process_identity` for this process."""
+    """Cached :func:`process_identity` for this process, with the lane override applied."""
     global _PROC, _proc_resolved
     if not _proc_resolved:
-        _PROC = process_identity()
+        _PROC = _proc_override(process_identity())
         _proc_resolved = True
     return _PROC
 
@@ -156,7 +221,9 @@ _writer_started = False
 # collector dir); start_writer() drops it before spawning, so a fresh writer never sees a
 # stale stop. Production never calls reset(): exactly one writer per process, forever.
 _writer_stopped = False
-_lock_handle = None  # this writer's OWN lock sidecar handle, held for the process lifetime
+_lock_handle = None    # this writer's LANE election flock handle, held for the process lifetime
+_own_textfile = None   # the slot this process actually wrote (exit-cleanup target)
+_atexit_registered = False
 
 
 def status_class(status) -> str:
@@ -374,26 +441,51 @@ def render() -> str:
 
 
 def out_path() -> Path:
-    """The textfile for THIS process: ``hermes-perf-<proc>.prom``.
+    """The per-INSTANCE slot for THIS process: ``hermes-perf-<proc>.<pid>.<boot>.prom``.
 
-    Deliberately NOT env-overridable (HX002: no new knobs on an always-on card): the
-    collector directory is a convention, not a deployment choice. Tests retarget by
+    The path itself stays deliberately NOT env-overridable (HX002: no new knobs on an
+    always-on card) — ``HERMES_PERF_PROC`` renames the lane only. Tests retarget by
     monkeypatching ``_OUT_DEFAULT`` or passing ``path=`` to :func:`write_textfile`.
+    The pid+boot stamps make a slot name unique for the lifetime of the machine's
+    current boot (pids do not repeat within a boot), so a writer's file can never be
+    a file another process also claims — the t_1bc34b75 collision, structurally gone.
     A process with no writer identity gets the ``none`` name — unreachable through
     the writer thread (:func:`start_writer` refuses), but render()/write_textfile()
     stay callable from tests and diagnostics.
     """
     base = Path(os.path.expanduser(_OUT_DEFAULT))
-    return base.with_name(f"{base.stem}-{resolve_identity() or 'none'}{base.suffix}")
+    proc = resolve_identity()
+    if proc is None:
+        return base.with_name(f"{base.stem}-none{base.suffix}")
+    return base.with_name(f"{base.stem}-{proc}.{os.getpid()}.{_boot_id()}{base.suffix}")
+
+
+def _cleanup_own_textfile() -> None:
+    """atexit: remove exactly the slot THIS process wrote, and nothing else.
+
+    Only the default-target writer registers this (explicit ``path=`` writes are
+    diagnostics and stay where they are). The unlink targets OUR instance name, so
+    there is no live holder to collide with; crash/SIGTERM paths never run atexit —
+    the boot sweep is the backstop for those, same as before.
+    """
+    global _own_textfile
+    path, _own_textfile = _own_textfile, None  # idempotent: whoever holds it unlinks once
+    if path is not None:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass  # a cleanup must never turn a clean exit into a crash
 
 
 def write_textfile(path: Path | None = None) -> bool:
     """Render + atomic tmp+rename into the collector directory. Returns success.
 
     The tmp name ends in ``.tmp`` (node_exporter ignores ``*.prom.tmp``), and lives in
-    the same directory so ``os.replace`` is atomic on the same filesystem.
+    the same directory so ``os.replace`` is atomic on the same filesystem. A
+    default-target write (the writer's own slot, never a diagnostic ``path=``)
+    registers the atexit cleanup exactly once.
     """
-    global _WRITE_FAILED
+    global _WRITE_FAILED, _own_textfile, _atexit_registered
     target = Path(path) if path is not None else out_path()
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -401,6 +493,11 @@ def write_textfile(path: Path | None = None) -> bool:
         tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
         tmp.write_text(text, encoding="utf-8")  # windows-footgun: ok — Prometheus text format is strict UTF-8 without BOM
         os.replace(tmp, target)
+        if path is None:
+            _own_textfile = target
+            if not _atexit_registered:
+                atexit.register(_cleanup_own_textfile)
+                _atexit_registered = True
         return True
     except OSError:
         _WRITE_FAILED += 1  # the series age visibly: last_write_timestamp goes stale
@@ -413,21 +510,35 @@ def _writer_lock_path(data: Path) -> Path:
     The data file ITSELF can carry no useful flock — every tick replaces it via
     ``os.replace`` (new inode, old fd locks a zombie). The sidecar never rotates,
     is hidden (dot-prefixed) and is not ``*.prom``, so node_exporter ignores it.
-    The legacy shared file maps to the legacy ``.hermes-perf.lock`` by the same
-    rule, so a mixed-version window (old-code writer still holding it) is swept
-    correctly: locked means alive, leave it alone.
+    For a per-instance slot the sidecar is per-instance (never contended, swept
+    with its file); for the legacy/#341 per-type names it is the lane election
+    lock; the legacy shared file maps to ``.hermes-perf.lock`` by the same rule.
     """
     return data.parent / f".{data.stem}.lock"
 
 
-def _acquire_writer_lock(target: Path | None = None) -> bool:
-    """Once per process: become the sole writer for THIS identity's file.
+def _proc_lock_path(proc: str) -> Path:
+    """The LANE election sidecar: ``.hermes-perf-<proc>.lock``.
 
-    Replaces the retired global ``.hermes-perf.lock`` (t_e6042319): a holder switch
-    used to silently black out the loser's whole registry, so per-daemon files each
-    get their own lock and a booting daemon never has to WIN a directory. flock is
+    Deliberately the same path #341's per-type writer lock used: the lock's job is
+    "one live writer per ``proc`` value", which is exactly what keeps metric+label
+    pairs unique across files (the client_golang whole-directory precondition) now
+    that the data files themselves are per-instance. An old-code writer holds this
+    same flock, so an old/new overlap window is still one-writer, not a doubled dir.
+    """
+    base = Path(os.path.expanduser(_OUT_DEFAULT))
+    return base.parent / f".{base.stem}-{proc}.lock"
+
+
+def _acquire_writer_lock(target: Path | None = None) -> bool:
+    """Once per process: win the ELECTION for this lane (proc value). Sole winner writes.
+
+    Replaces the retired global ``.hermes-perf.lock`` (t_e6042319) and the per-type
+    file lock (t_30e37ab3): the loser never writes and never blacked out anyone —
+    its registry simply stays unexported while a live holder owns the lane, which is
+    why validation spawns carry their own lane via ``HERMES_PERF_PROC``. flock is
     held on the open handle for the process lifetime (released by the kernel on
-    death, so a crashed holder never wedges the file). Without fcntl (Windows)
+    death, so a crashed holder never wedges the lane). Without fcntl (Windows)
     there is no central pipeline here — write directly.
     """
     global _lock_handle
@@ -436,12 +547,14 @@ def _acquire_writer_lock(target: Path | None = None) -> bool:
     if fcntl is None:
         _lock_handle = "noop"
         return True
+    proc = resolve_identity()
+    if proc is None:
+        return False  # laneless (not a monitored daemon): nothing to elect into
     handle = None
     try:
         directory = (target if target is not None else out_path()).parent
         directory.mkdir(parents=True, exist_ok=True)
-        handle = open(_writer_lock_path(target if target is not None else out_path()),
-                      "a+b")  # held for the process lifetime
+        handle = open(_proc_lock_path(proc), "a+b")  # held for the process lifetime
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         _lock_handle = handle
         return True
@@ -451,16 +564,72 @@ def _acquire_writer_lock(target: Path | None = None) -> bool:
         return False
 
 
-def _sweep_stale_files() -> int:
-    """Boot sweep: delete collector files whose writer flock is FREE (t_e6042319).
+def _slot_writer_dead(match: re.Match) -> bool:
+    """Prove the writer of a stamped slot dead: its boot is gone or its pid is gone.
 
-    node_exporter serves the directory, so a crashed/updated writer's last file
-    would otherwise be exported forever as if live, and the legacy shared
-    ``hermes-perf.prom`` would keep dashboards reading a dead no-``proc`` file.
-    A LOCKED file is a live writer — never touched (the flock IS the liveness
-    probe; staleness precedent: hermes_cli/plugins_state.py). Runs once when the
-    writer thread starts, before this process takes its own lock, so the previous
-    generation's residue goes first. Returns the number of files removed.
+    A boot mismatch ALONE is proof: pids restart every boot, so a live pid with an
+    old-boot stamp is a different process, not the writer. Within the current boot,
+    ``os.kill`` proves death (``ProcessLookupError``); a live pid keeps its slot —
+    even when its flock looks free (an unreaped zombie still answers ``kill(0)``:
+    conservative, the next sweep re-checks). An inconclusive probe never deletes.
+    """
+    if match["boot"] != _boot_id():
+        return True
+    try:
+        os.kill(int(match["pid"]), 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False  # PermissionError (another uid, alive) or anything odd: hands off
+    return False
+
+
+def _sweep_orphan_sidecars(directory: Path) -> int:
+    """Delete lock sidecars whose data file is gone AND whose flock is free.
+
+    Covers per-instance sidecars the sweep probes created, dead generations' lane
+    locks, and the legacy global ``.hermes-perf.lock`` (a still-running pre-#341
+    holder keeps flock held -> skipped). Not counted in the sweep's return value:
+    that number is the data files removed, pinned by tests.
+    """
+    removed = 0
+    try:
+        candidates = sorted(directory.glob(".hermes-perf*.lock"))
+    except OSError:
+        return 0
+    for sidecar in candidates:
+        data = directory / f"{sidecar.name[1:].removesuffix('.lock')}.prom"
+        if data.exists():
+            continue  # paired with a data file: handled by the data sweep
+        handle = None
+        try:
+            handle = open(sidecar, "a+b")
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            if handle is not None:
+                handle.close()
+            continue  # live lane holder (or probe race): leave the lock alone
+        try:
+            sidecar.unlink(missing_ok=True)
+            removed += 1
+        except OSError:
+            pass
+        finally:
+            if handle is not None:
+                handle.close()
+    return removed
+
+
+def _sweep_stale_files() -> int:
+    """Boot sweep: remove slots whose writer is provably dead; never touch a live one.
+
+    node_exporter serves the directory, so a crashed writer's last file would
+    otherwise be exported forever as if live. Two generations of names, two rules:
+    a STAMPED slot (``<proc>.<pid>.<boot>.prom``) goes only when pid/boot prove the
+    writer dead; an un-stamped legacy/#341 name goes when its flock (the lane
+    election lock) is free — a still-running old-code writer holds it. A stamped
+    slot additionally requires its own sidecar flock to be free, belt-and-braces.
+    Returns the number of data files removed (sidecar cleanup runs after, uncounted).
     """
     directory = out_path().parent
     if fcntl is None:
@@ -478,8 +647,12 @@ def _sweep_stale_files() -> int:
         except OSError:
             if handle is not None:
                 handle.close()
-            continue  # a live writer holds this identity's lock
+            continue  # a live writer holds this file's lock
+        match = _SLOT_NAME_RE.fullmatch(stale.name)
+        keep_live = match is not None and not _slot_writer_dead(match)
         try:
+            if keep_live:
+                continue  # writer alive in this boot: never a live holder's file
             stale.unlink(missing_ok=True)
             removed += 1
         except OSError:
@@ -487,6 +660,7 @@ def _sweep_stale_files() -> int:
         finally:
             if handle is not None:
                 handle.close()  # release; the owner below can take it normally
+    _sweep_orphan_sidecars(directory)
     return removed
 
 
@@ -548,7 +722,8 @@ def reset() -> None:
     test that started the real thread cannot leak it past teardown.
     """
     global _FAILED, _FOLDED_OPS, _WRITE_FAILED, _fold_warned, _writer_started
-    global _writer_stopped, _lock_handle, _PROC, _proc_resolved
+    global _writer_stopped, _lock_handle, _PROC, _proc_resolved, _own_textfile
+    global _override_warned
     with _LOCK:
         for table in (_REQUEST, _STREAM_TTFB, _STREAM_TOTAL, _STREAM_FRAMES):
             table.clear()
@@ -560,6 +735,8 @@ def reset() -> None:
         _writer_stopped = True
         _PROC = None
         _proc_resolved = False  # a test that swaps sys.argv must re-resolve identity
+        _override_warned = False
+        _own_textfile = None    # drop the exit-cleanup latch WITHOUT unlinking (test files)
         if _lock_handle not in (None, "noop"):
             _lock_handle.close()
         _lock_handle = None

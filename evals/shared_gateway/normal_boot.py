@@ -63,7 +63,8 @@ def main():
             encoding='utf-8')
         env = hermes_child_env(('PATH', 'LANG', 'TZ'))
         env.update(HOME=str(home), USERPROFILE=str(home), HERMES_HOME=str(state),
-                   PYTHONPATH=str(repo), PYTHONUNBUFFERED='1')
+                   PYTHONPATH=str(repo), PYTHONUNBUFFERED='1',
+                   HERMES_PERF_PROC='gateway-validation')  # validation lane, never production's (t_30e37ab3)
         with args.output.with_suffix('.log').open('w', encoding='utf-8') as log:
             process = subprocess.Popen(
                 [str(args.python.absolute()), '-m', 'gateway.run'], cwd=repo, env=env,

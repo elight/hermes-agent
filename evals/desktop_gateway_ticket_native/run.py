@@ -98,7 +98,9 @@ def main():
                    XDG_CONFIG_HOME=str(home / '.config'), XDG_CACHE_HOME=str(home / '.cache'),
                    TEMP=str(base / 'tmp'), TMP=str(base / 'tmp'), TMPDIR=str(base / 'tmp'),
                    PYTHONPATH=str(REPO), PYTHONUNBUFFERED='1', PYTHONUTF8='1',
-                   PYTHONIOENCODING='utf-8')
+                   PYTHONIOENCODING='utf-8',
+                   # Validation spawn: its own metrics lane, never production's (t_30e37ab3).
+                   HERMES_PERF_PROC='gateway-validation')
         endpoints = []
         for index, profile in enumerate((state, sibling)):
             (profile / 'config.yaml').write_text(

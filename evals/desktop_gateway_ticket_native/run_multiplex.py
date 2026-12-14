@@ -67,7 +67,8 @@ def main():
         env.update(HOME=str(home), USERPROFILE=str(home), HERMES_HOME=str(state),
                    XDG_CONFIG_HOME=str(home / '.config'), XDG_CACHE_HOME=str(home / '.cache'),
                    TEMP=str(base / 'tmp'), TMP=str(base / 'tmp'), TMPDIR=str(base / 'tmp'),
-                   PYTHONPATH=str(REPO), PYTHONUNBUFFERED='1', PYTHONUTF8='1', PYTHONIOENCODING='utf-8')
+                   PYTHONPATH=str(REPO), PYTHONUNBUFFERED='1', PYTHONUTF8='1', PYTHONIOENCODING='utf-8',
+                   HERMES_PERF_PROC='gateway-validation')  # validation lane, never production's (t_30e37ab3)
         (state / 'config.yaml').write_text(json.dumps({
             'gateway': {'multiplex_profiles': True},
             'model': {'provider': 'custom', 'default': 'launch-model', 'base_url': 'http://127.0.0.1:1/v1'},
