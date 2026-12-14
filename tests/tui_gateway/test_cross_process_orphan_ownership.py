@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -19,6 +20,32 @@ from hermes_cli.active_sessions import (
 )
 from persistence.conversation.sessions import SessionRecord
 from tui_gateway import server
+
+
+def _time_shim(**swaps):
+    """The ``time`` namespace with only the named attributes swapped; every
+    other attribute stays the real thing.
+
+    Install this on ``tui_gateway.server`` — never on the SHARED ``time``
+    module (t_121ee3f4, the shared-module family):
+    ``setattr(server.time, "sleep", fake)`` wrote the shared module, so every
+    unrelated sleeper (background pollers, test helpers) got the fake for the
+    window's duration. Bodies bound into ``server``'s globals
+    (``method_ctx.bind_module``) resolve ``time`` there, so the namespace
+    shim covers exactly the call sites the old hijack did.
+    """
+    return SimpleNamespace(**{**vars(time), **swaps})
+
+
+@pytest.fixture(autouse=True)
+def _telemetry_off(monkeypatch):
+    """Hermetic telemetry knob: the deployed gateway env exports
+    HERMES_PERF_TELEMETRY=1 and every kanban worker shell inherits it, so
+    "offline" must be a fixture guarantee, not runner luck (t_b38f0229 pin).
+    """
+    import perf_telemetry
+
+    monkeypatch.setattr(perf_telemetry, "ENABLED", False)
 
 
 def _fake_persistence(source: str, ended: list):
@@ -242,7 +269,7 @@ def test_server_release_retries_liveness_lease_before_dropping_reference(
 
     lease = _Lease()
     session = {"active_session_lease": lease}
-    monkeypatch.setattr(server.time, "sleep", lambda *_args: None)
+    monkeypatch.setattr(server, "time", _time_shim(sleep=lambda *_args: None))
 
     assert server._release_active_session_slot(session) is True
     assert lease.calls == 2

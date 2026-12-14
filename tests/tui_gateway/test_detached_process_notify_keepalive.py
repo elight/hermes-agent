@@ -19,6 +19,32 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 
+def _threading_timer_shim(timer_factory):
+    """The ``threading`` namespace with ONLY ``Timer`` swapped for ``timer_factory``;
+    every other attribute stays the real thing.
+
+    Install this on the ``tui_gateway.server`` module — never on the SHARED
+    ``threading`` module (t_b38f0229 recipe, t_121ee3f4 leg for the Timer
+    family): ``setattr(server.threading, "Timer", fake)`` wrote the shared
+    module, so any unrelated Timer created elsewhere while the window was
+    open got the fake too. The reap bodies resolve ``threading`` through
+    ``server``'s globals (``method_ctx.bind_module`` rebinds the RPC bodies),
+    so the namespace shim covers exactly the spawns the old hijack did.
+    """
+    return SimpleNamespace(**{**vars(threading), "Timer": timer_factory})
+
+
+@pytest.fixture(autouse=True)
+def _telemetry_off(monkeypatch):
+    """Hermetic telemetry knob: the deployed gateway env exports
+    HERMES_PERF_TELEMETRY=1 and every kanban worker shell inherits it, so
+    "offline" must be a fixture guarantee, not runner luck (t_b38f0229 pin).
+    """
+    import perf_telemetry
+
+    monkeypatch.setattr(perf_telemetry, "ENABLED", False)
+
+
 @pytest.fixture()
 def server(tmp_path, monkeypatch):
     home = tmp_path / ".hermes"
@@ -70,7 +96,7 @@ class _Timer:
 @pytest.fixture()
 def detached(server, monkeypatch):
     _Timer.created = []
-    monkeypatch.setattr(server.threading, "Timer", _Timer)
+    monkeypatch.setattr(server, "threading", _threading_timer_shim(_Timer))
     monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 20)
     monkeypatch.setattr(server, "_session_has_active_delegations", lambda *a: False)
     popped = []
