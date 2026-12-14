@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- t_1975c114 recipe conversion (server-namespace threading shim, per-window turn seams, telemetry pin) adds ~110 test-only lines to this 22k-line file; the folder-split remedy for a 605-test file is a dedicated refactor card — a whole-file move must not ride a hermeticity PR that has to stay scope-clean and bisectable.
 import contextlib
 import json
 import logging
