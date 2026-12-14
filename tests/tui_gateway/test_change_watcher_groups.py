@@ -9,6 +9,7 @@ Real temp stores, real ``hosted_rooms`` / ``hosted_room_driver`` writes; only th
 """
 
 import threading
+import time
 from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import NamedTuple
@@ -41,6 +42,21 @@ def _threading_shim(thread_factory):
     server-namespace shim inlines exactly the spawns the old global hijack did.
     """
     return SimpleNamespace(**{**vars(threading), "Thread": thread_factory})
+
+
+def _time_shim(**swaps):
+    """The ``time`` namespace with only the named attributes swapped; every
+    other attribute stays the real thing.
+
+    Install this on ``tui_gateway.server`` — never on the SHARED ``time``
+    module (t_121ee3f4, same family as ``_threading_shim``):
+    ``setattr(server.time, "sleep", fake)`` wrote the shared module, so every
+    unrelated sleeper (background pollers, test helpers) got the fake for the
+    window's duration. Bodies bound into ``server``'s globals
+    (``method_ctx.bind_module``) resolve ``time`` there, so the namespace
+    shim covers exactly the call sites the old hijack did.
+    """
+    return SimpleNamespace(**{**vars(time), **swaps})
 
 
 @pytest.fixture(autouse=True)
@@ -271,7 +287,7 @@ def test_a_failing_driver_wake_does_not_end_the_watcher_thread(monkeypatch):
     monkeypatch.setattr(server, "_broadcast_skin_if_changed", lambda: None)
     monkeypatch.setattr(server, "_broadcast_watched_changes", lambda: None)
     monkeypatch.setattr(server, "_wake_room_drivers", boom)
-    monkeypatch.setattr(server.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(server, "time", _time_shim(sleep=lambda _s: None))
     monkeypatch.setattr(server, "threading", _threading_shim(
         lambda target, **_k: SimpleNamespace(start=lambda: started.append(target))))
     server._ensure_skin_watcher()
