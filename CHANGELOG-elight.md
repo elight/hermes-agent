@@ -173,8 +173,8 @@ earlier history.
   fleet-scan GET routes (`/api/profiles/sessions`, its `/sidebar`,
   `/api/profiles/projects/tree`, `/api/sessions`, `/api/cron/jobs`,
   `/api/plugins/kanban/board`) with 16 waiting seats; waiters park on
-  asyncio futures in the event loop, never in the thread lane, and the
-  17th arrival gets an instant 503 + `Retry-After: 2` while cached
+  asyncio futures in the event loop, never in the thread lane, and
+  arrivals past the 16 seats get an instant 503 + `Retry-After: 2` while cached
   surfaces keep stale-serving. A reader-pool collect deadline no longer
   triggers a synchronous re-read: it serves the last good cached slice
   within the stale cap (2 x TTL) or degrades to a partial payload with a
