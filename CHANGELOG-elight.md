@@ -118,6 +118,28 @@ earlier history.
   [elight/ops-scripts#74](https://github.com/elight/ops-scripts/pull/74),
   merged as `e0dc963c0a08c841183ddc1f7ceb4e61c9c6a7aa` on 2026-12-13.)
 
+- **Move tooling: `config_keys()` reads the `config_defaults` package and
+  fails loudly on empty instead of returning nothing.** The move/rewrite
+  helpers' config-key guard was blind: `scripts/move/renames.py` globbed
+  `*hermes_cli/config_defaults.py` — a flat file that no longer exists since
+  the defaults became a package — so `config_keys()` matched nothing and
+  returned an empty set with no error, silently dropping the guard in
+  `rewrite_docs.py`, `rewrite_imports.py`, and `rewrite_toml.py`. It now
+  parses `hermes_cli/config_defaults/__init__.py` by AST only (never
+  importing `hermes_cli`; the tool reads arbitrary checkouts), resolves
+  bare-Name values (`DASHBOARD_DEFAULTS`, `UPDATES_DEFAULTS`,
+  `VOICE_DEFAULTS`) through their defining modules via absolute
+  from-imports, and expands `**_aux(...)` spreads through the factory's own
+  AST. A missing source or an empty key set raises `SystemExit` naming the
+  paths tried — the silent fallback was the bug. Parity with the runtime
+  walk is exact: AST 1145 == runtime 1145 dotted keys, both set differences
+  empty (re-measured at review). A new fixture-repo test pins the package
+  layout and the raise — 4 passed at head, 4 failed seen first on the old
+  code; the existing move tests (3+1+2) still pass per-file. (Card
+  `t_8fe6583c`; PR
+  [#404](https://github.com/elight/hermes-agent/pull/404), merged as
+  `0afd519a9cc9d322bf535901c7bff7b15d944cdb` on 2026-12-14.)
+
 ### Docs
 
 - **Fork-sync names the upstream release machinery and CI robots dormant: do
