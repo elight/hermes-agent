@@ -84,10 +84,11 @@ export function isMissingPendingPromptRequest(error: unknown, key: string): bool
  *  and must not be attempted. */
 export const KANBAN_WORKER_RESUME_REFUSAL_CODE = 4132
 
-/** True when a resume error is the kanban-ownership refusal: the transcript is
- *  owned by a live dispatcher run and must open as a read-only watch instead of
- *  retrying the guaranteed-to-fail live resume. Code first (the shared client
- *  keeps the JSON-RPC code on the error); the refusal sentence is the fallback
+/** True when a resume error is the kanban-ownership refusal: the transcript
+ *  carries persisted kanban provenance (a dispatcher run owns or owned it) and
+ *  must open as a read-only watch instead of retrying the guaranteed-to-fail
+ *  live resume. Code first (the shared client keeps the JSON-RPC code on the
+ *  error); the refusal sentence is the fallback
  *  for errors flattened across the IPC bridge. Sibling resume guards (4130
  *  runaway transcript, 4007 miss) are ordinary error UX and never match, and a
  *  code is a verdict the message never overrides. */
