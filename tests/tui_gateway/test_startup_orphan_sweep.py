@@ -12,8 +12,11 @@ TTL, without ever blocking or crashing startup.
 from __future__ import annotations
 
 import io
+import threading
 import time
 import types
+
+import pytest
 
 from persistence.conversation.sessions import RECOVERABLE_END_REASONS
 from tests.fixtures.storage_holder import raw_holder
@@ -22,6 +25,33 @@ from tests.fixtures.storage_seed import seed_messages, seed_session
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 from tui_gateway import entry, server
 from hermes_cli import model_switch_providers
+
+
+def _threading_timer_shim(timer_factory):
+    """The ``threading`` namespace with ONLY ``Timer`` swapped for ``timer_factory``;
+    every other attribute stays the real thing.
+
+    Install this on the ``tui_gateway.server`` module — never on the SHARED
+    ``threading`` module (t_b38f0229 recipe, t_121ee3f4 leg for the Timer
+    family): ``setattr(server.threading, "Timer", fake)`` wrote the shared
+    module, so any unrelated Timer created elsewhere while the window was
+    open got the fake too. The sweep's scheduling body resolves ``threading``
+    through ``server``'s globals (``method_ctx.bind_module`` rebinds the RPC
+    bodies), so the namespace shim covers exactly the spawn the old hijack
+    did.
+    """
+    return types.SimpleNamespace(**{**vars(threading), "Timer": timer_factory})
+
+
+@pytest.fixture(autouse=True)
+def _telemetry_off(monkeypatch):
+    """Hermetic telemetry knob: the deployed gateway env exports
+    HERMES_PERF_TELEMETRY=1 and every kanban worker shell inherits it, so
+    "offline" must be a fixture guarantee, not runner luck (t_b38f0229 pin).
+    """
+    import perf_telemetry
+
+    monkeypatch.setattr(perf_telemetry, "ENABLED", False)
 
 
 IDLE_S = 6 * 3600
@@ -199,7 +229,7 @@ class TestScheduleStartupOrphanSweep:
             def start(self):
                 started["count"] += 1
 
-        monkeypatch.setattr(server.threading, "Timer", _Timer)
+        monkeypatch.setattr(server, "threading", _threading_timer_shim(_Timer))
         monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 20.0)
         monkeypatch.setattr(server, "_SESSION_TTL_S", float(IDLE_S))
 

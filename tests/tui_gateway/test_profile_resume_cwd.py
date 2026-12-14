@@ -7,10 +7,70 @@ default profile's files. A resume with no stored cwd fell to ``_default_session_
 """
 
 from __future__ import annotations
+import threading
+import types
 
 import pytest
 
 from tui_gateway import server
+
+
+def _threading_shim(thread_factory):
+    """The ``threading`` namespace with ONLY ``Thread`` swapped for ``thread_factory``;
+    every other attribute stays the real thing.
+
+    Install this on the ``tui_gateway.server`` module — never on the SHARED
+    ``threading`` module (t_b38f0229 recipe, carried to the siblings by
+    t_1975c114): the first ``perf_telemetry.emit`` inside a global hijack
+    window boots ``QueueListener.start()``, and an inline fake Thread runs the
+    listener's forever dequeue loop on the test's main thread (the knob-on
+    rc=124 hangs pinned in the t_1975c114 base census). Gateway-owned raw
+    spawns resolve ``threading`` through ``server``'s globals
+    (``method_ctx.bind_module`` rebinds the RPC bodies), so the
+    server-namespace shim inlines exactly the spawns the old global hijack did.
+    """
+    return types.SimpleNamespace(**{**vars(threading), "Thread": thread_factory})
+
+
+@pytest.fixture(autouse=True)
+def _telemetry_off(monkeypatch):
+    """Hermetic telemetry knob: the deployed gateway env exports
+    HERMES_PERF_TELEMETRY=1 and every kanban worker shell inherits it, so
+    "offline" must be a fixture guarantee, not runner luck (t_b38f0229 pin).
+    """
+    import perf_telemetry
+
+    monkeypatch.setattr(perf_telemetry, "ENABLED", False)
+
+
+def _inline_spawn_context_thread(target, *, name, daemon=True, args=(), kwargs=None):
+    """Stand-in for ``agent.memory_provider.spawn_context_thread`` returning a
+    thread that runs the body inline on the calling thread.
+
+    ``session_lifecycle._start_session_work`` late-imports the real function, so
+    patching the MODULE ATTRIBUTE takes effect (never the dotted-string form —
+    the compat Finder makes it a silent no-op in a fresh process). The shared
+    ``threading`` hijack this replaces inlined that spawn too; leaving it real
+    makes a second ``prompt.submit`` observe ``running=True`` and answer
+    ``queued`` (measured on t_1975c114). The inline body runs on the calling
+    thread, so the real ``ctx_bound`` contextvars transfer is a no-op we skip.
+    """
+    return types.SimpleNamespace(
+        name=name,
+        daemon=daemon,
+        start=lambda: target(*args, **(kwargs or {})),
+        is_alive=lambda: False,
+        join=lambda timeout=None: None,
+    )
+
+
+@pytest.fixture(autouse=True)
+def _inline_turn_seam(monkeypatch):
+    """Route gateway turn bodies (spawn_context_thread) inline — the seam half
+    of the t_b38f0229 recipe, matching what the old global hijack inlined."""
+    import agent.memory_provider as _memory_provider
+
+    monkeypatch.setattr(_memory_provider, "spawn_context_thread", _inline_spawn_context_thread)
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_read import session_row
 from tests.fixtures.storage_seed import seed_session
@@ -50,7 +110,7 @@ def resume(profile, monkeypatch):
         "_child_run_active": lambda _key, _home=None: False,
     }.items():
         monkeypatch.setattr(server, name, value)
-    monkeypatch.setattr(server.threading, "Thread", _ImmediateThread)
+    monkeypatch.setattr(server, "threading", _threading_shim(_ImmediateThread))
     monkeypatch.setattr(server.git_probe, "branch", lambda _cwd: None)
     monkeypatch.setattr(server.git_probe, "common_repo_root", lambda _cwd: None)
     db = open_persistence(profile_scope(home=profile))

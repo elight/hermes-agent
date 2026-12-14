@@ -33,7 +33,9 @@ __all__ = [
     "close_browse_readers_for",
     "close_browse_readers_under",
     "close_stores_under",
+    "consume_session_deltas",
     "declared_schema_drift_gaps",
+    "deltas_gate_signature",
     "live_stores",
     "open_browse_reader",
     "open_persistence",
@@ -41,10 +43,13 @@ __all__ = [
     "open_profile_repair",
     "open_store_admin",
     "profile_scope",
+    "remove_session_deltas",
+    "session_deltas_dirty",
     "storage_health",
     "store_exists",
     "store_location",
     "store_owner_name",
+    "truncate_session_deltas",
 ]
 
 _KNOWN_PROVIDERS = ("sqlite",)
@@ -634,3 +639,60 @@ def close_all_stores() -> int:
     from persistence.sqlite import _registry
 
     return _registry.close_all() + close_browse_readers()
+
+
+# ---------------------------------------------------------------------------
+# 8915 v3 session-deltas gate door. The session-list caches' invalidation gate
+# is each profile's disposable tombstone DB (``session_deltas.db``): a cache
+# signal beside ``state.db``, not storage. The gateway's poller observes it for
+# EVERY profile — including ones it never opens a store for — so it cannot
+# route through a store handle. These four functions are the sanctioned seam:
+# the backend-imports guard names only this module and ``persistence/`` as
+# allowed to reach ``persistence.sqlite``. Implementation:
+# ``persistence/sqlite/deltas.py``. Never raise on a user path: every function
+# here is signal-only and self-healing.
+# ---------------------------------------------------------------------------
+
+
+def deltas_gate_signature(state_db: str | Path) -> Optional[tuple]:
+    """``(mtime_ns, size, inode)`` of the profile's deltas DB — the invalidation
+    gate — or None when absent. ~0.02 ms; NEVER opens the DB."""
+    from persistence.sqlite import deltas
+
+    return deltas.gate_signature(state_db)
+
+
+def consume_session_deltas(state_db: str | Path) -> tuple[Optional[list[str]], bool]:
+    """Read AND clear the pending tombstones in ONE ``BEGIN IMMEDIATE``
+    transaction. Returns ``(session_ids, healthy)``; ``ids is None`` means
+    DEFERRED (locked: nothing consumed, retry next poll); ``healthy False``
+    means the file was damaged and repaired — treat as a full rebuild."""
+    from persistence.sqlite import deltas
+
+    return deltas.consume_deltas(state_db)
+
+
+def session_deltas_dirty(state_db: str | Path) -> Optional[bool]:
+    """Cheap "does the table hold ANY tombstone?" probe (no delete): True/False,
+    or None when unanswerable — callers must treat None as unknown."""
+    from persistence.sqlite import deltas
+
+    return deltas.deltas_dirty(state_db)
+
+
+def truncate_session_deltas(state_db: str | Path) -> None:
+    """Empty the deltas DB (creating it if absent). The gateway calls it per
+    profile BEFORE the cold full scan (the STARTUP ORDERING RULE)."""
+    from persistence.sqlite import deltas
+
+    return deltas.truncate_deltas(state_db)
+
+
+def remove_session_deltas(state_db: str | Path) -> None:
+    """Delete a profile's deltas DB alongside its ``state.db`` (profile deletion).
+    Also evicts this process's cached writer connection, so a profile recreated
+    under the same name cannot be ghost-written by a handle pinned to the old
+    (unlinked) inode."""
+    from persistence.sqlite import deltas
+
+    return deltas.remove_deltas(state_db)
