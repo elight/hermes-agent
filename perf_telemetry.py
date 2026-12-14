@@ -267,6 +267,68 @@ def receive_t0() -> float | None:
     return _RECEIVE_T0.get()
 
 
+# ── dispatch stamps: split one HTTP leg into wait and run (card t_e93030ef) ──
+#
+# The 2026-12-14 sidebar tail (p95 19.2 s, max 43.3 s on deployed bytes) lives
+# INSIDE the server-measured leg, but between the middleware's receive stamp and
+# the route handler's first line sit the auth middleware, the #407 lane
+# admission and the anyio thread-pool handoff — none of them stamped, so the
+# forensics had to pair rid enter/request lines by hand. The receive stamp rides
+# a MUTABLE holder: a contextvar set from the worker thread cannot flow back
+# into the middleware's context (the thread inherits a COPY of the context),
+# but an object bound before the handoff is shared. The dashboard perf
+# middleware binds at receipt (its own t0); a route handler stamps its body
+# entry with :func:`note_handler_start` (opt-in per route, one line);
+# :func:`finish_http` reads the delta and emits a second record
+# (kind=``dispatch-wait``) feeding the sibling histogram
+# ``hermes_perf_dispatch_wait_seconds``. Routes that never stamp emit nothing:
+# absent instrumentation reads as absent data, never as zero wait.
+
+class _DispatchStamps:
+    __slots__ = ("t_recv", "t_start")
+
+    def __init__(self, t_recv: float) -> None:
+        self.t_recv = t_recv
+        self.t_start: float | None = None
+
+
+_DISPATCH: contextvars.ContextVar[_DispatchStamps | None] = contextvars.ContextVar(
+    "hermes_perf_dispatch", default=None)
+
+
+def bind_dispatch(t_recv: float | None):
+    """Bind the dispatch stamps at request receipt (*t_recv* = the perf
+    middleware's own ``now()``). ``None`` binds nothing; pair with
+    :func:`reset_dispatch` in the caller's ``finally``."""
+    return None if t_recv is None else _DISPATCH.set(_DispatchStamps(t_recv))
+
+
+def reset_dispatch(token: contextvars.Token[_DispatchStamps | None] | None) -> None:
+    """Undo :func:`bind_dispatch`; safe to call with the ``None`` token."""
+    if token is not None:
+        _DISPATCH.reset(token)
+
+
+def note_handler_start() -> None:
+    """Stamp route-handler body entry (runs on the anyio worker thread, inside
+    the COPIED context — the holder object is shared, so the middleware reads
+    it back). No-op when unbound: stdio, tests, any surface without the
+    dashboard perf middleware."""
+    holder = _DISPATCH.get()
+    if holder is not None and holder.t_start is None:
+        holder.t_start = time.monotonic()
+
+
+def dispatch_wait_ms() -> float | None:
+    """Receipt stamp → handler-start: the pre-dispatch lane wait (auth plumbing,
+    lane admission, thread handoff) in ms, or ``None`` when either stamp is
+    missing."""
+    holder = _DISPATCH.get()
+    if holder is None or holder.t_start is None:
+        return None
+    return (holder.t_start - holder.t_recv) * 1000.0
+
+
 # ── request id: one short rid follows a request end to end (card t_9b6e840a) ──
 #
 # Evan's ask (2026-12-13): "A uuid request-id that follows the a request end to end
@@ -594,7 +656,7 @@ def finish_pool(t0_submit: float | None, method: str, transport: Any, resp: Any,
 
 def finish_http(t0: float | None, *, surface: str, path: str, route: str | None,
                 conn: str, status: Any, streaming: bool = False, long_poll: bool = False,
-                proto: str = "http") -> None:
+                proto: str = "http", lane_wait_ms: float | None = None) -> None:
     """ASGI (dashboard/uvicorn) request closed. Streaming responses (SSE push lanes) are counted,
     never timed at header time — an SSE response returning fast says nothing about the stream.
 
@@ -605,6 +667,13 @@ def finish_http(t0: float | None, *, surface: str, path: str, route: str | None,
     family, not the request histogram (card 8959: /pc/next's by-design 25 s park was 6% of
     gateway service-time). ``streaming`` wins: an SSE lane that also declares long-poll keeps
     the out-of-scope rule.
+
+    When the route stamped handler entry (:func:`note_handler_start`), the leg splits:
+    a second record ``kind=dispatch-wait`` carries receipt→handler-start (the pre-dispatch
+    lane wait) and, when given, ``lane_wait_ms`` — the #407 fan-out admission slice read
+    off the scope by the perf middleware. Timed exchanges only: a stream lane that never
+    starts its handler has no handler-start stamp by construction, and the deliberate
+    park rule keeps long-poll out of the wait family too.
     """
     if t0 is None:
         return
@@ -618,6 +687,11 @@ def finish_http(t0: float | None, *, surface: str, path: str, route: str | None,
         return
     emit(proto=proto, surface=surface, op=op, conn=conn,
          ms=(time.monotonic() - t0) * 1000.0, status=status)
+    wait = dispatch_wait_ms()
+    if wait is not None:
+        extra = {} if lane_wait_ms is None else {"lane_wait_ms": lane_wait_ms}
+        emit(proto=proto, surface=surface, op=op, conn=conn, kind="dispatch-wait",
+             status=status, ms=wait, **extra)
 
 
 def finish_relay(t0: float | None, transport: Any, action: Any, status: str) -> None:

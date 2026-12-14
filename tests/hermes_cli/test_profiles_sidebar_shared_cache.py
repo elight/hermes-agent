@@ -9,8 +9,10 @@ no SWR, no bust coverage. This suite pins the fold into ``tui_gateway.session_li
 * a TTL crossing with nothing PROVEN changed serves the previous value immediately
   and lands the recompute on ONE background leg per key — the request path opens
   no store;
-* a SETTLED write (new session, settled store) is a proven change: visible on the
-  very next poll, synchronously;
+* a SETTLED write (new session, settled store) is a proven change: the noticing
+  poll answers immediately marked ``degraded:"stale"`` and ONE bounded background
+  leg lands it (t_e93030ef — was synchronous-visible; the inline recompute was
+  the p95 19.2 s leg this card kills);
 * ``bust_profile_tree`` covers the sidebar: a write this process made drops the
   sidebar entries for that home;
 * keys are NORMALIZED: exclude-list order/whitespace/duplication, ``recents_profile``
@@ -231,7 +233,13 @@ def test_racy_churn_at_crossing_serves_stale_without_a_request_path_scan(
 # ── Proven-write freshness (the acceptance bar: new sessions within ~5 s) ─────
 
 
-def test_settled_new_session_is_visible_on_the_very_next_poll(client, homes):
+def test_settled_new_session_lands_within_one_background_leg(client, homes):
+    """t_e93030ef AMENDED this pin (disclosed deviation from the 8915 v3 contract):
+    a settled (PROVEN) write is no longer recomputed inline on the noticing poll —
+    the noticing poll serves the previous answer marked ``degraded:"stale"`` and
+    ONE background leg lands it. Proven changes stay visible within one leg
+    (plus the 2xTTL staleness cap); what was removed is the synchronous inline
+    recompute that measured p95 19.2 s / max 43.3 s under gateway contention."""
     _seeded_stores(homes)
     first = client.get("/api/profiles/sessions/sidebar").json()
     assert "chat-late" not in _recents_ids(first)
@@ -240,7 +248,18 @@ def test_settled_new_session_is_visible_on_the_very_next_poll(client, homes):
     _settle_mtime(homes["worker"])  # settled: the move is PROVEN
 
     second = client.get("/api/profiles/sessions/sidebar").json()
-    assert "chat-late" in _recents_ids(second)
+    assert second.get("degraded") == "stale"        # previous answer, marked
+    assert "chat-late" not in _recents_ids(second)  # budget never blocks
+
+    # ONE kicked leg lands; the poll after it answers whole, unmarked.
+    third = second
+    for _ in range(100):
+        third = client.get("/api/profiles/sessions/sidebar").json()
+        if "chat-late" in _recents_ids(third):
+            break
+        time.sleep(0.05)
+    assert "chat-late" in _recents_ids(third)
+    assert "degraded" not in third
 
 
 def test_bust_profile_tree_covers_the_sidebar(client, homes, open_counts):
@@ -386,11 +405,18 @@ def test_message_storm_leaves_both_sidebar_signatures_byte_identical(
     assert _stored_signatures(slc.SIDEBAR) == assembled_sigs
     assert _stored_signatures(slc.SIDEBAR_SLICES) == slice_sigs
 
-    # Membership commit: a create writes a tombstone, the gate moves, and the row is
-    # on the very next poll (proven change -> synchronous rebuild, gate doctrine).
+    # Membership commit: a create writes a tombstone and the gate moves. t_e93030ef
+    # amended the landing here too: the noticing poll answers degraded:"stale" with
+    # the previous answer, ONE bounded leg lands (through the scheduler), and the
+    # poll after the leg carries the row. (Was: synchronous rebuild on this poll.)
     _seed(homes["worker"], "chat-late")
     after = client.get("/api/profiles/sessions/sidebar").json()
-    assert "chat-late" in _recents_ids(after)
+    assert after.get("degraded") == "stale"
+    assert "chat-late" not in _recents_ids(after)
+    assert sched.run_all() >= 1                     # the ONE bounded leg
+    settled = client.get("/api/profiles/sessions/sidebar").json()
+    assert "chat-late" in _recents_ids(settled)
+    assert "degraded" not in settled
 
 
 def test_settled_row_restamps_across_a_backstop_length_cache_hit(client, homes, open_counts, monkeypatch):

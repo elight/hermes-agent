@@ -138,6 +138,12 @@ _START_LOCK = threading.Lock()
 # Each series row is [count, sum, b0, b1, ...] with per-bucket (NON-cumulative) counts;
 # render() emits the cumulative form the Prometheus text format requires.
 _REQUEST: dict[tuple, list] = {}
+# Pre-dispatch wait per exchange (card t_e93030ef): middleware receipt → route
+# handler body entry, the lane/auth/thread-handoff leg the duration histogram
+# cannot separate from the run. Same label set, same bucket ladder (a wait that
+# blows the request budget must read on the same ruler); bumps only for routes
+# that stamp (see perf_telemetry.note_handler_start).
+_DISPATCH_WAIT: dict[tuple, list] = {}
 _STREAM_TTFB: dict[tuple, list] = {}
 _STREAM_TOTAL: dict[tuple, list] = {}
 _STREAM_FRAMES: dict[tuple, list] = {}
@@ -195,6 +201,15 @@ def observe(*, kind: str, proto: str, surface: str, op: str, ms=None, status=Non
                 with _LOCK:
                     _bump_locked(_REQUEST, (proto, surface, op, sc), BUCKETS_S, op,
                                  max(0.0, float(ms) / 1000.0))
+        elif kind == "dispatch-wait":
+            # t_e93030ef: the wait leg of one timed exchange (receipt -> handler
+            # start), sibling of the duration histogram under identical labels.
+            # It counts toward op totals like every other family (stream counts
+            # three); fold ranking already lives with that law.
+            if ms is not None:
+                with _LOCK:
+                    _bump_locked(_DISPATCH_WAIT, (proto, surface, op, sc), BUCKETS_S,
+                                 op, max(0.0, float(ms) / 1000.0))
         elif kind == "stream":
             with _LOCK:
                 key = (proto, surface, op, sc)
@@ -333,6 +348,11 @@ def render() -> str:
                     "ADR-293 round-trip latency per exchange (kind=request/error). Labels are "
                     "the complete cardinality budget: NO conn/session label — per-caller "
                     "attribution lives in the raw perf log only.", _REQUEST, BUCKETS_S, proc)
+        _hist_lines(out, "hermes_perf_dispatch_wait_seconds",
+                    "Pre-dispatch wait per timed exchange (middleware receipt -> route handler "
+                    "body entry): auth plumbing + #407 lane admission + thread handoff "
+                    "(card t_e93030ef). Bumped only by routes that stamp; the run leg is the "
+                    "request-duration family minus this wait.", _DISPATCH_WAIT, BUCKETS_S, proc)
         _hist_lines(out, "hermes_perf_stream_ttfb_seconds",
                     "ADR-293 time-to-first-byte per stream aggregate (one observation per "
                     "stream, never per frame).", _STREAM_TTFB, BUCKETS_S, proc)
@@ -550,7 +570,8 @@ def reset() -> None:
     global _FAILED, _FOLDED_OPS, _WRITE_FAILED, _fold_warned, _writer_started
     global _writer_stopped, _lock_handle, _PROC, _proc_resolved
     with _LOCK:
-        for table in (_REQUEST, _STREAM_TTFB, _STREAM_TOTAL, _STREAM_FRAMES):
+        for table in (_REQUEST, _DISPATCH_WAIT, _STREAM_TTFB, _STREAM_TOTAL,
+                      _STREAM_FRAMES):
             table.clear()
         _EVENTS.clear()
         _OP_TOTALS.clear()
