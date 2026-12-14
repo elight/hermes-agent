@@ -2039,9 +2039,11 @@ def test_enter_record_bumps_no_series(capture, metrics):
     finally:
         perf_telemetry.end_request(token)
     after = metrics.render()
+    # Sixth-label matcher per the defect-1 precedent (PR #400 round 1): the series now
+    # carries error_kind, so an exact label set must name it; status=200 counts as ok.
     assert _count(after, "hermes_perf_request_duration_seconds",
                   [("proto", "http"), ("surface", "dashboard"), ("op", "/api/x"),
-                   ("status_class", "ok")]) == 1
+                   ("status_class", "ok"), ("error_kind", "ok")]) == 1
     assert rid not in after, after
 
 
