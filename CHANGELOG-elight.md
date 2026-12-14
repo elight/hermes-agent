@@ -160,6 +160,47 @@ earlier history.
   send-as-yourself. (Card `t_4a216c7b`; PR
   [elight/hermes-reconciler#81](https://github.com/elight/hermes-reconciler/pull/81),
   merged as `4e17893758106038a1c9d463e562115aa4fe98cd` on 2026-12-14.)
+- **Monitoring: the hypervisor's own root filesystem can now page; nothing
+  could before.** The Proxmox host `vinzclortho` keeps its PVE `local` pool on
+  its own root device — the filesystem that boots the cluster, where vzdump
+  backups fail first and then PVE's own writes do — and it had zero capacity
+  coverage. The node pair `DiskFillingUp`/`DiskCritical` is built on
+  `node_filesystem_*` from node_exporter, which is deliberately not installed
+  on that boot-critical host (Evan's call, recorded in the new rule's
+  comment), and the pool pair `StoragePool*` fences `id="node/..."` rows out
+  on purpose. The metric was there all along: the PVE exporter publishes the
+  host root as `pve_disk_usage_bytes{id="node/vinzclortho"}`, which tracks host
+  `df` byte for byte. PR elight/llmbox#304 added the pair `HostRootFillingUp`
+  (warning, `for: 15m`) and `HostRootCritical` (critical, `for: 5m`) fenced on
+  `id=~"node/.+"` — the exact inverse of the pool pair, so storage rows and
+  per-guest rows stay owned by their own rules. A page arriving from both pairs
+  at once is expected and accepted while one device backs both: two truthful
+  surfaces beat one blind spot. Census at merge: 32 rules, 11 critical / 21
+  warning; `services/monitoring/README.md` moves `HostRootCritical` into the
+  interrupt list (ten → eleven) and grows the `capacity` group from 10 to 12.
+  Landing, measured: live on `.37` (the monitoring LXC) on 2026-12-11, deployer
+  ledger window 20:33–21:03 UTC (card `t_1cffe421`) — candidate built off the
+  LIVE file plus exactly the two main hunks, backup
+  `/root/prometheus/alerts.yml.bak-20261211-pre-hostrootpair-t_1cffe421`,
+  `promtool check rules` 32 → 34 SUCCESS, and `/api/v1/rules` after the reload:
+  both rules present, `health=ok`, inactive, no new active alerts. The apply
+  card `t_a518eae8` closed the loop on 2026-12-14: its pre-write diff found
+  live exactly one comment word behind main (`strata` → `engine`), so it
+  synced main's whole file and no rule moved. Re-measured for this entry:
+  llmbox `origin/main` at `296f67d7`; live `/api/v1/rules` = 34 rules with
+  `HostRootFillingUp` and `HostRootCritical` `health=ok` and inactive;
+  `/api/v1/alerts` empty; and the md5 the deployer recorded for the live file
+  (`5671a8e7…`) equals the md5 of `origin/main`'s copy of that alerts file,
+  recomputed here. Two claims this entry does NOT make: the thresholds now
+  serving are the absolute "under 5 GB free" line in plain-English wording from
+  llmbox PR #369 (merged 2026-12-13T02:48:38Z, Evan's ruling) — separate work
+  with its own trail, not counted here; and the pair's dependency is still
+  open — the series is relayed by the PVE exporter container on `llmbox`, so if
+  that relay dies these rules go blind, and the companion rule that closes that
+  failure mode is llmbox PR #397, OPEN at entry time (card `t_2faf70af`).
+  (Card `t_a518eae8`; authoring card `t_01f06f8d`; PR
+  [elight/llmbox#304](https://github.com/elight/llmbox/pull/304), merged as
+  `ffe068bec6f746edb8ad566ec2cc47052d8e8f28` on 2026-12-10.)
 
 ### Docs
 
