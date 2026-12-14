@@ -214,6 +214,15 @@ def _get_pty_active_session_files(app: FastAPI) -> dict[str, Path]:
 
 app = FastAPI(title="Hermes Agent", version=get_version_info().base_version, lifespan=app_lifespan)
 
+# Bounded fan-out lane (t_c93037b5): capped admission for the fleet-scan GETs, so a
+# saturated fan-out can never convoy the shared anyio 40-thread worker lane again
+# (RCA t_12bfd89c: 95 minutes of full stall, zero journal lines). Added FIRST =
+# innermost: the auth gates run first (unauthenticated floods cannot occupy queue
+# seats), the lane gate runs last before route dispatch.
+from hermes_cli.fanout_lane import FanoutLaneMiddleware
+
+app.add_middleware(FanoutLaneMiddleware)
+
 from hermes_cli.dashboard_auth.body_limit import AuthBodyLimitMiddleware
 
 # Register first (innermost): auth gates run before this, JSON parsing after it.
