@@ -553,3 +553,93 @@ def test_default_scheduler_lands_the_refresh_on_a_thread():
     assert wait_until(refreshed, timeout=10.0, what="background refresh thread to compute AND store")
     fresh = cache.get_or_compute(("k",), (_sig(b"v1"),), compute, signature_fn=sig_fn)
     assert fresh == {"n": 2}
+
+
+# ── peek_with_stale: the pair read for pool-deadline policy (t_c93037b5) ────
+# The fan-out deadline policy needs the within-cap stale copy that a plain fresh
+# read refuses (and peek even drops): on a saturated scan pool, re-reading is
+# convoy fuel, and the SWR cap already bounds how old the served copy can be.
+# Same rules as the SWR read path: settled change and the cap still say no.
+
+
+def test_peek_with_stale_fresh_pair_is_hit_plus_miss():
+    cache = slc.ResponseCache()
+    cache.store(("k",), (_sig(b"v1"),), {"n": 1})
+    assert cache.peek_with_stale(("k",), (_sig(b"v1"),)) == ({"n": 1}, slc.MISS)
+
+
+def test_peek_with_stale_serves_across_the_ttl_inside_the_cap_and_drops_like_peek():
+    cache = slc.ResponseCache()
+    cache.store(("k",), (_sig(b"v1"),), {"n": 1})
+    _Backdate(cache).age(("k",), slc._CACHE_TTL_SECONDS + 0.1)
+    assert cache.peek_with_stale(("k",), (_sig(b"v1"),)) == (slc.MISS, {"n": 1})
+    # peek's drop contract holds: the expired-within-cap entry is GONE after the
+    # probe, so a later sync path recomputes (the audit-drift TTL backstop —
+    # test_lost_tombstone_picked_up_at_ttl_crossing). The captured copy serves
+    # ONLY a pool DEADLINE; nothing else.
+    assert cache.peek_with_stale(("k",), (_sig(b"v1"),)) == (slc.MISS, slc.MISS)
+
+
+def test_peek_with_stale_past_the_cap_is_a_pair_of_misses_and_drops_the_entry():
+    cache = slc.ResponseCache()
+    cache.store(("k",), (_sig(b"v1"),), {"n": 1})
+    _Backdate(cache).age(("k",), 2 * slc._CACHE_TTL_SECONDS + 0.1)
+    assert cache.peek_with_stale(("k",), (_sig(b"v1"),)) == (slc.MISS, slc.MISS)
+    assert not cache._entries
+
+
+def test_peek_with_stale_respects_the_settled_change_rule():
+    cache = slc.ResponseCache()
+    cache.store(("k",), (_sig(b"v1"),), {"n": 1})
+    _Backdate(cache).age(("k",), slc._CACHE_TTL_SECONDS + 0.1)
+    assert cache.peek_with_stale(("k",), (_sig(b"v2"),)) == (slc.MISS, slc.MISS)
+
+
+def test_peek_with_stale_honours_the_ttl_zero_kill_switch(monkeypatch):
+    cache = slc.ResponseCache()
+    cache.store(("k",), (_sig(b"v1"),), {"n": 1})
+    monkeypatch.setattr(slc, "_CACHE_TTL_SECONDS", 0.0)
+    assert cache.peek_with_stale(("k",), (_sig(b"v1"),)) == (slc.MISS, slc.MISS)
+
+
+def test_peek_with_stale_none_signature_bypasses():
+    cache = slc.ResponseCache()
+    cache.store(("k",), None, {"n": 1})   # store already no-ops on None sig
+    assert cache.peek_with_stale(("k",), None) == (slc.MISS, slc.MISS)
+
+
+# ── background-refresh concurrency gauge (t_c93037b5 observability) ─────────
+
+
+def test_refresh_stats_track_inflight_kicks_and_failures(monkeypatch):
+    sched = _Scheduler(monkeypatch)
+    cache = slc.ResponseCache()
+    calls = []
+
+    def compute():
+        calls.append(1)
+        return {"n": len(calls)}
+
+    sig_fn = lambda: (_sig(b"v1"),)
+    assert slc.refresh_stats() == {"in_flight": 0, "kicked": 0, "failed": 0}
+    cache.get_or_compute(("k",), (_sig(b"v1"),), compute, signature_fn=sig_fn)
+    _Backdate(cache).age(("k",), slc._CACHE_TTL_SECONDS + 0.1)
+    cache.get_or_compute(("k",), (_sig(b"v1"),), compute, signature_fn=sig_fn)
+    # The leg is kicked (counted IN FLIGHT even before the scheduler runs it):
+    # a convoy of background scans is exactly what the lane gauges must see.
+    assert slc.refresh_stats() == {"in_flight": 1, "kicked": 1, "failed": 0}
+    sched.run_all()
+    assert slc.refresh_stats() == {"in_flight": 0, "kicked": 1, "failed": 0}
+
+    # A failing leg counts as failed and still leaves in_flight balanced. The
+    # stale read keeps answering while the boom leg fails in the background.
+    _Backdate(cache).age(("k",), slc._CACHE_TTL_SECONDS + 0.1)
+
+    def boom():
+        raise RuntimeError("refresh exploded")
+
+    served = cache.get_or_compute(("k",), (_sig(b"v1"),), boom,
+                                  signature_fn=lambda: (_sig(b"v1"),))
+    assert served == {"n": 2}
+    sched.run_all()  # runs the failing leg
+    assert slc.refresh_stats() == {"in_flight": 0, "kicked": 2, "failed": 1}
