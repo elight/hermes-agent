@@ -139,6 +139,27 @@ earlier history.
   `t_8fe6583c`; PR
   [#404](https://github.com/elight/hermes-agent/pull/404), merged as
   `0afd519a9cc9d322bf535901c7bff7b15d944cdb` on 2026-12-13.)
+- **Matrix sends wear the caller's identity.** Hand-authored Matrix
+  replies from non-default profiles went out under the shared backup
+  login (@hermes) instead of the sender's own account. Evan's approval
+  protocol reads the sender of each reply (his 👍 plus the requester's
+  own ❓ removal), so approvals broke — it fired for real in the
+  REQUESTS room on 2026-12-12 (two @hermes-wearing replies from
+  another profile confirmed at the homeserver). New
+  `shared-scripts/profile_matrix_send.py` sends, reacts and redacts
+  using the calling profile's own token only: it refuses the shared
+  `~/.hermes/.env` login for non-default callers (no fallback, and
+  `--profile` relabeling is refused too), verifies `/whoami` against
+  that file's `MATRIX_USER_ID` before posting, and audits every
+  attempt — failures included — to
+  `~/.hermes/state/matrix-sends.jsonl`. The 6-check suite is
+  mutation-checked: restoring the old shared-login fallback turns 3
+  of the 6 checks red (re-measured at the merge blob). Shared skills
+  `matrix-requests-thread-ops` and `notify-evan-matrix` go to v0.2.0:
+  their "any member token works" invitation is replaced by
+  send-as-yourself. (Card `t_4a216c7b`; PR
+  [elight/hermes-reconciler#81](https://github.com/elight/hermes-reconciler/pull/81),
+  merged as `4e17893758106038a1c9d463e562115aa4fe98cd` on 2026-12-14.)
 
 ### Docs
 
