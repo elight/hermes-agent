@@ -33,6 +33,17 @@ earlier history.
   session once. (Card `t_703a9069`; PR
   [#394](https://github.com/elight/hermes-agent/pull/394), merged as
   `23d1eb90b2c455dc2f8c8f361133622c9ab9ec8e` on 2026-12-13.)
+- **Skills: the "Eastern time in prose" outbound rule now ships from the
+  repo.** The live (hotland) copy of `skills/humanize-outbound-messages`
+  required that times in prose carry Eastern time, converted from logged UTC
+  with the zone named, never bare UTC; a verbatim-quoted log line keeps its
+  logged zone. The repo copy never received the rule (hotland drift), so
+  boxes that take their skills from the repo silently lacked it. The rule is
+  now carried into the repo and the skill's always-on list grows from three
+  rules to four (`skills/humanize-outbound-messages` 0.3.0 → 0.3.1). (Card
+  `t_d836b36e`; PR
+  [elight/hermes-reconciler#85](https://github.com/elight/hermes-reconciler/pull/85),
+  merged as `b67027a323b0193cda762c7e776b0d674f5755a8` on 2026-12-14.)
 
 ### Docs
 
