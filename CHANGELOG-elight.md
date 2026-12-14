@@ -160,6 +160,34 @@ earlier history.
   send-as-yourself. (Card `t_4a216c7b`; PR
   [elight/hermes-reconciler#81](https://github.com/elight/hermes-reconciler/pull/81),
   merged as `4e17893758106038a1c9d463e562115aa4fe98cd` on 2026-12-14.)
+- **Kanban: breaking a card into subcards now holds the links between
+  subcards to the feature-tag rule.** The rule `link` enforces since PR
+  [#382](https://github.com/elight/hermes-agent/pull/382) — a card never
+  sits under parents whose feature tags disagree — had a side door:
+  `decompose_triage_task` (`hermes_cli/kanban_db_graph.py`) wired
+  subcard-to-subcard edges with a raw `_link` and never asked. Measured on
+  a scratch board with the pre-merge `kanban_db_graph.py`: a subcard
+  listing an `alpha` and a `beta` sibling as parents was accepted and
+  landed under both tags. Each sibling edge now passes `resolve_feature`
+  inside the breakdown's one transaction, so that shape refuses the whole
+  breakdown in either parent order, naming both cards and tags, and leaves
+  nothing behind — no subcards, no links, no `decomposed` event, root
+  still in triage. Deliberately unchanged: the root still waits on every
+  subcard through an unchecked link (commented in place as the exemption),
+  so a root whose subcards carry different tags breaks down fine; a
+  subcard tagged differently from its one parent is still allowed, as
+  under `link`; and a subcard that gets no tag (none of its own, none on
+  the root) does not take its tagged sibling parent's tag the way `link`
+  would. Reach is narrow: the LLM decomposer never sets per-subcard tags
+  (its prompt forbids them and its input cleaner drops the field), and no
+  other caller in the tree outside tests passes one, so in practice the
+  refusal waits for a future caller; on 2026-12-14 no card on the four
+  live boards that carry tags sat under disagreeing parents. Two new
+  tests pin the refusal and the exemption; 34 of 34 pass in
+  `tests/hermes_cli/test_kanban_feature_tag.py` at main. (Card
+  `t_6abdbfc2`; PR
+  [#403](https://github.com/elight/hermes-agent/pull/403), merged as
+  `1f396a9abba7ea8e95bf7ab8eedb36bb4ecea35c` on 2026-12-14.)
 
 ### Docs
 
