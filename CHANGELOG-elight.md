@@ -47,7 +47,7 @@ earlier history.
   eBay's SORRY page, returned as `success: true` (the self-hosted
   Firecrawl runs without a stealth proxy; that leg is that route's
   current state, not a proxy-enabled benchmark). The caller run: 120
-  provider rows, 42 kept past the accessory drop-list, asking band min
+  provider rows, 41 kept past the accessory drop-list, asking band min
   $313.39 / median $799.89 / max $900.34, exit 0; sold comps are
   login-gated and refused by design, and the script says so. Offline
   suite 243 tests, ruff 0.9.6 clean, GitHub Actions pytest green on
