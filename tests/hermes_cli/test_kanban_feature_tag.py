@@ -1,13 +1,15 @@
 """Feature tag on kanban cards: nullable ``tasks.feature`` slug column, explicit
 create, inheritance through ``--parent`` creates and triage decomposition,
-conflicting-parents rejection, and the specifier/decomposer prompt surfaces.
+conflicting-parents rejection, the specifier/decomposer prompt surfaces, and
+the ``link`` re-check + inheritance (card t_23b58d2f).
 
-Card t_50207eb5. Every card that builds one feature carries the same short
-feature tag so code can group a feature's cards and PRs.
+Cards t_50207eb5 / t_23b58d2f. Every card that builds one feature carries the
+same short feature tag so code can group a feature's cards and PRs.
 """
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from pathlib import Path
 
@@ -309,6 +311,118 @@ def test_cli_parser_accepts_feature_flags():
     ns = kb_parser.parse_args(["list", "--feature", "changelog"])
     assert ns.feature == "changelog"
     assert kb_parser.parse_args(["create", "t"]).feature is None
+
+
+# ---------------------------------------------------------------------------
+# link: inheritance + conflicting-parent re-check (card t_23b58d2f)
+# ---------------------------------------------------------------------------
+
+def _linked_state(conn, tid):
+    """(parent ids, parsed 'linked' event payloads) for ``tid``."""
+    parents = sorted(r["parent_id"] for r in conn.execute(
+        "SELECT parent_id FROM task_links WHERE child_id = ?", (tid,)))
+    payloads = [
+        json.loads(r["payload"]) if isinstance(r["payload"], str) else r["payload"]
+        for r in conn.execute(
+            "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'linked' "
+            "ORDER BY rowid", (tid,))
+    ]
+    return parents, payloads
+
+
+def test_link_inherits_parent_feature(kanban_home):
+    with kbc.connect() as conn:
+        parent = kb.create_task(conn, title="alpha root", feature="alpha")
+        child = kb.create_task(conn, title="untagged child")
+        gated = kb.link_tasks(conn, parent, child)
+        assert gated is True  # ready child gated behind the open parent
+        # Idempotent re-link of the same edge stays fine.
+        assert kb.link_tasks(conn, parent, child) is False
+        # A card that already carries a tag keeps its own (keep-the-tag rule).
+        tagged = kb.create_task(conn, title="tagged child", feature="own")
+        kb.link_tasks(conn, parent, tagged)
+        child_task, tagged_task = kb.get_task(conn, child), kb.get_task(conn, tagged)
+        assert (child_task and child_task.feature) == "alpha"
+        assert (tagged_task and tagged_task.feature) == "own"
+        _, payloads = _linked_state(conn, child)
+        assert payloads[0].get("feature_inherited") == "alpha"
+        assert "feature_inherited" not in payloads[-1]  # re-link re-tagged nothing
+
+
+def test_link_untagged_parent_leaves_child_untagged(kanban_home):
+    with kbc.connect() as conn:
+        parent = kb.create_task(conn, title="no tag")
+        child = kb.create_task(conn, title="no tag either")
+        kb.link_tasks(conn, parent, child)
+        plain = kb.get_task(conn, child)
+    assert plain is not None and plain.feature is None
+
+
+def test_link_inherits_from_new_parent_past_untagged_parents(kanban_home):
+    """The post-link parent set decides: existing untagged parents are no
+    objection to inheriting the new parent's tag."""
+    with kbc.connect() as conn:
+        p0 = kb.create_task(conn, title="plain parent")
+        p1 = kb.create_task(conn, title="alpha root", feature="alpha")
+        child = kb.create_task(conn, title="child")
+        kb.link_tasks(conn, p0, child)
+        kb.link_tasks(conn, p1, child)
+        kid = kb.get_task(conn, child)
+    assert kid is not None and kid.feature == "alpha"
+
+
+@pytest.mark.parametrize("first,second", [("alpha", "beta"), ("beta", "alpha")])
+def test_link_conflicting_parent_refused_nothing_half_written(
+        kanban_home, first, second):
+    """link must not assemble the parent set create refuses, and the refusal
+    writes no edge, no tag and no event (both directions)."""
+    with kbc.connect() as conn:
+        p1 = kb.create_task(conn, title=f"{first} root", feature=first)
+        p2 = kb.create_task(conn, title=f"{second} root", feature=second)
+        child = kb.create_task(conn, title="shared child")
+        kb.link_tasks(conn, p1, child)  # inherits the first tag
+        before = conn.execute(
+            "SELECT status, feature FROM tasks WHERE id = ?", (child,)).fetchone()
+        with pytest.raises(ValueError, match=f"{first}.*{second}|{second}.*{first}"):
+            kb.link_tasks(conn, p2, child)
+        parents, payloads = _linked_state(conn, child)
+        after = conn.execute(
+            "SELECT status, feature FROM tasks WHERE id = ?", (child,)).fetchone()
+    assert parents == [p1]  # no edge written
+    assert (after["status"], after["feature"]) == (before["status"], before["feature"])
+    assert len(payloads) == 1 and payloads[0]["parent"] == p1
+
+
+# ---------------------------------------------------------------------------
+# Census: every published wording of the slug class states the leading rule
+# ---------------------------------------------------------------------------
+
+def test_slug_class_wordings_state_the_leading_char_rule():
+    """``_FEATURE_SLUG_RE`` requires a letter/digit first character; every
+    surface that documents the class must say so (card t_23b58d2f). Surfaces
+    are inspected as runtime objects / docs data, never by reading source."""
+    from hermes_cli import kanban_specify as ks
+    from tools.kanban_tools_schemas import KANBAN_CREATE_SCHEMA, KANBAN_LINK_SCHEMA
+
+    kanban_md = (
+        Path(__file__).resolve().parents[2]
+        / "website" / "docs" / "user-guide" / "features" / "kanban.md")
+    bullet = next(
+        (line for line in kanban_md.read_text(encoding="utf-8").splitlines()
+         if "**Feature tag**" in line), "")
+    surfaces = {
+        "normalize_feature docstring": kbg.normalize_feature.__doc__ or "",
+        "kanban.md Feature tag bullet": bullet,
+        "kanban_create tool schema": KANBAN_CREATE_SCHEMA["parameters"]["properties"]["feature"]["description"],
+        "kanban_specify prompt": ks._SYSTEM_PROMPT,
+    }
+    for label, text in surfaces.items():
+        assert "letter or digit" in text, f"{label} omits the leading-char rule"
+    # The refusal message the user actually sees states the rule too.
+    with pytest.raises(ValueError, match="letter or digit"):
+        kbg.normalize_feature("_draft")
+    # And the link tool schema advertises the enforce-in-link rule.
+    assert "different feature tags" in KANBAN_LINK_SCHEMA["description"]
 
 
 # ---------------------------------------------------------------------------
