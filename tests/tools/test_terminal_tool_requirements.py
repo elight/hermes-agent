@@ -95,12 +95,13 @@ class TestCheckFnTransientFailureSuppression:
         # Within grace of the success the expired True answers at once (stale serving,
         # 6831a1f90e4) and the re-probe rides the background refresher, not this thread.
         assert reg._check_fn_cached(flaky) is True
-        # The pinned clock makes wait_until's own timeout useless, so bound the poll
-        # by iteration count: 200 x 50 ms of real sleep.
-        waits = 0
-        while calls["n"] < 2 and waits < 200:
+        # The background refresh re-probes off-thread; the pinned clock makes
+        # wait_until's own timeout useless, so bound the poll by range(n):
+        # 200 x 50 ms of real sleep.
+        for _ in range(200):
+            if calls["n"] >= 2:
+                break
             time.sleep(0.05)
-            waits += 1
         assert calls["n"] == 2  # the background refresh actually ran the flake probe
 
     def test_persistent_failure_after_grace_is_honored(self, monkeypatch):
