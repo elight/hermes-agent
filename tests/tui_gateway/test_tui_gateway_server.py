@@ -49,6 +49,24 @@ def _threading_shim(thread_factory):
     return types.SimpleNamespace(**{**vars(threading), "Thread": thread_factory})
 
 
+def _threading_timer_shim(timer_factory):
+    """The ``threading`` namespace with ONLY ``Timer`` swapped for ``timer_factory``;
+    every other attribute stays the real thing.
+
+    Install this on the ``tui_gateway.server`` module — never on the SHARED
+    ``threading`` module (t_b38f0229 recipe, t_121ee3f4 leg for the Timer
+    family): ``setattr(server.threading, "Timer", fake)`` wrote the shared
+    module, so any unrelated Timer created elsewhere while the window was
+    open got the fake too. The grace-reap/agent-build spawns resolve
+    ``threading`` through ``server``'s globals (``method_ctx.bind_module``
+    rebinds the RPC bodies), so the namespace shim covers exactly the spawns
+    the old hijack did — and Timer is latent-class here (census 2026-12-14:
+    no knob-on hang; the telemetry listener boots via Thread, not Timer), so
+    this is hermeticity, not a hang fix.
+    """
+    return types.SimpleNamespace(**{**vars(threading), "Timer": timer_factory})
+
+
 def _inline_spawn_context_thread(target, *, name, daemon=True, args=(), kwargs=None):
     """Stand-in for ``agent.memory_provider.spawn_context_thread`` returning a
     thread that runs the body inline on the calling thread.
@@ -5022,7 +5040,7 @@ def test_ws_orphan_reap_interrupts_isolated_turn_then_reaps(monkeypatch):
     )
     server._sessions["isolated-sid"] = session
     monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 0.01)
-    monkeypatch.setattr(server.threading, "Timer", _Timer)
+    monkeypatch.setattr(server, "threading", _threading_timer_shim(_Timer))
     monkeypatch.setattr(
         server, "_load_cfg", lambda: {"dashboard": {"turn_isolation": True}}
     )
@@ -5089,7 +5107,7 @@ def test_ws_orphan_reap_spares_turn_reattached_within_grace(monkeypatch):
     )
     server._sessions["reattached-sid"] = session
     monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 0.01)
-    monkeypatch.setattr(server.threading, "Timer", _Timer)
+    monkeypatch.setattr(server, "threading", _threading_timer_shim(_Timer))
     monkeypatch.setattr(server, "_load_cfg", dict)
 
     try:
@@ -5168,7 +5186,7 @@ def test_ws_orphan_reap_defers_running_turn_for_active_delegation(monkeypatch):
     )
     server._sessions["delegating-turn"] = session
     monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 0.01)
-    monkeypatch.setattr(server.threading, "Timer", _Timer)
+    monkeypatch.setattr(server, "threading", _threading_timer_shim(_Timer))
     monkeypatch.setattr(server, "_load_cfg", dict)
     monkeypatch.setattr(
         server,
@@ -5222,7 +5240,7 @@ def test_ws_orphan_reap_interrupts_in_process_turn(monkeypatch):
     )
     server._sessions["inline-sid"] = session
     monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 0.01)
-    monkeypatch.setattr(server.threading, "Timer", _Timer)
+    monkeypatch.setattr(server, "threading", _threading_timer_shim(_Timer))
     monkeypatch.setattr(server, "_load_cfg", dict)
 
     try:
@@ -5283,7 +5301,7 @@ def test_ws_orphan_reap_releases_resume_lock_before_slow_teardown(monkeypatch):
         assert release_teardown.wait(timeout=10.0)
 
     monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 0.01)
-    monkeypatch.setattr(server.threading, "Timer", _Timer)
+    monkeypatch.setattr(server, "threading", _threading_timer_shim(_Timer))
     monkeypatch.setattr(server, "_teardown_session", _slow_teardown)
     # The reap's delegation check reads the session row from the launch store; open that handle
     # before the timer fires so the wait below measures lock release, not a cold state.db open.
@@ -5326,7 +5344,7 @@ def test_ws_orphan_reap_reschedules_while_mid_turn_then_reaps(monkeypatch):
             return None
 
     monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 0.01)
-    monkeypatch.setattr(server.threading, "Timer", _Timer)
+    monkeypatch.setattr(server, "threading", _threading_timer_shim(_Timer))
     monkeypatch.setattr(
         server,
         "_teardown_session",
@@ -5374,7 +5392,7 @@ def test_ws_orphan_reap_waits_for_active_delegation_then_reaps(monkeypatch):
             return None
 
     monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 0.01)
-    monkeypatch.setattr(server.threading, "Timer", _Timer)
+    monkeypatch.setattr(server, "threading", _threading_timer_shim(_Timer))
     monkeypatch.setattr(
         server,
         "_teardown_session",
@@ -5431,7 +5449,7 @@ def test_ws_orphan_reap_retries_when_delegation_lookup_fails(monkeypatch):
         raise RuntimeError("delegation registry unavailable")
 
     monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 0.01)
-    monkeypatch.setattr(server.threading, "Timer", _Timer)
+    monkeypatch.setattr(server, "threading", _threading_timer_shim(_Timer))
     monkeypatch.setattr(
         async_delegation, "has_live_for_session", _raise_lookup_error
     )
@@ -5668,7 +5686,7 @@ def test_resume_rebind_cancels_pending_ws_orphan_reap(monkeypatch):
             return True
 
     monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 0.01)
-    monkeypatch.setattr(server.threading, "Timer", _Timer)
+    monkeypatch.setattr(server, "threading", _threading_timer_shim(_Timer))
     session = _session(transport=server._detached_ws_transport, running=False)
     server._sessions["cancel-sid"] = session
 
@@ -5700,7 +5718,7 @@ def test_claim_or_reuse_live_winner_cancels_pending_reap(monkeypatch):
             cancelled.append(self)
 
     monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 0.01)
-    monkeypatch.setattr(server.threading, "Timer", _Timer)
+    monkeypatch.setattr(server, "threading", _threading_timer_shim(_Timer))
     agent = types.SimpleNamespace(session_id="stored-claim")
     winner = _session(
         agent=agent,
@@ -5758,7 +5776,7 @@ def test_superseded_runtime_finalized_without_reclaimed_broadcast(monkeypatch):
             cancelled.append(self)
 
     monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 0.01)
-    monkeypatch.setattr(server.threading, "Timer", _Timer)
+    monkeypatch.setattr(server, "threading", _threading_timer_shim(_Timer))
     monkeypatch.setattr(
         server,
         "_broadcast_global_event",
@@ -5836,7 +5854,7 @@ def test_lazy_unpersisted_resume_rebinds_transport_and_cancels_reap(monkeypatch)
 
     live_transport = _LiveTransport()
     monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 0.01)
-    monkeypatch.setattr(server.threading, "Timer", _Timer)
+    monkeypatch.setattr(server, "threading", _threading_timer_shim(_Timer))
     monkeypatch.setattr(server, "current_transport", lambda: live_transport)
     # sessions.get/get_by_title miss -> forces the unpersisted branch
     monkeypatch.setattr(server, "_get_db", lambda: _ResumeStore())
@@ -5889,7 +5907,7 @@ def test_ws_orphan_reap_still_fires_when_never_resumed(monkeypatch):
             return None
 
     monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 0.01)
-    monkeypatch.setattr(server.threading, "Timer", _Timer)
+    monkeypatch.setattr(server, "threading", _threading_timer_shim(_Timer))
     monkeypatch.setattr(
         server,
         "_teardown_popped_session",
@@ -5935,7 +5953,7 @@ def test_ws_orphan_reap_spares_detached_session_with_running_async_delegation(mo
             return {"id": "sess_bg", "source": "desktop"}
 
     monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 0.01)
-    monkeypatch.setattr(server.threading, "Timer", _Timer)
+    monkeypatch.setattr(server, "threading", _threading_timer_shim(_Timer))
     monkeypatch.setattr(server, "_get_db", lambda: _DB())
     monkeypatch.setattr(
         server,
@@ -6003,7 +6021,7 @@ def test_ws_orphan_reap_disabled_when_grace_zero(monkeypatch):
             pass
 
     monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 0.0)
-    monkeypatch.setattr(server.threading, "Timer", _Timer)
+    monkeypatch.setattr(server, "threading", _threading_timer_shim(_Timer))
     server._schedule_ws_orphan_reap("any-sid")
     assert fired["timer"] is False
 
@@ -6046,7 +6064,7 @@ def test_ws_orphan_reap_defers_running_turn_with_fresh_activity(monkeypatch):
     server._sessions["fresh-sid"] = session
     monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 0.01)
     monkeypatch.setattr(server, "_WS_ORPHAN_ACTIVITY_STALE_S", 300.0)
-    monkeypatch.setattr(server.threading, "Timer", _Timer)
+    monkeypatch.setattr(server, "threading", _threading_timer_shim(_Timer))
     monkeypatch.setattr(server, "_load_cfg", dict)
     monkeypatch.setattr(
         server,
@@ -6112,7 +6130,7 @@ def test_ws_orphan_activity_gate_zero_restores_interrupt_at_grace(monkeypatch):
     server._sessions["optout-sid"] = session
     monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 0.01)
     monkeypatch.setattr(server, "_WS_ORPHAN_ACTIVITY_STALE_S", 0.0)
-    monkeypatch.setattr(server.threading, "Timer", _Timer)
+    monkeypatch.setattr(server, "threading", _threading_timer_shim(_Timer))
     monkeypatch.setattr(server, "_load_cfg", dict)
 
     try:
@@ -8165,9 +8183,11 @@ def test_run_prompt_submit_prefers_origin_ui_session_id(monkeypatch, tmp_path):
     monkeypatch.setattr(server, "_get_db", lambda: _FakeDB())
     monkeypatch.setattr(server, "_start_agent_build", lambda *a, **k: None)
     monkeypatch.setattr(
-        server.threading,
-        "Timer",
-        lambda *a, **k: types.SimpleNamespace(daemon=False, start=lambda: None),
+        server,
+        "threading",
+        _threading_timer_shim(
+            lambda *a, **k: types.SimpleNamespace(daemon=False, start=lambda: None)
+        ),
     )
 
     resp = server.handle_request(
