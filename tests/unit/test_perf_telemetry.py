@@ -493,6 +493,26 @@ def test_error_kind_is_never_the_exact_wire_code(capture, metrics):
     assert "4007" not in metrics.render()
 
 
+def test_junk_err_code_is_ignored_not_raised(capture, metrics):
+    # Defect 4 (review round 2): the err_code branch compared its input RAW, and
+    # error_kind_for is called ABOVE emit()'s never-raise try — an envelope's `code`
+    # is client-influenced, so a str/list/bytes code raised TypeError out of the
+    # function whose docstring says "Never raises". The branch now mirrors
+    # _err_code_of's strict-int gate: a non-int (or bool) code casts no vote, the
+    # class derives from `status`, and no shape raises or mints a seventh label.
+    for junk in ("4007", [4007], b"4007", {"code": 4007}, 4007.0, True, False):
+        perf_telemetry.emit(proto="ws", surface="tui_gateway.rpc", op="session.resume",
+                            conn="pid1", ms=1.0, status="error", err_code=junk)
+    lines = capture.lines()
+    assert len(lines) == 7, lines  # every junk shape recorded: nothing raised
+    # The word status decides, exactly as if no code arrived; the junk code itself
+    # still rides the raw line (raw-only doctrine — forensics keep the bytes).
+    assert {_kind_of(ln) for ln in lines} == {"crash"}, lines
+    assert all("err_code=" in ln for ln in lines), lines
+    kinds = set(re.findall(r'error_kind="([^"]*)"', metrics.render()))
+    assert kinds == {"crash"} and kinds <= set(perf_metrics.ERROR_KINDS), kinds
+
+
 def test_real_pool_refusal_and_crash_report_different_kinds(monkeypatch, capture):
     # Wiring receipt through the REAL pool seam: rpc_dispatch's worker writes the reply and
     # closes the record, so both classes must survive the thread hop — the resume incident

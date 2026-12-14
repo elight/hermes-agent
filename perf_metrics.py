@@ -224,19 +224,29 @@ def error_kind_for(status, err_code=None) -> str:
     function must stay callable below it (the same shadowing the parameter would put on
     a bare ``error_kind`` name).
 
-    The wire code wins when present (an RPC envelope's error class is stated, never
-    guessed); otherwise a numeric status reads through the HTTP table and a word status
+    The wire code wins when present as a strict int (an RPC envelope's error class is
+    stated, never guessed); a non-int or bool code is not a wire code and is IGNORED —
+    the gate mirrors ``_err_code_of``, because the envelope's ``code`` is client-
+    influenced and this function is called ABOVE ``emit``'s never-raise try, so no
+    input shape may raise out of the seam that measures the reply. Otherwise a numeric
+    status reads through the HTTP table and a word status
     through the relay/middleware words (``ok``/``timeout``/``peer_gone`` verbatim,
     anything else — the bare ``error`` an exception at the seam produces — as ``crash``).
     A ``None`` status is the absence of a failure signal: ok, the status_class doctrine.
     Total function: the result is always one of :data:`ERROR_KINDS`.
     """
     if err_code is not None:
-        if err_code in _WIRE_INVALID:
-            return "invalid"
-        if err_code in _WIRE_CRASH or err_code < 0:
-            return "crash"
-        return "refusal"
+        # Strict int gate (t_640f07b4 review round 2, defect 4): a str/list/bytes code
+        # compared raw below raised TypeError past emit()'s boundary; bool is excluded
+        # exactly as in _err_code_of (Python ints include bool; bool is never a code).
+        # An ignored non-int code reads like "no envelope code": the class derives
+        # from ``status`` below. Answers for real int codes are unchanged.
+        if isinstance(err_code, int) and not isinstance(err_code, bool):
+            if err_code in _WIRE_INVALID:
+                return "invalid"
+            if err_code in _WIRE_CRASH or err_code < 0:
+                return "crash"
+            return "refusal"
     if status is None:
         return "ok"
     # Words resolve by membership BEFORE any int attempt: the dominant happy path is
