@@ -548,4 +548,5 @@ __all__ = [
     "rollback_section",
     "summarize_pull",
     "verdict_from_comments",
+    "verdict_from_first_line",
 ]
