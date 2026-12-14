@@ -279,6 +279,7 @@ def test_first_telemetry_emit_inside_the_turn_settles_instead_of_hanging(
     bailed). Knob and first-emit are FORCED so CI catches a reintroduction even
     though the Woodpecker env runs with the knob off.
     """
+    import perf_metrics
     import perf_telemetry
 
     mod, _default_db, home = gateway
@@ -286,6 +287,11 @@ def test_first_telemetry_emit_inside_the_turn_settles_instead_of_hanging(
     monkeypatch.setattr(perf_telemetry, "ENABLED", True)
     monkeypatch.setattr(perf_telemetry, "_installed", False)
     monkeypatch.setattr(perf_telemetry, "_EMIT_FAILED", 0)
+    # A process that is neither monitored daemon gets NO raw writer (t_6dc30213), and
+    # pytest's argv is not a daemon argv. Boot the gateway identity so install() can
+    # succeed — the _installed pin below asks "did emit reach install()", which is
+    # only meaningful when install is allowed to run.
+    monkeypatch.setattr(perf_metrics, "resolve_identity", lambda: "gateway")
 
     _seed(home, "20261204_000007_g", "first default chat")
     _seed(home, "20261204_000008_h", "second default chat")
