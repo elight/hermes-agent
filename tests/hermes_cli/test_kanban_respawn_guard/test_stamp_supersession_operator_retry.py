@@ -1,9 +1,14 @@
-"""The respawn guard's ``blocker_auth`` evidence (``hermes_cli.kanban_db_respawn_guard``).
+"""Upstream's two blocker_auth evidence pins, ported into the fork's split (t_2e675bba).
 
-A quota/auth ``tasks.last_failure_error`` stamp left by an older run must not park a card a newer
-run superseded (#119070; live write-up shimpeiws/hermes-setup#545), and clearing the stamp stays
-the operator's retry. Cooldown order, the ``crashed`` exclusion and the curated pattern live in
-``test_kanban_db.py``.
+The whole-tip fold landed upstream's monolith ``tests/hermes_cli/
+test_kanban_respawn_guard.py`` beside the fork's split package (t_b13a4839) —
+same basename, pytest import collision. The package owns the suite (it carries
+the supersession + deployer-seat islands); these are the two upstream pins the
+package did not already carry: a ``blocked`` latest run superseding the stamp
+(the fork supersession matrix covered completed/review_requested/
+changes_requested) and ``unblock_task`` clearing the stamp as the operator's
+retry (#119070; shimpeiws/hermes-setup#545). The monolith was deleted; its
+``review_requested`` half duplicates ``test_stale_auth_stamp_superseded_by_later_run``.
 """
 
 from __future__ import annotations
@@ -44,12 +49,14 @@ def test_respawn_guard_ignores_stale_stamp_after_later_run(kanban_home):
     park the card once a later run ended without that diagnosis.
 
     The stamp is written only on failures and cleared only on success, an
-    unblock, a manual reclaim, ``assign_task`` to another profile or a board transfer, so a run that ends
-    ``blocked`` (observation timeout) or ``review_requested`` leaves the stale
-    quota string behind.
-    Judging the stamp instead of the latest run's own ``error`` parked ready
-    cards forever — observed live in shimpeiws/hermes-setup#545 and the same
-    wedge as upstream #119070 in the review lane.
+    unblock, a manual reclaim, ``assign_task`` to another profile or a board
+    transfer, so a run that ends ``blocked`` (observation timeout) leaves the
+    stale quota string behind. Judging the stamp instead of the latest run's
+    own ``error`` parked ready cards forever — observed live in
+    shimpeiws/hermes-setup#545 and the same wedge as upstream #119070 in the
+    review lane. (The review-lane half of this upstream case is pinned by
+    ``test_stale_auth_stamp_superseded_by_later_run``; kept here verbatim in
+    shape for the ``blocked`` leg.)
     """
     with kbc.connect() as conn:
         stale_stamp = "pid 1 exited rate-limited (quota wall) — requeued"
