@@ -65,6 +65,7 @@ _REQ = {"profile_name": "p", "home": "/nonexistent-home", "scoped": {},
 def _pool_off_by_default(monkeypatch):
     """No test spawns real worker processes unless it opts in explicitly."""
     monkeypatch.setattr(pool, "_KILL_SWITCH", False)
+    pool.reset_stats()
 
 
 # ---------------------------------------------------------------------------
@@ -119,14 +120,18 @@ def test_all_misses_are_submitted_before_any_result_is_awaited(monkeypatch):
 # everything back AND is dropped so the next call rebuilds.
 # ---------------------------------------------------------------------------
 
-def test_per_entry_timeout_falls_back_only_for_that_entry(monkeypatch):
+def test_per_entry_timeout_is_the_deadline_sentinel_only_for_that_entry(monkeypatch):
+    # t_c93037b5 deadline policy: a collect DEADLINE is told apart from a broken
+    # pool, because the caller must degrade (stale/partial) instead of paying a
+    # synchronous fleet re-read — the convoy fuel of the 2026-12-12 stall.
     futures = [
         _StubFuture(raises=TimeoutError()),
         _StubFuture(value={"status": "ok"}),
     ]
     monkeypatch.setattr(pool, "_KILL_SWITCH", True)
     monkeypatch.setattr(pool, "_get_executor", lambda: _FakeExecutor(futures))
-    assert pool.scan_slices([_REQ, _REQ]) == [None, {"status": "ok"}]
+    assert pool.scan_slices([_REQ, _REQ]) == [pool.DEADLINE, {"status": "ok"}]
+    assert pool.stats()["deadline_hits"] == 1
 
 
 def test_broken_pool_falls_back_everything_and_is_dropped(monkeypatch):
