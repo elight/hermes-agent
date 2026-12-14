@@ -703,9 +703,13 @@ class WebSocketRelayTransport:
             await self._send(frame)
             frame_sent = True
             result = await asyncio.wait_for(fut, timeout=self._outbound_timeout_s)
+            # error_kind (card t_640f07b4): the connector ANSWERED success:False — that is
+            # a refusal by the peer, not our crash; the timeout word below derives itself.
+            answered_ok = isinstance(result, dict) and result.get("success", True)
             perf_telemetry.finish_relay(
                 _t_perf, self, action,
-                "ok" if isinstance(result, dict) and result.get("success", True) else "error")
+                "ok" if answered_ok else "error",
+                error_kind=None if answered_ok else "refusal")
             return result
         except TimeoutError:
             # AMBIGUOUS by contract: the frame reached the wire and only the ack is
@@ -720,7 +724,10 @@ class WebSocketRelayTransport:
             # FUTURE (disconnect failing pending mid-flight) = frame sent, outcome
             # unknown -> ambiguous. CancelledError still propagates (BaseException).
             logger.debug("relay outbound send failed", exc_info=True)
-            perf_telemetry.finish_relay(_t_perf, self, action, "error")
+            # error_kind: an exception here is OUR side of the connection dying (closed
+            # transport, dead socket) — the peer is gone; nothing of ours crashed.
+            perf_telemetry.finish_relay(_t_perf, self, action, "error",
+                                        error_kind="peer_gone")
             result: dict[str, Any] = {"success": False, "error": f"relay send failed: {exc}"}
             if frame_sent:
                 result["ambiguous"] = True

@@ -10,11 +10,11 @@ accounting (the ADR's named cost baseline; escalate above it, never silently re-
 
 The two artefacts stay two products ON PURPOSE: the raw log carries ``conn`` (per-caller
 attribution); the metrics deliberately have NO conn/session label. Cardinality is the
-contract — labels are exactly ``proto``/``surface``/``op``/``status_class``/``proc``,
-buckets are fixed at 1 ms..300 s (never deployment-configurable; ceiling raised from
-30 s by the 2026-12-13 ADR-293 amendment), and above ``_OP_CAP``
-distinct ops the tail folds into ``op="unmatched"`` (top ops kept by count) with ONE
-WARN. Sustained "unmatched" traffic means op normalization failed — fix normalization,
+contract — labels are exactly ``proto``/``surface``/``op``/``status_class``/``error_kind``/
+``proc``, buckets are fixed at 1 ms..300 s (never deployment-configurable; ceiling raised
+from 30 s by the 2026-12-13 ADR-293 amendment), and above ``_OP_CAP`` distinct ops the
+tail folds into ``op="unmatched"`` (top ops kept by count) with ONE WARN. Sustained
+"unmatched" traffic means op normalization failed — fix normalization,
 never the cap. ``proc`` has 2 values and doubles the worst-case series count (see
 ``_OP_CAP``; ADR-293's label contract carries ``proc`` since 2026-12-11, t_e6042319).
 
@@ -176,28 +176,140 @@ def status_class(status) -> str:
         return "ok" if str(status).strip().lower() == "ok" else "error"
 
 
+# ── error_kind (card t_640f07b4, plan D of the 2026-12-13 telemetry audit) ───
+# status_class answers DID THE SERVER COMPLETE the exchange; it cannot tell a refusal
+# from a crash from a give-up, and the 2026-12-13 resume incident (168 errors/3 h) died
+# on exactly that. error_kind answers WHAT THE EXCHANGE SAID, orthogonally: an HTTP 404
+# is a completed exchange (status_class=ok) that REFUSED (error_kind=refusal).
+# The six values are the whole contract (the card's ruling — there is no seventh bucket,
+# so EVERY input maps into one of them and a hostile or malformed reply can never mint
+# a series). Worst case the label multiplies the error dimension by <=6: the audit's
+# capacity math says ~+4k series on 30,569 head — fine. The exact wire code never
+# becomes a label (unbounded values do not touch Prometheus); it rides the raw line.
+ERROR_KINDS = ("ok", "refusal", "crash", "invalid", "timeout", "peer_gone")
+
+# JSON-RPC protocol-shape codes: the REQUEST was malformed or unknown (-32700 parse,
+# -32600 invalid request, -32601 method not found, -32602 invalid params).
+_WIRE_INVALID = frozenset({-32700, -32600, -32601, -32602})
+# Crash wraps: both dispatch boundaries wrap an escaping exception — the ws inline lane
+# answers -32603 (ws.py ``_error(-32603, ...)``), the pool lane -32000 (rpc_dispatch's
+# ``run()`` handler wrapper). Any other NEGATIVE code sits in JSON-RPC's reserved
+# server-error range and reads crash until proven otherwise; POSITIVE codes are the
+# application's own contract codes — AuthorityRefusal reasons ride as 4xxx/5xxx
+# (4007 not-found, 4130 too-large, 4132 kanban, 5035 draining) and read refusal.
+_WIRE_CRASH = frozenset({-32603, -32000})
+# HTTP has no error envelope; the status code is the only signal the perf middleware
+# sees. 503 is the dashboard's OWN refusal answer (web_server_sessions maps
+# runtime_draining/storage_unavailable to it); 408/504 timed out; 499 is the reserved
+# client-hangup code; 400/422 are malformed request bodies; every OTHER 4xx (401/403/
+# 404/409/429 ...) is the server refusing a well-formed request — including the 403/404
+# the dashboard mirrors from AuthorityRefusal permission_denied/not_found. Any 5xx not
+# named above (500, 502, 599) is a fault.
+_HTTP_TIMEOUT = frozenset({408, 504})
+_HTTP_PEER_GONE = frozenset({499})
+_HTTP_INVALID = frozenset({400, 422})
+_HTTP_REFUSAL_5XX = frozenset({503})
+# Relay/middleware word statuses. The shapes that reach the hot path are spelled out
+# (incl. the bare ``error`` an exception at the seam produces) so the always-on
+# observe() leg resolves them by ONE dict hit; any other non-numeric word still
+# reads crash below (totality: unmapped and unparseable is a fault).
+_WORD_KINDS = {"ok": "ok", "timeout": "timeout", "peer_gone": "peer_gone",
+               "error": "crash"}
+
+
+def error_kind_for(status, err_code=None) -> str:
+    """``status`` + optional JSON-RPC wire code -> the bounded ``error_kind`` label.
+
+    Named ``_for`` because ``observe`` takes an ``error_kind`` PARAMETER and a module
+    function must stay callable below it (the same shadowing the parameter would put on
+    a bare ``error_kind`` name).
+
+    The wire code wins when present as a strict int (an RPC envelope's error class is
+    stated, never guessed); a non-int or bool code is not a wire code and is IGNORED —
+    the gate mirrors ``_err_code_of``, because the envelope's ``code`` is client-
+    influenced and this function is called ABOVE ``emit``'s never-raise try, so no
+    input shape may raise out of the seam that measures the reply. Otherwise a numeric
+    status reads through the HTTP table and a word status
+    through the relay/middleware words (``ok``/``timeout``/``peer_gone`` verbatim,
+    anything else — the bare ``error`` an exception at the seam produces — as ``crash``).
+    A ``None`` status is the absence of a failure signal: ok, the status_class doctrine.
+    Total function: the result is always one of :data:`ERROR_KINDS`.
+    """
+    if err_code is not None:
+        # Strict int gate (t_640f07b4 review round 2, defect 4): a str/list/bytes code
+        # compared raw below raised TypeError past emit()'s boundary; bool is excluded
+        # exactly as in _err_code_of (Python ints include bool; bool is never a code).
+        # An ignored non-int code reads like "no envelope code": the class derives
+        # from ``status`` below. Answers for real int codes are unchanged.
+        if isinstance(err_code, int) and not isinstance(err_code, bool):
+            if err_code in _WIRE_INVALID:
+                return "invalid"
+            if err_code in _WIRE_CRASH or err_code < 0:
+                return "crash"
+            return "refusal"
+    if status is None:
+        return "ok"
+    # Words resolve by membership BEFORE any int attempt: the dominant happy path is
+    # a word ("ok" on ws/pool/relay/stream), and exception control flow on it measured
+    # +53% on the always-on observe() hot path (review t_640f07b4 round 1). Plain ints
+    # skip the str round-trip (the numeric lanes get faster than int-first); bool is
+    # excluded because Python bools are ints but never a status, and the unmapped-word
+    # answers (crash) must not move. Answers are identical to the int-first shape:
+    # int() never accepts the dict words, and str/strip/lower never turns a parseable
+    # number into one.
+    if isinstance(status, int) and not isinstance(status, bool):
+        code = status
+    else:
+        word = str(status).strip().lower()
+        kind = _WORD_KINDS.get(word)
+        if kind is not None:
+            return kind
+        try:
+            code = int(word)
+        except (TypeError, ValueError):
+            return "crash"
+    if code < 400:
+        return "ok"
+    if code in _HTTP_TIMEOUT:
+        return "timeout"
+    if code in _HTTP_PEER_GONE:
+        return "peer_gone"
+    if code in _HTTP_REFUSAL_5XX:
+        return "refusal"
+    if code >= 500:
+        return "crash"
+    if code in _HTTP_INVALID:
+        return "invalid"
+    return "refusal"
+
+
 # ── increments (all never raise; counted on failure) ─────────────────────────
 
 
 def observe(*, kind: str, proto: str, surface: str, op: str, ms=None, status=None,
-            ttfb_ms=None, frames=None) -> None:
+            ttfb_ms=None, frames=None, error_kind=None) -> None:
     """One dispatch from ``perf_telemetry.emit`` — the shared completion choke point.
 
     kind=request|error -> the request-duration histogram (when a duration exists);
     kind=stream -> the three stream families, ONE observation per aggregate (Decision 2);
     kind=event-count -> the events counter. Unknown kinds are ignored (never a new series).
+
+    ``error_kind`` is the bounded class from ``perf_telemetry.emit`` (clamped: a value
+    outside ``ERROR_KINDS`` — caller bug or attack — is DERIVED from status instead, so
+    no input can mint a seventh label value). Events carry no status and no kind label.
     """
     global _FAILED
     try:
         sc = status_class(status)
+        ek = error_kind if error_kind in ERROR_KINDS else error_kind_for(status)
         if kind in ("request", "error"):
             if ms is not None:
                 with _LOCK:
-                    _bump_locked(_REQUEST, (proto, surface, op, sc), BUCKETS_S, op,
+                    _bump_locked(_REQUEST, (proto, surface, op, sc, ek), BUCKETS_S, op,
                                  max(0.0, float(ms) / 1000.0))
         elif kind == "stream":
             with _LOCK:
-                key = (proto, surface, op, sc)
+                key = (proto, surface, op, sc, ek)
                 if ms is not None:
                     _bump_locked(_STREAM_TOTAL, key, BUCKETS_S, op,
                                  max(0.0, float(ms) / 1000.0))
@@ -301,7 +413,7 @@ def _hist_lines(out: list, family: str, help_text: str, table: dict, buckets: tu
     out.append(f"# TYPE {family} histogram")
     for key in sorted(table):
         row = table[key]
-        labels = dict(zip(("proto", "surface", "op", "status_class", "proc"),
+        labels = dict(zip(("proto", "surface", "op", "status_class", "error_kind", "proc"),
                           key + (proc,)))
         base = ",".join(f'{name}="{_esc(value)}"' for name, value in labels.items())
         cumulative = 0

@@ -348,15 +348,29 @@ def note_request_enter(req: Any, transport: Any = None, *, proto: str | None = N
 
 
 def emit(*, proto: str, surface: str, op: str, conn: str, kind: str = "request",
-         ms: float | None = None, status: Any = None, **extra: Any) -> None:
+         ms: float | None = None, status: Any = None, error_kind: str | None = None,
+         **extra: Any) -> None:
     """Record one completed exchange: ALWAYS bumps the metrics registry (Decision 7),
     then writes the raw log record when the knob is on. Never raises: telemetry must
-    not break the reply it measures."""
+    not break the reply it measures.
+
+    ``error_kind`` (card t_640f07b4): the bounded class of the outcome — ok/refusal/
+    crash/invalid/timeout/peer_gone, nothing else. A caller that KNOWS (the relay seam
+    can tell a dead socket from a refused action) passes it; everyone else gets the
+    derivation from ``status`` + the raw envelope's ``err_code`` (never the code itself:
+    unbounded values do not reach Prometheus). Records without a status at all (event-
+    count notifications) carry no class — there is nothing to have said.
+    """
     # ADR-293 Decision 7: the always-on half joins HERE, above the ENABLED check —
     # the knob gates the log RECORD only. observe() swallows its own errors.
+    if status is not None or error_kind is not None:
+        if error_kind not in perf_metrics.ERROR_KINDS:
+            error_kind = perf_metrics.error_kind_for(status, extra.get("err_code"))
+    else:
+        error_kind = None  # event-count notification: no outcome, no class
     perf_metrics.observe(kind=kind, proto=proto, surface=surface, op=op, ms=ms,
                          status=status, ttfb_ms=extra.get("ttfb_ms"),
-                         frames=extra.get("frames"))
+                         frames=extra.get("frames"), error_kind=error_kind)
     if not ENABLED:
         return
     try:
@@ -375,6 +389,8 @@ def emit(*, proto: str, surface: str, op: str, conn: str, kind: str = "request",
         parts.append(f"kind={kind}")
         if status is not None:
             parts.append(f"status={_value(status)}")
+        if error_kind is not None:
+            parts.append(f"error_kind={error_kind}")  # bounded set: no quoting path needed
         for key, val in extra.items():
             if val is not None:
                 parts.append(f"{key}={_value(val)}")
@@ -457,7 +473,8 @@ def _err_code_of(resp: Any) -> int | None:
     -32603 ...), and card t_af61cac4 proved an error burst is unattributable without it.
     Strict int, bool excluded (Python ints include bool; bool is never a code): a string
     code or a flat-string error leaves the record class-unnamed rather than inventing one.
-    Raw-log field only — the metrics label set stays the ADR-293 five.
+    Raw-log field only — the code is unbounded, the label set stays the bounded six
+    (proto/surface/op/status_class/error_kind/proc; ADR-293 + t_640f07b4).
     """
     if isinstance(resp, dict) and isinstance(resp.get("error"), dict):
         code = resp["error"].get("code")
@@ -620,19 +637,24 @@ def finish_http(t0: float | None, *, surface: str, path: str, route: str | None,
          ms=(time.monotonic() - t0) * 1000.0, status=status)
 
 
-def finish_relay(t0: float | None, transport: Any, action: Any, status: str) -> None:
+def finish_relay(t0: float | None, transport: Any, action: Any, status: str,
+                 error_kind: str | None = None) -> None:
     """Relay outbound round trip settled (send stamp → future resolve / timeout / failure).
 
     Takes the raw ``action``/transport so field work (op extraction, conn tag) happens
     strictly inside this helper — after the ``t0 is None`` opt-out — keeping the hook site
     to one cheap call on the send path.
+
+    ``error_kind`` names the outcome the WORD cannot distinguish (card t_640f07b4): the
+    send site knows whether the connector ANSWERED failure (refusal), the socket died
+    mid-flight (peer_gone), or the ack never came (the ``timeout`` word derives itself).
     """
     if t0 is None:
         return
     op = str(action.get("op") or "<no-op>") if isinstance(action, dict) else "<no-op>"
     conn = f"{getattr(transport, '_platform', '?')}:{getattr(transport, '_bot_id', '?')}"
     emit(proto="relay", surface="relay", op=op, conn=conn,
-         ms=(time.monotonic() - t0) * 1000.0, status=status)
+         ms=(time.monotonic() - t0) * 1000.0, status=status, error_kind=error_kind)
 
 
 def finish_stream(t0: float | None, *, proto: str, surface: str, op: str, conn: str,
