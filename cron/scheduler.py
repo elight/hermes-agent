@@ -2111,7 +2111,15 @@ def _run_with_engine_wake_retry(
             agent, prompt, job, job_id, job_name, task_id, cancel_event,
             worker_state=worker_state,
         )
-        return result, _final_response_from_result(result, job_id, job_name, AIAgent)
+        try:
+            return result, _final_response_from_result(result, job_id, job_name, AIAgent)
+        except BaseException as exc:
+            # The executed run's dict must survive the result-verdict raise: run_job's
+            # except leg books the usage-audit row (token counts) and classifies
+            # transient retries from it (upstream #138160 turn-verdict contract —
+            # raising inside the wrapper used to hide the run from that leg).
+            exc.hermes_run_result = result
+            raise
 
     # A cancel observed between attempts must not sit out another backoff.
     stop = cancel_event.is_set if cancel_event is not None else None
@@ -2612,6 +2620,10 @@ def run_job(
         from storage_user_copy import error_type_name
         error_msg = f"{error_type_name(e)}: {e!s}"
         logger.exception("Job '%s' failed: %s", job_name, error_msg)
+        # The engine-wake wrapper raises the result verdict after the run completed and
+        # carries the run's dict on the exception; adopt it so the audit row and the
+        # retry classification below see the executed run, not the pre-try placeholder.
+        result = getattr(e, "hermes_run_result", result)
         # Bounded automatic re-runs (cron/unreachable_retry.py): flag failures proven
         # side-effect-free (model never reached, or session storage locked before any
         # tool ran) so bookkeeping can re-run instead of waiting a full period.
