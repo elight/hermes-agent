@@ -206,6 +206,12 @@ _HTTP_TIMEOUT = frozenset({408, 504})
 _HTTP_PEER_GONE = frozenset({499})
 _HTTP_INVALID = frozenset({400, 422})
 _HTTP_REFUSAL_5XX = frozenset({503})
+# Relay/middleware word statuses. The shapes that reach the hot path are spelled out
+# (incl. the bare ``error`` an exception at the seam produces) so the always-on
+# observe() leg resolves them by ONE dict hit; any other non-numeric word still
+# reads crash below (totality: unmapped and unparseable is a fault).
+_WORD_KINDS = {"ok": "ok", "timeout": "timeout", "peer_gone": "peer_gone",
+               "error": "crash"}
 
 
 def error_kind_for(status, err_code=None) -> str:
@@ -230,13 +236,25 @@ def error_kind_for(status, err_code=None) -> str:
         return "refusal"
     if status is None:
         return "ok"
-    try:
-        code = int(str(status))
-    except (TypeError, ValueError):
+    # Words resolve by membership BEFORE any int attempt: the dominant happy path is
+    # a word ("ok" on ws/pool/relay/stream), and exception control flow on it measured
+    # +53% on the always-on observe() hot path (review t_640f07b4 round 1). Plain ints
+    # skip the str round-trip (the numeric lanes get faster than int-first); bool is
+    # excluded because Python bools are ints but never a status, and the unmapped-word
+    # answers (crash) must not move. Answers are identical to the int-first shape:
+    # int() never accepts the dict words, and str/strip/lower never turns a parseable
+    # number into one.
+    if isinstance(status, int) and not isinstance(status, bool):
+        code = status
+    else:
         word = str(status).strip().lower()
-        if word in ("ok", "timeout", "peer_gone"):
-            return word
-        return "crash"
+        kind = _WORD_KINDS.get(word)
+        if kind is not None:
+            return kind
+        try:
+            code = int(word)
+        except (TypeError, ValueError):
+            return "crash"
     if code < 400:
         return "ok"
     if code in _HTTP_TIMEOUT:

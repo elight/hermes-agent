@@ -637,7 +637,7 @@ def test_session_id_value_is_capped_at_128_chars(capture):
 def test_session_id_stays_off_the_always_on_metrics_half(capture, monkeypatch):
     # ADR-293 Decision 8 + card acceptance: the registry call-count per completion is
     # UNCHANGED (exactly one observe per exchange) and never sees the field; the metric
-    # label set stays proto/surface/op/status_class/proc.
+    # label set stays proto/surface/op/status_class/error_kind/proc.
     seen = []
     monkeypatch.setattr(perf_telemetry.perf_metrics, "observe",
                         lambda **kw: seen.append(kw))
@@ -1222,7 +1222,8 @@ def test_worker_records_stay_in_the_single_raw_log(routed_logging, metrics):
     assert not (routed_logging.profile / "logs" / perf_telemetry.LOG_FILENAME).exists()
     counted = _count(metrics.render(), "hermes_perf_request_duration_seconds",
                      [("proto", "ws"), ("surface", "tui_gateway.rpc"),
-                      ("op", "prompt.receipt"), ("status_class", "ok")])
+                      ("op", "prompt.receipt"), ("status_class", "ok"),
+                      ("error_kind", "ok")])
     assert counted == len(worker_lines) == 5
 
 

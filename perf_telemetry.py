@@ -313,7 +313,8 @@ def _err_code_of(resp: Any) -> int | None:
     -32603 ...), and card t_af61cac4 proved an error burst is unattributable without it.
     Strict int, bool excluded (Python ints include bool; bool is never a code): a string
     code or a flat-string error leaves the record class-unnamed rather than inventing one.
-    Raw-log field only — the metrics label set stays the ADR-293 five.
+    Raw-log field only — the code is unbounded, the label set stays the bounded six
+    (proto/surface/op/status_class/error_kind/proc; ADR-293 + t_640f07b4).
     """
     if isinstance(resp, dict) and isinstance(resp.get("error"), dict):
         code = resp["error"].get("code")
