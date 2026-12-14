@@ -43,6 +43,19 @@ logger = logging.getLogger("hermes_state")
 # in single digits without holding the index a second time.
 _SAVE_BATCH = 5_000
 
+# Residual writer-mutex hold of one whole-index save: MEASURED AND ACCEPTED (t_29622336, 2026-12-14,
+# hermes box, 12,000 routes x ~1.3 KB, seeds shaped on the live index). Idle: mutex held 0.35-0.59 s.
+# With 4 CPU-bound Python threads (every ``sqlite3_step`` releases the GIL and re-queues behind them
+# while the mutex is held): held 1.5-1.6 s; a 0.5 s activity-patience waiter was refused on 2-3 of 6
+# attempts. Per-statement split inside the txn (idle/loaded ms): retirement predicate 33/124, DELETE
+# guard scan 17/197, 12k-row UPSERT scan 178/537, BEGIN+COMMIT+GIL remainder ~150/~640. So the
+# predicate is NOT the residual: hoisting it out of the write txn or stamping a fence generation cuts
+# <=15% of the hold, and a payload-hash delta that UPSERTs only changed routes still floors at
+# ~1.1 s loaded — the predicate and DELETE guard walk the whole index ON PURPOSE (a fence must drop
+# an unchanged route on the next save). The writers brushed at 0.5 s patience are observation-only
+# heartbeats that retry at the next window by design (#76354 S1); accepted as-is. A deeper cut means
+# an upstream conversation about that pinned whole-index semantics, not a local tweak.
+
 
 def _topic_binding_from_row(row) -> TopicBinding:
     """Build a ``TopicBinding`` from a ``SELECT *`` row, dropping columns this build does not know.

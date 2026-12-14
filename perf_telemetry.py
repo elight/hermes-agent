@@ -18,8 +18,14 @@ the always-on bucket increments (cost ceiling: the rpc_metrics baseline — esca
 silently re-gate).
 
 Emission (Decision 3): single logfmt lines on the dedicated ``hermes.telemetry`` logger, routed
-through the existing hermes_logging queue listener into its OWN capped rotating file
-``perf-telemetry.log`` — never stdout (it is the stdio-TUI JSON-RPC channel), never sharing
+through the existing hermes_logging queue listener into its OWN capped rotating file — one file
+per monitored daemon, named by the resolved process identity: ``perf-telemetry.gateway.log`` /
+``perf-telemetry.serve.log`` (Evan ruling 2026-12-14, Option 1: two daemons sharing ONE
+RotatingFileHandler-rotated file lose records to independent rotations — 141 of 300 records
+deleted while being written, card t_29ea126d; consolidation is downstream in Alloy). A process
+that is neither daemon gets NO raw writer at all: :func:`install` returns False and creates no
+file, mirroring the ``perf_metrics`` Decision 7 doctrine ("a process that is neither daemon gets
+no writer"). Never stdout (stdout is the stdio-TUI JSON-RPC channel), never sharing
 agent.log's rotation budget. Every line starts with ``ts=<RFC3339Nano UTC>Z``; the house
 ``%(asctime)s`` prefix is not that field, so the handler gets its own formatter, and the line
 passes through the house ``agent.redact`` redaction so secrets are covered on every field value.
@@ -46,7 +52,10 @@ from utils.env import env_var_enabled
 ENABLED = env_var_enabled("HERMES_PERF_TELEMETRY")
 
 TELEMETRY_LOGGER_NAME = "hermes.telemetry"
-LOG_FILENAME = "perf-telemetry.log"
+# Raw-log stream stem: the file name carries the process identity (see
+# :func:`raw_log_filename`, Evan ruling 2026-12-14 — one file per daemon, never a
+# shared file two RotatingFileHandlers race over).
+LOG_STEM = "perf-telemetry"
 # Independent rotation budget (Decision 3): sized like gui.log, never shared with agent.log.
 _MAX_BYTES = 10 * 1024 * 1024
 _BACKUPS = 5
@@ -132,6 +141,15 @@ def _redact_line(line: str) -> str:
     return redact_log_urls(redact_sensitive_text(line))
 
 
+def raw_log_filename(identity: str) -> str:
+    """Raw-log file for one daemon identity: ``perf-telemetry.<identity>.log``.
+
+    ``identity`` is a :func:`perf_metrics.process_identity` value (``gateway`` |
+    ``serve``); one file per daemon, consolidation downstream in Alloy (t_29ea126d).
+    """
+    return f"{LOG_STEM}.{identity}.log"
+
+
 def install(log_dir: Any = None) -> bool:
     """Attach the capped rotating file handler to ``hermes.telemetry`` (idempotent).
 
@@ -140,7 +158,17 @@ def install(log_dir: Any = None) -> bool:
     queue listener (emitting threads never block on the rotation lock) and keeps its own rotation
     budget. Returns False when the log dir cannot be prepared — telemetry then stays silent
     rather than falling back to stdout, which on the stdio sidecar is the JSON-RPC channel.
+
+    Returns False — creating NOTHING — when this process is neither monitored daemon
+    (``perf_metrics.resolve_identity()`` is None): the raw writer belongs only to the two
+    units Alloy tails (Evan ruling 2026-12-14; the per-process perf files a CLI probe or
+    sidecar could grow were measured at 251 MB across 38 files on a 97%-full root).
     """
+    identity = perf_metrics.resolve_identity()
+    if identity is None:
+        # Above the mkdir and above the install latch: a non-daemon process must not
+        # touch the log dir at all (Decision 7 doctrine, extended to the raw log).
+        return False
     global _installed
     if _installed:
         return True
@@ -158,13 +186,14 @@ def install(log_dir: Any = None) -> bool:
             else:
                 directory = hermes_logging.mkdir_under_hermes_home(
                     hermes_logging.get_hermes_home() / "logs")
-            # One dedicated file per process (ADR-293), one rotation budget, and never
-            # profile-routed: record-home routing would rewrite this handler into a router
-            # once the multiplexer adopts a second home, moving every worker RPC's line (served
+            # One dedicated file per daemon, named by identity (ADR-293 + ruling
+            # 2026-12-14): one rotation budget per writer, and never profile-routed —
+            # record-home routing would rewrite this handler into a router once the
+            # multiplexer adopts a second home, moving every worker RPC's line (served
             # under its profile's HOME override) into a per-profile file while the metrics keep
             # counting per-process — the artefacts silently disagree (87% loss, t_564409b9).
             hermes_logging._add_rotating_handler(  # house seam (ADR-293 card): shared queue listener
-                directory / LOG_FILENAME,
+                directory / raw_log_filename(identity),
                 level=logging.INFO,
                 max_bytes=_MAX_BYTES,
                 backup_count=_BACKUPS,

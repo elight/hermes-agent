@@ -401,7 +401,8 @@ class _NotTelemetryFilter(logging.Filter):
     The shared QueueListener hands every enqueued record to every handler, and agent.log/errors
     log carry no component filter — per-request telemetry lines would otherwise eat agent.log's
     rotation budget. ``perf_telemetry.install`` attaches the matching accept-side filter to the
-    dedicated perf-telemetry.log handler; together the two keep the stream's budget separate."""
+    dedicated per-daemon perf-telemetry.<proc>.log handler; together the two keep the stream's
+    budget separate."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         return canonical_logger_name(record.name) != "hermes.telemetry"
