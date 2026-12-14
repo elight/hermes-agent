@@ -56,7 +56,8 @@ feature's cards and PRs group together.
   - If "Current feature" is not "(none)", return EXACTLY that tag — never
     rename or drop it.
   - If it is "(none)", you may propose one slug for the feature this card
-    builds (lowercase, letters/digits/._-, <= 64 chars). Reuse the tag of a
+    builds (lowercase, must start with a letter or digit, then
+    letters/digits/._-, <= 64 chars). Reuse the tag of a
     feature the card clearly belongs to; omit the key when unsure.
 
 Rules:
