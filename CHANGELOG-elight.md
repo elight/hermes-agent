@@ -160,6 +160,36 @@ earlier history.
   send-as-yourself. (Card `t_4a216c7b`; PR
   [elight/hermes-reconciler#81](https://github.com/elight/hermes-reconciler/pull/81),
   merged as `4e17893758106038a1c9d463e562115aa4fe98cd` on 2026-12-14.)
+- **Dashboard: a fan-out convoy can no longer starve the whole web app;
+  overflow degrades instead of hanging.** On 2026-12-12 the dashboard
+  stalled for 95 minutes with zero journal lines (RCA t_12bfd89c): every
+  sync handler shares the anyio 40-thread worker lane, each fan-out scan
+  could hold one for a ~30 s pool deadline PLUS a full synchronous fleet
+  re-read, and past the tipping point every thread was fan-out —
+  `/api/gateway-connections` peaked at a 58-minute wait; the kanban
+  board page at 77.4 s (p50 5.5 s in the 2026-12-13 readback). Now
+  `hermes_cli/fanout_lane.py` (pure ASGI middleware, auth gates still
+  run first) admits at most 8 concurrent fan-outs across the six
+  fleet-scan GET routes (`/api/profiles/sessions`, its `/sidebar`,
+  `/api/profiles/projects/tree`, `/api/sessions`, `/api/cron/jobs`,
+  `/api/plugins/kanban/board`) with 16 waiting seats; waiters park on
+  asyncio futures in the event loop, never in the thread lane, and the
+  17th arrival gets an instant 503 + `Retry-After: 2` while cached
+  surfaces keep stale-serving. A reader-pool collect deadline no longer
+  triggers a synchronous re-read: it serves the last good cached slice
+  within the stale cap (2 x TTL) or degrades to a partial payload with a
+  per-profile `errors[]` line; failed reads are still never cached. The
+  convoy self-reports: `GET /api/ops/fanout-lane` (async — needs no
+  thread even when saturated) exposes lane in-flight/queued/rejected/
+  slow-waits plus pool deadline and sync-fallback counters, and lane
+  waits past 5 s and overflows log rate-limited WARNINGs (30 s per
+  kind). Knobs `HERMES_FANOUT_LANE_SIZE/QUEUE/WARN_S/RETRY_AFTER_S/
+  ROUTES`; size 0 restores the pre-change request path. 11 new lane
+  tests pin the 503 shape + `Retry-After`, event-loop wait-then-serve,
+  ungated-route bypass, the kill switch, FIFO fairness, cancel-safety,
+  and the WARNING/gauge families. (Card `t_c93037b5`; PR
+  [#407](https://github.com/elight/hermes-agent/pull/407), merged as
+  `b714d2b6ae32f4e4ed65a3f891e9410e7a75885a` on 2026-12-14.)
 
 ### Docs
 
