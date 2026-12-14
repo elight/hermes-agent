@@ -197,6 +197,58 @@ def test_decompose_kernel_child_can_override_feature(kanban_home):
         assert root2_task.feature == "changelog"
 
 
+def test_decompose_sibling_conflict_refused_no_half_written(kanban_home):
+    """Sibling edges enforce the link feature rule (card t_6abdbfc2): a child
+    left under disagreeing parents refuses the whole fan-out — naming both
+    tags — with no child rows, no events, and the root still in triage."""
+    from hermes_cli.kanban_db_graph import decompose_triage_task
+    with kbc.connect() as conn:
+        root = kb.create_task(conn, title="rough", triage=True, feature="changelog")
+        n_before = conn.execute("SELECT COUNT(*) AS n FROM tasks").fetchone()["n"]
+        with pytest.raises(ValueError, match="alpha.*beta|beta.*alpha"):
+            decompose_triage_task(
+                conn, root, root_assignee="worker",
+                children=[
+                    {"title": "a", "feature": "alpha"},
+                    {"title": "b", "feature": "beta"},
+                    {"title": "c", "parents": [0, 1]},  # alpha + beta -> refuse
+                ],
+            )
+        n_tasks = conn.execute("SELECT COUNT(*) AS n FROM tasks").fetchone()["n"]
+        n_links = conn.execute("SELECT COUNT(*) AS n FROM task_links").fetchone()["n"]
+        n_events = conn.execute(
+            "SELECT COUNT(*) AS n FROM task_events WHERE kind IN "
+            "('decomposed', 'created', 'linked')"
+        ).fetchone()["n"]
+        root_task = kb.get_task(conn, root)
+    assert n_tasks == n_before  # the rolled-back fan-out left no child rows
+    assert n_links == 0
+    assert n_events == 1  # only the root's own 'created' event
+    assert root_task.status == "triage"
+    assert root_task.feature == "changelog"
+
+
+def test_decompose_root_fan_in_exempt_from_sibling_tags(kanban_home):
+    """The exemption is proven, not asserted (card t_6abdbfc2): the root linked
+    under EVERY child is the PR #364 fan-in shape and stays raw ``_link`` —
+    children on disagreeing tags fan out, and the root ends up under both."""
+    from hermes_cli.kanban_db_graph import decompose_triage_task
+    with kbc.connect() as conn:
+        root = kb.create_task(conn, title="rough", triage=True, feature="changelog")
+        kids = decompose_triage_task(
+            conn, root, root_assignee="worker",
+            children=[{"title": "a", "feature": "alpha"}, {"title": "b", "feature": "beta"}],
+        )
+        assert kids and len(kids) == 2
+        root_parents = sorted(r["parent_id"] for r in conn.execute(
+            "SELECT parent_id FROM task_links WHERE child_id = ?", (root,)))
+        feats = [kb.get_task(conn, kid).feature for kid in kids]
+        root_task = kb.get_task(conn, root)
+    assert root_parents == sorted(kids)  # root under BOTH disagreeing children
+    assert feats == ["alpha", "beta"]
+    assert root_task.status == "todo"
+
+
 def test_decompose_without_feature_stays_untagged(monkeypatch, kanban_home):
     with kbc.connect() as conn:
         root = kb.create_task(conn, title="rough", assignee="worker", triage=True)
