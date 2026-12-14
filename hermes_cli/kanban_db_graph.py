@@ -13,7 +13,8 @@ _FEATURE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 
 def normalize_feature(value: Optional[str]) -> Optional[str]:
     """Trim + lowercase a feature slug; ``None``/blank -> ``None``. Raises
-    ``ValueError`` on anything outside ``[a-z0-9._-]`` or longer than 64."""
+    ``ValueError`` on anything outside the slug shape: lowercase, must start
+    with a letter or digit, then letters/digits/'.'/'_'/'-', max 64."""
     if value is None:
         return None
     slug = str(value).strip().lower()
@@ -21,8 +22,9 @@ def normalize_feature(value: Optional[str]) -> Optional[str]:
         return None
     if not _FEATURE_SLUG_RE.match(slug):
         raise ValueError(
-            "feature must be a short slug like 'changelog': lowercase letters, "
-            f"digits, '.', '_', '-' (max 64 chars); got {value!r}"
+            "feature must be a short slug like 'changelog': lowercase, must "
+            "start with a letter or digit, then letters, digits, '.', '_', "
+            f"'-' (max 64 chars); got {value!r}"
         )
     return slug
 

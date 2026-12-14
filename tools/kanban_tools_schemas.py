@@ -68,8 +68,8 @@ KANBAN_LIST_SCHEMA = _schema(
     "kanban_list",
     (
         "List Kanban task summaries so an orchestrator can discover work to route. Supports the same core filters as the CLI: assignee, "
-        "status, tenant, include_archived, and limit. Returns compact rows "
-        "with ids, title, status, assignee, priority, parent/child ids, and "
+        "status, tenant, feature, include_archived, and limit. Returns compact rows "
+        "with ids, title, status, assignee, priority, feature, parent/child ids, and "
         "counts. Bounded, with truncation "
         "metadata. Also recomputes ready tasks before listing, matching the "
         "CLI. Orchestrator-only — dispatcher-spawned task workers never see "
@@ -83,6 +83,7 @@ KANBAN_LIST_SCHEMA = _schema(
             "description": "Optional task status filter.",
         },
         "tenant": _prop("string", "Optional tenant/project namespace filter."),
+        "feature": _prop("string", "Optional feature slug filter — only cards tagged with this feature (see kanban_create feature)."),
         "include_archived": {**_prop("boolean", "Include archived tasks."), "default": False},
         "limit": {**_prop("integer", "Optional maximum rows to return."),
                   "default": KANBAN_LIST_DEFAULT_LIMIT, "maximum": KANBAN_LIST_MAX_LIMIT},
@@ -432,8 +433,10 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "this card builds, so a feature's cards and PRs group "
                 "together. Children inherit the parent's feature unless it "
                 "is set here; a card whose two parents carry different "
-                "features is rejected with both tags named. Lowercase "
-                "[a-z0-9._-], max 64 chars."
+                "features is rejected with both tags named (kanban_link "
+                "re-checks the same rule). Lowercase; must start with a "
+                "letter or digit, then letters, digits, '.', '_' or '-', max 64 "
+                "chars."
         )),
         "priority": _prop("integer", (
                 "Dispatcher tiebreaker. Higher = picked sooner "
@@ -559,7 +562,10 @@ KANBAN_LINK_SCHEMA = _schema(
         "exist. The child won't promote to 'ready' until all parents "
         "are 'done'. Cycles and self-links are rejected. A running child "
         "is rejected unless the active owning worker is linking its own "
-        "card for a dependency handoff."
+        "card for a dependency handoff. Feature-tag rule: the edge is "
+        "refused when it would leave the child under parents that carry "
+        "different feature tags (both tags are named), and an untagged "
+        "child inherits the tag its parents agree on."
     ),
     {
         "parent_id": {"type": "string", "description": "Parent task id."},
