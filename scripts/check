@@ -109,6 +109,7 @@ _GUARDS = {
     "install-root": ["scripts/install_root_lint.py"],
     "config-writers": ["scripts/check_config_yaml_writers.py"],
     "config-readers": ["scripts/check_config_yaml_readers.py"],
+    "dotenv-readers": ["scripts/check_dotenv_readers.py"],
     "profile-create-entry": ["scripts/check_profile_create_entry.py"],
     "tool-discovery": ["scripts/check_tool_discovery.py"],
     "packaged-imports": ["scripts/check_packaged_imports.py"],
@@ -120,6 +121,7 @@ _GUARDS = {
     "dockerfile-downloads": ["scripts/ci/check_dockerfile_downloads.py"],
     "lazy-deps": ["scripts/ci/check_lazy_deps_imports.py"],
     "profile-archives": ["scripts/ci/check_profile_archive_boundary.py"],
+    "desktop-design-tokens": ["scripts/check_desktop_design_tokens.py"],
     "backend-imports": ["scripts/ci/check_backend_imports.py"],
 }
 # Guards that judge a diff, not a tree: they get the same base/head as the ratchet
