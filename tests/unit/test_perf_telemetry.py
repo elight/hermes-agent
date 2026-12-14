@@ -993,9 +993,36 @@ def test_pool_lane_reply_is_not_double_recorded(capture):
 
 
 # ── dedicated file + rotation budget (Decision 3) ────────────────────────────
+#
+# Per-daemon file name (Evan ruling 2026-12-14, Option 1, card t_6dc30213): two long-lived
+# daemons sharing ONE RotatingFileHandler-rotated file lose records to independent rotations
+# (141 of 300 records deleted while being written — rotate-race repro on t_29ea126d), so the
+# raw file name carries the resolved process identity, and a process that is neither monitored
+# daemon gets NO raw writer at all. Consolidation is downstream (Alloy tails both files with a
+# proc label per target). The tests below pin exactly that chain: argv -> identity -> file
+# name, and no file for non-daemons.
 
 
-def test_records_land_in_their_own_file_with_logfmt_fields(tmp_path, monkeypatch):
+@pytest.fixture
+def perf_identity(monkeypatch):
+    """Boot the process identity from argv for one test.
+
+    argv is the ONLY identity source (t_e6042319 decision A); GATEWAY_ARGV/SERVE_ARGV
+    (metrics section below) are pinned from live /proc cmdline reads of the two units.
+    ``reset()`` drops the memoized identity so the swapped argv re-resolves; teardown
+    resets again so the memo never leaks into the next test."""
+
+    def _boot(argv):
+        monkeypatch.setattr(perf_metrics.sys, "argv", list(argv))
+        perf_metrics.reset()
+
+    yield _boot
+    perf_metrics.reset()
+
+
+def test_records_land_in_their_own_file_with_logfmt_fields(tmp_path, monkeypatch,
+                                                           perf_identity):
+    perf_identity(GATEWAY_ARGV)  # the gateway daemon writes perf-telemetry.gateway.log
     monkeypatch.setattr(perf_telemetry, "ENABLED", True)
     monkeypatch.setattr(perf_telemetry, "_installed", False)
     root_level = logging.getLogger().level
@@ -1009,7 +1036,7 @@ def test_records_land_in_their_own_file_with_logfmt_fields(tmp_path, monkeypatch
         import hermes_logging
 
         hermes_logging.flush_log_queue()
-        lines = (tmp_path / perf_telemetry.LOG_FILENAME).read_text().splitlines()
+        lines = (tmp_path / "perf-telemetry.gateway.log").read_text().splitlines()
     finally:
         monkeypatch.setattr(perf_telemetry, "_installed", False)
     assert len(lines) == 1
@@ -1017,6 +1044,51 @@ def test_records_land_in_their_own_file_with_logfmt_fields(tmp_path, monkeypatch
     fields = dict(pair.split("=", 1) for pair in lines[0].split()[1:])
     assert fields["proto"] == "http" and fields["status"] == "200"
     assert json.dumps(fields)  # logfmt values are single-token; nothing broke the line shape
+
+
+def test_raw_log_file_name_follows_the_daemon_identity(tmp_path, monkeypatch, perf_identity):
+    """One raw file per monitored daemon, named by its identity (t_6dc30213).
+
+    The serve argv is the DASHBOARD subcommand — the naming trap (the unit is
+    hermes-serve.service, the argv says dashboard) pinned for the identity map is
+    pinned again here on the file-name side."""
+    for argv, name in ((GATEWAY_ARGV, "perf-telemetry.gateway.log"),
+                       (SERVE_ARGV, "perf-telemetry.serve.log")):
+        log_dir = tmp_path / name
+        monkeypatch.setattr(perf_telemetry, "_installed", False)
+        perf_identity(argv)
+        assert perf_telemetry.install(log_dir=log_dir) is True
+        assert sorted(p.name for p in log_dir.iterdir()) == [name]
+
+
+def test_non_daemon_process_gets_no_raw_writer(tmp_path, monkeypatch, perf_identity):
+    """Identity None -> install() returns False and creates NO file anywhere (Evan ruling
+    2026-12-14): the knob stays the sole trigger for the two daemons; a non-daemon gets no
+    writer even with it ON. This ends the per-profile perf-file growth (measured 251 MB
+    across 38 files on a 97%-full root) — local sidecar/CLI-probe diaries were accepted
+    losses with the ruling."""
+    perf_identity(["hermes", "kanban", "watch"])
+    monkeypatch.setattr(perf_telemetry, "ENABLED", True)
+    monkeypatch.setattr(perf_telemetry, "_installed", False)
+    assert perf_telemetry.install(log_dir=tmp_path) is False
+    # Nothing perf-shaped in the dir (only the suite's autouse hermes_test home lives
+    # here), and the install latch stayed down: every later emit re-asks, still no file.
+    assert list(tmp_path.glob("perf-telemetry*")) == []
+    assert perf_telemetry._installed is False
+
+
+def test_non_daemon_default_log_dir_is_never_created(tmp_path, monkeypatch, perf_identity):
+    """The identity gate sits ABOVE the directory mkdir: identity None must not even
+    create ``<home>/logs`` — the growth was whole per-profile logs dirs filling with
+    perf files."""
+    perf_identity(["hermes", "--version"])
+    import hermes_logging
+
+    monkeypatch.setattr(hermes_logging, "get_hermes_home", lambda: tmp_path)
+    monkeypatch.setattr(perf_telemetry, "ENABLED", True)
+    monkeypatch.setattr(perf_telemetry, "_installed", False)
+    assert perf_telemetry.install() is False
+    assert not (tmp_path / "logs").exists()
 
 
 # ── raw-log placement: ONE file, never split by profile routing (card t_564409b9) ─
@@ -1047,6 +1119,10 @@ def routed_logging(tmp_path, monkeypatch):
     profile_home.mkdir(parents=True)
     monkeypatch.setattr(perf_telemetry, "ENABLED", True)
     monkeypatch.setattr(perf_telemetry, "_installed", False)
+    # The multiplexer scenario is the gateway unit; the raw file name follows the
+    # identity (t_6dc30213), so boot it from the gateway argv (reset re-resolves).
+    monkeypatch.setattr(perf_metrics.sys, "argv", list(GATEWAY_ARGV))
+    perf_metrics.reset()
     hermes_logging.setup_logging(hermes_home=main_home)
     telemetry = logging.getLogger(perf_telemetry.TELEMETRY_LOGGER_NAME)
     old_propagate = telemetry.propagate
@@ -1063,6 +1139,7 @@ def routed_logging(tmp_path, monkeypatch):
                 pass
         telemetry.propagate = old_propagate
         monkeypatch.setattr(perf_telemetry, "_installed", False)
+        perf_metrics.reset()  # drop the gateway identity memo (fixture boot above)
 
 
 def _emit_under_profile(ctx, method, n):
@@ -1094,12 +1171,12 @@ def test_worker_records_stay_in_the_single_raw_log(routed_logging, metrics):
                                  {"result": {}}, _Transport())
     routed_logging.hl.flush_log_queue()
 
-    text = (routed_logging.main / "logs" / perf_telemetry.LOG_FILENAME).read_text(
+    text = (routed_logging.main / "logs" / "perf-telemetry.gateway.log").read_text(
         encoding="utf-8-sig")
     worker_lines = [ln for ln in text.splitlines() if "op=prompt.receipt " in ln]
     assert len(worker_lines) == 5, text
     assert all("profile=beta" in ln for ln in worker_lines)
-    assert not (routed_logging.profile / "logs" / perf_telemetry.LOG_FILENAME).exists()
+    assert not (routed_logging.profile / "logs" / "perf-telemetry.gateway.log").exists()
     counted = _count(metrics.render(), "hermes_perf_request_duration_seconds",
                      [("proto", "ws"), ("surface", "tui_gateway.rpc"),
                       ("op", "prompt.receipt"), ("status_class", "ok")])
@@ -1119,7 +1196,7 @@ def test_perf_install_after_routing_stays_single_file(routed_logging, metrics):
     assert hl.enable_profile_log_routing([routed_logging.main, routed_logging.profile]) is True
     assert perf_telemetry.install(log_dir=routed_logging.main / "logs") is True
     perf_handlers = [h for h in hl._queued_file_handlers
-                     if str(getattr(h, "baseFilename", "")).endswith(perf_telemetry.LOG_FILENAME)]
+                     if str(getattr(h, "baseFilename", "")).endswith("perf-telemetry.gateway.log")]
     assert perf_handlers, "install() never reached the queued handlers"
     assert all(not isinstance(h, hl._ProfileRoutingFileHandler) for h in perf_handlers)
 
@@ -1130,10 +1207,10 @@ def test_perf_install_after_routing_stays_single_file(routed_logging, metrics):
         reset_hermes_home_override(token)
     hl.flush_log_queue()
 
-    text = (routed_logging.main / "logs" / perf_telemetry.LOG_FILENAME).read_text(
+    text = (routed_logging.main / "logs" / "perf-telemetry.gateway.log").read_text(
         encoding="utf-8-sig")
     assert "op=worker.persist" in text and "profile=beta" in text
-    assert not (routed_logging.profile / "logs" / perf_telemetry.LOG_FILENAME).exists()
+    assert not (routed_logging.profile / "logs" / "perf-telemetry.gateway.log").exists()
 
 
 def test_general_logs_keep_routing_after_the_perf_exemption(routed_logging):
@@ -1160,7 +1237,7 @@ def test_general_logs_keep_routing_after_the_perf_exemption(routed_logging):
 
     routed_agent = (routed_logging.profile / "logs" / "agent.log").read_text(encoding="utf-8-sig")
     assert "agent-log-still-routes" in routed_agent
-    plain = (routed_logging.main / "logs" / perf_telemetry.LOG_FILENAME).read_text(
+    plain = (routed_logging.main / "logs" / "perf-telemetry.gateway.log").read_text(
         encoding="utf-8-sig")
     assert "op=session.active_list" in plain and "profile=" not in plain
 
