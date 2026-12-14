@@ -6,12 +6,13 @@ Version numbers restart from this fork's own stable releases, which are
 tagged `elight-stable-*`. The base for this file: `elight-stable-1.0.0-beta`
 (2026-12-06) was the last stable line when the rule was set, and
 `elight-stable-1.0.1-beta` (2026-12-12) is the in-progress patch line — so
-fix-only features land under `1.0.1`, a new feature opens `1.1.0`. The plain
-`v1.0.0`–`v1.0.3` tags belong to upstream (NousResearch) releases and are
-not our numbers. Sections list what ships when ops cuts the release; the
-release tag is applied to the changelog commit at Evan's call. Entries are
-recorded from this file's creation onward and are not exhaustive of earlier
-history.
+fix-only features land under `1.0.1`, a new feature opens `1.1.0`, and a
+docs-only feature joins the pending patch line without opening a number of its
+own. The plain `v1.0.0`–`v1.0.3` tags belong to upstream (NousResearch)
+releases and are not our numbers. Sections list what ships when ops cuts the
+release; the release tag is applied to the changelog commit at Evan's call.
+Entries are recorded from this file's creation onward and are not exhaustive of
+earlier history.
 
 ## [1.0.1] — pending release
 
@@ -32,3 +33,29 @@ history.
   session once. (Card `t_703a9069`; PR
   [#394](https://github.com/elight/hermes-agent/pull/394), merged as
   `23d1eb90b2c455dc2f8c8f361133622c9ab9ec8e` on 2026-12-13.)
+
+### Docs
+
+- **Fork-sync names the upstream release machinery and CI robots dormant: do
+  not run them.** `docs/fork-sync.md` now lists the upstream-owned code this
+  fork keeps but never runs: `scripts/release.py`,
+  `scripts/render-builds-table.py`, `scripts/releases/`, the GitHub-robot
+  helpers under `scripts/ci/` (issue openers, PR commenters, skills-index
+  builders), and their tests. Nothing on the fork calls them — the Woodpecker
+  gate never invokes them and the GitHub Actions workflows that used to are
+  deleted here — yet `scripts/release.py` still works well enough to do
+  damage: it demands an explicit `--remote`, and either answer ends badly.
+  `origin` pushes a release tag and drives the GitHub release against
+  `elight/hermes-agent`, then fails when it dispatches `stable-release.yml` —
+  a workflow this fork deleted (`origin/main` has no `.github/workflows/` at
+  all); `upstream` does the same to NousResearch's repository. They stay in
+  the tree on purpose: upstream churns those paths hard — in the 60 days to
+  2026-12-13, 163 commits touched `scripts/releases/`, more than 340 touched
+  `scripts/ci/`, and 139 touched the release tests — so deleting them would
+  turn every upstream merge into delete/modify conflicts. The doc states the
+  rule plainly: this fork does not publish releases — `main` is production,
+  and installs take updates from `main` via `hermes update` — and the stale
+  workflow names inside those scripts stay exactly as upstream wrote them.
+  (Card `t_1db2eb8c`; PR
+  [#399](https://github.com/elight/hermes-agent/pull/399), merged as
+  `bca3092ed66f07afc00c50b2b355ef7cbe755387` on 2026-12-13.)
