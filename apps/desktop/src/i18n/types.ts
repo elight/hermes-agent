@@ -4265,6 +4265,8 @@ export interface Translations extends NoticeTranslations {
     readOnlyTranscriptTitle: string
     readOnlyTranscriptBody: string
     readOnlyTranscriptSendBlocked: string
+    kanbanWorkerWatchTitle: string
+    kanbanWorkerWatchBody: string
     resumeStrandedTitle: string
     resumeStrandedBody: string
     poolSlotTimeoutBody: string

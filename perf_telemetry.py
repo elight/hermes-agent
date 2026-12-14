@@ -30,11 +30,13 @@ at close (``ttfb_ms``/``ms``/``frames``), never a record per frame.
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import os
 import re
 import threading
 import time
+import uuid
 from typing import Any
 
 import perf_metrics
@@ -156,6 +158,11 @@ def install(log_dir: Any = None) -> bool:
             else:
                 directory = hermes_logging.mkdir_under_hermes_home(
                     hermes_logging.get_hermes_home() / "logs")
+            # One dedicated file per process (ADR-293), one rotation budget, and never
+            # profile-routed: record-home routing would rewrite this handler into a router
+            # once the multiplexer adopts a second home, moving every worker RPC's line (served
+            # under its profile's HOME override) into a per-profile file while the metrics keep
+            # counting per-process — the artefacts silently disagree (87% loss, t_564409b9).
             hermes_logging._add_rotating_handler(  # house seam (ADR-293 card): shared queue listener
                 directory / LOG_FILENAME,
                 level=logging.INFO,
@@ -163,6 +170,7 @@ def install(log_dir: Any = None) -> bool:
                 backup_count=_BACKUPS,
                 formatter=TelemetryLogfmtFormatter(),
                 log_filter=hermes_logging._ComponentFilter((TELEMETRY_LOGGER_NAME,)),
+                profile_routable=False,
             )
             # Records must reach the queue without walking root's other handlers: on the stdio
             # sidecar a root StreamHandler (--verbose) would print telemetry into the JSON-RPC
@@ -196,6 +204,120 @@ def now() -> float:
     return time.monotonic()
 
 
+# ── honest clock: one receive stamp, riding the dispatch context (card t_9d1433b7) ──
+#
+# The measured defect (wiki/analyses/hermes-perf-telemetry-honesty-2026-12-13.md): the timer
+# started where the handler STARTED, so a frame that queued 55 s in the socket's serial lane
+# reported ~48 ms. The stamp is taken once at the transport read loop (frame ARRIVAL) and
+# bound here for the duration of one dispatch; seams that close records later — the pool
+# worker writing its own reply (``finish_pool``), the turn cursor built inside the handler
+# (``TurnSegments``) — report from it without threading a parameter through every RPC
+# plumbing. The carrier is the context copy ``asyncio.to_thread`` and the RPC pool already
+# perform (the ``serving_local_desktop`` pattern proved this ride in production).
+
+_RECEIVE_T0: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "hermes_perf_receive_t0", default=None)
+
+
+def bind_receive(t0: float | None) -> contextvars.Token[float | None] | None:
+    """Bind *t0* (a :func:`now` stamp taken at frame receive) for this dispatch context.
+    ``None`` binds nothing and returns ``None``, so callers holding an opted-out stamp
+    stay no-ops."""
+    return None if t0 is None else _RECEIVE_T0.set(t0)
+
+
+def reset_receive(token: contextvars.Token[float | None] | None) -> None:
+    """Undo :func:`bind_receive`; safe to call with the ``None`` token it may return."""
+    if token is not None:
+        _RECEIVE_T0.reset(token)
+
+
+def receive_t0() -> float | None:
+    """The frame-receive stamp bound for this context, or ``None`` (unbound callers fall
+    back to their own construction/submit time)."""
+    return _RECEIVE_T0.get()
+
+
+# ── request id: one short rid follows a request end to end (card t_9b6e840a) ──
+#
+# Evan's ask (2026-12-13): "A uuid request-id that follows the a request end to end
+# that will let us time individual calls by marrying up the request-ids… places like
+# method entry and method exit." The server mints rid = uuid4 hex, FIRST 8 CHARS, at
+# dispatch entry and writes ONE ``kind=enter`` journal line there (the method-entry
+# record; the EXISTING completion record is the method-exit record — its kind is
+# unchanged, relabelling would break the metrics kind routing). The rid rides the
+# same carrier the receive stamp proved (``asyncio.to_thread`` and the RPC pool's
+# ``copy_context()``), so a pool worker closing ``finish_pool`` minutes later names
+# the same request. :func:`emit` reads the ContextVar — EVERY record the bound
+# context closes carries ``rid=`` with no plumbing through any helper.
+#
+# The two hard rules, both pinned by tests: rid NEVER reaches a Prometheus label
+# (2.7M new values/day is head death — it rides emit's raw line only, and observe()
+# never sees it; Loki keeps it as LINE CONTENT, logfmt-filtered, per ADR-293
+# Decision 8), and nothing is sampled (Evan's ruling on the storm-ops accept:
+# "Record all of them" — prompt.receipt's ~23/s gets its pair too). 8 hex chars is
+# the card's accepted trade: greppable, ~850 duplicate VALUES expected per full
+# 24 h at 2.7M/day, rare inside the narrow windows real queries carry.
+
+_RID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "hermes_perf_rid", default=None)
+
+
+def current_rid() -> str | None:
+    """The rid bound for this context, or ``None`` (unbound threads, CLI, harnesses)."""
+    return _RID.get()
+
+
+def bind_rid(rid: str | None) -> contextvars.Token[str | None] | None:
+    """Bind an ALREADY-minted *rid* for this context (late-closing wrapper sites that
+    saved the id, e.g. the api_server stream aggregate). ``None`` binds nothing."""
+    return None if rid is None else _RID.set(rid)
+
+
+def reset_rid(token: contextvars.Token[str | None] | None) -> None:
+    """Undo :func:`bind_rid`/:func:`begin_request`; safe with the ``None`` token they return."""
+    if token is not None:
+        _RID.reset(token)
+
+
+# Semantic alias: the pairing call site reads begin/end, not bind/reset.
+end_request = reset_rid
+
+
+def begin_request(*, proto: str, surface: str, op: str, conn: str,
+                  session_id: str | None = None) -> contextvars.Token[str | None] | None:
+    """Mint the request id, bind it for this dispatch context, and write the method-entry
+    record. Returns the token for :func:`end_request` at the seam's finally.
+
+    Knob-gated (Decision 1): with ``HERMES_PERF_TELEMETRY`` off this is one bool check
+    and a ``None`` — the rid is a raw-log artefact; the always-on metrics half has no
+    use for it (and must never get one). The entry record carries no ``ms``/``status``:
+    at method entry nothing has happened yet; timing comes from marrying the pair.
+    """
+    if not ENABLED:
+        return None
+    token = _RID.set(uuid.uuid4().hex[:8])
+    emit(proto=proto, surface=surface, op=op, conn=conn, kind="enter",
+         session_id=session_id)
+    return token
+
+
+def note_request_enter(req: Any, transport: Any = None, *, proto: str | None = None,
+                       conn: str | None = None) -> contextvars.Token[str | None] | None:
+    """JSON-RPC sugar over :func:`begin_request`: derives the same op/conn/session fields
+    the matching ``finish_ws``/``finish_stdio`` completion helper will, so the entry and
+    exit lines of one exchange name it identically. ws lanes pass the *transport*;
+    stdio relies on the defaults (it names proto/conn the same way ``finish_stdio`` does).
+    """
+    return begin_request(
+        proto=proto if proto is not None else (_proto_of(transport) if transport is not None else "stdio"),
+        surface="tui_gateway.rpc",
+        op=_method_of(req),
+        conn=conn if conn is not None else (_conn_of(transport) if transport is not None
+                                            else f"pid{os.getpid()}"),
+        session_id=_session_id_of(_params_of(req), None))
+
+
 def emit(*, proto: str, surface: str, op: str, conn: str, kind: str = "request",
          ms: float | None = None, status: Any = None, **extra: Any) -> None:
     """Record one completed exchange: ALWAYS bumps the metrics registry (Decision 7),
@@ -212,9 +334,15 @@ def emit(*, proto: str, surface: str, op: str, conn: str, kind: str = "request",
         if not _installed and not install():
             return
         parts = [f"proto={proto}", f"surface={surface}", f"op={_value(op)}"]
+        rid = _RID.get()
+        if rid:
+            parts.append(f"rid={rid}")  # minted at dispatch entry; raw line only, never a label
         if ms is not None:
             parts.append(f"ms={ms:.2f}")
         parts.append(f"conn={_value(conn)}")
+        profile = _profile_of_context()
+        if profile:
+            parts.append(f"profile={_value(profile)}")
         parts.append(f"kind={kind}")
         if status is not None:
             parts.append(f"status={_value(status)}")
@@ -227,14 +355,44 @@ def emit(*, proto: str, surface: str, op: str, conn: str, kind: str = "request",
         _EMIT_FAILED += 1  # counted, not logged: a failing emit must not spawn a log-write loop
 
 
+# A value must be quoted when it can resplit the line. The unsafe class IS the
+# formatter's scrub class — the SAME imported object, not a copy: scrubbing runs
+# AFTER quoting, and these two whitespace classes drifting apart is exactly the
+# defect (card t_fade5292: a value whose only whitespace was one control char was
+# emitted unquoted, the scrub turned it into a real space, and a bare token rode
+# the line). Space/tab split bare tokens (tab also lives inside the scrub class;
+# named per the card), '=' confuses key/value scanners, '"' must reach the line
+# only as our own delimiter — an unquoted client quote could swallow later fields.
+_FORCE_QUOTE_RE = re.compile(r"[ \t=\"]")
+
+
 def _value(val: Any) -> str:
-    """logfmt value: whitespace-safe (quoted), never empty."""
+    """logfmt value: quoted on anything the line can resplit on, never empty."""
     text = str(val)
     if not text:
         return '"empty"'
-    if " " in text or "=" in text:
+    from agent.redact import _LOG_UNSAFE_CHARS  # lazy: circular at module load
+    if _LOG_UNSAFE_CHARS.search(text) or _FORCE_QUOTE_RE.search(text):
         return '"' + text.replace('"', "'") + '"'
     return text
+
+
+def _profile_of_context() -> str | None:
+    """Profile id when this exchange is served under another profile's HOME override, else None.
+
+    The raw line no longer routes to a per-profile file (t_564409b9: routing split the stream
+    that Prometheus counts whole), so the owning profile rides on the line — per-profile
+    forensics stay a grep. Absent on process-home records; a HOME that names no profile
+    yields no field. Runs on the emitting thread, where the contextvar is live (the listener
+    thread that formats would see it gone). Decorative: never drops a record.
+    """
+    try:
+        from hermes_constants import get_hermes_home_override, profile_name_for_home
+
+        override = get_hermes_home_override()
+        return profile_name_for_home(override) if override else None
+    except Exception:  # health: allow BLE001 -- attribution field, never at the record's expense
+        return None
 
 
 # ── transport identity (proto + conn tags) ──────────────────────────────────
@@ -263,6 +421,22 @@ def _rpc_status(resp: Any) -> str:
     return "error" if isinstance(resp, dict) and "error" in resp else "ok"
 
 
+def _err_code_of(resp: Any) -> int | None:
+    """The JSON-RPC contract code carried by an error response (None: no envelope code).
+
+    The code is the error-CLASS identity (session.resume answers 4007/4009/5035/4130/4132/
+    -32603 ...), and card t_af61cac4 proved an error burst is unattributable without it.
+    Strict int, bool excluded (Python ints include bool; bool is never a code): a string
+    code or a flat-string error leaves the record class-unnamed rather than inventing one.
+    Raw-log field only — the metrics label set stays the ADR-293 five.
+    """
+    if isinstance(resp, dict) and isinstance(resp.get("error"), dict):
+        code = resp["error"].get("code")
+        if isinstance(code, int) and not isinstance(code, bool):
+            return code
+    return None
+
+
 def _method_of(req: Any) -> str:
     if isinstance(req, dict):
         method = req.get("method")
@@ -272,13 +446,58 @@ def _method_of(req: Any) -> str:
     return "<invalid-request>"
 
 
+# ── session attribution (card t_e145383a, requested on t_96e93eed) ──────────
+# Which CHAT an exchange belongs to: the resume retry question (same chat retried, or a
+# convoy of different chats?) is unanswerable from conn= alone and the gateway journal
+# logs zero resume lines. Raw-log field only — session ids are high-cardinality and stay
+# OUT of the metrics label set (ADR-293 Decision 8), same rule that keeps err_code raw-only.
+_SESSION_ID_MAX = 128  # same discipline as op[:200]: one hostile value cannot eat the line
+
+
+def _clean_session_id(val: Any) -> str | None:
+    """Usable session id: non-empty str, capped. Non-str values are refused, not coerced
+    (the err_code doctrine): a malformed envelope leaves the field off rather than inventing."""
+    if not isinstance(val, str):
+        return None
+    val = val.strip()
+    return val[:_SESSION_ID_MAX] or None
+
+
+def _params_of(req: Any) -> Any:
+    return req.get("params") if isinstance(req, dict) else None
+
+
+def _session_id_of(params: Any, resp: Any) -> str | None:
+    """The session this exchange names: prefer ``result.session_id``, fall back to the
+    request params (``session_id``, then the minted ``session_key``). None = field omitted.
+
+    The params fallback is the load-bearing half: an error envelope carries no result, so
+    a refusal/retry burst is attributable ONLY through the request — that is exactly the
+    shape (slow session.resume rows, 96 errors/3 h) the PE must classify.
+    """
+    if isinstance(resp, dict) and isinstance(resp.get("result"), dict):
+        sid = _clean_session_id(resp["result"].get("session_id"))
+        if sid is not None:
+            return sid
+    if isinstance(params, dict):
+        for key in ("session_id", "session_key"):
+            sid = _clean_session_id(params.get(key))
+            if sid is not None:
+                return sid
+    return None
+
+
 # ── completion helpers (one per hook; all no-op on a None stamp) ────────────
 
 
-def emit_error(*, proto: str, surface: str, op: str, conn: str,
-               ms: float | None = None, status: Any = "error") -> None:
-    """A malformed/pre-method failure (JSON-RPC parse error): kind=error, never kind=request."""
-    emit(proto=proto, surface=surface, op=op, conn=conn, kind="error", ms=ms, status=status)
+def emit_error(*, proto: str, surface: str, op: str, conn: str, ms: float | None = None,
+               status: Any = "error", err_code: int | None = None) -> None:
+    """A malformed/pre-method failure (JSON-RPC parse error): kind=error, never kind=request.
+
+    ``err_code`` names the class the same way the finish_* helpers do; None leaves it off.
+    """
+    emit(proto=proto, surface=surface, op=op, conn=conn, kind="error", ms=ms, status=status,
+         err_code=err_code)
 
 
 def finish_stdio(t0: float | None, req: Any, resp: Any) -> None:
@@ -292,7 +511,8 @@ def finish_stdio(t0: float | None, req: Any, resp: Any) -> None:
         return
     emit(proto="stdio", surface="tui_gateway.rpc", op=_method_of(req),
          conn=f"pid{os.getpid()}", ms=(time.monotonic() - t0) * 1000.0,
-         status=_rpc_status(resp))
+         status=_rpc_status(resp), err_code=_err_code_of(resp),
+         session_id=_session_id_of(_params_of(req), resp))
 
 
 def finish_ws(t0: float | None, req: Any, resp: Any, transport: Any) -> None:
@@ -312,21 +532,35 @@ def finish_ws(t0: float | None, req: Any, resp: Any, transport: Any) -> None:
     peers = _peers_of(transport)
     emit(proto=_proto_of(transport), surface="tui_gateway.rpc", op=_method_of(req),
          conn=_conn_of(transport), ms=(time.monotonic() - t0) * 1000.0,
-         status=_rpc_status(resp), peers=peers)
+         status=_rpc_status(resp), err_code=_err_code_of(resp), peers=peers,
+         session_id=_session_id_of(_params_of(req), resp))
 
 
-def finish_pool(t0_submit: float | None, method: str, transport: Any, resp: Any) -> None:
+def finish_pool(t0_submit: float | None, method: str, transport: Any, resp: Any,
+                params: Any = None) -> None:
     """Pool-lane RPC closed AT THE RESPONSE WRITE (rpc_dispatch ``run()``, after ``t.write``).
 
     ``t0_submit`` is the dispatch-time stamp, so ``ms`` covers queue + handler + write — the
     full round trip for exchanges whose reply arrives long after dispatch returned.
+
+    Honest clock (card t_9d1433b7): when the dispatch context carries the frame-receive stamp
+    (the ws read loop bound it), ``ms`` is measured from THERE instead — the reported time
+    then also covers the socket's serial-lane wait before dispatch was reached, which
+    ``t0_submit`` cannot see. ``t0_submit`` stays the fallback for unbound callers (stdio
+    pool legs, contexts that never inherited the binding).
+
+    ``params`` is the request's params dict (dispatch passes it from the normalized frame):
+    the session-attribution fallback for error responses, which carry no result.
     """
     if t0_submit is None:
         return
+    recv = _RECEIVE_T0.get()
+    t0 = t0_submit if recv is None else recv
     peers = _peers_of(transport)
     emit(proto=_proto_of(transport), surface="tui_gateway.rpc", op=_method_of({"method": method}),
-         conn=_conn_of(transport), ms=(time.monotonic() - t0_submit) * 1000.0,
-         status=_rpc_status(resp), peers=peers)
+         conn=_conn_of(transport), ms=(time.monotonic() - t0) * 1000.0,
+         status=_rpc_status(resp), err_code=_err_code_of(resp), peers=peers,
+         session_id=_session_id_of(params, resp))
 
 
 def finish_http(t0: float | None, *, surface: str, path: str, route: str | None,
