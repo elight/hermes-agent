@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- merged product of two under-cap sibling suites (#400 error_kind + #402 rid, each alone 1755/1776 < 2000) crosses the cap at 2057; topic-package split is filed as the standing remedy — grow the package, not this file.
 """ADR-293 raw perf-telemetry acceptance tests (the ADR's forward ``checks:`` pointer).
 
 Pinned contract (Decisions 1-3 + the card's acceptance list):
