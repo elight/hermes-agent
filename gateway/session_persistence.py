@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import hashlib
 import logging
 import json
 import threading
@@ -164,6 +165,9 @@ class SessionPersistenceMixin:
                     kept[key] = entry
             if len(kept) < len(data):
                 atomic_json_write(sessions_file, kept, mode=0o600)
+                # This document is not the last full-save payload: invalidate the mirror gate
+                # so the next whole-index save rewrites (or re-strips) honestly.
+                self._sessions_mirror_digest = None
 
     def _open_persistence_for_active_scope(self, home: Optional[Path] = None):
         """Storage interface handle for the active profile scope's store. ``home`` pins the profile;
@@ -784,7 +788,13 @@ class SessionPersistenceMixin:
                     logger.warning("gateway.session: state.db routing save failed: %s", exc)
             if getattr(self, "_write_sessions_json", True) or not db_saved:
                 try:
-                    self._save_sessions_json(data)
+                    # A whole-index save whose mirror document is byte-identical to the last
+                    # write is a no-op for the mirror: skip the multi-MB rewrite + fsync
+                    # (t_e3f92064, upstream #167938 rec 2). The state.db-failed fallback NEVER
+                    # skips — there the mirror is the only durable copy and its failure must
+                    # still raise (that leg's contract is unchanged).
+                    if not (db_saved and self._mirror_up_to_date(data)):
+                        self._save_sessions_json(data)
                 except Exception as exc:
                     if not db_saved:
                         raise
@@ -800,9 +810,45 @@ class SessionPersistenceMixin:
                 for key in [k for k, (rev, _) in fast_persisted.items() if rev <= generation]:
                     del fast_persisted[key]
 
+    def _sessions_mirror_payload(self, data: dict[str, Any]) -> dict[str, Any]:
+        """The exact document the mirror holds for routing *data*."""
+        return {"_README": _SESSIONS_JSON_README, **data}
+
+    @staticmethod
+    def _mirror_digest_of(payload: dict[str, Any]) -> str:
+        """Digest of a mirror payload. ``sort_keys`` + compact separators make it depend on
+        content only, never on dict insertion order, so an unchanged routing index digests
+        equal. ``ensure_ascii=True`` keeps the string pure ASCII: lone surrogates (which the
+        writer's fallback escapes) would otherwise break the encode, not the digest input."""
+        return hashlib.sha256(json.dumps(
+            payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+        ).encode("ascii")).hexdigest()
+
+    def _mirror_up_to_date(self, data: dict[str, Any]) -> bool:
+        """Whether the mirror file already holds exactly *data*'s document, so a whole-index
+        save may skip re-writing it (t_e3f92064 / upstream #167938 rec 2: the production
+        mirror is ~15 MB, and a no-op save must not pay a full rewrite + fsync for it).
+
+        Skipping is sound because a skip is taken ONLY when the file's bytes are exactly what
+        this save would have written. Every writer that changes this file through the process
+        keeps the recorded digest honest: :meth:`_save_sessions_json` refreshes it after every
+        write, ``strip_retired_mirror_routes`` invalidates it (it writes a different document
+        shape), and the per-entry fast path never claims to touch the mirror at all — its
+        values arrive folded into *data* here and digest differently. The ``exists`` guard
+        covers external deletion: the next save re-creates the file."""
+        return ((self.sessions_dir / "sessions.json").exists()
+                and self._mirror_digest_of(self._sessions_mirror_payload(data))
+                == getattr(self, "_sessions_mirror_digest", None))
+
     def _save_sessions_json(self, data: dict[str, Any]) -> None:
-        """Write the legacy sessions.json mirror of the routing index (atomic + fsync)."""
-        atomic_json_write(self.sessions_dir / "sessions.json", {"_README": _SESSIONS_JSON_README, **data}, mode=0o600)
+        """Write the legacy sessions.json mirror of the routing index (atomic + fsync).
+
+        Unconditional writer: callers decide whether a rewrite is warranted — the whole-index
+        path skips byte-identical content via :meth:`_mirror_up_to_date`, tests plant mirrors
+        here directly. Records the resulting content digest for that gate."""
+        payload = self._sessions_mirror_payload(data)
+        atomic_json_write(self.sessions_dir / "sessions.json", payload, mode=0o600)
+        self._sessions_mirror_digest = self._mirror_digest_of(payload)
 
     def _save_entries(self) -> None:
         """Snapshot latest state under ``_lock`` and persist after releasing it."""
