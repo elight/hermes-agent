@@ -92,10 +92,16 @@ def _approve_review_lane(conn, tid, *, pr, merge):
 
 
 def _prompt_cards(conn):
+    # rowid breaks created_at ties: two features closing within the same
+    # second is the exact race this seam serialises (card t_ad761505).
     return conn.execute(
         "SELECT id, title, body, assignee, status, feature, idempotency_key "
-        "FROM tasks WHERE created_by = ? ORDER BY created_at", (CREATOR,),
+        "FROM tasks WHERE created_by = ? ORDER BY created_at, rowid", (CREATOR,),
     ).fetchall()
+
+
+def _parent_ids(conn, tid):
+    return kb.parent_ids(conn, tid)
 
 
 def _event_kinds(conn, tid):
@@ -247,6 +253,80 @@ def test_prompt_card_completion_never_reprompts(conn, seat_on):
         k.startswith("changelog_prompt_") for k in _event_kinds(conn, pid)
     )
     assert _event_kinds(conn, tid).count("changelog_prompt_fired") == 1
+
+
+# ------------------------------------------------------- lane serialisation
+#
+# Two changelog cards open at once race on one deliverable file
+# (CHANGELOG-elight.md): both PRs off main collide add/add. The seam now
+# gates every new prompt card behind the prompt cards still open when it is
+# filed (oldest-first order), so the lane ships one entry at a time and the
+# queue releases itself as cards close (card t_ad761505).
+
+
+def test_lone_prompt_card_gets_no_parent(conn, seat_on):
+    """Control: with no sibling prompt card open, nothing is gated — the
+    single-entry case keeps filing straight into ``ready``."""
+    _implement_and_complete(conn, _feature_card(conn, "Feature work", "changelog"))
+    prompts = _prompt_cards(conn)
+    assert len(prompts) == 1
+    assert _parent_ids(conn, prompts[0]["id"]) == []
+    assert prompts[0]["status"] == "ready"
+
+
+def test_second_feature_serialises_behind_the_open_prompt_card(conn, seat_on):
+    """The measured race: two features close near each other, so the second
+    changelog card waits on the first instead of racing it for the same file."""
+    _implement_and_complete(conn, _feature_card(conn, "First feature", "alpha"), pr=PR_A, merge=SHA_A)
+    _implement_and_complete(conn, _feature_card(conn, "Second feature", "beta"), pr=PR_B, merge=SHA_B)
+    prompts = _prompt_cards(conn)
+    assert [row["idempotency_key"] for row in prompts] == [
+        "changelog:alpha:1", "changelog:beta:1",
+    ]
+    first, second = prompts
+    assert first["status"] == "ready"
+    assert _parent_ids(conn, first["id"]) == []
+    assert second["status"] != "ready"
+    assert second["status"] == "todo"
+    assert _parent_ids(conn, second["id"]) == [first["id"]]
+
+
+def test_third_prompt_card_waits_for_every_older_open_card(conn, seat_on):
+    """Batch closures (the PE measured six in ~2h): gating only the single
+    oldest open card would promote cards #2 and #3 together when #1 closes —
+    the same race, one link later. Each new card waits on ALL older open
+    prompt cards, so the lane is strictly serial."""
+    _implement_and_complete(conn, _feature_card(conn, "First feature", "alpha"), pr=PR_A, merge=SHA_A)
+    _implement_and_complete(conn, _feature_card(conn, "Second feature", "beta"), pr=PR_B, merge=SHA_B)
+    _implement_and_complete(
+        conn, _feature_card(conn, "Third feature", "gamma"),
+        pr="https://github.com/elight/hermes-agent/pull/903", merge="c" * 40,
+    )
+    first, second, third = _prompt_cards(conn)
+    assert _parent_ids(conn, second["id"]) == [first["id"]]
+    assert set(_parent_ids(conn, third["id"])) == {first["id"], second["id"]}
+    assert second["status"] == "todo"
+    assert third["status"] == "todo"
+
+
+def test_closing_the_lead_card_promotes_the_next(conn, seat_on):
+    """The queue releases itself: the seat closes the lead entry and the next
+    card promotes to ``ready`` with no human step."""
+    _implement_and_complete(conn, _feature_card(conn, "First feature", "alpha"), pr=PR_A, merge=SHA_A)
+    _implement_and_complete(conn, _feature_card(conn, "Second feature", "beta"), pr=PR_B, merge=SHA_B)
+    first, second = _prompt_cards(conn)
+    assert second["status"] == "todo"
+    run = kb.claim_task(conn, first["id"], claimer="principal-engineer:1")
+    assert kb.complete_task(
+        conn, first["id"], summary="entry committed",
+        metadata={"published_pr": "https://github.com/elight/hermes-agent/pull/909"},
+        expected_run_id=run.current_run_id,
+    ) is True
+    statuses = {row["id"]: row["status"] for row in _prompt_cards(conn)}
+    assert statuses[first["id"]] == "done"
+    assert statuses[second["id"]] == "ready"
+    # Recursion guard holds even while the lane promotes: no third card.
+    assert len(_prompt_cards(conn)) == 2
 
 
 # ----------------------------------------------------------------- config
