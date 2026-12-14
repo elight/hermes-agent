@@ -14,7 +14,7 @@ import time
 
 import pytest
 
-from agent.managed_worker import encode_frame, read_frame
+from agent.managed_worker import ACTIVITY_FRAME, encode_frame, read_frame
 from agent.warm_worker import config_sha
 from tests.gateway.fixtures.local_recovery_probe import child_env
 
@@ -125,6 +125,61 @@ def test_warm_spare_dies_on_bad_binding_grammar_or_home_mismatch(tmp_path):
             assert proc.wait(timeout=30) != 0
         finally:
             proc.kill()
+
+
+@pytest.mark.platforms("linux")
+def test_warm_take_emits_the_exact_cold_worker_frame_grammar(tmp_path):
+    """Grammar contract (t_e4c49984): after the assignment a warm spare speaks the cold
+    worker's frame sequence verbatim — ``ready`` (with its boot legs) first, the settlement
+    frames in cold order (``legs`` before ``result``), ``finished`` last.
+
+    The net compares two real processes running the same assignment: if either path
+    reorders, adds, or drops a frame (e.g. a future warm shortcut skips the ``legs``
+    frame), the sequences diverge here. ``activity`` heartbeats are timing noise and are
+    filtered from both sides; frame *types* are what the owner's reader sequences on.
+    """
+    home = _home(tmp_path)
+    config_json = json.dumps(json.loads((home / 'config.yaml').read_text()))
+
+    def collect(proc, birth):
+        proc.stdin.write(encode_frame(_bootstrap_frame(home, proc.pid, birth, config_json)))
+        proc.stdin.flush()
+        types = []
+        deadline = time.monotonic() + 240
+        while time.monotonic() < deadline:
+            try:
+                frame = read_frame_timeout(proc.stdout, 60)
+            except EOFError:
+                raise AssertionError(f'worker died mid-turn without a terminal frame: {types}')
+            kind = frame['type']
+            if kind == ACTIVITY_FRAME['type']:
+                continue
+            types.append(kind)
+            if kind in ('error', 'finished'):
+                return types
+        raise TimeoutError(f'no terminal frame within budget; got {types}')
+
+    env = {**child_env(), 'HERMES_HOME': str(home), 'HOME': str(home)}
+    cold = subprocess.Popen([sys.executable, '-m', 'agent.managed_worker'], cwd=str(ROOT),
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, env=env,
+                            start_new_session=True, close_fds=True)
+    warm = _spawn(home)
+    try:
+        cold_birth = read_frame(cold.stdout)['birth']
+        warm_hello = read_frame(warm.stdout)
+        assert warm_hello['type'] == 'hello'
+        warm.stdin.write(encode_frame({'type': 'warm-init', 'home': str(home),
+                                       'config_json': config_json}))
+        warm.stdin.flush()
+        assert read_frame_timeout(warm.stdout, 120)['type'] == 'warm-ready'
+        cold_seq = collect(cold, cold_birth)
+        warm_seq = collect(warm, warm_hello['birth'])
+        assert warm_seq == cold_seq, (
+            f'warm turn diverged from the cold worker grammar: warm={warm_seq} cold={cold_seq}')
+    finally:
+        cold.kill()
+        warm.kill()
 
 
 @pytest.mark.platforms("linux")

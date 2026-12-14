@@ -1324,8 +1324,10 @@ gateway:
   warm_workers:
     enabled: false                # off until you turn it on: an unconfigured gateway boots
                                   # exactly as before
-    profiles: [support, ops]      # profile NAMES from ~/.hermes/profiles/ (not the launch
-                                  # profile); each listed profile keeps its own spares
+    profiles: [support, ops]      # the COMMON profiles only — chat-active seats (names
+                                  # from ~/.hermes/profiles/, not the launch profile).
+                                  # Leave bench/one-off/review seats out: they never take
+                                  # a spare, they only make the box pay for one
     spares_per_profile: 2         # single-use: a session consumes its spare, and a fresh
                                   # one spawns after refill_after_seconds
     idle_seconds: 3600            # a spare with no session demand for this long exits on
