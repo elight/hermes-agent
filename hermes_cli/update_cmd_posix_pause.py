@@ -603,6 +603,7 @@ def _bare_replay_env(home: str) -> dict:
     return env
 
 
+# house: t_fc47ec59 — fleet custody SHA proof + supersession probe (host-guard verdicts)
 class GatewaySuperseded(RuntimeError):
     """The paused gateway no longer needs starting: the host gateway owns the service it ran.
 

@@ -313,6 +313,17 @@ def _run_worker_turns(agent, frame, history):
         last_output = _failure_output(exc)
         raise
     finally:
+        # Incident t_0deb97a1 step 3: this run's background jobs (including
+        # persist_on_release ones) die with the attempt, before the result is
+        # booked, so pipes/scopes free deterministically even if the next
+        # dispatcher tick never comes. reap_local_run_jobs never raises.
+        try:
+            from hermes_cli.kanban_db_dispatch.run_jobs import reap_local_run_jobs
+            reap_local_run_jobs(context)
+        except Exception:  # health: allow BLE001 -- cleanup never outranks worker_result booking
+            import logging
+            logging.getLogger(__name__).debug(
+                "run-job reap at attempt end failed", exc_info=True)
         _record_worker_result(context, code, last_output)
 
 

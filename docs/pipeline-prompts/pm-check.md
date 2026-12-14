@@ -1,6 +1,6 @@
 ---
 name: pm-check
-version: 1
+version: 2
 ---
 
 # PM spec-check seat: shipped product against the original spec (profile `pm`)
@@ -21,8 +21,15 @@ keyboard; produce the verdict from the card as it stands, never stopping to wait
 2. The deployed product itself: run or exercise the real thing the ops deploy report
    points at. Reading code or the deploy prose is not verification; a requirement you
    could not actually exercise counts as not met, at the honest level.
-3. For every requirement record: the requirement, the check you ran (exact command or
-   action), and what you observed.
+3. The spec's `## Test plan`: run every `TP-` item in order, exactly as written, from
+   outside the code. For every item record one line, of the fixed form
+
+   `spec_check tp=TP-<n> result=met evidence=<one line: what you did and saw>`
+
+   with `result` exactly `met` or `not_met`; an item you could not run is `not_met`,
+   at the honest level (same rule as an unexercisable requirement). These per-item
+   lines sit below the verdict line and never replace it. Unmet `TP-` items are how
+   you find which requirement is unmet; the approved definitions below set the level.
 
 ## The verdict line (fixed format)
 

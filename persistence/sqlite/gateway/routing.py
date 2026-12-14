@@ -25,17 +25,23 @@ from ..conversation._store.core import _session_row_dict
 from ..conversation._store.local import owned_lineage_ids
 from ..conversation._store.sessions import _own_profile_name
 from ..conversation.sessions import session_record
-from ._local_lineage import hand_off_conversations, moved_receipts
+from ._local_lineage import declare_lane_repoint, repointed_ids
 from ._routes import (
     _COMPRESSION_LINEAGE_CTE, _ORPHAN_CONTIGUITY_DONORS_SQL, _ORPHAN_LINEAGE_DONOR_SQL, _ORPHANS_SQL,
-    _PEER_BY_KEY_SQL, _PEER_BY_TUPLE_SQL, ROUTE_RETIRED_SQL, apply_telegram_topic_migration, fence_shared_routes,
-    route_retired_params,
+    _PEER_BY_KEY_SQL, _PEER_BY_TUPLE_SQL, ROUTE_RETIRED_MANY_SQL, ROUTE_RETIRED_SQL, ROUTE_SAVE_DELETE_SQL,
+    ROUTE_SAVE_UPSERT_SQL, apply_telegram_topic_migration, fence_shared_routes, route_retired_many_params,
+    route_retired_params, route_save_batches,
 )
 
 __all__ = ["SQLiteRoutingRepository"]
 
 # caplog tests pin the "hermes_state" logger name.
 logger = logging.getLogger("hermes_state")
+
+# How many routes one save statement carries. Binding the whole index as a single ``:wanted`` parameter
+# makes ``json_each`` materialise all of it at once; 5,000 routes a statement keeps the statement count
+# in single digits without holding the index a second time.
+_SAVE_BATCH = 5_000
 
 
 class SQLiteRoutingRepository:
@@ -112,19 +118,25 @@ class SQLiteRoutingRepository:
 
     def replace_routing_entries(self, entries: Mapping[str, str], *, routing_scope: str = "") -> set[str]:
         now = time.time()
-        rows = [{'scope': routing_scope, 'key': k, **route_retired_params(k, v, now)}
-                for k, v in entries.items() if k and v]
+        routes = [(k, v) for k, v in entries.items() if k and v]
+        # Every payload is serialised before the write starts: the transaction below is a fixed
+        # handful of set statements per _SAVE_BATCH routes and fetches no route into Python.
+        batches = route_save_batches(routes, _SAVE_BATCH)
+        keys = json.dumps([k for k, _ in routes])
 
         def _do(conn):
-            conn.execute("DELETE FROM gateway_routing WHERE scope = ?", (routing_scope,))
-            if rows:
-                conn.executemany(
-                    "INSERT INTO gateway_routing (scope, session_key, entry_json, updated_at) "
-                    "SELECT :scope, :key, :entry, :now WHERE NOT " + ROUTE_RETIRED_SQL,
-                    rows)
-            kept = {r[0] for r in conn.execute(
-                "SELECT session_key FROM gateway_routing WHERE scope = ?", (routing_scope,))}
-            return {row['key'] for row in rows} - kept
+            # The predicate is re-judged every save (a fence can land between two saves), so an
+            # unchanged route that was since retired still leaves the index.
+            retired: list[str] = []
+            for wanted in batches:
+                retired += json.loads(
+                    conn.execute(ROUTE_RETIRED_MANY_SQL, route_retired_many_params(wanted, now)).fetchone()[0])
+            skip = json.dumps(retired)
+            conn.execute(ROUTE_SAVE_DELETE_SQL, {'scope': routing_scope, 'keys': keys, 'retired': skip})
+            for wanted in batches:
+                conn.execute(ROUTE_SAVE_UPSERT_SQL,
+                             {'scope': routing_scope, 'now': now, 'wanted': wanted, 'retired': skip})
+            return set(retired)
         with translated():
             holder = self._store.holder()
             return holder._execute_write(_do)
@@ -155,6 +167,10 @@ class SQLiteRoutingRepository:
         query_params = [session_id, *identity] if ancestors else [*identity, session_id]
 
         def _do(conn):
+            # Read BEFORE the UPDATE: the walk drops a ``tool`` child and the UPDATE stamps
+            # ``source``, so its answer is only faithful while the columns still describe the
+            # pre-write rows. It is the set the UPDATE targets, and the set the taps declare.
+            repointed = repointed_ids(conn, session_id) if ancestors else ()
             conn.execute(
                 f"""{_COMPRESSION_LINEAGE_CTE if ancestors else ""}
                    UPDATE sessions
@@ -167,12 +183,7 @@ class SQLiteRoutingRepository:
                 query_params,
             )
             if ancestors:
-                # An explicit repoint to a messaging lane moved these rows: the local conversation whose receipt
-                # names one of them goes with it in the same write, or it would match neither lane.
-                if messaging_lane:
-                    moved = {row[0] for row in conn.execute(
-                        f"{_COMPRESSION_LINEAGE_CTE} SELECT id FROM compression_lineage", (session_id,))}
-                    hand_off_conversations(conn, moved_receipts(conn, moved))
+                declare_lane_repoint(holder, conn, repointed, messaging_lane=messaging_lane)
                 return
             # The UPDATE silently no-ops on a missing row: insert it with full identity.
             if conn.execute("SELECT 1 FROM sessions WHERE id = ? LIMIT 1", (session_id,)).fetchone() is None:
@@ -197,6 +208,9 @@ class SQLiteRoutingRepository:
                     (session_id, source, source, user_id, session_key, chat_id, chat_type, thread_id, display_name,
                      origin_json, self._own_profile_name(), transport_profile, time.time()),
                 )
+                # 8915 v3 membership tap: a routing-side first-birth (messaging lane
+                # seen for the first time) puts a NEW row on the list.
+                holder.note_list_mutation(session_id)
         with translated():
             holder = self._store.holder()
             holder._execute_write(_do)

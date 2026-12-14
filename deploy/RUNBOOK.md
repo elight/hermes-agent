@@ -25,6 +25,7 @@ document stays on test-env mechanics; it does not duplicate that process.
 | QA machine | `deploy/qa_gateway.py` (in the checkout) |
 | Dashboard SPA | `hermes_cli/web_dist/` (build output, gitignored) |
 | Webapp bundle | `apps/desktop/dist-webapp/` (build output, gitignored) |
+| Model-list daemon | `hermes-modeld.service` — see "hermes-modeld" below; host-local, outside the deploy loop |
 
 The test checkout is a worktree, not a clone, on purpose: a clone of this repo
 costs 2–5 GB and this VM's disk runs at 99%. A worktree shares the canonical
@@ -264,6 +265,30 @@ under `/api/` redirects to the login without a session cookie.
   from `SOAK.json` (the `commit` field) or the `deploy-test: deployed sha:`
   line a deploy prints — never from `rev-parse HEAD` while a branch is
   orphaned.
+
+## hermes-modeld — the warm model-list daemon (:8788)
+
+`hermes-modeld` (package `modeld/`, stdlib-only) is host-local infrastructure,
+not part of the test slot: it keeps a warm in-RAM copy of each configured
+upstream's model list and serves it with ETag/304 semantics, so model-list
+readers (leg-3 clients) never pay upstream cold-start latency.
+
+| Thing | Where |
+|---|---|
+| Unit | `deploy/systemd/hermes-modeld.service` — a systemd **user** unit; installing/managing it is ops work |
+| Listener | `127.0.0.1:8788` — loopback only, no auth surface |
+| Endpoints | `GET /health`; `GET /providers/<slug>/models` (verbatim upstream bytes + `ETag` + `X-Model-List-Last-Updated` + `Cache-Control: no-cache`; matching `If-None-Match` → bodyless 304; unknown slug 404; known-but-cold 503 — never an empty 200) |
+| Config | `HERMES_MODELD_UPSTREAMS=slug=base_url,...`, `HERMES_MODELD_URL`, `HERMES_MODELD_POLL_S` (default 2), on the unit's `Environment=` lines only |
+| Upstream etiquette | conditional GET per upstream per `HERMES_MODELD_POLL_S`; on outage exponential backoff capped at `max_backoff` while the last good list keeps serving (stale beats empty) |
+
+Smoke it (a daemon run, one poll per upstream, no listener):
+
+```bash
+/home/claude/repos/elight/hermes-agent/.venv/bin/python -m modeld \
+    --upstream gpud=http://192.168.1.97:8080/v1 --once
+```
+
+The ETag/304 contract, cadence, and backoff are pinned by `tests/modeld/`.
 
 ## Recovery
 

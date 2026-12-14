@@ -46,8 +46,8 @@ MAPPING = ROOT / "docs" / "reviewer-roles.yaml"
 # role -> expected signing profile, or None for the non-reviewing seats whose
 # prompts must not carry reviewer comment examples at all.
 PROMPT_FILES = {
-    "reviewer-architect-a.md": "principal-engineer",
-    "reviewer-architect-b.md": "architect2",
+    "reviewer-architect-a.md": "architect-a",
+    "reviewer-architect-b.md": "architect-b",
     "reviewer-correctness.md": "correctness",
     "reviewer-test.md": "test-viewer",
     "decider.md": None,
@@ -57,7 +57,12 @@ PROMPT_FILES = {
 # but are NOT review seats: they never post reviewer-format reports, so they
 # are outside the reviewer-roles.yaml fan-out mapping and carry no
 # ```review-comment examples.
-PM_PROMPT_FILES = {"pm-spec.md": "pm", "pm-check.md": "pm"}
+PM_PROMPT_FILES = {"pm-spec.md": "pm", "pm-check.md": "pm",
+                   "pm-weekly-retro-cron.md": "pm"}
+# Cron-launched PM seats have no per-card launcher: cron injects the Script
+# Output data block instead of composing a task id, so the {task_id} guard
+# does not apply to them (every other prompt rule does). Card t_0f322c6f.
+CRON_LAUNCHED_PROMPT_FILES = {"pm-weekly-retro-cron.md"}
 ALL_PROMPT_FILES = {**PROMPT_FILES, **PM_PROMPT_FILES}
 REVIEWER_FILES = {f: p for f, p in PROMPT_FILES.items() if p}
 READ_ONLY_FILES = [*REVIEWER_FILES, "decider.md", *sorted(PM_PROMPT_FILES)]
@@ -289,7 +294,7 @@ def test_headless_rule(name: str) -> None:
         assert banned not in text.lower(), f"{name} tells the reader to {banned!r}"
 
 
-@pytest.mark.parametrize("name", sorted(ALL_PROMPT_FILES))
+@pytest.mark.parametrize("name", sorted(set(ALL_PROMPT_FILES) - CRON_LAUNCHED_PROMPT_FILES))
 def test_task_id_placeholder(name: str) -> None:
     """Prompts are static text; the launcher composes them with the task id."""
     text = (PROMPT_DIR / name).read_text(encoding="utf-8")
@@ -364,6 +369,40 @@ def test_pm_spec_quotes_evan_verbatim_and_hands_off_to_the_decider() -> None:
     assert "observable" in text.lower(), "acceptance criteria must be in product terms"
 
 
+def test_pm_spec_teaches_the_numbered_test_plan() -> None:
+    """Test-plan template (card t_d368bbd5): R- requirements, TP- items, script.
+
+    Evan's rule (card t_61683c4b, comment 2): the PM writes the test plan from
+    the spec BEFORE the build starts; it drives the PM hand-test and the smoke
+    tests. The template is mechanically checkable by
+    ``scripts/check_spec_test_plan.py``, which the prompt itself names.
+    """
+    text = _pm_text("pm-spec.md")
+    assert "## Requirements" in text and "## Test plan" in text
+    assert "TP-1" in text
+    assert "(covers R-" in text, "each TP names its requirement in the fixed shape"
+    assert "visible label" in text, "items name things by what the user sees"
+    assert "before the build starts" in text, "the plan precedes the build"
+    assert "check_spec_test_plan.py" in text, "the PM self-checks with the script"
+
+
+def test_pm_check_records_results_by_tp_number() -> None:
+    """pm-check runs the plan item by item and greps by TP- number.
+
+    The per-item line is a sibling of the verdict line, not a replacement:
+    it must never match the verdict-line regex, so the two greps stay
+    independent (same separation the verdict line keeps from reviewer tags).
+    """
+    text = _pm_text("pm-check.md")
+    assert "spec_check tp=TP-<n> result=met" in text
+    assert "not_met" in text, "an unrunnable item records not_met, honestly"
+    assert "TP-" in text
+    probe = "spec_check tp=TP-1 result=met evidence=toast 'Saved' appeared\n"
+    assert not SPEC_CHECK_LINE_RE.search(probe), (
+        "per-item lines must not match the severity verdict grep"
+    )
+
+
 @pytest.mark.parametrize("name", sorted(PM_PROMPT_FILES))
 def test_pm_prompts_carry_the_fallback_two_subagent_rule(name: str) -> None:
     """On the Flashnext fallback the verdict must come from two children."""
@@ -394,3 +433,48 @@ def test_approved_pm_blocks_sha256_pinned() -> None:
             block = _pinned_block(text, EVAN_WORDS_BEGIN, EVAN_WORDS_END)
         actual = hashlib.sha256(block.encode("utf-8")).hexdigest()
         assert actual == digest, f"{key}: drifted from the Evan-approved words"
+
+
+# Verification worktree placement (card t_6eac3308, 2026-12-11): the 2026-12-09 ship
+# runs carved two `vt-<sha>` verification worktrees INSIDE the runtime checkout
+# ~/.hermes/hermes-agent — the tree the gateway runs from — ~330 MB each, untracked
+# by git so the prod tree read clean. Every executing seat carries the placement +
+# refusal rule below; this gate keeps a future prompt rewrite from silently dropping
+# it. PM seats stay out: they never run a tree at a SHA.
+WORKTREE_RULE_MARKERS = (
+    "Verification worktree placement",
+    "/home/claude/repos/elight/hermes-agent",
+    "worktree add --detach",
+    "/home/claude/.hermes/hermes-agent",
+    "Refuse the placement",
+)
+
+
+@pytest.mark.parametrize("name", sorted(PROMPT_FILES))
+def test_seat_prompts_carry_worktree_placement_rule(name: str) -> None:
+    text = (PROMPT_DIR / name).read_text(encoding="utf-8")
+    for marker in WORKTREE_RULE_MARKERS:
+        assert marker in text, (
+            f"{name} lost the verification-worktree placement rule ({marker!r})"
+        )
+
+
+# The no-mid-step CI-agent restart rule (card t_33578d23, 2026-12-11): a
+# deployer run restarted `woodpecker-agent` while gate pipeline 1032 was
+# mid-step; the orphaned workflow held a build slot for 9.5 hours and parked
+# the fleet's CI gates (card t_6f65b046). The prose rule lives in the
+# deployer prompt; this gate keeps a prompt rewrite from silently dropping it.
+CI_RESTART_RULE_MARKERS = (
+    "CI agent containers",
+    "docker restart",
+    "woodpecker*",
+    "block card",
+)
+
+
+def test_deployer_prompt_carries_the_ci_agent_restart_rule() -> None:
+    text = (PROMPT_DIR / "deployer.md").read_text(encoding="utf-8")
+    for marker in CI_RESTART_RULE_MARKERS:
+        assert marker in text, (
+            f"deployer.md lost the no-mid-step CI-agent restart rule ({marker!r})"
+        )

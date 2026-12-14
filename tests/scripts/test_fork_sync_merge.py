@@ -9,7 +9,8 @@ that keeps test junk off the real elight branches (the t_f974061f lesson).
 
 The card sink is ``FORKSYNC_CARD_MODE=print``: the card the automation *would*
 file is printed to stdout as one JSON line, so conflict/CI tests assert on the
-card itself, including its ``fork-sync:<kind>:<sha>`` idempotency key.
+card itself, including its ``fork-sync:<kind>:…`` idempotency key — a SHA for
+most breaks, ``<target sha>:<conflicted-paths hash>`` for merge conflicts.
 """
 from __future__ import annotations
 
@@ -17,6 +18,7 @@ import importlib.util
 import json
 import subprocess
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -209,7 +211,11 @@ def test_conflict_stops_cleanly_target_untouched_and_card_filed(tmp_path):
     assert len(cards) == 1
     card = cards[0]
     assert card["kind"] == "main->nmm"
-    assert card["key"] == f"fork-sync:main->nmm:{main_sha}"
+    # Target-state key: <nmm tip>:<conflicted-paths hash>. The main SHA must
+    # stay out of the key (it moves every tick under a standing conflict) but
+    # stay in the body (the resolver needs the blocked tip named).
+    assert card["key"].startswith(f"fork-sync:main->nmm:{before}:")
+    assert main_sha not in card["key"]
     assert "shared.txt" in card["body"]
     assert main_sha in card["body"]
 
@@ -222,6 +228,73 @@ def test_repeated_conflict_reuses_one_idempotency_key(tmp_path):
     first = rig.cards(rig.run("merge-main"))[0]["key"]
     second = rig.cards(rig.run("merge-main"))[0]["key"]
     assert first == second, "one break must map to one card across cron ticks"
+
+
+def test_standing_conflict_with_moving_main_folds_into_one_key(tmp_path):
+    # The 2026-12-06 episode: one conflict stands unresolved while PRs keep
+    # landing on main. Every tick sees a NEW main SHA; all ticks must carry
+    # the SAME key so the kernel holds one card, not one mint per tick.
+    rig = build_rig(tmp_path)
+    rig.advance_upstream("UPSTREAM rewrote shared\n", path="shared.txt")
+    assert rig.run("sync-upstream").returncode == 0
+    first_main = rig.advance_main("OURS again (fork rewrote shared)\n", path="shared.txt")
+    first = rig.cards(rig.run("merge-main"))[0]
+
+    later_main = rig.advance_main("another PR landed\n", path="later.txt")
+    proc = rig.run("merge-main")
+    assert proc.returncode == 10, proc.stdout
+    second = rig.cards(proc)[0]
+
+    assert later_main != first_main, "premise: the source SHA moved"
+    assert second["key"] == first["key"], "one standing conflict, one card key"
+    assert later_main in second["body"], "the body still names THIS tick's blocked tip"
+
+
+def test_conflict_on_new_file_set_files_fresh_key(tmp_path):
+    # A genuinely new conflict must not hide behind the standing card: when
+    # main's next PR clashes on a SECOND upstream-touched file, the sorted
+    # path set changes, so the key changes and the kernel files fresh.
+    rig = build_rig(tmp_path)
+    rig.advance_upstream("UPSTREAM rewrote shared\n", path="shared.txt")
+    assert rig.run("sync-upstream").returncode == 0
+    rig.advance_main("OURS again (fork rewrote shared)\n", path="shared.txt")
+    first = rig.cards(rig.run("merge-main"))[0]
+
+    rig.advance_upstream("UPSTREAM added policy\n", path="policy.txt")
+    assert rig.run("sync-upstream").returncode == 0
+    rig.advance_main("OURS added a clashing policy\n", path="policy.txt")
+    proc = rig.run("merge-main")
+    assert proc.returncode == 10, proc.stdout
+    second = rig.cards(proc)[0]
+
+    assert "policy.txt" in second["body"]
+    assert second["key"] != first["key"], "a new conflicted-file set is a new break"
+
+
+def test_target_tip_move_under_a_standing_conflict_files_fresh_key(tmp_path):
+    # A standing conflict against a NEW nmm tip is a different break: the
+    # standing card describes a merge attempt against a tip that no longer
+    # exists (the previous conflict was resolved, or other work landed).
+    # Fresh target tip -> fresh key, even with an identical file set.
+    rig = build_rig(tmp_path)
+    rig.advance_upstream("UPSTREAM rewrote shared\n", path="shared.txt")
+    assert rig.run("sync-upstream").returncode == 0
+    rig.advance_main("OURS again (fork rewrote shared)\n", path="shared.txt")
+    first = rig.cards(rig.run("merge-main"))[0]
+
+    nmm_tip = rig.remote_sha("nmm")
+    assert nmm_tip and nmm_tip == first["key"].split(":")[2]  # premise
+    _git(rig.seed, "fetch", "--quiet", "fork")  # the nmm tip was authored by the automation
+    _git(rig.seed, "checkout", "--quiet", "-B", "nmmfix", nmm_tip)
+    nmm2 = _commit(rig.seed, "other.txt", "a PR that landed on nmm\n", "unrelated nmm PR")
+    _git(rig.seed, "push", "--quiet", "fork", f"{nmm2}:refs/heads/nmm")
+
+    proc = rig.run("merge-main")
+    assert proc.returncode == 10, proc.stdout
+    second = rig.cards(proc)[0]
+
+    assert second["key"].startswith(f"fork-sync:main->nmm:{nmm2}:")
+    assert second["key"] != first["key"]
 
 
 # --- race and refusal paths ---------------------------------------------------
@@ -419,13 +492,164 @@ def test_check_ci_error_state_cards_like_failure(tmp_path):
     assert cards[0]["key"] == f"fork-sync:ci-fail:{target}"
 
 
+# --- CI stuck-pending escalation (t_47075c94) ------------------------------------
+
+
+def _iso(minutes_ago: int) -> str:
+    """UTC ISO-8601 (GitHub's shape) for a moment N minutes ago."""
+    return (datetime.now(UTC) - timedelta(minutes=minutes_ago)
+            ).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _suite_row(state: str, updated_minutes_ago: int | None) -> dict:
+    row = {"context": "ci/woodpecker/manual/nmm-suite", "state": state,
+           "target_url": "http://llmbox:8100/api/repos/4/pipeline/99/1"}
+    if updated_minutes_ago is not None:
+        row["updated_at"] = _iso(updated_minutes_ago)
+    return row
+
+
+def _fake_gh_paths(rig: Rig, status: dict, commit_minutes_ago: int | None = 1,
+                   commit_fail: bool = False) -> None:
+    """Fake ``gh`` answering the two endpoints check-ci reads.
+
+    ``commit_minutes_ago=None`` omits the commit-date clock entirely;
+    ``commit_fail`` makes that endpoint exit non-zero (gh/rate-limit stand-in).
+    """
+    if commit_fail:
+        commit_cmd = "exit 1"
+    elif commit_minutes_ago is None:
+        commit_cmd = f"printf '%s\\n' '{json.dumps({})}'"
+    else:
+        date = json.dumps({"commit": {"committer": {"date": _iso(commit_minutes_ago)}}})
+        commit_cmd = f"printf '%s\\n' '{date}'"
+    rig.fake("gh", "#!/bin/sh\n"
+                  'case "$*" in\n'
+                  f"  *\"/status\"*) printf '%s\\n' '{json.dumps(status)}' ;;\n"
+                  f"  *) {commit_cmd} ;;\n"
+                  "esac\n")
+
+
+def test_check_ci_stuck_pending_escalates(tmp_path):
+    # A pending Woodpecker status older than the workflow timeout + slack can
+    # only mean the verdict was never posted: the server kills every workflow
+    # at repo.timeout (budget from pipeline creation, queue included), so a
+    # still-pending status past that is dead plumbing, not a slow test run.
+    rig = build_rig(tmp_path)
+    rig.run("merge-main")
+    target = rig.remote_sha("nmm")
+    _fake_gh_paths(rig, {"state": "pending",
+                         "statuses": [_suite_row("pending", 95)]})
+
+    proc = rig.run("check-ci")
+    assert proc.returncode == 14, proc.stdout
+    assert "event=ci_stuck_pending" in proc.stdout
+    assert "reason=pending" in proc.stdout
+    cards = rig.cards(proc)
+    assert len(cards) == 1
+    assert cards[0]["kind"] == "ci-stuck"
+    assert cards[0]["key"] == f"fork-sync:ci-stuck:{target}"
+    assert "ci/woodpecker/manual/nmm-suite" in cards[0]["body"]
+
+
+def test_check_ci_recent_pending_stays_quiet(tmp_path):
+    # A build inside its timeout is normal: nmm's suite is long by design.
+    rig = build_rig(tmp_path)
+    rig.run("merge-main")
+    _fake_gh_paths(rig, {"state": "pending",
+                         "statuses": [_suite_row("pending", 3)]})
+
+    proc = rig.run("check-ci")
+    assert proc.returncode == 0, proc.stdout
+    assert "event=ci_ok_or_pending" in proc.stdout
+    assert rig.cards(proc) == []
+
+
+def test_check_ci_no_build_on_old_tip_escalates(tmp_path):
+    # No Woodpecker context at all on a tip older than the threshold: the
+    # poller never triggered a build (or the head predates the pipeline
+    # config). The old 163-shaped hole — silence is not a verdict.
+    rig = build_rig(tmp_path)
+    rig.run("merge-main")
+    target = rig.remote_sha("nmm")
+    _fake_gh_paths(rig, {"state": "pending", "statuses": []},
+                   commit_minutes_ago=240)
+
+    proc = rig.run("check-ci")
+    assert proc.returncode == 14, proc.stdout
+    assert "reason=no-build" in proc.stdout
+    cards = rig.cards(proc)
+    assert len(cards) == 1
+    assert cards[0]["key"] == f"fork-sync:ci-stuck:{target}"
+
+
+def test_check_ci_no_build_on_fresh_tip_is_quiet(tmp_path):
+    # A tip younger than the threshold may simply not have been polled yet.
+    rig = build_rig(tmp_path)
+    rig.run("merge-main")
+    _fake_gh_paths(rig, {"state": "pending", "statuses": []},
+                   commit_minutes_ago=1)
+
+    proc = rig.run("check-ci")
+    assert proc.returncode == 0, proc.stdout
+    assert rig.cards(proc) == []
+
+
+def test_check_ci_stuck_threshold_is_configurable(tmp_path):
+    # The stuck threshold must move with the Woodpecker repo timeout without
+    # a code change: ops raises the timeout, the cron wrapper raises this env.
+    rig = build_rig(tmp_path)
+    rig.run("merge-main")
+    _fake_gh_paths(rig, {"state": "pending",
+                         "statuses": [_suite_row("pending", 95)]})
+
+    proc = rig.run("check-ci", extra_env={"HERMES_FORKSYNC_CI_STUCK_MINUTES": "120"})
+    assert proc.returncode == 0, proc.stdout
+    assert rig.cards(proc) == []
+
+
+def test_check_ci_invalid_stuck_threshold_falls_back_loudly(tmp_path):
+    rig = build_rig(tmp_path)
+    rig.run("merge-main")
+    _fake_gh_paths(rig, {"state": "pending",
+                         "statuses": [_suite_row("pending", 3)]})
+
+    proc = rig.run("check-ci", extra_env={"HERMES_FORKSYNC_CI_STUCK_MINUTES": "banana"})
+    assert proc.returncode == 0, proc.stdout
+    assert "event=ci_stuck_threshold_invalid" in proc.stdout
+    assert rig.cards(proc) == []
+
+
+def test_check_ci_pending_without_timestamp_falls_back_to_commit_clock(tmp_path):
+    # If the status row loses updated_at, age the TIP instead of going blind.
+    rig = build_rig(tmp_path)
+    rig.run("merge-main")
+    _fake_gh_paths(rig, {"state": "pending",
+                         "statuses": [_suite_row("pending", None)]},
+                   commit_minutes_ago=240)
+
+    proc = rig.run("check-ci")
+    assert proc.returncode == 14, proc.stdout
+    assert "reason=pending" in proc.stdout
+
+
+def test_check_ci_unreadable_clock_stays_quiet_but_says_so(tmp_path):
+    # Escalation must never invent an age it cannot read; it reports the
+    # missing clock instead of paging on a guess or hiding silently.
+    rig = build_rig(tmp_path)
+    rig.run("merge-main")
+    _fake_gh_paths(rig, {"state": "pending", "statuses": []}, commit_fail=True)
+
+    proc = rig.run("check-ci")
+    assert proc.returncode == 0, proc.stdout
+    assert "event=ci_stuck_clock_unavailable" in proc.stdout
+    assert rig.cards(proc) == []
+
+
 # --- card CLI contract -----------------------------------------------------------
 
 
-def test_card_cli_args_carry_board_assignee_and_key(tmp_path, monkeypatch):
-    rig = build_rig(tmp_path)
-    log = tmp_path / "hermes-args.txt"
-    rig.fake("hermes", f"#!/bin/sh\nprintf '%s\\n' \"$@\" >> {log}\n")
+def _load_module():
     spec = importlib.util.spec_from_file_location("fork_sync_merge", SCRIPT)
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
@@ -436,6 +660,27 @@ def test_card_cli_args_carry_board_assignee_and_key(tmp_path, monkeypatch):
         spec.loader.exec_module(module)
     finally:
         del sys.modules["fork_sync_merge"]
+    return module
+
+
+def test_conflict_key_suffix_is_order_independent_and_path_scoped():
+    # The key hashes the SORTED path set: git's report order must not decide
+    # the identity of a break, and a different file set must be a new key.
+    module = _load_module()
+    tip = "t" * 40
+    a = module.conflict_key_suffix(tip, ["b.py", "a.py"])
+    b = module.conflict_key_suffix(tip, ["a.py", "b.py"])
+    c = module.conflict_key_suffix(tip, ["a.py"])
+    assert a == b, "git's path order must not mint a second card"
+    assert a != c, "a different conflicted-file set is a different key"
+    assert a.startswith(f"{tip}:") and len(a) == len(tip) + 1 + 16
+
+
+def test_card_cli_args_carry_board_assignee_and_key(tmp_path, monkeypatch):
+    rig = build_rig(tmp_path)
+    log = tmp_path / "hermes-args.txt"
+    rig.fake("hermes", f"#!/bin/sh\nprintf '%s\\n' \"$@\" >> {log}\n")
+    module = _load_module()
     monkeypatch.setenv("PATH", f"{rig.bin}:/usr/bin:/bin")
     monkeypatch.delenv("FORKSYNC_CARD_MODE", raising=False)
 

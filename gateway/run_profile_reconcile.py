@@ -232,10 +232,13 @@ class GatewayProfileReconcileMixin(GatewayPlatformReconcileMixin):
             from gateway.run_runtime import unpark_profile
             for name in [n for n in self._parked_profile_names() if n not in listed]:
                 unpark_profile(self, name)
-            parked = self._parked_profile_names()
-            # The watcher never re-parks the same profile every cycle; a creator's explicit signal does.
+            # A creator's explicit signal re-offers every parked profile; the periodic watcher
+            # re-offers only the transient class: a stuck-Stop park's wedged writer can settle,
+            # and each re-drive grants one fresh TURN_SETTLE_SECONDS grace. Terminal parks (config
+            # refusal, unusable store, home owned elsewhere) stay control-socket-only.
             retry_parked = reason == "control-socket"
-            added = [n for n in live if n not in known and n != active and (retry_parked or n not in parked)]
+            held_parked = set() if retry_parked else self._watcher_held_parked_names()
+            added = [n for n in live if n not in known and n != active and n not in held_parked]
             removed = [n for n in known if n not in live and n != active]
             unreadable = getattr(self, "_unreadable_signatures", None) or {}
             changed = [n for n in live if n in known and n != active and n not in added
@@ -292,7 +295,7 @@ class GatewayProfileReconcileMixin(GatewayPlatformReconcileMixin):
             if name in changed:
                 self._drop_stale_platform_verdicts(name)
             try:
-                connected = await self._start_one_profile_adapters(name, current[name], claimed)
+                await self._start_one_profile_adapters(name, current[name], claimed)
             except MultiplexConfigError as exc:
                 # Runtime config refusal is a real park, not an adapter-less served profile:
                 # withdraw the authority/tickets, release the reservation and publish the
@@ -311,18 +314,21 @@ class GatewayProfileReconcileMixin(GatewayPlatformReconcileMixin):
                 continue
             except Exception:
                 logger.error("[MULTIPLEX] Failed to start adapters for profile '%s'", name, exc_info=True)
-                connected = 0
                 # A transient failure is not the deliberate park above: leave the signature
                 # unacknowledged so the next reconcile retries the connect.
                 transient_failed.add(name)
             else:
                 sigs[name] = scan_signature
                 (getattr(self, "_unreadable_signatures", None) or {}).pop(name, None)
+            # Report what the profile RUNS when the apply is done, never what this call newly
+            # connected: a benign ``.env`` write rebuilds nothing, and printing that zero read as a
+            # dropped socket on a profile still delivering (2026-12-07, code-monkey 07:28:05).
+            serving = len((getattr(self, "_profile_adapters", None) or {}).get(name) or {})
             if name in added:
-                logger.info("[MULTIPLEX] Now serving profile '%s' (%s adapter(s) connected; %s)", name, connected, reason)
+                logger.info("[MULTIPLEX] Now serving profile '%s' (%s adapter(s) connected; %s)", name, serving, reason)
                 result["added"].append(name)
             else:
-                logger.info("[MULTIPLEX] Re-scanned profile '%s' after config/.env change (%s adapter(s) connected)", name, connected)
+                logger.info("[MULTIPLEX] Re-scanned profile '%s' after config/.env change (%s adapter(s) connected)", name, serving)
                 result["rescanned"].append(name)
         if config_parked:
             added = [name for name in added if name not in config_parked]
@@ -371,6 +377,15 @@ class GatewayProfileReconcileMixin(GatewayPlatformReconcileMixin):
         ``initialize_gateway_runtime`` parks into the same published ``name -> reason`` map."""
         from gateway.run_runtime import parked_profile_map
         return list(parked_profile_map(self))
+
+    def _watcher_held_parked_names(self) -> set:
+        """Parked profiles a periodic watcher rescan must not re-offer. Only the stuck-Stop class
+        is released to it: the turn that outlived its Stop can settle on its own, and
+        ``serve_profile_runtime`` re-drives the retirement with one fresh settle grace per re-offer.
+        Every other park (``MultiplexConfigError`` config refusal, unusable store, home owned by
+        another gateway) is a terminal verdict that waits for an explicit control-socket rescan."""
+        from gateway.run_runtime import is_stuck_stop_park, parked_profile_map
+        return {name for name, why in parked_profile_map(self).items() if not is_stuck_stop_park(why)}
 
     async def _multiplex_for_added_profile(self) -> bool:
         """Start multiplexing in place when this gateway booted standalone ONLY because the host had
@@ -443,7 +458,8 @@ class GatewayProfileReconcileMixin(GatewayPlatformReconcileMixin):
         steps). Returns the park reason — reservation released — when another gateway owns the home
         (a stray per-profile daemon) or its store cannot be opened; None when served. An
         adapters-only runner (no authority registry) grows the reservation alone."""
-        from gateway.run_runtime import release_profile_home, reserve_profile_home_in_worker, serve_profile_runtime
+        from gateway.run_runtime import (STUCK_STOP_PARK_REASON, release_profile_home,
+                                         reserve_profile_home_in_worker, serve_profile_runtime)
         from gateway.runtime_ownership import OwnershipConflict
         try:
             await reserve_profile_home_in_worker(self, name, home)
@@ -461,7 +477,7 @@ class GatewayProfileReconcileMixin(GatewayPlatformReconcileMixin):
                 # adapters) and the batch goes on for every other profile.
                 logger.error("[MULTIPLEX] Profile '%s' not served (%s); a turn outlived its Stop, "
                              "ownership retained", name, exc, exc_info=True)
-                return f"stopping after a failed serve; ownership retained: {exc}"
+                return f"{STUCK_STOP_PARK_REASON}: {exc}"
             logger.error("[MULTIPLEX] Profile '%s' not served: its session store is unusable (%s): %s",
                          name, home, exc, exc_info=True)
             release_profile_home(self, home)

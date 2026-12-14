@@ -1,3 +1,4 @@
+# house: t_69607cbc — spawnability gates live behind one dispatch choke point
 """Pre-claim spawnability introspection: can this assignee host an owner here?
 
 Three questions the dispatcher asks before claiming a card, moved out of the

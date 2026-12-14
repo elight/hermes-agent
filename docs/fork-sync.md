@@ -258,6 +258,67 @@ Note what is *not* automated here on purpose: nothing in the cron set picks the
 step size or performs a partial merge. Choosing where to cut is an engineering
 decision, and the automation must not be trusted to make it.
 
+## Standing rule: `.github/**` conflicts resolve KEEP-DELETED
+
+One exception to "never resolve a conflict by deleting one side" (which
+`docs/upstream-roll-forward.md` requires everywhere else): the fork deleted
+`.github/workflows/` and `.github/actions/` because house CI is Woodpecker, so
+any upstream-sync merge conflict under `.github/**` resolves **KEEP-DELETED** —
+the delete side wins, and the fork never restores Actions files (card
+`t_f19ab9cf`).
+
+A **clean re-add** of those paths (no text conflict) is not a conflict but is
+equally forbidden: the divergence ledger's `house-deleted` rows turn the
+Woodpecker divergence guard (`scripts/check_upstream_divergence.py`) red on any
+tree that tracks `.github/workflows/` or `.github/actions/` again. The
+resolution is to delete the resurrected files — never to annotate the ledger row
+and ship. The kept `.github/` files (`CODEOWNERS`, issue/PR templates,
+`actionlint.yaml`, `blob-size-allowlist.txt`, `dependabot.yml`, `scripts/`)
+remain upstream-owned and follow the normal rules.
+
+## Dormant upstream release and CI tooling
+
+These paths are upstream-owned and kept on purpose, under the normal
+fork-sync rules: no `# house:` marker, no divergence-ledger row. But nothing
+on this fork runs them — the Woodpecker gate (`gate.yaml`, `nmm-suite.yaml`)
+never invokes them, and the GitHub Actions workflows that used to are
+house-deleted (card `t_f19ab9cf`):
+
+- `scripts/release.py`, `scripts/render-builds-table.py`, `scripts/releases/`
+  — upstream's release machinery.
+- `scripts/ci/skills_index_watchdog_issue.py`, `scripts/ci/skills_index_probe.py`,
+  `scripts/ci/catalog_dead_repos.py`, `scripts/ci/live_comment.py`,
+  `scripts/ci/pr_diff_report.py`, `scripts/build_skills_index.py` — the
+  GitHub-robot helpers upstream's workflows called (issue openers, PR
+  commenters, index builders).
+- `tests/install/e2e-assets/red-tracker.mjs`,
+  `website/docs/developer-guide/stable-releases.md`, and the tests of the
+  scripts above.
+
+They are kept because upstream churns these paths heavily: in the 60 days to
+2026-12-13, `upstream/main` had 163 commits touching `scripts/releases/`,
+341 touching `scripts/ci/`, and 139 touching the release tests
+(`tests/scripts/test_release*`). Deleting them the KEEP-DELETED way would turn
+every upstream merge into delete/modify conflicts.
+
+**Do not run `scripts/release.py` or anything in `scripts/releases/` on this
+fork.** They start GitHub Actions workflows the fork deleted
+(`stable-release.yml`, `desktop-bundled-release.yml`). The repo has two
+remotes, so `resolve_push_remote` demands an explicit `--remote`, and neither
+answer ends well: with `origin` the script pushes the release tag and runs
+`gh release create` against `elight/hermes-agent`, then fails when it
+dispatches the missing workflow; with `upstream` it does the same against
+NousResearch's repository.
+
+The fork does not publish releases. `main` is production, and installs
+receive updates from `main` via `hermes update`: unconfigured official
+checkouts track `stable`, forks keep `main` (see the
+`hermes_cli/update_channel.py` docstring).
+
+The issue text and URLs inside these scripts still name the deleted
+workflows (as does `plugin-catalog/README.md`'s weekly-PR paragraph). They
+stay exactly as upstream wrote them; do not "fix" the references.
+
 ## Reading the log
 
 One logfmt line per decision, so `grep event=merge` answers "what moved".
@@ -276,8 +337,9 @@ The lines that matter:
 | `ci_ok_or_pending` | no failing Woodpecker context | none (pending stays silent) |
 | `card_cli_missing` | `hermes` not on PATH, the card was **not** filed | fix PATH |
 
-Every card uses the idempotency key `fork-sync:<kind>:<sha>`, so one break
-gives one card no matter how many ticks hit it.
+Every card uses an idempotency key (`fork-sync:<kind>:<sha>`, or
+`<kind>:<target sha>:<conflicted-paths hash>` for merge conflicts), so one
+break gives one card no matter how many ticks hit it.
 
 ## Recovery runbook
 
@@ -327,12 +389,23 @@ signature opens a fresh card (a relapse deserves its own card).
 
 | Break | Idempotency key | Title says |
 |---|---|---|
-| merge conflict (`main` → `nmm`) | `fork-sync:main->nmm:<main sha>` | `merge conflict` + both SHAs |
-| merge conflict (`upstream-main` → `nmm`) | `fork-sync:upstream->nmm:<upstream sha>` | same |
+| merge conflict (`main` → `nmm`) | `fork-sync:main->nmm:<nmm tip>:<conflicted-paths hash>` | `merge conflict` + both SHAs |
+| merge conflict (`upstream-main` → `nmm`) | `fork-sync:upstream-main->nmm:<nmm tip>:<conflicted-paths hash>` | same |
 | mirror cannot fast-forward | `fork-sync:mirror-not-ff:<upstream tip>` | the SHA it tried to adopt |
 | target moved under us mid-merge | `fork-sync:<lane>:<target sha>` | the refused SHA |
 | Woodpecker failed on `nmm` | `fork-sync:ci-fail:<nmm tip>` | CI failure + SHA |
 | staging deploy failed | `fork-sync:deploy-fail:<track>:<sha>` | `Deploy failure [main\|nmm]: <stage> at <sha>` |
+
+Merge-conflict keys are the one place the key is *not* the source SHA. One
+standing conflict outlives many cron ticks while `main` keeps landing PRs, so
+its key is the target state: the `nmm` tip plus a hash of the sorted
+conflicted paths (`conflict_key_suffix()` in the script). Ticks during one
+standing conflict fold into the open card; a moved `nmm` tip (the previous
+conflict was resolved, or other work landed) or a changed conflicted-file set
+(a genuinely new conflict) files fresh. The card body names the blocked
+source and target tips of the tick that opened it, and every later tick books
+its own `event=conflict source=… target=…` line, so the ledger still shows
+which tips stood blocked.
 
 Card bodies carry the evidence a resolver needs without opening a second
 tool: conflicted files or failing test contexts, the CI link, and the `main`

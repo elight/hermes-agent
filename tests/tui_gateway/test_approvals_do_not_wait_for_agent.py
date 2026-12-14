@@ -21,8 +21,21 @@ on it), with no ``agent_ready`` gate on the table read.
 process-global registry (background processes outlive the agent that started
 them), so it answers while the agent is (re-)building too.
 
-The code-health rule at the bottom of this file pins the remaining inline
-methods that still wait on an agent build, so no new one can be added silently.
+The rest of the class was closed in t_4cb0b4be (this file extended accordingly):
+
+* The side-agent family (``prompt.background``, ``prompt.btw``,
+  ``preview.restart``) admits via ``_sess_building`` and replies ``{task_id}``
+  immediately; the build wait moved ONTO the spawned side thread
+  (``_spawn_side_agent(wait_for_build=True)``), where stalling costs the serial
+  lane nothing, and a failed build surfaces as ``error: …`` on the completion
+  event.
+* Handlers that genuinely read the built agent (``config.set``, ``rollback.*``,
+  ``session.undo``, ``session.branch_whole``) moved to ``_LONG_HANDLERS`` so
+  the wait runs on the RPC pool instead of the socket's serial lane.
+
+The code-health rule at the bottom of this file therefore pins an absolute
+invariant: NO inline method may reach the agent-build wait. It also catches any
+new one the moment it is written.
 """
 
 from __future__ import annotations
@@ -71,12 +84,25 @@ def no_build(monkeypatch):
 def session(tmp_path, no_build, request):
     sid = f"approval-cold-{request.node.name}"
     record = building_session(tmp_path, sid)
-    # Warm the one-time deferred import the handler does (``from tools import
-    # approval``). On the real server the agent imports approvals long before
-    # the first approval RPC; measuring a fresh test process's module import
-    # against the 200 ms build-wait budget would test the interpreter, not
-    # the contract.
+    # Warm the one-time deferred imports these handlers do (``from tools import
+    # approval``; the side-agent spawner's context/retirement chain; the
+    # process.kill registry chain). On the real server these imports complete
+    # long before the first RPC; measuring a fresh interpreter's module import
+    # against the 200 ms build-wait budget would test the interpreter, not the
+    # contract (t_1c262032: a cold first run pays the ``tools.process_registry``
+    # import — measured 0.4-8 s on this fleet — INSIDE the timed process.kill
+    # call, overrunning the ceiling exactly when host load stretches it). And
+    # for the side-agent family it is more than timing: ``_set_session_context``
+    # pulls in ``hermes_cli.profiles`` on the spawned thread, and a slow first
+    # import leaves the module partially initialized in sys.modules while
+    # conftest's autouse ``_reset_profile_list_cache`` teardown reads it — a
+    # teardown AttributeError racing the daemon thread (t_4cb0b4be).
     import tools.approval
+    import hermes_cli.profiles
+    import hermes_cli.backend_retirement
+    import agent.memory_provider
+    import gateway.session_context
+    import tools.process_registry  # the ONLY lazy import in the process.kill body
     yield sid, record
     server._sessions.pop(sid, None)
 
@@ -179,12 +205,83 @@ def test_process_kill_answers_not_found_while_agent_is_building(session):
     answering — while the agent is (re-)building)."""
     sid, record = session
 
+    # Hermetic pre-call, off the clock: the fixture warmed the module import,
+    # this pays the body's remaining first-call work (``registry.get``'s lazy
+    # completed-results read and prefix resolution). Only the second, identical
+    # call is timed, so the 200 ms budget measures the handler's answer path —
+    # the contract — and never a one-time cost (t_1c262032).
+    warm = call("process.kill", {"session_id": sid, "process_id": "proc-gone"})
+    assert warm["error"]["code"] == 4044
+
     response, elapsed = answer_within_two_seconds(
         "process.kill", {"session_id": sid, "process_id": "proc-gone"})
 
     assert response["error"]["code"] == 4044  # no such process — the not-found shape
     assert elapsed < ANSWER_CEILING_S, f"answered in {elapsed:.3f}s"
     assert not record["agent_ready"].is_set()
+
+
+# ── side-agent family: admission is instant, the build wait lives on the side thread ──
+
+
+@pytest.mark.parametrize("method,params", [
+    ("prompt.background", {"text": "count to three"}),
+    ("prompt.btw", {"text": "what is 2+2"}),
+    ("preview.restart", {"url": "http://localhost:5173"}),
+], ids=["background", "btw", "preview_restart"])
+def test_side_agent_rpc_admits_while_agent_is_building(session, method, params):
+    """``{task_id}`` is a promise about a side thread, not about the session's
+    agent: admission must not sit out the build. The side thread waits for the
+    build itself (and would report failure as ``error: …`` on the completion
+    event); here it parks on a daemon thread, harmless and never joined."""
+    sid, record = session
+
+    response, elapsed = answer_within_two_seconds(method, {**params, "session_id": sid})
+
+    assert "error" not in response, response
+    assert response["result"]["task_id"]
+    assert elapsed < ANSWER_CEILING_S, f"answered in {elapsed:.3f}s"
+    assert not record["agent_ready"].is_set()
+
+
+def test_side_agent_reports_a_failed_build_on_its_completion_event(session, monkeypatch):
+    """The wait moved to the side thread must not swallow the failure: the
+    client gets an ``error: …`` completion — which ``hermes_cli.gateway_side``
+    re-raises as a client-side error — not silence."""
+    sid, record = session
+    record["agent_error"] = "provider_not_configured: no key"
+    record["agent_ready"].set()  # a completed FAILED build: the wait resolves at once
+
+    events: list = []
+    monkeypatch.setattr(server, "_emit",
+                        lambda event, sid_, payload: events.append((event, payload)))
+
+    response, elapsed = answer_within_two_seconds(
+        "prompt.background", {"session_id": sid, "text": "x"})
+
+    assert "error" not in response, response
+    assert elapsed < ANSWER_CEILING_S, f"answered in {elapsed:.3f}s"
+
+    deadline = time.monotonic() + 2.0
+    while not events and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert events, "no completion event was emitted for the failed build"
+    event, payload = events[0]
+    assert event == "background.complete"
+    assert payload["task_id"] == response["result"]["task_id"]
+    assert payload["text"].startswith("error:")
+    assert "provider_not_configured" in payload["text"]
+
+
+@pytest.mark.parametrize("method", [
+    "config.set", "rollback.list", "rollback.diff", "rollback.restore",
+    "session.branch_whole", "session.undo",
+])
+def test_build_waiting_rpcs_are_pooled_off_the_serial_lane(method):
+    """These read the live agent, so waiting on the build is legitimate — but
+    the wait must run on the RPC pool. Inline, it holds every frame queued
+    behind it (liveness pings included) out of the 30 s ceiling (t_4cb0b4be)."""
+    assert method in server._LONG_HANDLERS
 
 
 def test_cold_rpc_path_keeps_the_4001_and_durable_fallback(no_build, monkeypatch):
@@ -237,18 +334,25 @@ _REGISTRARS = {"method", "_session_method", "_rpc", "_scoped_rpc",
 # are the two spellings of "resolve the session through _sess (waits)".
 _LIVE_KEYWORDS = {"live", "live_session"}
 
+# Helpers that run their body (and anything it waits on) on a SPAWNED thread
+# rather than the caller's lane. ``_spawn_side_agent`` waits on the agent build
+# inside the side-agent thread (``wait_for_build``) after its RPCs admitted via
+# ``_sess_building``, so the side-agent family is off-lane (t_4cb0b4be).
+# Adding a name here means proving the spawn happens before the wait.
+_OFF_LANE_EXECUTORS = {"_spawn_side_agent"}
+
 # Frozen debt: inline RPCs that genuinely need the built agent today.
-ALLOWED_INLINE_BUILD_WAITERS: dict[str, str] = {
-    "config.set": "model switch mutates the live agent; stash path needs a bound agent",
-    "preview.restart": "builds the side agent from session['agent'] kwargs",
-    "prompt.background": "side agent snapshots the live agent",
-    "prompt.btw": "side agent reads agent._session_messages",
-    "rollback.diff": "reads agent._checkpoint_mgr",
-    "rollback.list": "reads agent._checkpoint_mgr",
-    "rollback.restore": "reads agent._checkpoint_mgr",
-    "session.branch_whole": "_branch_live rebuilds from the live agent",
-    "session.undo": "rewind rebinds the live agent's persistence",
-}
+#
+# EMPTY since t_4cb0b4be (2026-12-07): the class is closed. The side-agent
+# family waits on its own spawned thread; config.set, rollback.* and
+# session.undo / session.branch_whole are in _LONG_HANDLERS so their legitimate
+# build wait runs on the RPC pool. A new inline waiter must take one of the
+# three sanctioned remedies — resolve with _sess_building/_sess_nowait
+# (creation-time fields only), wait on a spawned side thread via
+# _spawn_side_agent(wait_for_build=True), or move to _LONG_HANDLERS. It must
+# never park the socket's serial lane behind the 30 s build wait (t_37db4569:
+# nine reconnect storms, 2026-12-04..06).
+ALLOWED_INLINE_BUILD_WAITERS: dict[str, str] = {}
 
 
 def _called_names(node: ast.AST) -> set[str]:
@@ -300,15 +404,18 @@ def _build_waiters_for_module(path: Path) -> set[str]:
     # named functions only (handlers are all literally named ``_``). The RPC
     # factories are excluded: they resolve the session THROUGH THEIR CALLERS'
     # live/live_session flag, so treating the wrapper as a waiter would blame
-    # every cheap RPC it decorates.
+    # every cheap RPC it decorates. Off-lane executors are excluded for the
+    # mirror reason: their waits run on the thread they spawn, not the lane.
     helper_calls: dict[str, set[str]] = {
         node.name: _called_names(node) for node in tree.body
         if isinstance(node, ast.FunctionDef)
-        and node.name != "_" and node.name not in _REGISTRARS}
+        and node.name != "_" and node.name not in _REGISTRARS
+        and node.name not in _OFF_LANE_EXECUTORS}
     helper_uses: dict[str, set[str]] = {
         node.name: _used_names(node) for node in tree.body
         if isinstance(node, ast.FunctionDef)
-        and node.name != "_" and node.name not in _REGISTRARS}
+        and node.name != "_" and node.name not in _REGISTRARS
+        and node.name not in _OFF_LANE_EXECUTORS}
     # Dispatch tables (``_CONFIG_SETTERS = {"model": _set_model, ...}``): a
     # function that mentions the table reaches everything the table can run.
     tables: dict[str, set[str]] = {}
@@ -348,10 +455,9 @@ def _build_waiters_for_module(path: Path) -> set[str]:
 
 
 def test_inline_handlers_never_wait_on_the_agent_build():
-    """Every RPC that waits on the deferred build must be on the RPC pool; the
-    frozen set documents the (agent-genuine) inline exceptions. A NEW inline
-    waiter — or one of these fixed — fails this test; keep it honest either
-    way."""
+    """Absolute rule: no inline (non-pool) RPC may reach the agent-build wait.
+    A NEW inline waiter fails this test the moment it is written; keep it
+    honest either way."""
     long_handlers = set(server._LONG_HANDLERS)
     found: dict[str, set[str]] = {}
     for path in sorted(TUI_DIR.glob("methods_*.py")):
@@ -365,8 +471,9 @@ def test_inline_handlers_never_wait_on_the_agent_build():
         f"found in {sorted(found)}: {sorted(actual)}; "
         f"frozen: {sorted(ALLOWED_INLINE_BUILD_WAITERS)}. "
         "Rule: an inline handler never waits on an agent build — resolve with "
-        "_sess_building/_sess_nowait (creation-time fields only) or move the "
-        "method to _LONG_HANDLERS.")
+        "_sess_building/_sess_nowait (creation-time fields only), wait on a "
+        "spawned side thread via _spawn_side_agent(wait_for_build=True), or "
+        "move the method to _LONG_HANDLERS.")
     # Guard the guard: the detector still sees both registration spellings —
     # live=True (methods_session) and live_session=True (methods_tools).
     assert _build_waiters_for_module(TUI_DIR / "methods_session.py") >= \

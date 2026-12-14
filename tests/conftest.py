@@ -263,7 +263,11 @@ if not HOST_LOCK_DIR_AT_CONFTEST_IMPORT:
 # conftest (that is the repo root), and pytest fails a run that loads a
 # non-root conftest carrying ``pytest_plugins`` after startup (e.g. ``pytest .``).
 # Fixtures imported here register exactly as if they were defined here.
-from tests._fixtures.env_filter import _HERMES_BEHAVIORAL_VARS, _looks_like_credential
+from tests._fixtures.env_filter import (
+    _HERMES_BEHAVIORAL_VARS,
+    _SUPERVISOR_UNIT_VARS,
+    _looks_like_credential,
+)
 from tests._fixtures.live_system_guard import (
     _GATEWAY_LOOKALIKE_MARK,
     _LIVE_SYSTEM_GUARD_BYPASS_MARK,
@@ -290,6 +294,16 @@ def _hermetic_environment(tmp_path, tmp_path_factory, monkeypatch):
 
     # 2. Blank behavioral HERMES_* vars that could change test semantics.
     for name in _HERMES_BEHAVIORAL_VARS:
+        monkeypatch.delenv(name, raising=False)
+
+    # 2b. Blank supervisor unit-membership markers (systemd's INVOCATION_ID
+    #     et al.). A test run hosted by a service unit -- dispatcher-spawned
+    #     workers, cron units, systemd CI runners -- would otherwise inherit
+    #     "this process lives in a managed unit" and flip production spawn
+    #     topology (restart_safe_gateway_child_argv refuses in-process Kanban
+    #     children there). Tests that need a systemd host setenv these
+    #     themselves; this fixture runs first, so they still win.
+    for name in _SUPERVISOR_UNIT_VARS:
         monkeypatch.delenv(name, raising=False)
 
     # Honcho's fallback host/config resolution legitimately reads the user's
@@ -456,6 +470,19 @@ def _reset_foreground_exit_fence():
 
 
 @pytest.fixture(autouse=True)
+def _drain_browse_readers():
+    """The serve browse pool is process-wide with an idle TTL: drain it after every test so a
+    pooled read handle on one test's tmp store cannot cross the boundary into the next."""
+    yield
+    try:
+        import persistence_assembly
+
+        persistence_assembly.close_browse_readers()
+    except Exception:
+        pass
+
+
+@pytest.fixture(autouse=True)
 def _reset_profile_list_cache():
     """The roster walk cache is process-wide with a TTL: drop it around every test so
     profile.yaml writes and fake list walks cannot leak across test boundaries."""
@@ -504,6 +531,33 @@ def _neutralize_kanban_memory_guard(request, monkeypatch):
     except Exception:
         return
     monkeypatch.setattr(_kbd_mod, "_system_memory_sample", dict, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _neutralize_gateway_guard_spawn(request, monkeypatch):
+    """Never let a test spawn the gateway's machine-singleton guard unit.
+
+    ``start_gateway`` boots ``gateway.memory_guard.start_memory_guard``, which
+    runs ``systemd-run --user`` for real and hands the unit
+    ``Restart=always``/``RestartSec=5``. Any test that drives the real bootstrap
+    with a capped cgroup (the ``start_gateway`` startup-order suites do) leaves
+    a transient ``hermes-memory-guard.service`` in the developer's user manager,
+    pointed at a pytest tmp home: a kill-rung guard whose gateway is long dead,
+    that systemd restarts forever. Card t_aebdf250 found one ACTIVE on a real
+    box, with its home directory already deleted.
+
+    Pinning the seam to ``None`` reproduces the no-systemd case every existing
+    test was already written against. A test that genuinely wants the unit opts
+    in with ``@pytest.mark.real_memory_guard_unit`` and owns verified teardown
+    (see ``tests/gateway/test_memory_guard_e2e.py``).
+    """
+    if request.node.get_closest_marker("real_memory_guard_unit"):
+        return
+    try:
+        from gateway import memory_guard as _gm
+    except ImportError:
+        return
+    monkeypatch.setattr(_gm, "start_memory_guard", lambda *a, **k: None, raising=False)
 
 
 @pytest.fixture(autouse=True)
@@ -1362,6 +1416,13 @@ def pytest_configure(config):
     )
     config.addinivalue_line(
         "markers",
+        "real_memory_guard_unit: bypass the autouse fixture that keeps the "
+        "gateway boot leg from spawning hermes-memory-guard.service — only for "
+        "the e2e that spawns a guard unit of its own NAME and verifies its "
+        "teardown removed it.",
+    )
+    config.addinivalue_line(
+        "markers",
         "allow_network: let the test (and the module-scoped fixtures it sets up) "
         "reach real hosts through the external network fence — only for PM "
         "toolchain and wheel downloads; everything else is served by fixtures.",
@@ -1556,18 +1617,55 @@ def _fenced_getaddrinfo(host, *args, **kwargs):
 socket.getaddrinfo = _fenced_getaddrinfo
 
 
+# tools.skills_hub resolves its hub paths (HERMES_HOME, SKILLS_DIR, HUB_DIR,
+# LOCK_FILE, QUARANTINE_DIR, AUDIT_LOG, TAPS_FILE, INDEX_CACHE_DIR) live via
+# PEP 562 module __getattr__, and its resolvers deliberately treat a real
+# module attribute as a test injection. monkeypatch.setattr / patch.object
+# cannot undo that: hasattr() sees the dynamic value, and their teardown
+# writes it back as a REAL module attribute, shadowing __getattr__ forever
+# after. One test then pins the whole pytest process to its own tmp_path —
+# tests/tools/test_pr_6656_regressions.py did exactly that and leaked its
+# lock file into every later skill-install test (t_9ce6f00d). Restore the
+# fresh-import invariant after each test: none of these names live in the
+# module __dict__.
+_HUB_DYNAMIC_PATH_NAMES = (
+    "HERMES_HOME",
+    "SKILLS_DIR",
+    "HUB_DIR",
+    "LOCK_FILE",
+    "QUARANTINE_DIR",
+    "AUDIT_LOG",
+    "TAPS_FILE",
+    "INDEX_CACHE_DIR",
+)
+
+
+def _restore_hub_dynamic_paths() -> None:
+    hub = sys.modules.get("tools.skills_hub")
+    if hub is not None:
+        for name in _HUB_DYNAMIC_PATH_NAMES:
+            hub.__dict__.pop(name, None)
+
+
 @pytest.hookimpl(wrapper=True)
 def pytest_runtest_protocol(item, nextitem):
     """Open the fence for ``live`` canaries and ``allow_network`` tests (PM toolchain and wheel
     downloads, which run real installs on purpose). The whole protocol is wrapped, so a
-    module-scoped fixture the test sets up downloads under the same opening."""
-    if item.get_closest_marker("live") is None and item.get_closest_marker("allow_network") is None:
-        return (yield)
-    _NETWORK_ALLOWED.set()
+    module-scoped fixture the test sets up downloads under the same opening. Then, after EVERY
+    test (both marker branches, even a raising one), restore tools.skills_hub's dynamic hub
+    paths. This is the module's only ``pytest_runtest_protocol``: a second def of this name
+    here would silently replace this one (ruff F811) — fold new cross-test duties into this
+    wrapper instead."""
     try:
-        return (yield)
+        if item.get_closest_marker("live") is None and item.get_closest_marker("allow_network") is None:
+            return (yield)
+        _NETWORK_ALLOWED.set()
+        try:
+            return (yield)
+        finally:
+            _NETWORK_ALLOWED.clear()
     finally:
-        _NETWORK_ALLOWED.clear()
+        _restore_hub_dynamic_paths()
 
 
 @pytest.fixture

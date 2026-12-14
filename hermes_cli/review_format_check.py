@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# house: t_80a878f7 — mechanical gate on the canonical reviewer comment format
 """Reference checker for the reviewer comment format (spec v1.0).
 
 Canonical spec: REVIEWER_COMMENT_FORMAT.md (kanban card t_a15f7e2f; ships as
@@ -84,17 +85,17 @@ def parse_findings(body: str) -> list[dict]:
 # (name, author, body, expected_error_code_prefixes); [] expected == must be valid.
 EXAMPLES: list[tuple[str, str, str, list[str]]] = [
     (
-        "v1 principal-engineer",
-        "principal-engineer",
-        '[principal-engineer] Review of the dispatch retry change, callers-first pass.\n'
+        "v1 architect-a",
+        "architect-a",
+        '[architect-a] Review of the dispatch retry change, callers-first pass.\n'
         "FINDING: hermes_cli/kanban_db_dispatch.py#L2147-L2150 _force_load_skill mutates the shared skill registry instead of a per-run copy, so concurrent reviews cross-load skills; violates Single Responsibility — the claim path should ask, not mutate. must-fix\n"
         "FINDING: hermes_cli/kanban_db_dispatch.py#L2224-L2230 the comment says ready and review loops share one budget but nothing enforces it; extract a named Budget class (Extract Class). should-fix",
         [],
     ),
     (
-        "v2 architect2",
-        "architect2",
-        "[architect2]\n"
+        "v2 architect-b",
+        "architect-b",
+        "[architect-b]\n"
         "FINDING: plugins/kanban/service.py#L88-L104 this re-implements per-profile lock files; hermes_cli/update_lock.py#L595-L620 already solves profile-scoped locking and is used by two other callers — adopt that precedent (Don't Repeat Yourself) or justify in a comment. should-fix",
         [],
     ),
