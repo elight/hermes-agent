@@ -67,6 +67,28 @@ earlier history.
   land, wiki sync, and the #45 disposition executed 2026-12-14. The hook's
   fourth standing rule — Eastern time in prose — carries its own entry in
   this section.)
+- **`hermes update` refuses a dirty install checkout instead of quietly
+  autostashing it.** `updates.non_interactive_local_changes` now defaults to
+  `refuse` (was `stash`). A non-interactive update (gateway, desktop — no
+  TTY) that finds local edits aborts before anything moves: exit 1, no
+  stash entry created, receipt stop class `dirty_checkout_refused`. The
+  message lists the dirty paths (up to 15, the tail collapsed to a count)
+  and names the canonical clone where the edits belong —
+  `~/repos/<org>/<repo>` derived from the checkout's `origin` remote, with
+  generic wording when origin cannot be read. The old autostash ferried
+  hot-patches made inside the running install onto every later deploy,
+  silently. Opt-outs are unchanged: config `"stash"` or `"discard"`, or
+  `--keep-stash` for one run (it outranks the policy); interactive
+  terminals still ask. A new test pins the refusal (empty config, explicit
+  refuse, `--keep-stash` opt-back); the autostash/target-identity suite
+  family now pins stash mode in its shared fixture, because it tests stash
+  semantics, not the default. Docs follow the behaviour:
+  `docs/ops/deploy-runbook.md`, the config default comment, and the
+  dashboard settings schema now state the live checkout is a deploy target
+  and never an editing surface — changes belong in the canonical clone.
+  (Card `t_2a9952c2`; PR
+  [#390](https://github.com/elight/hermes-agent/pull/390), merged as
+  `ea6e9cf5d04714759bea16f80b7ac9f7ca73ff94` on 2026-12-13.)
 
 ### Docs
 
