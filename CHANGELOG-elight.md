@@ -44,6 +44,29 @@ earlier history.
   `t_d836b36e`; PR
   [elight/hermes-reconciler#85](https://github.com/elight/hermes-reconciler/pull/85),
   merged as `b67027a323b0193cda762c7e776b0d674f5755a8` on 2026-12-14.)
+- **Skills: the humanize-outbound doctrine that only a stale PR's copy still
+  carried is folded into the repo, and the live copy now matches the repo
+  byte-for-byte.** Six standing sections of `skills/humanize-outbound-messages`
+  ("The pass is silent", "Break silence on long tool runs", "Close every
+  message before you close the turn", "Voice is not the target", "Cite
+  tickets for humans", "Filing the rule itself") plus two shared-procedure
+  lines lived only in the stale blob of an open pull request (#45); the repo
+  copy never had them. The cost was paid once: the 2026-12-11 skill rebuild
+  reconstructed the hook from the wiki page's short prose and dropped five
+  sections (measured in the doctrine review on card `t_aa5ce855`). The
+  sections are now in the repo (skill 0.2.0 → 0.3.0; a seventh candidate
+  section was reviewed and ruled dead), the live (hotland) copy is landed to
+  the repo's 0.3.1 blob byte-for-byte with zero deletions outside the
+  declared fold (dated `.bak` kept for rollback), the wiki doctrine page is
+  re-synced so hook and page agree (elight/llmbox-wiki `221697d`), and PR #45
+  is closed with its disposition recorded: the humanize leg was rescued by
+  the fold and deliberately not merged; its requests-room leg waits for
+  separate evaluation. (Card `t_079ec4cd`; PR
+  [elight/hermes-reconciler#80](https://github.com/elight/hermes-reconciler/pull/80),
+  merged as `04f1fbc371ac654360e3fca00e4fb553ca2477dd` on 2026-12-13; live
+  land, wiki sync, and the #45 disposition executed 2026-12-14. The hook's
+  fourth standing rule — Eastern time in prose — carries its own entry in
+  this section.)
 
 ### Docs
 
