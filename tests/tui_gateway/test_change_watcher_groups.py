@@ -25,6 +25,35 @@ from tui_gateway import hosted_room_member_activity as activity
 from tui_gateway import hosted_room_service
 from tui_gateway import server
 
+
+def _threading_shim(thread_factory):
+    """The ``threading`` namespace with ONLY ``Thread`` swapped for ``thread_factory``;
+    every other attribute stays the real thing.
+
+    Install this on the ``tui_gateway.server`` module — never on the SHARED
+    ``threading`` module (t_b38f0229 recipe, carried to the siblings by
+    t_1975c114): the first ``perf_telemetry.emit`` inside a global hijack
+    window boots ``QueueListener.start()``, and an inline fake Thread runs the
+    listener's forever dequeue loop on the test's main thread (the knob-on
+    rc=124 hangs pinned in the t_1975c114 base census). Gateway-owned raw
+    spawns resolve ``threading`` through ``server``'s globals
+    (``method_ctx.bind_module`` rebinds the RPC bodies), so the
+    server-namespace shim inlines exactly the spawns the old global hijack did.
+    """
+    return SimpleNamespace(**{**vars(threading), "Thread": thread_factory})
+
+
+@pytest.fixture(autouse=True)
+def _telemetry_off(monkeypatch):
+    """Hermetic telemetry knob: the deployed gateway env exports
+    HERMES_PERF_TELEMETRY=1 and every kanban worker shell inherits it, so
+    "offline" must be a fixture guarantee, not runner luck (t_b38f0229 pin).
+    """
+    import perf_telemetry
+
+    monkeypatch.setattr(perf_telemetry, "ENABLED", False)
+
+
 _MEMBERS = [{"profile": "ops", "handle": "ops"}]
 
 
@@ -243,8 +272,8 @@ def test_a_failing_driver_wake_does_not_end_the_watcher_thread(monkeypatch):
     monkeypatch.setattr(server, "_broadcast_watched_changes", lambda: None)
     monkeypatch.setattr(server, "_wake_room_drivers", boom)
     monkeypatch.setattr(server.time, "sleep", lambda _s: None)
-    monkeypatch.setattr(server.threading, "Thread", lambda target, **_k: SimpleNamespace(
-        start=lambda: started.append(target)))
+    monkeypatch.setattr(server, "threading", _threading_shim(
+        lambda target, **_k: SimpleNamespace(start=lambda: started.append(target))))
     server._ensure_skin_watcher()
     with pytest.raises(SystemExit):
         started[0]()
