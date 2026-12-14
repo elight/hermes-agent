@@ -196,7 +196,9 @@ def observe(*, kind: str, proto: str, surface: str, op: str, ms=None, status=Non
     global _FAILED
     try:
         sc = status_class(status)
-        if kind in ("request", "error"):
+        # The kind vocabulary is CLOSED (request|error, dispatch-wait, stream,
+        # event-count; unknown kinds are silently ignored by contract).
+        if kind in ("request", "error"):  # health: allow HX011 -- every arm is a distinct lock pattern over distinct kwargs; a name->handler table would relocate the lock discipline that IS this function's ADR-293 contract behind an indirection hot-path callers pay
             if ms is not None:
                 with _LOCK:
                     _bump_locked(_REQUEST, (proto, surface, op, sc), BUCKETS_S, op,
