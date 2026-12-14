@@ -68,6 +68,7 @@ def as_cli(monkeypatch):
 
 def test_the_entry_test_recognises_only_the_worker_module(monkeypatch):
     for name, expected in ((venv_sync.MANAGED_WORKER_ENTRY, True),
+                           (venv_sync.WARM_WORKER_ENTRY, True),
                            ("hermes_cli.main", False),
                            ("agent.managed_worker_helper", False)):
         monkeypatch.setitem(sys.modules, "__main__",
