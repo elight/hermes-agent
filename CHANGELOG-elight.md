@@ -73,17 +73,24 @@ earlier history.
 - **Fork-sync names the upstream release machinery and CI robots dormant: do
   not run them.** `docs/fork-sync.md` now lists the upstream-owned code this
   fork keeps but never runs: `scripts/release.py`,
-  `scripts/render-builds-table.py`, `scripts/releases/`, the GitHub-robot
-  helpers under `scripts/ci/` (issue openers, PR commenters, skills-index
-  builders), and their tests. Nothing on the fork calls them — the Woodpecker
-  gate never invokes them and the GitHub Actions workflows that used to are
-  deleted here — yet `scripts/release.py` still works well enough to do
-  damage: it demands an explicit `--remote`, and either answer ends badly.
-  `origin` pushes a release tag and drives the GitHub release against
-  `elight/hermes-agent`, then fails when it dispatches `stable-release.yml` —
-  a workflow this fork deleted (`origin/main` has no `.github/workflows/` at
-  all); `upstream` does the same to NousResearch's repository. They stay in
-  the tree on purpose: upstream churns those paths hard — in the 60 days to
+  `scripts/render-builds-table.py`, `scripts/releases/`, and the six
+  GitHub-robot helpers upstream's deleted workflows used to call —
+  `skills_index_watchdog_issue.py`, `skills_index_probe.py`,
+  `catalog_dead_repos.py`, `live_comment.py`, `pr_diff_report.py`, and
+  `build_skills_index.py` — along with the tests of those scripts,
+  `tests/install/e2e-assets/red-tracker.mjs`, and
+  `website/docs/developer-guide/stable-releases.md`. The Woodpecker gate
+  never invokes those six and the GitHub Actions workflows that used to are
+  house-deleted here; the gate does reach eight other `scripts/ci/` checkers
+  through `scripts/check`, so the dormancy is those named tools, not the
+  directory. Yet `scripts/release.py` still works well enough to do damage:
+  it demands an explicit `--remote`, and either answer ends badly. With
+  `origin` it pushes the release tag and creates a draft release on
+  `elight/hermes-agent` via `gh release create`, then fails when it
+  dispatches `stable-release.yml` — a workflow this fork deleted
+  (`origin/main` has no `.github/workflows/` at all); with `upstream` it does
+  the same to NousResearch's repository. They stay in the tree on purpose:
+  upstream churns those paths hard — in the 60 days to
   2026-12-13, 163 commits touched `scripts/releases/`, more than 340 touched
   `scripts/ci/`, and 139 touched the release tests — so deleting them would
   turn every upstream merge into delete/modify conflicts. The doc states the
