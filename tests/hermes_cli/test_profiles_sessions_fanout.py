@@ -59,6 +59,7 @@ def _fresh_caches_and_pool_off(monkeypatch):
     """No test spawns real workers unless it arms the pool explicitly; caches are
     per-test; no live worker pool leaks between tests."""
     monkeypatch.setattr(pool, "_KILL_SWITCH", False)
+    pool.reset_stats()
     slc.reset()
     yield
     slc.reset()
@@ -230,6 +231,9 @@ def test_fallback_markers_rerun_the_sync_path_with_no_loss(client, homes, monkey
     body = client.get("/api/profiles/sessions?limit=20").json()
     assert _ids(body) == {"chat-1", "worker-1"}
     assert body["errors"] == []
+    # A re-run on the sync path is a SYNC FALLBACK: counted, so a saturating fleet
+    # shows it in the lane gauges (t_c93037b5 observability).
+    assert pool.stats()["sync_fallbacks"] == 2
 
 
 # ---------------------------------------------------------------------------
@@ -292,3 +296,103 @@ def test_real_spawn_workers_merge_identical_results(client, homes, monkeypatch):
     monkeypatch.setattr(pool, "_KILL_SWITCH", False)
     slc.reset()
     assert client.get("/api/profiles/sessions?limit=20").json() == body
+
+
+# ---------------------------------------------------------------------------
+# Deadline policy (t_c93037b5): a DEADLINE outcome is answered from cache or
+# degraded to a partial payload — it never re-reads stores on a lane thread.
+# The convoy fuel in the 2026-12-12 stall was exactly this re-read.
+# ---------------------------------------------------------------------------
+
+_FILTERS = dict(source=None, sources=None, exclude_sources=None,
+                min_message_count=0, include_archived=False, archived_only=False)
+
+
+def _arm_deadline_pool(monkeypatch):
+    """Pool armed, but every request comes back ``DEADLINE`` (the saturated pool:
+    30 s collect deadline exceeded), so only the deadline policy can answer."""
+    monkeypatch.setattr(pool, "_KILL_SWITCH", True)
+    monkeypatch.setattr(pool, "scan_slices",
+                        lambda requests: [pool.DEADLINE] * len(requests))
+
+
+def _ban_sync_rereads(monkeypatch):
+    def _no_sync(name, home, errors, **kwargs):
+        raise AssertionError("a pool DEADLINE must never re-read the store synchronously")
+
+    monkeypatch.setattr(profiles_routes, "_profile_session_slice", _no_sync)
+
+
+def _backdate_slice_cache(monkeypatch, extra=0.1):
+    """Sanctioned floor-crossing seam (same shape as the tui_gateway cache suite's
+    _Backdate): age the slice entries past the (patched) TTL deterministically.
+    The age is computed AFTER the TTL patch — a caller-passed
+    ``slc._CACHE_TTL_SECONDS + eps`` would evaluate at 180 s module default."""
+    monkeypatch.setattr(slc, "_CACHE_TTL_SECONDS", 5.0)
+    entries = slc.PROFILES_SESSION_ROWS._entries
+    for key in list(entries):
+        sig, payload, at = entries[key]
+        entries[key] = (sig, payload, at - (5.0 + extra))
+
+
+def _fan(targets, homes, errors):
+    return profiles_routes._fan_out_slices(
+        [(name, homes[name]) for name in targets], errors, filters=_FILTERS,
+        per_profile=20, order="recent", full=False)
+
+
+def test_deadline_serves_the_stale_slice_with_no_sync_reread(homes, monkeypatch):
+    _seed(homes["worker"], "worker-1")
+    ex = _arm_in_process_pool(monkeypatch)
+    errs: list = []
+    warm = _fan(["worker"], homes, errs)
+    assert warm and warm[0] is not None and errs == []
+    assert ex.submits == 1
+    # Past TTL, inside the 2xTTL SWR cap: the fresh probe misses (capturing the
+    # stale copy) and the pool is re-dispatched — and answers DEADLINE.
+    # Stale-within-cap beats convoy fuel.
+    _backdate_slice_cache(monkeypatch)
+    _ban_sync_rereads(monkeypatch)
+    _arm_deadline_pool(monkeypatch)
+    served = _fan(["worker"], homes, errs)
+    assert served == warm
+    assert errs == []
+    # (The deadline_hits counter belongs to the real scan_slices; pinned in
+    # test_profile_scan_pool.py — this fake replaces the counting code.)
+
+
+def test_deadline_without_a_cached_slice_degrades_to_partial(homes, monkeypatch):
+    _seed(homes["worker"], "worker-1")
+    _ban_sync_rereads(monkeypatch)
+    _arm_deadline_pool(monkeypatch)
+    errs: list = []
+    out = _fan(["worker"], homes, errs)
+    assert out == [None]
+    assert [e["profile"] for e in errs] == ["worker"]
+    assert "deadline" in errs[0]["error"]
+
+
+def test_deadline_skips_profiles_whose_store_is_absent(homes, monkeypatch):
+    # missing_file stays silent under deadline too: with nothing to read, an
+    # errors[] line per poll would be fabricated noise.
+    _ban_sync_rereads(monkeypatch)
+    _arm_deadline_pool(monkeypatch)
+    errs: list = []
+    out = _fan(["worker"], homes, errs)
+    assert out == [None]
+    assert errs == []
+
+
+def test_route_deadline_is_a_200_partial_payload(client, homes, monkeypatch):
+    _seed(homes["default"], "chat-1")
+    _seed(homes["worker"], "worker-1")
+    _ban_sync_rereads(monkeypatch)
+    _arm_deadline_pool(monkeypatch)
+    resp = client.get("/api/profiles/sessions?limit=20")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["sessions"] == []
+    # Never-cache-on-error holds: the partial payload is not stored as a success.
+    assert {e["profile"] for e in body["errors"]} == {"default", "worker"}
+    errs2: list = []
+    assert _fan(["default", "worker"], homes, errs2) == [None, None]
