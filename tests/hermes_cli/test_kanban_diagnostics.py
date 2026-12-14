@@ -164,6 +164,39 @@ def test_engine_works_on_sqlite_row_objects(kanban_home):
         conn.close()
 
 
+def test_truncated_id_rule_reports_real_id(kanban_home):
+    """t_2d88ece9: a created_cards claim citing one dropped character blocks
+    AND yields the distinct ``truncated_id`` diagnostic carrying the real id
+    and chars dropped — the card exists; the citation is wrong, not fabricated."""
+    conn = kbc.connect()
+    try:
+        victim = kb.create_task(conn, title="real card", assignee="w", created_by="w")
+        claimer = kb.create_task(conn, title="c", assignee="w")
+        kb.add_comment(conn, claimer, "fixture", "deliverable: none")
+        kb.claim_task(conn, claimer)
+        with pytest.raises(kb.HallucinatedCardsError):
+            kb.complete_task(
+                conn, claimer, summary="oops clipped id", created_cards=[victim[:-1]],
+            )
+        row = conn.execute("SELECT * FROM tasks WHERE id = ?", (claimer,)).fetchone()
+        events = list(conn.execute(
+            "SELECT * FROM task_events WHERE task_id = ? ORDER BY id", (claimer,)).fetchall())
+        runs = list(conn.execute(
+            "SELECT * FROM task_runs WHERE task_id = ? ORDER BY id", (claimer,)).fetchall())
+        diags = {d.kind: d for d in kd.compute_task_diagnostics(row, events, runs)}
+        assert "truncated_id" in diags
+        entry = diags["truncated_id"].data["truncated"][0]
+        assert entry["cited"] == victim[:-1]
+        assert entry["real_id"] == victim
+        assert entry["chars_dropped"] == 1
+        # Fabrications stay on the other rule — a fabrication never becomes
+        # a truncation and vice versa.
+        assert diags["truncated_id"].data["truncated"]
+        assert all(t["real_id"] == victim for t in diags["truncated_id"].data["truncated"])
+    finally:
+        conn.close()
+
+
 # ---------------------------------------------------------------------------
 # Error-tolerance: a broken rule shouldn't 500 the whole compute call
 # ---------------------------------------------------------------------------

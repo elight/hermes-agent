@@ -359,6 +359,40 @@ def _rule_prose_phantom_refs(task, events, runs, now, cfg) -> list[Diagnostic]:
     )]
 
 
+def _rule_truncated_ids(task, events, runs, now, cfg) -> list[Diagnostic]:
+    """Near-miss (t_2d88ece9): a cited ``t_<hex>`` id is a strict prefix of
+    exactly one real card on the scanning board — the card EXISTS and the
+    citation is wrong. Distinct from fabrication on purpose: this is not a
+    hallucinated card, it is a dropped character (the flagged/blocked outcome
+    still stands). Clears on a later clean completion, like the phantom rules."""
+    entries: list[tuple[Any, dict]] = []
+    for kind, key in (("suspected_hallucinated_references", "truncated_refs"),
+                      ("completion_blocked_hallucination", "truncated_cards")):
+        for ev in _active_hallucination_events(events, kind):
+            for item in _parse_payload(ev).get(key) or []:
+                if isinstance(item, dict) and item.get("cited") and item.get("real_id"):
+                    entries.append((ev, item))
+    if not entries:
+        return []
+    entries.sort(key=lambda pair: _event_ts(pair[0]))
+    seen: dict[str, dict] = {}
+    for _, item in entries:
+        seen.setdefault(str(item["cited"]), item)
+    worst_drop = max(int(item.get("chars_dropped") or 0) for item in seen.values())
+    stamps = [_event_ts(ev) for ev, _ in entries]
+    return [Diagnostic(
+        kind="truncated_id", severity="warning",
+        title="Completion cites a truncated task id",
+        detail="A task id in the completion output is a strict prefix of exactly one real card "
+               f"on this board ({worst_drop} character(s) dropped). The card exists — this is a "
+               "wrong citation, not a fabrication. Re-cite the full id; until then the reference "
+               "does not resolve and stays flagged.",
+        actions=_generic_recovery_actions(task, running=_is_running(task)),
+        first_seen_at=min(stamps), last_seen_at=max(stamps), count=len(entries),
+        data={"truncated": list(seen.values()), "chars_dropped": worst_drop},
+    )]
+
+
 def _failure_threshold(cfg: dict) -> Any:
     """``failure_threshold`` with the legacy ``spawn_failure_threshold`` alias."""
     return cfg.get("failure_threshold", cfg.get("spawn_failure_threshold", 3))
@@ -812,6 +846,7 @@ _RULES: list[RuleFn] = [
     _rule_hallucinated_cards,
     _rule_triage_aux_unavailable,
     _rule_prose_phantom_refs,
+    _rule_truncated_ids,
     _rule_repeated_failures,
     _rule_repeated_crashes,
     _rule_review_dependency_deadlock,

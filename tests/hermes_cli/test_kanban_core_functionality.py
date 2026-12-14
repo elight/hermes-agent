@@ -10,6 +10,7 @@ parity across every registered verb.
 
 from __future__ import annotations
 
+import json
 import os
 import time
 from pathlib import Path
@@ -1413,3 +1414,235 @@ def test_dead_worker_reap_reads_the_log_of_the_dispatching_board(kanban_home):
         assert "no reassignment operation" in (task.last_failure_error or "")
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Hallucination guard: fleet-wide id resolution + truncated-id rule (t_2d88ece9)
+#
+# Existence resolves across every board DB on the host (all statuses, archived
+# included, legacy root DB); authorship trust is NOT widened. Unreadable board
+# DBs are skipped, never raised. A cited id that is a strict prefix of exactly
+# one id on the scanning board reports as a truncation, not a fabrication —
+# and still fails.
+# ---------------------------------------------------------------------------
+
+
+def _event_payloads(conn, task_id: str, kind: str) -> list[dict]:
+    return [
+        json.loads(r["payload"] or "{}") for r in conn.execute(
+            "SELECT payload FROM task_events WHERE task_id = ? AND kind = ? ORDER BY id",
+            (task_id, kind),
+        )
+    ]
+
+
+def _seed_foreign_task(board: str, *, assignee: str, created_by: str,
+                       archived: bool = False) -> str:
+    """Create a task on a separate board; returns its id."""
+    kb.create_board(board)
+    fconn = kbc.connect(board=board)
+    try:
+        tid = kb.create_task(
+            fconn, title=f"real card on {board}", assignee=assignee, created_by=created_by,
+        )
+        if archived:
+            fconn.execute("UPDATE tasks SET status = 'archived' WHERE id = ?", (tid,))
+            fconn.commit()
+        return tid
+    finally:
+        fconn.close()
+
+
+def test_cite_of_foreign_board_task_is_not_flagged(kanban_home):
+    """RED on main: the prose scan was own-board-only and flagged real cards
+    that live on another board (the 88% fleet false-positive)."""
+    other = _seed_foreign_task("catsdb", assignee="bob", created_by="bob")
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="citer", assignee="alice")
+        kb.add_comment(conn, tid, "fixture", "deliverable: none")
+        kb.claim_task(conn, tid)
+        assert kb.complete_task(conn, tid, summary=f"shipped; companion card {other} tracks UI")
+        assert _event_payloads(conn, tid, "suspected_hallucinated_references") == []
+        assert any(
+            r["kind"] == "completed" for r in conn.execute(
+                "SELECT kind FROM task_events WHERE task_id = ?", (tid,))
+        )
+    finally:
+        conn.close()
+
+
+def test_archived_task_on_foreign_board_is_not_flagged(kanban_home):
+    """RED on main: an id that exists only as archived on another board is a
+    real card (archive is a status; the row stays)."""
+    other = _seed_foreign_task("catsdb", assignee="bob", created_by="bob", archived=True)
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="citer", assignee="alice")
+        kb.add_comment(conn, tid, "fixture", "deliverable: none")
+        kb.claim_task(conn, tid)
+        assert kb.complete_task(conn, tid, summary=f"supersedes archived {other}")
+        assert _event_payloads(conn, tid, "suspected_hallucinated_references") == []
+    finally:
+        conn.close()
+
+
+def test_id_missing_from_every_board_still_flagged(kanban_home):
+    """Passes on main by construction (guardrail): id nowhere on the fleet is
+    still a suspected phantom reference after the widening."""
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="citer", assignee="alice")
+        kb.add_comment(conn, tid, "fixture", "deliverable: none")
+        kb.claim_task(conn, tid)
+        assert kb.complete_task(
+            conn, tid, summary="cites t_deadbeefcafe12 and a friend t_0000aaaa")
+        payloads = _event_payloads(conn, tid, "suspected_hallucinated_references")
+        assert payloads
+        assert set(payloads[-1]["phantom_refs"]) == {"t_deadbeefcafe12", "t_0000aaaa"}
+    finally:
+        conn.close()
+
+
+def test_created_card_on_foreign_board_by_same_assignee_completes(kanban_home):
+    """RED on main: created_cards existence did not see other boards, so a
+    card the completing task's assignee really created elsewhere blocked."""
+    mine = _seed_foreign_task("catsdb", assignee="bob", created_by="alice")
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="fan-out worker", assignee="alice")
+        kb.add_comment(conn, tid, "fixture", "deliverable: none")
+        kb.claim_task(conn, tid)
+        assert kb.complete_task(conn, tid, summary="created companion", created_cards=[mine])
+        assert kb.get_task(conn, tid).status == "done"
+    finally:
+        conn.close()
+
+
+def test_foreign_created_card_by_other_profile_still_blocks(kanban_home):
+    """Passes on main by construction (guardrail): existence is widened,
+    authorship trust is NOT. A real card on another board created by another
+    profile still raises HallucinatedCardsError."""
+    theirs = _seed_foreign_task("catsdb", assignee="bob", created_by="mallory")
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="honest claims", assignee="alice")
+        kb.add_comment(conn, tid, "fixture", "deliverable: none")
+        kb.claim_task(conn, tid)
+        with pytest.raises(kb.HallucinatedCardsError) as exc:
+            kb.complete_task(conn, tid, summary="trying to claim theirs", created_cards=[theirs])
+        assert theirs in exc.value.phantom
+        assert kb.get_task(conn, tid).status == "running"
+    finally:
+        conn.close()
+
+
+def test_unreadable_foreign_board_degrades_clean(kanban_home):
+    """RED on main (advisory leg): one corrupt board DB in the boards root is
+    skipped, never raised. The healthy foreign board still resolves across it,
+    the gate completes on a foreign created_card, and a true phantom cited
+    while the rotten DB sits in the root is still flagged."""
+    good = _seed_foreign_task("goodboard", assignee="bob", created_by="alice")
+    kb.create_board("rotten")
+    rotten = kb.boards_root() / "rotten" / "kanban.db"
+    rotten.write_bytes(b"-- not a sqlite file --\x00" * 64)
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="citer", assignee="alice")
+        kb.add_comment(conn, tid, "fixture", "deliverable: none")
+        kb.claim_task(conn, tid)
+        assert kb.complete_task(
+            conn, tid, summary=f"cites {good} and t_badf00dcafe", created_cards=[good])
+        assert kb.get_task(conn, tid).status == "done"
+        payloads = _event_payloads(conn, tid, "suspected_hallucinated_references")
+        assert payloads
+        assert payloads[-1]["phantom_refs"] == ["t_badf00dcafe"]
+    finally:
+        conn.close()
+
+
+def test_truncated_cite_reports_distinct_rule_not_fabrication(kanban_home):
+    """RED on main: a cited id that is a strict prefix of exactly one id on
+    the scanning board is reported as a truncation carrying the real id and
+    the number of characters dropped — advisory-flagged (a dropped character
+    is a wrong citation) but explicitly not a fabrication."""
+    conn = kbc.connect()
+    try:
+        real = kb.create_task(conn, title="truncation target", assignee="bob")
+        trunc = real[:-1]
+        assert conn.execute("SELECT 1 FROM tasks WHERE id = ?", (trunc,)).fetchone() is None
+        tid = kb.create_task(conn, title="citer", assignee="alice")
+        kb.add_comment(conn, tid, "fixture", "deliverable: none")
+        kb.claim_task(conn, tid)
+        assert kb.complete_task(conn, tid, summary=f"done; follow {trunc} for the next step")
+        payloads = _event_payloads(conn, tid, "suspected_hallucinated_references")
+        assert payloads, "truncated cite must still be flagged"
+        assert trunc in payloads[-1]["phantom_refs"]
+        by_cited = {t["cited"]: t for t in payloads[-1]["truncated_refs"]}
+        assert by_cited[trunc]["real_id"] == real
+        assert by_cited[trunc]["chars_dropped"] == 1
+    finally:
+        conn.close()
+
+
+def test_truncated_created_card_claim_still_blocks(kanban_home):
+    """RED on main: created_cards claiming a truncated id blocks, and the
+    error/payload say truncation (real id carried), not fabrication."""
+    conn = kbc.connect()
+    try:
+        real = kb.create_task(conn, title="truncation target", assignee="alice", created_by="alice")
+        trunc = real[:-1]
+        tid = kb.create_task(conn, title="citer", assignee="alice")
+        kb.add_comment(conn, tid, "fixture", "deliverable: none")
+        kb.claim_task(conn, tid)
+        with pytest.raises(kb.HallucinatedCardsError) as exc:
+            kb.complete_task(conn, tid, summary="claiming a clipped id", created_cards=[trunc])
+        assert trunc in exc.value.phantom
+        assert any(t["real_id"] == real and t["chars_dropped"] == 1 for t in exc.value.truncated)
+        payload = _event_payloads(conn, tid, "completion_blocked_hallucination")[-1]
+        assert payload["truncated_cards"] and payload["truncated_cards"][0]["real_id"] == real
+        assert kb.get_task(conn, tid).status == "running"
+    finally:
+        conn.close()
+
+
+def test_ambiguous_or_loose_prefix_is_fabrication_not_truncation(kanban_home, monkeypatch):
+    """Guardrail pinning the rule boundary: a cite that is a strict prefix of
+    TWO ids (ambiguous) or of NO id (two-char-off fuzzy) is the fabrication
+    path — never truncated_id. Only one-dropped-character-shaped exact
+    prefixes take the truncation rule."""
+    ids = iter(["t_abcdef12", "t_abcdef19", "t_999999fe"])
+    monkeypatch.setattr(kb, "_new_task_id", lambda: next(ids))
+    conn = kbc.connect()
+    try:
+        for _ in range(3):
+            kb.create_task(conn, title="prefix sibling", assignee="bob")
+        # "t_abcdef1" is a prefix of exactly t_abcdef12 and t_abcdef19 -> ambiguous.
+        assert kb._classify_truncated_ids(conn, ["t_abcdef1"]) == []
+        # Two characters off, not a prefix of anything -> fabrication path.
+        assert kb._classify_truncated_ids(conn, ["t_abcdef99"]) == []
+        # Below the permissive floor (t_ + 7 hex) is not even a candidate.
+        assert kb._classify_truncated_ids(conn, ["t_abcdef"]) == []
+        # 7-hex cite that is the exact prefix of one id only:
+        assert kb._classify_truncated_ids(conn, ["t_999999f"]) == [
+            {"cited": "t_999999f", "real_id": "t_999999fe", "chars_dropped": 1},
+        ]
+        # Malformed cites are never truncation candidates.
+        assert kb._classify_truncated_ids(conn, ["t_87b0-placeholder", "t_27c6279e-placeholder"]) == []
+    finally:
+        conn.close()
+
+
+def test_link_tasks_still_refuses_foreign_parent(kanban_home):
+    """Guardrail for the documented deviation: task_links rows are per-board,
+    so link_tasks keeps own-board-only existence (a fleet-widened link would
+    silently strand the child on a parent row it cannot see)."""
+    other = _seed_foreign_task("catsdb", assignee="bob", created_by="bob")
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="child", assignee="alice")
+        with pytest.raises(ValueError):
+            kb.link_tasks(conn, other, tid)
+    finally:
+        conn.close()
+
