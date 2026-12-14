@@ -1011,6 +1011,11 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
         # Now the attach channel answers: republish the host record with the settled served set.
         _refresh_host_gateway_record(runner)
         _log_standalone_profiles_at_boot(runner)
+        # Warm worker pool (t_28a431d3): no-op unless gateway.warm_workers.enabled in this
+        # launch profile's config; spawns are background threads and never block startup.
+        from gateway.session_worker_pool import configure_pool
+        from hermes_constants import get_hermes_home
+        configure_pool(get_hermes_home())
         from gateway.run_api import await_session_socket_preload
         _early_verdict, ws_preload, _unclean_exit = await _start_gateway_listener_and_runner(
             runner, _signal_initiated_shutdown, idle_exit=idle_exit)

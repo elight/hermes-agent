@@ -375,10 +375,13 @@ def _supervised_child() -> bool:
 
 
 MANAGED_WORKER_ENTRY = "agent.managed_worker"
+WARM_WORKER_ENTRY = "agent.warm_worker"  # the same one-turn worker, booted early (warm pool)
 
 
 def managed_worker_launch() -> bool:
-    """True inside the gateway's one-turn worker (``python -m agent.managed_worker``).
+    """True inside the gateway's one-turn workers (``python -m agent.managed_worker`` and its
+    warm-spare twin ``python -m agent.warm_worker``, which serves exactly one turn under the
+    same binding and exits).
 
     Read off the entry point, not an environment marker: the spawn site hands a routed profile's
     worker a scrubbed environment, and a marker any caller can set is one the dependency repair
@@ -387,7 +390,7 @@ def managed_worker_launch() -> bool:
     import sys
 
     spec = getattr(sys.modules.get("__main__"), "__spec__", None)
-    return getattr(spec, "name", None) == MANAGED_WORKER_ENTRY
+    return getattr(spec, "name", None) in (MANAGED_WORKER_ENTRY, WARM_WORKER_ENTRY)
 
 
 def launch_repair_not_owed(root: Path) -> bool:
