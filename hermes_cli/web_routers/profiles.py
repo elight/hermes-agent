@@ -22,7 +22,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 
 from hermes_cli.session_listing import subagent_listing_scope
 from hermes_cli import profile_scan_pool
@@ -289,6 +289,7 @@ def _csv_list(value: Optional[str]) -> list[str]:
 
 @sessions_router.get("/api/profiles/sessions")
 def get_profiles_sessions(
+    request: Request,
     # ``le=500`` caps the page size — this endpoint fans out across EVERY profile's state.db.
     # 500 (not 100) because desktop callers use limit=200 and the electron remote-merge
     # over-fetches ``limit + offset``.
@@ -298,7 +299,11 @@ def get_profiles_sessions(
     """Unified, read-only session list aggregated across ALL profiles: opens each profile's
     ``state.db`` directly (no dashboard backend per profile) and tags rows with their owning
     ``profile``. Rows omit ``system_prompt`` / ``model_config`` unless ``full=1`` — same
-    projection as ``/api/sessions``."""
+    projection as ``/api/sessions``.
+
+    Clients revalidate this aggregate with If-None-Match, so it gets the same conditional
+    treatment as ``/api/sessions`` (#165247): content ETag + no-cache, and a matching
+    validator answered 304 with zero bytes."""
     if archived not in ("exclude", "only", "include"):
         raise HTTPException(status_code=400, detail="archived must be one of: exclude, only, include")
     if order not in ("created", "recent"):
@@ -330,7 +335,68 @@ def get_profiles_sessions(
             exclude_sources=exclude_sources, full=full),
         cacheable=lambda response: not response["errors"])
     _restamp_active(response["sessions"], time.time())
-    return response
+    # #165247 conditional response stamped per request on top of the (possibly
+    # cached) payload — the ETag covers the exact bytes including the restamp.
+    # Function-level import: the same sibling-router pattern files.py uses for
+    # sessions.py (no module-level edge between the two routers).
+    from hermes_cli.web_routers.sessions import _conditional_list_response
+
+    return _conditional_list_response(request, response)
+
+
+def _side_file_sig(path) -> Optional[tuple]:
+    """Stat fingerprint of a low-churn side input (config.yaml, managed config,
+    projects.db): ``(name, mtime_ns, size)``, None when absent.
+
+    Deliberately NOT ``session_list_cache.file_signature``: its 2 s VOLATILE window
+    would (a) make a fresh toggle unprovable exactly while the pinning test polls
+    (upstream #165247 demands immediate invalidation), and (b) mark the pairing
+    untrustworthy in ``_signature_changed``, swallowing the gate's own proven change
+    from the same entry. The racy window guards storm-churned store stats against
+    same-tick writes under a coarse clock; these files change at human speed, their
+    mtime has nanosecond resolution, and an (mtime_ns, size) collision between two
+    distinct edits is not observable.
+
+    Absent stays ``None`` — NOT a sentinel tuple: the fork cache's documented
+    asymmetry ("a store written after the entry is picked up at the next TTL
+    crossing") is what lets a scan that MATERIALIZES its own side file (the
+    projects.db schema DDL creating it after the cold poll's signature) serve
+    stale instead of thrashing — pinned by
+    ``test_message_storm_moves_no_signature_and_costs_zero_opens``. A sentinel
+    would turn that materialization into a proven change and re-scan every storm
+    poll (measured: 6 shared-cache contracts break).
+    """
+    try:
+        st = Path(path).stat()
+    except OSError:
+        return None
+    return (Path(path).name, st.st_mtime_ns, st.st_size)
+
+
+def _wal_sig(db_path) -> Optional[tuple]:
+    """WAL-aware mate of :func:`_side_file_sig` for a SQLite side file: recent
+    writes can live ONLY in the ``-wal`` — the main DB's stat never moves — so a
+    fingerprint that stats the DB alone serves stale through them (upstream's
+    #165247 fingerprint carried the WAL for exactly this). SQLite creates a
+    0-byte frame-less ``-wal`` on read-only opens, so an empty WAL is no input —
+    otherwise every read-open would leave a fresh file for the fingerprint to chase."""
+    wal = Path(f"{db_path}-wal")
+    try:
+        if wal.stat().st_size == 0:
+            return None
+    except OSError:
+        return None
+    return _side_file_sig(wal)
+
+
+def _managed_config_sig():
+    """The managed (fleet-wide) ``config.yaml`` — no per-profile gate can see a
+    managed-settings toggle; upstream's sidebar fingerprint carried it."""
+    from hermes_cli.managed_scope import get_managed_dir
+    managed_dir = get_managed_dir()
+    if managed_dir is None:
+        return None
+    return (str(managed_dir), _side_file_sig(managed_dir / "config.yaml"))
 
 
 def _profile_gate_sig(home) -> Optional[tuple]:
@@ -578,8 +644,37 @@ def _fan_out_slices(targets, errors, *, filters, per_profile, order, full):
     return results
 
 
+def _sidebar_respond(request: Optional[Request], body: dict):
+    """#165247 conditional tail for the sidebar: ETag/If-None-Match stamped PER
+    REQUEST on top of the (possibly cached) payload, so a revalidation that
+    changed nothing answers 304 off the cached payload — zero bytes, no re-scan.
+    An in-process call without a request keeps the plain dict contract."""
+    if request is None:
+        return body
+    # Function-level import: the same sibling-router pattern files.py uses for
+    # sessions.py (no module-level edge between the two routers).
+    from hermes_cli.web_routers.sessions import _conditional_list_response
+
+    return _conditional_list_response(request, body)
+
+
+def _sidebar_profile_cache_clear() -> None:
+    """Drop every cached sidebar answer (test hook used by the #165247 suites).
+
+    The fork's sidebar scans ride the SHARED response cache (t_15ff704c replaced
+    the hand-rolled per-profile singleflight whose dict this hook used to clear);
+    clearing both sidebar layers is the same contract. ``ResponseCache.clear()``
+    also drops in-flight legs, so a scan started by an earlier test cannot
+    repopulate the entry after the clear."""
+    from tui_gateway import session_list_cache
+
+    session_list_cache.SIDEBAR.clear()
+    session_list_cache.SIDEBAR_SLICES.clear()
+
+
 @sessions_router.get("/api/profiles/sessions/sidebar")
 def get_profiles_sessions_sidebar(
+    request: Request = None,
     recents_profile: str = "all", recents_limit: int = 20, recents_exclude: str | None = None,
     cron_limit: int = 50, messaging_limit: int = 100, messaging_exclude: str | None = None):
     """Batched sidebar session slices (recents / cron / messaging) — one profile-DB open per
@@ -614,7 +709,7 @@ def get_profiles_sessions_sidebar(
     scanned = [(name, home) for name, home in targets if scope == "all" or name == scope]
 
     if _SIDEBAR_CACHE_TTL_SECONDS <= 0:
-        return _sidebar_scan(scope, caps, recents_ex, messaging_ex, scanned)
+        return _sidebar_respond(request, _sidebar_scan(scope, caps, recents_ex, messaging_ex, scanned))
 
     from tui_gateway import session_list_cache
     # The store IDENTITIES ride in the key beside the signatures (8919 trap #1: a
@@ -625,7 +720,19 @@ def get_profiles_sessions_sidebar(
     # no gate, so a settled window costs one stat per profile and zero store opens.
     key = (scope, caps, recents_ex, messaging_ex,
            tuple((name, str(home)) for name, home in scanned))
-    signature = tuple((name, _profile_gate_sig(home)) for name, home in scanned)
+    # #165247's fingerprint inputs, ported onto the gate (upstream's decorator
+    # fingerprinted these directly; the gate-only signature served stale through
+    # them for a TTL): the profile's config.yaml (a show_subagents toggle moves
+    # slice membership), the corrupt latch (the storage flag), and the managed
+    # config (managed toggles). None of them churn with message traffic, so the
+    # storm economy holds — settled polls pay stats, still zero store opens.
+    # They ride their OWN pairing elements, beside the untouched gate pairs: a
+    # side input sharing an element with the gate could make the pair
+    # "untrustworthy" and swallow the gate's proven change.
+    signature = tuple((name, _profile_gate_sig(home)) for name, home in scanned) + tuple(
+        (name, _side_file_sig(Path(home) / "config.yaml"),
+         storage_health(profile_scope(home=Path(home))).storage_state().value)
+        for name, home in scanned) + (_managed_config_sig(),)
     response = session_list_cache.SIDEBAR.get_or_compute(
         key, signature,
         lambda: _sidebar_scan(scope, caps, recents_ex, messaging_ex, scanned),
@@ -637,7 +744,7 @@ def get_profiles_sessions_sidebar(
     now = time.time()
     for section in ("recents", "cron", "messaging"):
         _restamp_active(response[section].get("sessions") or [], now)
-    return response
+    return _sidebar_respond(request, response)
 
 
 def _normalized_exclude_list(value: Optional[str]) -> tuple[str, ...]:
@@ -886,10 +993,15 @@ def _profile_tree_slice(name: str, home, preview_limit: int, session_limit: int,
         # projects.db resolves under THIS profile's home. One request loops every
         # profile, so (unlike the twin, which serves one launch-scoped home) the
         # scope is entered per observation, not captured once per request.
+        # #165247's fingerprint inputs ride here too, settled-by-construction
+        # (see :func:`_side_file_sig`): a project mutation can live only in the
+        # projects.db WAL (main-file stat unmoved), and config/managed edits
+        # change the tree without ever touching the session gate.
         from hermes_cli import projects_db as pdb
         with _hermes_home_scope(home):
-            projects_sig = session_list_cache.file_signature(pdb.projects_db_path())
-        return (_profile_gate_sig(home), projects_sig)
+            projects_path = pdb.projects_db_path()
+        return (_profile_gate_sig(home), _side_file_sig(projects_path), _wal_sig(projects_path),
+                _side_file_sig(Path(home) / "config.yaml"), _managed_config_sig())
 
     return session_list_cache.PROJECTS_TREE.get_or_compute(
         (str(home), preview_limit, session_limit), _signature(), _build,

@@ -211,13 +211,15 @@ def test_cells_ran_manifest_records_step_verdicts(tmp_path, monkeypatch):
     j = crash.Journey(_Machine(tmp_path))
     j.step("install", lambda: "ok")
     j.step("mid_fetch", lambda: (_ for _ in ()).throw(RuntimeError("boom")))
+    # Upstream widened the manifest to one file PER JOURNEY (crash-cells-ran-
+    # {journey}.txt); the fork oracle call and assertions ride the new shape.
     monkeypatch.delenv("HERMES_E2E_ARTIFACTS", raising=False)
-    crash._record_cells_ran(j)
-    assert not list(tmp_path.rglob(crash.CELLS_RAN_MANIFEST))
+    crash._record_cells_ran(j, "oracles")
+    assert not list(tmp_path.rglob("crash-cells-ran-*.txt"))
     monkeypatch.setenv("HERMES_E2E_ARTIFACTS", str(tmp_path / "artifacts"))
-    crash._record_cells_ran(j)
-    assert (tmp_path / "artifacts" / crash.CELLS_RAN_MANIFEST).read_text(encoding="utf-8") == (
-        "install: ok\nmid_fetch: failed\n")
+    crash._record_cells_ran(j, "oracles")
+    assert (tmp_path / "artifacts" / crash.CELLS_RAN_MANIFEST.format(journey="oracles")).read_text(
+        encoding="utf-8") == "install: ok\nmid_fetch: failed\n"
 
 
 # Review 5411223855 (crash-cell timing): while the hold filter blocks git, the op and index.lock

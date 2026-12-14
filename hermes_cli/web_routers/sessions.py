@@ -346,7 +346,10 @@ def get_sessions(
             cwd_prefix=cwd_prefix, full=full))
     for s in data.get("sessions") or []:
         s["is_active"] = _is_active(s, time.time())
-    return data
+    # #165247 conditional response wraps the CACHE output, not the scan: the ETag
+    # must cover the exact bytes the client sees, including the is_active restamp
+    # above, while the cached entry stays a plain dict for the copy+restamp path.
+    return _conditional_list_response(request, data)
 
 
 def _api_sessions_scan(db_path, *, profile, profile_name, limit, offset, min_messages,
@@ -396,10 +399,8 @@ def _api_sessions_scan(db_path, *, profile, profile_name, limit, offset, min_mes
             # ``{profile: "corrupt"}`` shape as the /api/profiles/sessions* lists.
             health = storage_health(profile_scope(home=home))
             storage = {row_profile: StorageState.CORRUPT.value} if health.storage_state() is StorageState.CORRUPT else {}
-            return _conditional_list_response(
-                request,
-                {"sessions": sessions, "total": total, "limit": limit, "offset": offset,
-                 "storage": storage})
+            return {"sessions": sessions, "total": total, "limit": limit, "offset": offset,
+                    "storage": storage}
         finally:
             store.close()
     except HTTPException:
