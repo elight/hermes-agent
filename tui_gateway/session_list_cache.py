@@ -127,6 +127,25 @@ _MAX_PROFILE_ROWS_ENTRIES = 128
 # for why None payloads still recomputes, exactly as in ``get_or_compute``).
 MISS = object()
 
+# SWR background-refresh gauge (t_c93037b5 observability). Legs run on their own
+# threads and their cost lands on the SAME process that serves the dashboard, so
+# the lane gauges must see them: ``kicked`` counts legs spawned, ``in_flight``
+# counts legs currently running, ``failed`` counts legs that raised. Plain ints
+# under one small lock: this is a gauge, not bookkeeping.
+_refresh_stats_lock = threading.Lock()
+_refresh_stats = {"in_flight": 0, "kicked": 0, "failed": 0}
+
+
+def refresh_stats() -> dict:
+    """Process-wide SWR refresh counters for the fan-out lane gauges."""
+    with _refresh_stats_lock:
+        return dict(_refresh_stats)
+
+
+def _refresh_bump(field: str, delta: int = 1) -> None:
+    with _refresh_stats_lock:
+        _refresh_stats[field] += delta
+
 
 # ── the deltas gate (8915 v3) ───────────────────────────────────────────────
 # Process-wide per-profile gate observation. ONE consumer per event: the first
@@ -411,6 +430,8 @@ class ResponseCache:
         slot = self._refresh_lock(key)
         if not slot.acquire(blocking=False):
             return
+        _refresh_bump("kicked")
+        _refresh_bump("in_flight")
         with self._lock:
             epoch = self._bust_epoch
 
@@ -424,8 +445,10 @@ class ResponseCache:
                     return
                 self._store_if_current(key, current, copy.deepcopy(payload), epoch)
             except Exception:  # health: allow BLE001 -- deliberate background boundary: the stale entry keeps serving and the next poll retries; the full traceback is logged below
+                _refresh_bump("failed")
                 _log.exception("session-list cache background refresh failed for %r", key)
             finally:
+                _refresh_bump("in_flight", -1)
                 slot.release()
 
         _spawn_refresh(_refresh)
@@ -465,6 +488,32 @@ class ResponseCache:
         with self._lock:
             hit = self._fresh_copy(key, signature)
         return MISS if hit is None else hit
+
+    def peek_with_stale(self, key, signature: Optional[tuple]):
+        """``(fresh, stale)`` in ONE probe — the pair the pool-dispatch fan-out
+        needs (t_c93037b5 deadline policy).
+
+        ``fresh`` is exactly :meth:`peek`'s answer INCLUDING its expired-entry
+        drop: an entry between TTL and the cap is captured as ``stale`` AND
+        removed, so a downstream synchronous recompute behaves exactly as the
+        pre-deadline code did — the backstop that catches audit drift (a write
+        that declared nothing) within TTL plus one leg, and never silently
+        doubles into stale-on-stale-on-stale. The captured copy is ONLY ever
+        served when the pool answers a collect DEADLINE: with no pool, stale
+        material must never answer a poll on its own. Settled signature change,
+        age past the cap, TTL<=0 and ``signature=None`` all pair two MISSes,
+        exactly as :meth:`peek` misses. At most one deepcopy per probe."""
+        if signature is None or _CACHE_TTL_SECONDS <= 0:
+            return MISS, MISS
+        with self._lock:
+            verdict, payload = self._read_locked(key, signature)
+            if verdict == "stale":
+                self._entries.pop(key, None)  # peek's drop contract, kept
+        if verdict == "hit":
+            return payload, MISS
+        if verdict == "stale":
+            return MISS, payload
+        return MISS, MISS
 
     def store(self, key, signature: Optional[tuple], payload) -> None:
         """Insert ``payload`` under ``signature``, deep-copied exactly like
@@ -523,7 +572,13 @@ class ResponseCache:
 
 
 # One instance per surfaced shape; tests and the (rare) operator reset use reset().
-PROJECTS_TREE = ResponseCache()
+# PROJECTS_TREE holds PER-PROFILE slices from both tree surfaces: the JSON-RPC twin
+# (t_2e52e27b: 4-tuple keys with the repo-discovery policy tail, one profile per
+# backend) and the HTTP fan-out fold (t_990f9134: 3-tuple
+# ``(home, preview_limit, session_limit)`` keys, discovery off, every profile in the
+# process). Up to two entries per profile means it needs the per-profile slice bound
+# (like SIDEBAR_SLICES), not the 32-entry assembled-response bound.
+PROJECTS_TREE = ResponseCache(max_entries=_MAX_PROFILE_ROWS_ENTRIES)
 PROFILES_SESSIONS = ResponseCache()
 PROFILES_SESSION_ROWS = ResponseCache(max_entries=_MAX_PROFILE_ROWS_ENTRIES)
 API_SESSIONS = ResponseCache()
@@ -550,6 +605,9 @@ def reset() -> None:
         cache.clear()
     _GATE_SEEN.clear()
     _GATE_TRUNCATED.clear()
+    with _refresh_stats_lock:
+        for field in _refresh_stats:
+            _refresh_stats[field] = 0
 
 
 def bust_profile_tree(profile_home) -> None:

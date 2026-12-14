@@ -43,10 +43,12 @@ MB = "c" * 40    # the merge-base of that tip and the PR head (the reviewed base
 
 @dataclass
 class Comment:
-    """Stand-in for kanban_db.Comment: the gate reads .author and .body only."""
+    """Stand-in for kanban_db.Comment: the verdict lane reads .author, .body and .id
+    (the id names the comment lane in the evidence line, card t_fd733cdd)."""
 
     author: str
     body: str
+    id: int = 0
 
 
 def _pull(body: str, *, state: str = "open", sha: str = SHA, base_ref: str = "main",
@@ -686,6 +688,151 @@ class TestDeployGateMain:
         args = ["--repo", REPO, "--pr", "134", "--task", "t_x"]
         assert deploy_gate.main(args, gh=FakeGitHub(), comments_fn=boom) == \
             deploy_gate.EXIT_UNDECIDED
+
+
+# --- completion-summary verdict lane (card t_fd733cdd: a summary-only GO must not stall) ---
+
+
+@dataclass
+class Run:
+    """Stand-in for kanban_db.Run: the verdict lane reads .id, .profile and .summary only."""
+
+    id: int = 0
+    profile: str | None = None
+    summary: str | None = None
+
+
+GO_SUMMARY = "[principal-engineer] VERDICT: go\nround 1 approved; ship at this head"
+NO_GO_SUMMARY = "[principal-engineer] VERDICT: no-go\nblocked on the drift probe"
+
+
+def _task(result=None, runs=()):
+    return deploy_gate.TaskVerdictSources(result=result, runs=tuple(runs))
+
+
+def _evaluate_task(gh, comments, task, drift=None):
+    return deploy_gate.evaluate(repo=REPO, pr_number=134, task_id="t_x", profile=PROFILE,
+                                gh=gh, comments=comments, task_sources=task,
+                                drift=drift if drift is not None else FakeDrift())
+
+
+class TestCompletionSummaryVerdictLane:
+    """The decider seat's sanctioned transport is kanban_complete, not a comment.
+
+    The gate therefore parses the task row too: the card's ``result`` field and the
+    latest CLOSED run whose ``profile`` is the verdict profile (the run-row profile is
+    the author test). Card t_23b58d2f stalled when the GO lived only in the completion
+    summary; both lanes present and disagreeing must refuse, citing each verdict line
+    and where it was found.
+    """
+
+    def test_comment_only_go_still_passes_with_lane_label(self):
+        comments = [Comment(PROFILE, f"[{PROFILE}] VERDICT: go", id=6137)]
+        report = _evaluate_task(FakeGitHub(), comments, _task())
+        assert report.ok and not report.reasons
+        assert ("card t_x: latest principal-engineer verdict = go "
+                "(source: comment 6137)") in report.evidence
+
+    def test_summary_only_go_passes(self):
+        # The exact t_23b58d2f stall: review recorded via kanban_complete, zero comments.
+        report = _evaluate_task(
+            FakeGitHub(), [], _task(runs=[Run(id=42, profile=PROFILE, summary=GO_SUMMARY)]))
+        assert report.ok and not report.reasons
+        assert ("card t_x: latest principal-engineer verdict = go "
+                "(source: completion summary)") in report.evidence
+
+    def test_card_result_field_go_passes(self):
+        report = _evaluate_task(FakeGitHub(), [], _task(result=GO_SUMMARY))
+        assert report.ok
+
+    def test_summary_only_no_go_refuses(self):
+        report = _evaluate_task(
+            FakeGitHub(), [], _task(runs=[Run(id=42, profile=PROFILE,
+                                              summary=NO_GO_SUMMARY)]))
+        assert not report.ok and not report.undecided
+        assert not any("conflict" in r for r in report.reasons)
+        assert any("the reviewer said stop" in r for r in report.reasons)
+
+    def test_comment_go_vs_summary_no_go_refuses_citing_both(self):
+        comments = [Comment(PROFILE, f"[{PROFILE}] VERDICT: go", id=6137)]
+        report = _evaluate_task(
+            FakeGitHub(), comments,
+            _task(runs=[Run(id=42, profile=PROFILE, summary=NO_GO_SUMMARY)]))
+        assert not report.ok and not report.undecided
+        joined = " | ".join(report.reasons)
+        assert "conflict" in joined
+        assert "comment 6137" in joined and "run 42" in joined
+        assert "'go'" in joined and "'no-go'" in joined
+        assert f"[{PROFILE}] VERDICT: no-go" in joined  # the cited verdict lines
+        # both lanes print as evidence, each labelled with its source
+        assert any("(source: comment 6137)" in e for e in report.evidence)
+        assert any("(source: completion summary)" in e for e in report.evidence)
+
+    def test_summary_from_other_profile_is_ignored(self):
+        runs = [
+            Run(id=1, profile="ops", summary="[ops] VERDICT: go\nmerged by the deployer"),
+            Run(id=2, profile=PROFILE, summary="[ops] VERDICT: go\nquoted another profile"),
+        ]
+        report = _evaluate_task(FakeGitHub(), [], _task(runs=runs))
+        assert not report.ok
+        assert report.evidence[0] == "card t_x: latest principal-engineer verdict = None"
+        assert "conflict" not in " ".join(report.reasons)
+
+    def test_latest_closed_run_of_profile_wins(self):
+        runs = [Run(id=1, profile=PROFILE, summary=GO_SUMMARY),
+                Run(id=2, profile=PROFILE, summary=NO_GO_SUMMARY)]
+        report = _evaluate_task(FakeGitHub(), [], _task(runs=runs))
+        assert not report.ok
+        assert any("the reviewer said stop" in r for r in report.reasons)
+
+    def test_result_field_vs_run_summary_conflict(self):
+        report = _evaluate_task(
+            FakeGitHub(), [],
+            _task(result=GO_SUMMARY, runs=[Run(id=7, profile=PROFILE,
+                                               summary=NO_GO_SUMMARY)]))
+        assert not report.ok
+        joined = " | ".join(report.reasons)
+        assert "conflict" in joined and "result" in joined and "run 7" in joined
+
+    def test_no_verdict_anywhere_keeps_the_legacy_refusal_wording(self):
+        report = _evaluate_task(FakeGitHub(), [], _task())
+        assert report.evidence[0] == "card t_x: latest principal-engineer verdict = None"
+        assert report.reasons[0] == (
+            "no `[...] VERDICT: go` line authored by `principal-engineer` on card t_x: "
+            "the reviewer hand-off has not happened, so there is nothing to deploy")
+
+    def test_evaluate_without_task_sources_still_works(self):
+        report = _evaluate(FakeGitHub(), _comments("go"))  # default task_sources=None
+        assert report.ok
+
+
+class TestDeployGateMainSummaryLane:
+    ARGS = ["--repo", REPO, "--pr", "134", "--task", "t_x", "--repo-dir", "/repo"]
+
+    def _run(self, gh, comments, task):
+        return deploy_gate.main(self.ARGS, gh=gh,
+                                comments_fn=lambda board, task_id: comments,
+                                task_fn=lambda board, task_id: task,
+                                drift_probe=FakeDrift())
+
+    def test_summary_only_go_exits_go(self, capsys):
+        task = _task(runs=[Run(id=42, profile=PROFILE, summary=GO_SUMMARY)])
+        assert self._run(FakeGitHub(), [], task) == deploy_gate.EXIT_GO
+        assert "(source: completion summary)" in capsys.readouterr().out
+
+    def test_summary_no_go_exits_refused(self):
+        task = _task(runs=[Run(id=42, profile=PROFILE, summary=NO_GO_SUMMARY)])
+        assert self._run(FakeGitHub(), [], task) == deploy_gate.EXIT_REFUSED
+
+    def test_task_row_read_failure_is_undecided(self, capsys):
+        def boom(board, task_id):
+            raise RuntimeError("board db locked")
+
+        rc = deploy_gate.main(self.ARGS, gh=FakeGitHub(),
+                              comments_fn=lambda board, task_id: [],
+                              task_fn=boom, drift_probe=FakeDrift())
+        assert rc == deploy_gate.EXIT_UNDECIDED
+        assert "cannot read card t_x" in capsys.readouterr().out
 
 
 # --- MainDriftProbe: the merge-time git ancestry probe (card t_a4978d29) ------------------

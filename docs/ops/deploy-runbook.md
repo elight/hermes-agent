@@ -29,7 +29,11 @@ completion call; the kernel turns it into the durable comment and the reassign:
 
    (`VERDICT: approve` is accepted as the legacy spelling; `VERDICT: no-go` refuses.
    The deployer reads the **last** such line authored by the reviewer profile; later
-   verdicts supersede earlier ones, and prose mentions never count — only line 1.)
+   verdicts supersede earlier ones, and prose mentions never count — only line 1.
+   `deploy_gate` parses both transports for that line — the card's comment lane and
+   the task row (`tasks.result` plus the latest closed run's summary authored by the
+   reviewer profile) — and refuses when the two lanes disagree, citing both (card
+   t_fd733cdd: a summary-only GO used to stall the ship chain).)
 2. The kernel carries the hand-off inside that one `kanban_complete`, so the decider
    needs no CLI call. On boards whose base-home `config.yaml` carries a
    `kanban.reviewer_roles` seat table with distinct decider and deployer rows the
@@ -37,8 +41,9 @@ completion call; the kernel turns it into the durable comment and the reassign:
    decider, the review run closes as `completed`, and the card is reassigned to the
    deployer profile at `ready`, which spawns the deployer worker. Comment, run close
    and reassign land in one write transaction, so the ops gate can never observe a
-   reassign without its verdict comment (the gate re-reads the board and refuses
-   without it). A review-seat complete whose first line is not the verdict is refused
+   reassign without its verdict comment (the gate re-reads the board and refuses when
+   neither lane carries a `go`). A review-seat complete whose first line is not the
+   verdict is refused
    in place — the run stays open and the reviewer retries with a corrected summary;
    prose that merely mentions a verdict does not count. A no-go goes through
    `kanban_request_changes` (back to the author), never through complete. Without the
@@ -87,6 +92,10 @@ runbook carries the fleet-specific steps around it.
    and send the card back to the reviewer: ops does not improvise deploy steps.
    On this box a hermes-agent deploy means: fast-forward the live checkout
    (`~/.hermes/hermes-agent`) to `origin/main`, then restart the gateway service.
+   The live checkout is a deploy target, never an editing surface: every change is
+   made in the canonical clone (`/home/claude/repos/elight/hermes-agent`, via
+   worktree + PR), and `hermes update` refuses a dirty live tree by default
+   (`updates.non_interactive_local_changes: refuse`).
    Root or Evan-owned paths: ops runs them itself (`sudo`, `systemctl`,
    `sudo -u evan ...`) — that is ops's unique privilege — and **logs every root
    command with its output on the card** so the deploy is auditable and reversible.

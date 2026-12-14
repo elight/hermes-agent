@@ -270,6 +270,12 @@ class ManagedWorker:
                                                  args=(self.process.stderr, path, self.process.pid, lambda: self.secrets))
         self.stderr_drain.start()
 
+    def prime(self, frame):
+        """Pre-seed an already-received frame (a warm spare's hello, consumed by the pool at
+        warm time): the first ``next_frame`` returns it without touching the pipe or the
+        reader thread. Cold workers are never primed."""
+        self._frames.append(frame)
+
     def control(self, frame):
         if self.closed.is_set():
             raise AuthorityRefusal('managed_worker_lost')
@@ -683,11 +689,39 @@ async def _settle_lost(authority, row, scope, recording):
         await tracked_write(authority, partial(lose_admission_worker, authority, row, scope))
 
 
-async def _spawn_registered_worker(authority, ref, row):
-    """Spawn the turn's child and register it for Stops: ``(worker, process)``, or None when the spawn was cancelled (the
-    interrupted result is already recorded). The generation stays marked spawning until registration."""
+async def _spawn_registered_worker(authority, ref, row, policy=None):
+    """Spawn the turn's child and register it for Stops: ``(worker, process, spare)``, or None
+    when the spawn was cancelled (the interrupted result is already recorded). The generation
+    stays marked spawning until registration. ``spare`` is a consumed warm spare from
+    ``gateway.session_worker_pool`` (already hello'd and config-verified) or None (cold boot)."""
     spawning = _mark_spawning(authority, ref, row)
     generation = row.get('generation')
+    from gateway.session_worker_pool import take_warm_spare
+    spare = take_warm_spare(authority, policy)
+    if spare is not None:
+        try:
+            # One handle per process, per stderr pipe: the pool created the handle and started
+            # the bounded log drain at warm time (an undrained idle pipe can fill and stall the
+            # child mid-import); a spare warmed without an absolute home attaches its drain
+            # here, exactly as the cold spawn does right after Popen.
+            worker = spare.worker or ManagedWorker(spare.process)
+            if spare.worker is None and spare.log_path is not None:
+                worker.drain_stderr(spare.log_path)
+            worker.prime(spare.hello)  # the pool read this hello off the pipe at warm time
+            workers = getattr(authority, '_managed_workers', None)
+            if workers is None:
+                workers = authority._managed_workers = {}
+            workers[ref.session_id] = worker
+            worker.stop_cause = _latched_stop_cause(authority, ref.session_id, generation)
+            spawning.pop(ref.session_id, None)
+            return worker, spare.process, spare
+        except BaseException:
+            from gateway.session_worker_pool import current_pool
+            pool = current_pool()
+            if pool is not None:  # registration failed before the session took the pipe: the
+                pool._retire(spare, 'take registration failed')  # spare dies, cold path retries
+            spawning.pop(ref.session_id, None)
+            raise
     try:
         env = await asyncio.to_thread(_worker_env, authority)
         cwd = (await asyncio.to_thread(Path(__file__).resolve)).parents[1]
@@ -714,7 +748,9 @@ async def _spawn_registered_worker(authority, ref, row):
     workers[ref.session_id] = worker
     spawning.pop(ref.session_id, None)
     worker.stop_cause = _latched_stop_cause(authority, ref.session_id, generation)
-    return worker, process
+    from gateway.session_worker_pool import note_cold_spawn
+    note_cold_spawn(authority)  # took the cold path: warm the pool for the next session
+    return worker, process, None
 
 
 async def admit_managed(authority, ref, row, policy):
@@ -788,10 +824,10 @@ async def execute_managed(authority, ref, row, policy):
         return refusal
     if _stopped_before_spawn(authority, ref, row):
         return ''
-    spawned = await _spawn_registered_worker(authority, ref, row)
+    spawned = await _spawn_registered_worker(authority, ref, row, policy)
     if spawned is None:
         return ''
-    worker, process = spawned
+    worker, process, _spare = spawned
     workers = authority._managed_workers
     # A Stop acknowledged during the env/spawn awaits found no worker and was latched for this
     # generation; consume it in the same step that makes the worker reachable to interrupt_managed.
@@ -800,7 +836,9 @@ async def execute_managed(authority, ref, row, policy):
     scope = None
     try:
         # The interpreter behind the handle introduces itself first; the owner verifies that
-        # identity (alive, same birth, descends from the handle) before reserving for it.
+        # identity (alive, same birth, descends from the handle) before reserving for it. A
+        # warm spare's hello was already consumed at warm time and re-primed at take (see
+        # _spawn_registered_worker), so the first next_frame returns it from the queue.
         hello = await worker.next_frame(HELLO_SECONDS, ack=0)
         if worker.stop.is_set():
             # Stopped before the child could receive controls: hello raced the latch; never bootstrap.
