@@ -111,8 +111,12 @@ def test_cron_run_may_still_touch_other_cards(worker_board):
 
 def test_dispatcher_worker_still_completes_own_card(worker_board):
     from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
 
     worker_tid, _ = worker_board
+    with kbc.connect() as conn:
+        kb.add_comment(conn, worker_tid, "fixture", "deliverable: none")
     out = json.loads(kt._handle_complete({"task_id": worker_tid, "summary": "done"}))
     assert out.get("ok") is True, out
     assert _status(worker_tid) == "done"

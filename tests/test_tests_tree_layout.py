@@ -39,6 +39,12 @@ _NON_MIRROR_DIRS = {
     "fakes", "fixtures", "install", "integration", "manual",
     "monitoring", "perf_guards", "scripts", "secret_sources",
     "security", "skills", "verify", "website", "computer_use",
+    # Playwright browser smoke suite (JS specs, no Python source package to
+    # mirror) — t_af0e689d.
+    "smoke",
+    # General bucket for turn-level unit suites (perf telemetry, ADR-293);
+    # its modules span packages, so no single source dir mirrors it.
+    "unit",
 }
 
 # Root-level modules whose tests sit directly in tests/ (no package to mirror).
