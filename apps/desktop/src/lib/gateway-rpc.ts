@@ -77,10 +77,11 @@ export function isMissingPendingPromptRequest(error: unknown, key: string): bool
 
 /** Refusal code for a `session.resume` targeting a transcript a kanban
  *  dispatcher run owns (`tui_gateway/methods_session.py::_resume_guard` →
- *  `_err(rid, 4132, …)`, doctrine #68779). The refusal is the STEADY STATE
- *  while the run lives — an ordinary resume would be a write-capable second
- *  writer racing the worker — so re-issuing the call on every reconnect can
- *  never succeed and must not be attempted. */
+ *  `_err(rid, 4132, …)`, doctrine #68779). The guard keys on PERSISTED
+ *  kanban provenance, not run liveness, so the verdict stands after the run
+ *  ends — an ordinary resume would be a write-capable second writer racing
+ *  the worker — so re-issuing the call on every reconnect can never succeed
+ *  and must not be attempted. */
 export const KANBAN_WORKER_RESUME_REFUSAL_CODE = 4132
 
 /** True when a resume error is the kanban-ownership refusal: the transcript is
