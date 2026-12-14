@@ -14,6 +14,47 @@ release; the release tag is applied to the changelog commit at Evan's call.
 Entries are recorded from this file's creation onward and are not exhaustive of
 earlier history.
 
+## [1.1.0] — pending release
+
+### Added
+
+- **eBay research has its own provider route: the self-hosted eBay
+  provider now ships a written contract, one sanctioned client, and a
+  wired reference caller — eBay work stops going through the Firecrawl
+  route.** In the satellite repo elight/firecrawl-ebay. `docs/api.md`
+  is the contract: every endpoint, request and response shape, error
+  class, the limits (cache TTL 300 s, pacing, concurrency cap), and the
+  eBay web flags forwarded versus refused — sold/completed history
+  (`LH_Sold`/`LH_Complete`) is refused with HTTP 400 before any fetch
+  (live-verified: `redirected_to_signin`, attempts=0), never a silent
+  empty page, and nothing on the path logs into eBay.
+  `ebay_client.py` is the one client (importable, plus a CLI
+  `search`/`url`/`item`/`walk`); walked pages de-duplicate by `id`
+  first-wins with `duplicates_dropped`/`kept` counters, pinned by three
+  offline tests (243-test suite; CI pytest 3.11/3.12 green at the
+  reviewed head). `scripts/price_scan.py`, the asking-price-band
+  recipe, is the wired caller: it carries no fetch code of its own and
+  gets every row from the provider over HTTP. Measured 2026-12-14 on
+  one query (`tesla v100 32gb`, the same URL on both legs): provider
+  fresh fetch 2.22 s / 66 unique rows versus the Firecrawl route 4.43 s
+  / 0 rows — eBay's SORRY error page, returned as `success: true`
+  (the self-hosted Firecrawl without a stealth proxy; disclosed as
+  that route's current state, not a proxy-enabled benchmark). The
+  wired caller run: 120 provider rows, 42 kept after the accessory
+  drop-list, asking band min $313.39 / median $799.89 / max $900.34
+  (sold comps are login-gated and refused by design; the script says
+  so). Deployed the same day to the hermes VM (`/opt/firecrawl-ebay`;
+  the unit's ExecStart untouched, health `ok` / `mock: false` verified
+  after restart, and re-checked at entry-writing time). The callers
+  this card may not edit — the `product-price-monitor` skill's eBay
+  step (`mad-shopper` copy; the shared skill dir holds only SKILL.md)
+  and the `EBAY_PROVIDER_URL` env lines — carry their exact handoff
+  change in `docs/callers.md`. A new feature in its own repo, so per
+  this file's rule it opens the 1.1.0 line rather than joining 1.0.1.
+  (Card `t_01f51176`; PR
+  [elight/firecrawl-ebay#11](https://github.com/elight/firecrawl-ebay/pull/11),
+  merged as `e3be7e203cea6227e94b9e8d4ad226485bf11c90` on 2026-12-14.)
+
 ## [1.0.1] — pending release
 
 ### Fixed
