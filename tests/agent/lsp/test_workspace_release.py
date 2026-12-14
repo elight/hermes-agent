@@ -132,6 +132,7 @@ def _kanban_scratch(project, tmp_path, monkeypatch):
 
     def remove():
         with kbc.connect() as conn:
+            kb.add_comment(conn, tid, "fixture", "deliverable: none")
             assert kb.complete_task(conn, tid, result="ok")
     return ws, project, remove
 
