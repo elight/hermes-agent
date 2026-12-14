@@ -556,6 +556,28 @@ class _LaneStalled(Exception):
     """Raised when a WS reader/held-lane admission wait stays parked past _WS_READER_PARK_DEADLINE_S."""
 
 
+# ADR-293 honest clock (card t_9d1433b7), re-ported onto the class lanes by t_473c7d11 after the
+# upstream tip's ws.py rewrite folded the stamping out. The read loop stamps each frame the moment
+# it ARRIVES and rides the parsed dict under this key; dispatch_one pops it at the funnel, so the
+# key never reaches a handler. nmm queued the stamp as a lane tuple; on the class lanes the dict
+# carrier keeps every queue/sentinel untouched — the value is validated and dropped if it came
+# from the wire instead of the reader.
+_RECV_STAMP_KEY = "__hermes_ws_recv_monotonic__"
+
+
+def _adopt_recv_stamp(req: Any) -> float | None:
+    """Pop the reader's monotonic receive stamp from a frame (None when absent or implausible)."""
+    if not isinstance(req, dict):
+        return None
+    raw = req.pop(_RECV_STAMP_KEY, None)
+    if not isinstance(raw, (int, float)) or isinstance(raw, bool):
+        return None
+    age = perf_telemetry.now() - raw
+    if not 0.0 <= age < 3600.0:
+        return None
+    return float(raw)
+
+
 def _cancelling() -> bool:
     """True when the running task (the connection) is being cancelled: server shutdown."""
     task = asyncio.current_task()
@@ -654,24 +676,40 @@ class _WSDispatchLanes:
         req_method = req.get("method") if isinstance(req, dict) else None
         transport = self.transport
         assert transport is not None  # lanes start only after handle_ws binds the transport
-        _t_perf = perf_telemetry.now()  # ADR-293: covers queue + handler + reply write (None = gate off)
+        # ADR-293 honest clock (t_9d1433b7, re-ported onto the class lanes by t_473c7d11): the
+        # read loop stamps the frame BEFORE lane admission; adopting that stamp here means the
+        # reported ms covers lane wait + handler + reply write, so a frame that queued 55 s
+        # can never report 48 ms. Binding it for the dispatch lets the context copies carry it
+        # to whoever closes the record (the pool worker's finish_pool).
+        t_perf = _adopt_recv_stamp(req)
+        recv_token = perf_telemetry.bind_receive(t_perf)
+        # rid (t_9b6e840a): dispatch_one is the single funnel for every ws frame (serial lane,
+        # control lane, concurrent-read lane, held-for-start lane) — mint the request id here
+        # so the entry line names the method at entry and the context copies made below
+        # (to_thread, the pool's copy_context) carry the rid to whoever closes the record.
+        rid_token = perf_telemetry.note_request_enter(req, transport)
+        _t_perf = t_perf if t_perf is not None else perf_telemetry.now()
         # dispatch() may schedule long handlers on the pool; it returns None then and the worker
         # writes the response itself via transport.write (a separate thread, so that is the safe
         # path). Inline handlers return the response dict, written here from the loop.
         try:
-            resp = await _dispatch_request(self.authority_connection, req, req_method, transport)
-        # health: allow BLE001 -- dispatch boundary: logs the traceback (_log.exception) and answers -32603
-        except Exception:
-            self.dispatch_crashes += 1
-            _log.exception("ws dispatch crash peer=%s id=%s method=%s", self.peer, req_id, req_method)
-            await self.reply(self.error(-32603, "internal error", req_id), "send_failed_after_dispatch_crash",
-                             "ws dispatch-crash reply send failed peer=%s id=%s method=%s", self.peer, req_id, req_method)
-            perf_telemetry.finish_ws(_t_perf, req, {"error": {"code": -32603}}, transport)
-            return
-        if resp is not None:
-            await self.reply(resp, "send_failed_after_response",
-                             "ws response send failed peer=%s id=%s method=%s", self.peer, req_id, req_method)
-        perf_telemetry.finish_ws(_t_perf, req, resp, transport)
+            try:
+                resp = await _dispatch_request(self.authority_connection, req, req_method, transport)
+            # health: allow BLE001 -- dispatch boundary: logs the traceback (_log.exception) and answers -32603
+            except Exception:
+                self.dispatch_crashes += 1
+                _log.exception("ws dispatch crash peer=%s id=%s method=%s", self.peer, req_id, req_method)
+                await self.reply(self.error(-32603, "internal error", req_id), "send_failed_after_dispatch_crash",
+                                 "ws dispatch-crash reply send failed peer=%s id=%s method=%s", self.peer, req_id, req_method)
+                perf_telemetry.finish_ws(_t_perf, req, {"error": {"code": -32603}}, transport)
+                return
+            if resp is not None:
+                await self.reply(resp, "send_failed_after_response",
+                                 "ws response send failed peer=%s id=%s method=%s", self.peer, req_id, req_method)
+            perf_telemetry.finish_ws(_t_perf, req, resp, transport)
+        finally:
+            perf_telemetry.reset_receive(recv_token)
+            perf_telemetry.end_request(rid_token)
 
     # -- lanes -------------------------------------------------------------------------------------
 
@@ -1018,6 +1056,11 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
         while True:
             try:
                 raw = await lanes.unless_failed(ws.receive_text())
+                # ADR-293 honest clock (card t_9d1433b7): stamp the moment the frame ARRIVES —
+                # before the serial/control/concurrent/hold lanes and before any semaphore. It
+                # rides the parsed dict to dispatch_one (see _RECV_STAMP_KEY), so every record
+                # closed for this frame reports from here and queueing stays inside the ms.
+                _t_perf = perf_telemetry.now()
                 _note_dashboard_client_activity()
                 transport.note_inbound()
             except _SendFailed:
@@ -1048,6 +1091,8 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
                                    "id": req_id}, "send_failed_after_heartbeat",
                                   "ws heartbeat reply send failed peer=%s id=%s", peer, req_id)
                 continue
+            if isinstance(req, dict) and _t_perf is not None:
+                req[_RECV_STAMP_KEY] = _t_perf  # popped by _adopt_recv_stamp at the dispatch funnel
             await lanes.queue_request(req)
     except (_SendFailed, _LaneStalled):
         pass
