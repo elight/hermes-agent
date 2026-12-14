@@ -501,11 +501,40 @@ def _profile_session_slice(name, home, errors, *, filters, per_profile, order, f
         cacheable=lambda slice_: slice_ is not None)
 
 
+def _deadline_slice(name, home, errors, stale):
+    """Pool collect-deadline policy (t_c93037b5): stale-within-cap or a partial
+    payload — NEVER a synchronous fleet re-read.
+
+    A deadline says the scan pool is SATURATED; stacking a full store re-read on
+    top of it is what turned slow into a 95-minute convoy on 2026-12-12 (RCA
+    t_12bfd89c). ``stale`` is the entry captured at dispatch time (a fresh
+    ``peek`` drops an expired-but-within-cap entry as its contract says, so the
+    probe happens BEFORE the pool runs, while the copy is still there). With no
+    stale copy, this profile contributes an ``errors[]`` line and the payload
+    stays partial. An absent store stays silent, matching the ``missing_file``
+    rule of the healthy path — nothing to read is not a failure to report."""
+    from tui_gateway import session_list_cache
+    if stale is not session_list_cache.MISS:
+        return stale
+    db_path = _profile_state_db(home)
+    if db_path is not None and db_path.exists():
+        exc = RuntimeError("scan deadline exceeded (no cached slice)")
+        _warn_profile_read_error(name, exc)
+        if errors is not None:
+            errors.append({"profile": name, "error": str(exc)})
+    return None
+
+
 def _fan_out_slices(targets, errors, *, filters, per_profile, order, full):
     """One slice per target, in target order: warm slices from the cache, misses read
     on the PROCESS pool (8909 — threading is GIL-capped at ~2.5 cores; see
     :mod:`hermes_cli.profile_scan_pool`), and any profile the pool could not serve
-    re-read through the synchronous single-flight path.
+    handled per outcome:
+
+    * ``None`` (kill switch / broken pool — one-shot states): re-read through the
+      synchronous single-flight path, counted as a sync fallback for the gauges;
+    * ``DEADLINE`` (saturated pool): :func:`_deadline_slice` — stale-within-cap or
+      partial payload, never a sync re-read (t_c93037b5).
 
     Dispatch is deliberately batched: every miss is submitted before any outcome is
     awaited, so ONE cold fan-out is parallel inside itself. Batch dispatch cannot
@@ -515,22 +544,29 @@ def _fan_out_slices(targets, errors, *, filters, per_profile, order, full):
     slice parked in front of a recovered store reads as data loss for the window)."""
     from tui_gateway import session_list_cache
     results: list = [None] * len(targets)
-    misses: list = []  # (index, name, home, key, sig, request)
+    misses: list = []  # (index, name, home, key, sig, request, stale_copy_or_MISS)
     for index, (name, home) in enumerate(targets):
         key, scoped, count_query = _slice_plan(name, home, filters, per_profile, order, full)
         sig = (_profile_gate_sig(home),)
-        hit = session_list_cache.PROFILES_SESSION_ROWS.peek(key, sig)
+        hit, stale = session_list_cache.PROFILES_SESSION_ROWS.peek_with_stale(key, sig)
         if hit is not session_list_cache.MISS:
             results[index] = hit
             continue
+        # ``stale`` was captured AT DISPATCH (one probe, no second lock): a pool
+        # DEADLINE later serves it if still possible (deadline policy,
+        # t_c93037b5 — never a sync fleet re-read on a saturated pool).
         misses.append((index, name, home, key, sig, {
             "profile_name": name, "home": str(home), "scoped": scoped,
             "count_query": count_query, "per_profile": per_profile,
-            "order": order, "full": full}))
+            "order": order, "full": full}, stale))
     if misses:
         outcomes = profile_scan_pool.scan_slices([miss[5] for miss in misses])
-        for (index, name, home, key, sig, _request), outcome in zip(misses, outcomes):
+        for (index, name, home, key, sig, _request, stale), outcome in zip(misses, outcomes):
+            if outcome is profile_scan_pool.DEADLINE:
+                results[index] = _deadline_slice(name, home, errors, stale)
+                continue
             if outcome is None:
+                profile_scan_pool.note_sync_fallback()
                 results[index] = _profile_session_slice(
                     name, home, errors, filters=filters, per_profile=per_profile,
                     order=order, full=full)
