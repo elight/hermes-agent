@@ -474,7 +474,7 @@ from hermes_cli import main, update_cmd, update_owning_install
 from hermes_cli.update_cmd_git import _git_stdout
 root = Path(sys.argv[2])
 main.PROJECT_ROOT = root
-update_owning_install.retarget_to_owning_install = lambda project_root: None
+update_owning_install.retarget_to_owning_install = lambda *_a, **_k: None
 main._update_preflight_handled = lambda args: False
 main._install_hangup_protection = lambda **kw: None
 main._finalize_update_output = lambda state: None

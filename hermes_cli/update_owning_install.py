@@ -62,8 +62,19 @@ def _pm_environment_owner(venv: Path) -> Path | None:
     return owner
 
 
-def retarget_to_owning_install(project_root: Path) -> None:
-    """Re-run this command with the owning install's code; returns only when nothing is redirected."""
+def retarget_to_owning_install(project_root: Path, *, cli_command: str | None = None) -> None:
+    """Re-run this command with the owning install's code; returns only when nothing is redirected.
+
+    Only the ``hermes update`` CLI dispatch may retarget: the re-exec below replays
+    ``sys.argv[1:]`` verbatim, and a process that was not dispatched to ``update``
+    carries someone else's argv. A test runner is that process — the update family
+    patches ``PROJECT_ROOT`` to a fake install while pytest runs on a real venv
+    elsewhere, and the blind re-exec turned the whole pytest argv into a real
+    ``hermes update`` mid-suite (t_2ffaf1ac). Callers outside the update dispatch
+    therefore pass no ``cli_command`` and fall through untouched.
+    """
+    if cli_command != "update":
+        return
     owner = owning_install_root(project_root)
     if owner is None:
         return

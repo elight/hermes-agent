@@ -2157,7 +2157,7 @@ def cmd_update(args):
     _hermes_current_updater_frame = True
     from hermes_cli.update_owning_install import retarget_to_owning_install
 
-    retarget_to_owning_install(PROJECT_ROOT)
+    retarget_to_owning_install(PROJECT_ROOT, cli_command=getattr(args, "command", None))
     if _update_preflight_handled(args):
         return
     gateway_mode = getattr(args, "gateway", False)

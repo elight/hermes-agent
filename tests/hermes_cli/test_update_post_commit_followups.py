@@ -240,7 +240,7 @@ def test_interrupt_after_the_run_closed_as_success_never_tells_the_gateway_1(tmp
     monkeypatch.setattr(main, "_update_preflight_handled", lambda args: False)
     monkeypatch.setattr(main, "_install_hangup_protection", lambda **kw: None)
     monkeypatch.setattr(main, "_finalize_update_output", lambda state: None)
-    monkeypatch.setattr(update_owning_install, "retarget_to_owning_install", lambda root: None)  # not the target
+    monkeypatch.setattr(update_owning_install, "retarget_to_owning_install", lambda *_a, **_k: None)  # not the target
 
     def committed_then_interrupted(args, gateway_mode):
         update_receipt.begin_update_receipt()
@@ -262,7 +262,7 @@ def test_a_failure_before_the_run_closed_still_tells_the_gateway_1(tmp_path, mon
     monkeypatch.setattr(main, "_update_preflight_handled", lambda args: False)
     monkeypatch.setattr(main, "_install_hangup_protection", lambda **kw: None)
     monkeypatch.setattr(main, "_finalize_update_output", lambda state: None)
-    monkeypatch.setattr(update_owning_install, "retarget_to_owning_install", lambda root: None)  # not the target
+    monkeypatch.setattr(update_owning_install, "retarget_to_owning_install", lambda *_a, **_k: None)  # not the target
 
     def interrupted_while_open(args, gateway_mode):
         update_receipt.begin_update_receipt()
