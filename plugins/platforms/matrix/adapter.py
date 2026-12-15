@@ -11,7 +11,9 @@ Env vars (config.yaml ``matrix:`` keys alias several — env wins):
   MATRIX_REACTION_TRIGGERS (CSV emoji allowlist, true/all = every emoji on the bot's own messages
   only; DEFAULT off — reactions are logged and dropped), MATRIX_REACTION_TRIGGER_TARGET
   (optional <room_id>[|<thread-root-event>] handoff for reaction-triggered turns);
-  MATRIX_REQUIRE_MENTION (default true), MATRIX_THREAD_REQUIRE_MENTION, MATRIX_FREE_RESPONSE_ROOMS,
+  MATRIX_REQUIRE_MENTION (default true), MATRIX_THREAD_REQUIRE_MENTION (inside a thread the
+  bot participates in everyone but the owner/authority still needs a mention; the authority is
+  heard unmentioned there — same identity as the requests-room gate below), MATRIX_FREE_RESPONSE_ROOMS,
   MATRIX_PROCESS_NOTICES, MATRIX_ALLOW_ROOM_MENTIONS, MATRIX_ALLOW_PUBLIC_ROOMS (all default false);
   MATRIX_AUTO_THREAD (default true), MATRIX_DM_AUTO_THREAD, MATRIX_DM_MENTION_THREADS,
   MATRIX_SESSION_SCOPE auto|room|thread; MATRIX_MAX_MESSAGE_LENGTH (UTF-8 bytes, default/max 15000),
@@ -2164,8 +2166,13 @@ class MatrixAdapter(BasePlatformAdapter):
                         "(set MATRIX_REQUIRE_MENTION=false to disable)", event_id, room_id)
                     return None
             # thread_require_mention: even inside a bot thread require @mention — prevents
-            # infinite reply loops when several bots share one thread.
-            elif self._thread_require_mention and in_bot_thread and not is_free_room and not is_mentioned:
+            # infinite reply loops when several bots share one thread. Owner exception
+            # (t_ed217eb1): the configured authority — the same identity the requests-room
+            # gate trusts — is always heard in a thread this adapter participates in, no
+            # mention needed. Everyone else (peer bots AND non-owner humans) still shouts,
+            # so bot↔bot loop protection stands.
+            elif (self._thread_require_mention and in_bot_thread and not is_free_room
+                    and not is_mentioned and not self._is_requests_authority(sender)):
                 logger.debug(
                     "Matrix: ignoring message %s in thread %s — no @mention (thread_require_mention=true)",
                     event_id, thread_id)
@@ -3266,7 +3273,9 @@ class MatrixAdapter(BasePlatformAdapter):
         return bool(formatted_body and self._user_id and f"matrix.to/#/{self._user_id}" in formatted_body)
 
     def _is_requests_authority(self, sender: str) -> bool:
-        """Case-insensitive authority check. A full MXID entry matches exactly; a bare localpart
+        """True when the sender is the configured owner/authority identity. Used by the
+        requests-room deafness gate and by the thread_require_mention owner bypass (t_ed217eb1).
+        Case-insensitive authority check. A full MXID entry matches exactly; a bare localpart
         entry (the ``@evan`` fallback) matches that localpart family — evan, evan-alt, evan_2 —
         on any homeserver."""
         s = (sender or "").strip().lower()
