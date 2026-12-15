@@ -343,6 +343,9 @@ def test_zip_update_never_replays_a_refused_resume_after_the_commit_point(tmp_pa
                      HERMES_RUNTIME_DIR=str(tmp_path / "store"), PYTHONDONTWRITEBYTECODE="1",
                      XDG_CONFIG_HOME=str(cell / "home/.config"), XDG_CACHE_HOME=str(cell / "home/.cache"),
                      XDG_STATE_HOME=str(cell / "home/.local/state"))
+    # Same documented wrapper opt-out as _run_completion: the cell is the tree under update, and
+    # the driver imports the product from ROOT (sys.path.insert(0) at child start) either way.
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, (env.get("PYTHONPATH"), str(cell / "source"))))
     driver = tmp_path / "zip_parent.py"
     driver.write_text(_ZIP_PARENT, encoding="utf-8")
     done = subprocess.run([sys.executable, "-B", str(driver), str(ROOT), str(cell)],
