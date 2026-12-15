@@ -268,9 +268,10 @@ the delete side wins, and the fork never restores Actions files (card
 `t_f19ab9cf`).
 
 A **clean re-add** of those paths (no text conflict) is not a conflict but is
-equally forbidden: the divergence ledger's `house-deleted` rows turn the
-Woodpecker divergence guard (`scripts/check_upstream_divergence.py`) red on any
-tree that tracks `.github/workflows/` or `.github/actions/` again. The
+equally forbidden: the divergence ledger's `house-deleted` rows turn
+`scripts/check`'s `divergence-drift` leg (it runs
+`scripts/check_upstream_divergence.py --drift`) red on any tree that tracks
+`.github/workflows/` or `.github/actions/` again. The
 resolution is to delete the resurrected files — never to annotate the ledger row
 and ship. The kept `.github/` files (`CODEOWNERS`, issue/PR templates,
 `actionlint.yaml`, `blob-size-allowlist.txt`, `dependabot.yml`, `scripts/`)

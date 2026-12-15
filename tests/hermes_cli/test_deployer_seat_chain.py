@@ -321,6 +321,53 @@ def test_deployer_context_renders_only_with_seat_table(conn, seat):
     assert "Deployer seat" in ctx and "deploy_gate" in ctx
 
 
+# ------------------------------------------------- no-CI repo wording (t_7c616cfd)
+
+_CI_SENTENCE = ("CI must be green at the head you merge; never force-push "
+                "or rewrite the reviewed branch.")
+
+
+def _pin_no_ci(monkeypatch, repos):
+    import hermes_cli.config as cfgmod
+
+    monkeypatch.setattr(cfgmod, "load_config", lambda *a, **k: {
+        "kanban": {"pr_hold": {"no_ci_repos": list(repos)}}})
+
+
+def test_deployer_seat_attestation_wording_for_no_ci_repo(conn, seat, monkeypatch):
+    """A card whose PR lives on a no-CI-list repo gets the attestation form in
+    its instructions — the CI-green sentence there would send a conscientious
+    worker into a self-block the moment the checks stop posting (Levi's audit:
+    the behavioral jam no config flip clears)."""
+    _pin_no_ci(monkeypatch, ["elight/hermes-agent"])
+    tid = kb.create_task(conn, title="Deploy the reviewed PR", assignee="ops")
+    kb.add_comment(conn, tid, "builder", "PR: https://github.com/elight/hermes-agent/pull/900")
+    ctx = kb.build_worker_context(conn, tid)
+    assert "Deployer seat" in ctx
+    assert "CI must be green" not in ctx
+    assert "attestation" in ctx.lower()
+    assert "request review" in ctx.lower()
+
+
+def test_deployer_seat_ci_sentence_byte_identical_for_ci_repo(conn, seat, monkeypatch):
+    """The llmbox promise, pinned: a CI repo's deployer context keeps the exact
+    pre-t_7c616cfd sentence, punctuation included."""
+    _pin_no_ci(monkeypatch, [])
+    tid = kb.create_task(conn, title="Deploy the reviewed PR", assignee="ops")
+    kb.add_comment(conn, tid, "builder", "PR: https://github.com/elight/llmbox/pull/901")
+    ctx = kb.build_worker_context(conn, tid)
+    assert _CI_SENTENCE in ctx
+
+
+def test_deployer_seat_defaults_to_ci_wording_when_repo_unknown(conn, seat, monkeypatch):
+    """No resolvable PR on the card -> the default (CI-green) wording stands even
+    while the no-CI list is non-empty: unknown repo is never treated as exempt."""
+    _pin_no_ci(monkeypatch, ["elight/hermes-agent"])
+    tid = kb.create_task(conn, title="Deploy the reviewed PR", assignee="ops")
+    ctx = kb.build_worker_context(conn, tid)
+    assert _CI_SENTENCE in ctx
+
+
 def test_deployer_context_absent_without_seat_table(conn, no_seat):
     tid = kb.create_task(conn, title="Deploy the reviewed PR", assignee="ops")
     ctx = kb.build_worker_context(conn, tid)

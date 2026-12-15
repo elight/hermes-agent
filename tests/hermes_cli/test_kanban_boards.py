@@ -426,6 +426,50 @@ class TestBoardResurrection:
         assert "ghost" not in [b["slug"] for b in kb.list_boards()]
         assert "ghost" not in [b["slug"] for b in kb.list_boards(include_archived=True)]
 
+    def test_failed_init_removes_self_created_stub(self, fresh_home, monkeypatch):
+        """A failed first open must not leave a 0-byte kanban.db husk (t_efa01e15).
+
+        ``sqlite3.connect`` materialises the file at open; WAL setup and the
+        schema pass run AFTER that. When they raise, the husk used to stay on
+        disk — the exact 0-byte/zero-table shape that poisoned every sibling
+        board scan and froze workspace recycling fleet-wide for a month.
+        Forcing the post-open leg to fail via the late-bound WAL activation
+        proves connect() cleans up its own creation. (The patch target is the
+        ``sqlite_support`` module attribute: ``_open_configured`` resolves it
+        at call time, so a module-level patch is the live seam.)
+        """
+        import sqlite3
+
+        import sqlite_support
+
+        def _boom(conn, *, db_label):
+            raise sqlite3.OperationalError("simulated WAL setup failure")
+
+        monkeypatch.setattr(sqlite_support, "apply_wal_with_fallback", _boom)
+        db = kb.board_dir("ghostinit") / "kanban.db"
+        with pytest.raises(sqlite3.OperationalError, match="simulated WAL"):
+            kbc.connect(db_path=db)
+        assert not db.exists(), "failed init left a 0-byte husk at the board path"
+
+    def test_failed_init_keeps_preexisting_empty_file(self, fresh_home, monkeypatch):
+        """The cleanup is scoped to files the failed call itself created: a
+        0-byte file that was ALREADY there is somebody else's state and must
+        survive the failed open untouched (the hygiene report names it instead)."""
+        import sqlite3
+
+        import sqlite_support
+
+        def _boom(conn, *, db_label):
+            raise sqlite3.OperationalError("simulated WAL setup failure")
+
+        monkeypatch.setattr(sqlite_support, "apply_wal_with_fallback", _boom)
+        db = kb.board_dir("preexisting") / "kanban.db"
+        db.parent.mkdir(parents=True)
+        db.touch()
+        with pytest.raises(sqlite3.OperationalError, match="simulated WAL"):
+            kbc.connect(db_path=db)
+        assert db.exists() and db.stat().st_size == 0
+
     def test_archive_tombstone_keeps_name(self, fresh_home):
         kb.create_board("keepname", name="My Board")
         kb.remove_board("keepname", archive=True)

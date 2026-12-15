@@ -6,7 +6,7 @@ import pytest
 
 from persistence import AuthorityRefusal, FenceStale, StaleFenceKind
 from persistence.authority.admissions import GateRefusal
-from persistence.authority.runtime import Archive, Delete, Rename, SessionGone, Sidebar, mutation_receipt_key
+from persistence.authority.runtime import Archive, Delete, ModelPick, Rename, SessionGone, Sidebar, mutation_receipt_key
 from persistence.conversation.sessions import CANONICAL_BOT_CHAT_TITLE, END_REASON_COMPRESSION, NewSession
 from tests.contracts._reference._authority import InjectedFailure, authority_state
 from tests.contracts.conftest import require_failpoints
@@ -113,19 +113,26 @@ def test_fence_order_epoch_then_replay_then_existence_revision_generation_guard(
         _mutate(store, epoch, "s-order", Sidebar(pinned=False), expected_revision=0)
     with pytest.raises(AuthorityRefusal, match="^not_found$"):
         _mutate(store, epoch, "s-absent", Sidebar(pinned=True), request_id="r", expected_revision=0)
+    # CONTRACT: the revision fence refuses an older copy for operations that can lose a
+    # concurrent write.
     with pytest.raises(FenceStale) as revision:
-        _mutate(store, epoch, "s-order", Sidebar(hidden=True), request_id="r", expected_revision=0)
+        _mutate(store, epoch, "s-order", ModelPick("m2"), request_id="r", expected_revision=0,
+                expected_generation=store.sessions.get("s-order").runtime_generation)
     assert revision.value.kind is StaleFenceKind.REVISION_CONFLICT
+    # CONTRACT (card t_4b7c3a01): the sidebar family skips exactly this fence — a fresh identity
+    # built on a superseded revision commits; its idempotency is the replay above, whose digest
+    # covers the client's revision.
+    assert _mutate(store, epoch, "s-order", Sidebar(hidden=True), request_id="exempt", expected_revision=0).result["hidden"] is True
     with pytest.raises(FenceStale) as generation:
-        _mutate(store, epoch, "s-order", Sidebar(hidden=True), request_id="r", expected_generation=9)
+        _mutate(store, epoch, "s-order", Sidebar(hidden=True), request_id="g", expected_generation=9)
     assert generation.value.kind is StaleFenceKind.STALE_GENERATION
     guard = GateRefusal("runtime_coordination_required", field="live")
     with pytest.raises(AuthorityRefusal) as refused:
-        _mutate(store, epoch, "s-order", Sidebar(hidden=True), request_id="r", live_guard=guard)
+        _mutate(store, epoch, "s-order", Sidebar(hidden=True), request_id="g", live_guard=guard)
     assert (refused.value.reason, refused.value.field) == ("runtime_coordination_required", "live")
     # CONTRACT: the guard does not stop an exact replay.
     assert _mutate(store, epoch, "s-order", Sidebar(pinned=True), expected_revision=0, live_guard=guard).replayed
-    assert store.sessions.get("s-order").hidden is False and store.sessions.get("s-order").runtime_revision == 1
+    assert store.sessions.get("s-order").hidden is True and store.sessions.get("s-order").runtime_revision == 2
 
 
 def test_input_shape_refusals_come_before_the_store(backend, scope_a):

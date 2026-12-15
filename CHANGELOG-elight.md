@@ -34,6 +34,34 @@ earlier history.
   CACHE_TTL_S=0` disables this fold along with the session-list siblings; the
   180 s TTL bounds same-tick write visibility and is a backstop, not the
   freshness design. (Card `t_e6386ba6`; issue 8989.)
+- **Kanban: `link` no longer breaks the feature-tag rule that `create`
+  enforces.** The feature tag (a short slug such as `changelog` that groups
+  one feature's cards) arrived with PR #364 along with its rule: a new card
+  inherits the tag its parents agree on, and parents that disagree are
+  refused. `hermes kanban link` and the `kanban_link` tool, which add a
+  parent to a card that already exists, applied neither half: an untagged
+  card linked under a tagged parent stayed untagged, and a card already
+  under an `alpha` parent could be linked under a `beta` parent — the
+  exact parent set `create` refuses — without a word. `link` now runs the
+  same rule over the child's parents, the new one included, before it
+  writes: parents that disagree are refused with both tags named and
+  nothing written (no edge, no tag, no event); an untagged child inherits
+  the tag its parents agree on, and the `linked` event records
+  `feature_inherited`; a child's own tag is never renamed. Two smaller
+  gaps closed with it. The slug rule (must start with a letter or digit)
+  was misstated in five places — the validator's error message and
+  docstring, the `kanban_create` tool schema, the user-guide docs, and the
+  triage specifier prompt — so a refused `_draft` was told `_` is allowed;
+  the rule itself is unchanged. And the `kanban_list` tool gains the
+  `feature` filter the CLI's `list --feature` already had, with `feature`
+  on every row. Measured on throwaway boards: the pre-merge code accepts
+  the `beta` link (child left under both parents) and leaves the untagged
+  child untagged; main refuses the first with parents, tag, and event
+  count unchanged, and tags the second `alpha`. Triage decomposition's
+  sibling edges got the same rule separately (PR #403). (Cards
+  `t_23b58d2f` and `t_182eb2a6`; PR
+  [#382](https://github.com/elight/hermes-agent/pull/382), merged as
+  `df9c0e3996939d6fa5f88f0db62dc6928cf49de5` on 2026-12-14.)
 - **Desktop: a watched kanban worker chat opens as a read-only transcript
   instead of a "Couldn't open this session" retry storm.** While the board's
   dispatcher runs a worker chat, the server refuses to open that chat as a
