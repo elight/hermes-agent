@@ -563,6 +563,89 @@ class ResponseCache:
             self._store_if_current(key, signature, snapshot, epoch)
             return payload
 
+    def get_or_compute_bounded(self, key, signature: Optional[tuple],
+                               compute: Callable[[Optional[float]], Any], *,
+                               budget_s: float,
+                               cacheable: Optional[Callable[[Any], bool]] = None,
+                               signature_fn: Optional[Callable[[], Optional[tuple]]] = None) -> Any:
+        """Wall-budgeted ``get_or_compute`` for polled surfaces (card t_e93030ef).
+
+        ``compute`` takes ONE positional argument: a ``time.monotonic()`` deadline
+        the leg may honour by answering partial (and marking its payload
+        ``degraded``), or ``None`` when the leg runs unbounded (background refresh,
+        TTL<=0 bypass, ``signature=None``). Fresh hit, settled-equal TTL crossing
+        (serve-previous + ONE kicked leg) and the past-cap drop are byte-for-byte
+        the ``get_or_compute`` rules — this method changes exactly ONE behaviour:
+
+        the proven-change (gate-churn) miss no longer recomputes on the request
+        thread. Measured (2026-12-14, deployed #407 bytes): under gateway
+        interpreter contention that synchronous leg measured p95 19.2 s / max
+        43.3 s, crossing Vory's 30 s client budget — the "inconsistently timing
+        out" sidebar. Instead:
+
+        * previous entry for this key exists within the staleness cap -> serve it
+          marked ``degraded:"stale"`` and kick the one background leg; the
+          degraded copy is never cached (the caller's ``cacheable`` must exclude
+          degraded payloads, and this method never stores one);
+        * no prior material -> ``compute(deadline)`` so the scan can answer
+          ``degraded:"partial"`` inside the budget. A full answer caches as
+          usual; a degraded one does NOT, and a full-refresh leg is kicked so
+          the cache WARM-CONVERGES instead of answering partial forever.
+
+        The freshness bound is unchanged: stale material only ever rides within
+        ``_STALE_SERVE_CAP_FACTOR`` x TTL, so the degrade is "one leg behind",
+        never unbounded. Exceptions propagate exactly as in ``get_or_compute``
+        (only the background leg swallows them).
+        """
+        if signature is None or _CACHE_TTL_SECONDS <= 0:
+            return compute(None)
+        with self._lock:
+            verdict, served = self._read_locked(key, signature)
+        if verdict in ("hit", "stale"):
+            if verdict == "stale":
+                self._kick_refresh(key, lambda: compute(None), cacheable,
+                                   signature_fn, signature)
+            return served
+        with self._flight_lock(key):
+            with self._lock:
+                verdict, served = self._read_locked(key, signature)
+                epoch = self._bust_epoch
+                previous = None if verdict in ("hit", "stale") else \
+                    self._previous_within_cap_locked(key)
+            if verdict in ("hit", "stale"):
+                return served
+            if previous is not None:
+                self._kick_refresh(key, lambda: compute(None), cacheable,
+                                   signature_fn, signature)
+                previous["degraded"] = "stale"
+                return previous
+            payload = compute(time.monotonic() + budget_s)
+            if cacheable is not None and not cacheable(payload):
+                if isinstance(payload, dict) and payload.get("degraded"):
+                    # Warm-convergence leg: a partial answer must not be the last
+                    # word — one unbounded leg per degraded poll at most.
+                    self._kick_refresh(key, lambda: compute(None), cacheable,
+                                       signature_fn, signature)
+                return payload
+            snapshot = copy.deepcopy(payload)
+            self._store_if_current(key, signature, snapshot, epoch)
+            return payload
+
+    def _previous_within_cap_locked(self, key):
+        """The stored payload for *key* regardless of signature, while the
+        staleness CAP holds — the material a budgeted miss degrades onto. Past
+        the cap the entry drops (the same backstop ``_read_locked`` applies), so
+        bounded staleness stays absolute. LOCK HELD."""
+        entry = self._entries.get(key)
+        if entry is None:
+            return None
+        _was, payload, at = entry
+        age = time.monotonic() - at
+        if age <= _STALE_SERVE_CAP_FACTOR * _CACHE_TTL_SECONDS:
+            return copy.deepcopy(payload)
+        self._entries.pop(key, None)
+        return None
+
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
