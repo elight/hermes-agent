@@ -503,7 +503,7 @@ def _origin_url(cwd: str | None) -> str | None:
     try:
         proc = subprocess.run(
             ["git", "-C", cwd or ".", "remote", "get-url", "origin"],
-            capture_output=True, text=True, timeout=15, check=False,
+            capture_output=True, text=True, encoding="utf-8", timeout=15, check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
