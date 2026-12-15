@@ -209,3 +209,33 @@ earlier history.
   (Card `t_1db2eb8c`; PR
   [#399](https://github.com/elight/hermes-agent/pull/399), merged as
   `bca3092ed66f07afc00c50b2b355ef7cbe755387` on 2026-12-13.)
+- **Routing save: the residual writer-mutex hold of one whole-index save
+  is now measured, attributed, and accepted in the code, not guessed.**
+  After the differential save (PR #375) removed the catastrophic holder,
+  one whole-index save still held the in-process writer mutex 0.35-0.59 s
+  idle and 1.5-1.6 s under four CPU-bound threads (probe shape: 12,000
+  routes x ~1.3 KB, seeds shaped on the live index); a one-row writer at
+  the 0.5 s activity patience (`persistence/sqlite/_holder.py:243`) was
+  refused on 2-3 of 6 loaded attempts. The card's premise — that the
+  whole-index retirement predicate inside the write txn was the cost —
+  was refuted by the statement split: the predicate is 33 ms idle /
+  124 ms loaded, <=15% of the hold, and a perfect-delta floor (10-row
+  write set, pinned predicate kept) still holds ~1.1 s loaded. The
+  predicate and DELETE guard walk the whole index on purpose — a fence
+  must drop an unchanged route on the next save, pinned by
+  `test_a_fence_drops_a_route_whose_payload_never_changed` — so a deeper
+  cut is an upstream conversation about that semantics, not a local
+  tweak; the refused writers are observation-only heartbeats that retry
+  at the next window. A reviewer re-ran all three probes independently
+  (2026-12-14): idle hold 0.34-0.75 s, loaded 1.58-1.83 s with 3-of-6
+  and 3-of-4 refusals at the 0.5 s patience, predicate 12.6% of the
+  loaded hold — the accept errs conservative, not optimistic. Live check
+  at review time: the gateway journal showed 0 writer-mutex refusals in
+  the first ~48 min after PR #375's 11:32:36 UTC deploy (17 refusal
+  lines the same morning before it). The accept note ships as 13 comment
+  lines under `_SAVE_BATCH` in `persistence/sqlite/gateway/routing.py`
+  carrying the full per-statement split; the three probe harnesses are
+  durable attachments on the card, so every number here stays
+  re-derivable. No runtime change. (Card `t_29622336`; PR
+  [#414](https://github.com/elight/hermes-agent/pull/414), merged as
+  `9f6b76ed158c1a7a62efd53308c67cd01f3e0520` on 2026-12-14.)
