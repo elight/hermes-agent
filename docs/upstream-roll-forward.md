@@ -247,8 +247,11 @@ Use the canonical clone's venv (symlinked in Step 4); the system python has no
 pytest and no ruff. A docs-only change still runs all three — the guards judge the
 diff, not the intent.
 
-**Check** — all three exit 0, and CI is green on the final head (see Step 8). If
-the suite cannot run here, say so on the card and let CI's verdict be the record.
+**Check** — all three exit 0, and the final head is green (see Step 8: for this
+repo since 2026-12-15, the reviewer attestation per
+[`docs/ops/deploy-runbook.md`](ops/deploy-runbook.md)). If
+the suite cannot run here, say so on the card and let the reviewer's attestation
+be the record.
 Never report a green suite you did not watch go green.
 
 ## Step 8 — deploy order (the standing ship rule)
@@ -257,7 +260,9 @@ In order, no step skipped, no step reordered:
 
 1. PR against `main`.
 2. `principal-engineer` review.
-3. CI green on the **final** head — a head pushed after the verdict voids it.
+3. Green on the **final** head — CI status for CI repos; for this repo, since
+   2026-12-15, the reviewer attestation at that head
+   ([`docs/ops/deploy-runbook.md`](ops/deploy-runbook.md)). A head pushed after the verdict voids it.
 4. The reviewer merges. Not the author.
 5. Test env `:10119`: `BRANCH=<the branch> deploy/deploy-test.sh`, then QA it. The
    loop, the unit, the health probe and the soak rules are in
@@ -292,7 +297,7 @@ Copy this into the card and tick it honestly:
 [ ] Step 5  every ledger row has one verdict; deleted rows cite upstream's sha
 [ ] Step 6  no conflict resolved by deleting a side; escalations named to Evan
 [ ] Step 7  scripts/check, code_health, full suite — exits recorded
-[ ] Step 8  PR, review, CI green on final head, reviewer merged, 10119, production window
+[ ] Step 8  PR, review, green at final head (attestation, per deploy-runbook), reviewer merged, 10119, production window
 [ ] Step 9  every drop candidate has an upstream issue/PR URL
 ```
 

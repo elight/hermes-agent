@@ -11,8 +11,28 @@ programs that read the same module (`hermes_cli/pr_pipeline.py`) so they cannot 
 
 | Piece | What it is | Why it exists |
 | --- | --- | --- |
-| `.woodpecker/gate.yaml` step `rollback-plan` → `scripts/check_pr_rollback.py` | CI check that fails a PR whose GitHub body has no concrete `## Rollback` section | A prompt-only rule gets skipped by cheaper models about a third of the time (Evan, 2026-12-04), so the rule is enforced in CI, not asked politely |
-| `python -m hermes_cli.deploy_gate` | ops's pre-merge gate: exit 0 = merge-go, 2 = refused, 3 = cannot-decide (treated as refused) | The reviewer's verdict, GitHub's CI state, the rollback rule, and main-drift (origin's base tip must still be an ancestor of the PR head) are re-checked mechanically at merge time — a stale green does not survive a pushed fix, and neither does a stale base |
+| `.woodpecker/gate.yaml` step `rollback-plan` → `scripts/check_pr_rollback.py` | **Retired 2026-12-15** (card t_7c616cfd): the CI check that failed a PR whose GitHub body had no concrete `## Rollback` section. The rule survives where the check now lives: `deploy_gate` re-reads the PR body at merge time and refuses without a concrete plan, and the reviewer reads it during review | A prompt-only rule gets skipped by cheaper models about a third of the time (Evan, 2026-12-04), so the rule stays mechanical, not asked politely — only its enforcement point moved out of CI |
+| `python -m hermes_cli.deploy_gate` | ops's pre-merge gate: exit 0 = merge-go, 2 = refused, 3 = cannot-decide (treated as refused) | The reviewer's verdict, the green-at-head fact (a CI status for CI repos; the reviewer attestation for repos listed in `kanban.pr_hold.no_ci_repos` — this one is), the rollback rule, and main-drift (origin's base tip must still be an ancestor of the PR head) are re-checked mechanically at merge time — a stale green does not survive a pushed fix, and neither does a stale base |
+
+## Quality gate without per-PR CI (elight/hermes-agent, since 2026-12-15)
+
+Evan ruled 2026-12-14: this repo leaves automatic per-PR CI. Wherever any
+process below says "CI green", for this repo it means the **reviewer
+attestation** — Levi's review attesting, at the final head sha, that (a) the
+tests that should've been built are in the diff (or why none were required)
+and (b) reviewer-run targeted checks pass: `scripts/check` on the changed
+files, the diff's own test files, and their neighborhood, with the commands
+and result tails posted on the PR. The machinery (`deploy_gate`, the board's
+pr-hold, worker prompts) reads that attestation mechanically for repos listed
+in `kanban.pr_hold.no_ci_repos`; silence and absence still refuse. The
+wording of record is the hermes-agent paragraph of the fleet
+`software-lifecycle` skill; this paragraph mirrors it — fix the skill first.
+
+Cadence (Evan's ruling of 2026-12-14): the sum of all changed tests runs once
+a day on direwolf (changed-tests digest), and once a week the **full** suite
+runs on gozer. Between an unsafe merge and the next catcher, regressions are
+caught by review plus targeted checks only — the accepted trade; do not
+silently re-add a CI gate.
 
 ## The hand-off (who moves what)
 
@@ -111,13 +131,15 @@ runbook carries the fleet-specific steps around it.
 
 ## After a merge to main: update the stale branches (deployer + authors)
 
-Every merge to `main` moves the base out from under every other open PR. The
-Woodpecker clone holds only the PR's own ref, so an open PR whose branch predates
-the merge is **behind**: its `divergence-guard` step prints
-`note: PR branch does not contain base <sha> (behind main)` and — since card
-t_97702c9c — judges the PR's own merge-base diff instead of dying, but the branch
-still needs an update to gate against current main (the health ratchet measures
-against pins main may have moved). Deployer/author step after any main merge, for
+Every merge to `main` moves the base out from under every other open PR.
+While CI ran, the Woodpecker clone held only the PR's own ref, so an open PR
+whose branch predates the merge was **behind**: its `divergence-guard` step
+printed `note: PR branch does not contain base <sha> (behind main)` and —
+since card t_97702c9c — judged the PR's own merge-base diff instead of dying.
+Per-PR CI ended 2026-12-15 (t_7c616cfd), but the update rule stands, now for
+the checks that replaced CI: the health ratchet measures against pins main may
+have moved, and reviewer-run `scripts/check` plus targeted tests must run at a
+head that contains current main. Deployer/author step after any main merge, for
 each open PR that must ship next:
 
 ```bash
