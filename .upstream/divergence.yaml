@@ -282,3 +282,28 @@ entries:
     intent: divergence-drift leg (markers vs ledger + house-deleted pins); upstream's check has no ledger
     area: upstream-guard
     date: 2026-12-15
+
+  # ── board-bound attestation (t_02d5f3a3) — GitHub-side authorship is unprovable on this
+  #    fleet (every actor posts as the shared `elight` login), so the sufficient attestation
+  #    source is the CARD comment authored by the ship-chain reviewer profile naming the
+  #    head sha. The GitHub comment/review marker stays visible but is supplementary only.
+  - path: hermes_cli/pr_pipeline.py
+    card: t_02d5f3a3
+    intent: board_attestation_at_head (reviewer-profile card comment naming the head) is the sufficient attestation source; the author-blind GitHub leg is supplementary
+    area: deploy-gates
+    date: 2026-12-15
+  - path: hermes_cli/deploy_gate.py
+    card: t_02d5f3a3
+    intent: no-CI repos satisfy the CI leg from the BOARD attestation (profile-bound authorship); the GitHub marker can never block or satisfy alone
+    area: deploy-gates
+    date: 2026-12-15
+  - path: hermes_cli/kanban_db_dispatch/pr_hold.py
+    card: t_02d5f3a3
+    intent: auto-route reads the reviewer-profile card comment naming the head; the GitHub marker is supplementary evidence only
+    area: kanban-dispatch
+    date: 2026-12-15
+  - path: hermes_cli/kanban_db_context.py
+    card: t_02d5f3a3
+    intent: deployer-seat wording names the board-leg attestation form (reviewer-profile comment ON THE CARD naming the head)
+    area: kanban-dispatch
+    date: 2026-12-15

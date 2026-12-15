@@ -12,7 +12,7 @@ programs that read the same module (`hermes_cli/pr_pipeline.py`) so they cannot 
 | Piece | What it is | Why it exists |
 | --- | --- | --- |
 | `.woodpecker/gate.yaml` step `rollback-plan` → `scripts/check_pr_rollback.py` | CI check that fails a PR whose GitHub body has no concrete `## Rollback` section | A prompt-only rule gets skipped by cheaper models about a third of the time (Evan, 2026-12-04), so the rule is enforced in CI, not asked politely |
-| `python -m hermes_cli.deploy_gate` | ops's pre-merge gate: exit 0 = merge-go, 2 = refused, 3 = cannot-decide (treated as refused) | The reviewer's verdict, GitHub's CI state, the rollback rule, and main-drift (origin's base tip must still be an ancestor of the PR head) are re-checked mechanically at merge time — a stale green does not survive a pushed fix, and neither does a stale base |
+| `python -m hermes_cli.deploy_gate` | ops's pre-merge gate: exit 0 = merge-go, 2 = refused, 3 = cannot-decide (treated as refused) | The reviewer's verdict, GitHub's CI state (or, on `kanban.pr_hold.no_ci_repos` repos, the reviewer's board attestation on the card naming the head — see the ops procedure), the rollback rule, and main-drift (origin's base tip must still be an ancestor of the PR head) are re-checked mechanically at merge time — a stale green does not survive a pushed fix, and neither does a stale base |
 
 ## The hand-off (who moves what)
 
@@ -73,7 +73,15 @@ runbook carries the fleet-specific steps around it.
    refusing correctly with no verdict on the card.
 
    It checks, against the live board and GitHub: latest reviewer verdict is `go`;
-   GitHub's combined status is `success` at the PR's **current** head; the PR body has
+   GitHub's combined status is `success` at the PR's **current** head (for a repo on
+   `kanban.pr_hold.no_ci_repos` — hermes-agent since t_7c616cfd — this leg is instead the
+   reviewer's **board attestation**: a comment on the card authored by the reviewer profile
+   carrying the `attestation` marker and naming the current head sha. Board authorship is
+   profile-bound; GitHub authorship is not — every fleet actor posts as `elight` under the
+   shared login — so a PR comment or review naming the head is printed as supplementary
+   evidence and never gates the merge alone. Evidence tails still get posted on the PR per
+   Evan's ruling; the board comment names the head and points at the PR receipts. Missing,
+   absent, or unreadable board attestation refuses); the PR body has
    `## Rollback` with concrete steps; and — probed with `git` in the checkout you run
    from (or `--repo-dir <path>`, which must be a checkout **of the PR's repo**) — the
    freshly fetched `origin/<base>` tip is still an **ancestor** of the PR head. Ancestor

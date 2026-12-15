@@ -1,4 +1,5 @@
 # house: t_7c616cfd — deployer-seat wording names the reviewer attestation for no-CI repos
+# house: t_02d5f3a3 — that attestation is a reviewer-profile comment ON THE CARD naming the head (board leg)
 """Worker-context rendering for ``build_worker_context``: the capped markdown sections a spawned
 worker reads about its task (header, attachments, prior attempts, parent handoffs, role
 history, comments).
@@ -282,10 +283,17 @@ def _ctx_deployer_seat(lines: list[str], conn: sqlite3.Connection, task) -> None
         # green" — a conscientious worker reading that sentence against
         # silence self-blocks or refuses to request review, a behavioral jam
         # no config flip clears. There the attestation form is the instruction.
+        # t_02d5f3a3: the form is the BOARD leg — GitHub authorship is
+        # identity-blind under the shared elight login, so the sufficient
+        # attestation is a reviewer-profile comment ON THE CARD naming the head.
         "This repo is on kanban.pr_hold.no_ci_repos: no per-PR CI runs there — "
-        "post your test evidence, request review, and the reviewer attests at "
-        "the final head sha; the deploy gate accepts only that attestation "
-        "(software-lifecycle, hermes-agent rule). Never force-push or rewrite "
+        "post your test evidence, request review, and the reviewer posts the "
+        "attestation as a comment ON THIS CARD (board authorship is "
+        "profile-bound; GitHub authorship is not) carrying the attestation "
+        "marker and naming the final head sha; the deploy gate accepts only "
+        "that board attestation (software-lifecycle, hermes-agent rule). "
+        "Evidence tails still get posted on the PR; the board comment names "
+        "the head and points at them. Never force-push or rewrite "
         "the reviewed branch."
         if _ctx_card_repos_no_ci(conn, task) else
         "CI must be green at the head you merge; never force-push or rewrite "

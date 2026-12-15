@@ -1,5 +1,6 @@
 # house: t_c5701324 — shared PR-pipeline mechanics; the CI gate and deploy gate must not drift
 # house: t_7c616cfd — reviewer attestation (attestation_at_head) is the no-CI repos' green; readers must not drift
+# house: t_02d5f3a3 — the BOARD leg (board_attestation_at_head) is the sufficient attestation source; the GitHub leg is supplementary
 """Shared mechanics for the ship-pipeline gates (card t_c5701324).
 
 The pipeline ends ``reviewer go -> ops merges -> ops deploys main -> verify``. Two mechanical
@@ -24,6 +25,14 @@ Card t_7c616cfd adds the exception: ``elight/hermes-agent`` left per-PR CI (Evan
 the reviewer-attestation question (``attestation_at_head``) — the form the software-lifecycle
 skill defines as that repo's CI-green equivalent. The fail-closed posture is shared by both
 readings: silence, absence, and unreadable all refuse; only the fact being read changes.
+
+Card t_02d5f3a3 moves the SUFFICIENT read onto the board (``board_attestation_at_head``).
+The GitHub leg is author-blind by construction — every fleet actor posts as ``elight``
+under the shared login, so a GitHub body proves its marker, never its author — and the
+t_7c616cfd probe measured the PR author's own comment satisfying it. Board authorship is
+profile-bound, so the attested fact for a no-CI repo is a comment on the CARD authored by
+the ship-chain reviewer profile naming the PR head sha. The GitHub marker leg stays: it is
+printed as supplementary evidence in every report, never sufficient alone.
 
 The hand-off contract this code enforces is written down in ``docs/ops/deploy-runbook.md``.
 """
@@ -216,6 +225,54 @@ def attestation_match(body: str | None, head_sha: str) -> bool:
     if head in lowered:
         return True
     return any(head.startswith(tok.lower()) for tok in _SHA_TOKEN_RE.findall(text))
+
+
+def board_attestation_at_head(comments: Iterable[Any], head_sha: str,
+                              profile: str) -> tuple[bool, list[str]]:
+    """The identity-bound attestation read (card t_02d5f3a3): a CARD comment
+    authored by ``profile`` attesting at THIS head.
+
+    Why the board and not GitHub: every fleet actor posts as ``elight`` under
+    the shared login, so no GitHub-side read can prove WHO wrote a body — the
+    :meth:`GitHub.attestation_at_head` leg is a marker tripwire at best. Board
+    authorship IS profile-bound: ``kanban_db`` records the ``author`` of every
+    comment from the writing process's own identity (the same contract
+    :func:`verdict_from_comments` enforces), so a comment on the card authored
+    by the ship-chain reviewer profile naming the head sha is the attested
+    fact for a no-CI repo.
+
+    ``comments`` are comment records with ``author``/``body`` (and optionally
+    ``id``) attributes — exactly what ``kanban_db.list_comments`` returns; both
+    gate sites already hold them. The match contract is the existing one
+    (:func:`attestation_match`): the ``ATTESTATION_MARKER`` word AND the head
+    sha named in full or as a >=7-char prefix. Attested comments by ANY OTHER
+    author are named in the evidence as NOT COUNTED — the author-blind shapes
+    (the implementer's own receipt) must be VISIBLE to the human reading the
+    gate output, not silently dropped. Pure over the passed records: it cannot
+    fail, so there is no unreadable path here — an unreadable BOARD read fails
+    at the caller's board fetch, fail closed as before.
+    """
+    hits: list[str] = []
+    unbound: list[str] = []
+    for comment in comments:
+        if not attestation_match(getattr(comment, "body", "") or "", head_sha):
+            continue
+        author = str(getattr(comment, "author", "") or "?")
+        cid = getattr(comment, "id", "?")
+        if author == profile:
+            hits.append(f"comment {cid} authored by '{profile}' names this head")
+        else:
+            unbound.append(
+                f"comment {cid} authored by '{author}' names this head but is "
+                f"NOT the reviewer profile '{profile}'")
+    if hits:
+        return True, [f"board attestation: PRESENT ({'; '.join(hits)})"]
+    evidence = [
+        f"board attestation: ABSENT (no comment authored by '{profile}' carries "
+        f"the '{ATTESTATION_MARKER}' marker naming head {head_sha[:10]})"]
+    if unbound:
+        evidence.append("not counted: " + "; ".join(unbound))
+    return False, evidence
 
 
 def no_ci_repos() -> frozenset:
@@ -687,6 +744,7 @@ __all__ = [
     "GitHub",
     "PipelineError",
     "attestation_match",
+    "board_attestation_at_head",
     "check_rollback_section",
     "commit_sha",
     "is_no_ci_repo",

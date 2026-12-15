@@ -462,18 +462,24 @@ def test_dry_run_routes_nothing(kanban_home, monkeypatch) -> None:
 
 
 # ---------------------------------------------------------------------------
-# No-CI repos (t_7c616cfd): the reviewer attestation is green at head
+# No-CI repos (t_7c616cfd, identity fixed by t_02d5f3a3): the green at head is
+# the reviewer's BOARD attestation — a comment on the card authored by the
+# reviewer profile naming the head. GitHub authorship is identity-blind under
+# the shared elight login, so the GitHub marker leg is supplementary only.
 # ---------------------------------------------------------------------------
 
 _NO_CI_HEAD = "9" * 40
+_OTHER_HEAD = "e" * 40
 
 
-def _stub_attestation(monkeypatch: pytest.MonkeyPatch, values: dict) -> None:
-    """``values[(repo, number)]``: an ``(attested, evidence)`` tuple, or an
-    Exception to raise (the UNREADABLE shape)."""
+def _stub_github_marker(monkeypatch: pytest.MonkeyPatch, values: dict) -> None:
+    """Stub the SUPPLEMENTARY GitHub marker leg (t_02d5f3a3):
+    ``values[(repo, number)]`` is an ``(attested, evidence)`` tuple, or an
+    Exception (the UNREADABLE shape); an unlisted PR reads as marker-absent.
+    The leg rides the hand-off comment as evidence; it never decides."""
 
     def fake_read(repo: str, number: int, head: str):
-        value = values[(repo, number)]
+        value = values.get((repo, number), (False, ["github marker absent"]))
         if isinstance(value, BaseException):
             raise value
         return value
@@ -481,41 +487,88 @@ def _stub_attestation(monkeypatch: pytest.MonkeyPatch, values: dict) -> None:
     monkeypatch.setattr(pr_hold, "read_attestation_state", fake_read)
 
 
-def test_no_ci_repo_orphan_routes_on_attestation(kanban_home, monkeypatch) -> None:
+def test_no_ci_repo_board_attestation_routes(kanban_home, monkeypatch) -> None:
     """A dead worker's open PR on a no-CI-list repo routes to review when the
-    attestation is present — the CI silence that used to hold it forever does
-    not (the permanent t_28a431d3 shape this card closes)."""
+    reviewer has attested ON THE CARD at the head — the CI silence that used
+    to hold it forever does not (the permanent t_28a431d3 shape t_7c616cfd
+    closed, now with the identity binding t_02d5f3a3 added)."""
     _config(monkeypatch, route_after_s=0, no_ci_repos=["acme/noci"])
     _stub_prs(monkeypatch, {("acme/noci", 21): {"status": "open", "head": _NO_CI_HEAD}})
     _stub_ci(monkeypatch, "pending", ("still-pending",))  # no CI posts anything now
-    _stub_attestation(monkeypatch,
-                      {("acme/noci", 21): (True, [
-                          "attestation in comment by principal-engineer "
-                          "(artifact: issue comment, no review state) names this head"])})
+    # The GitHub marker is PRESENT here on purpose: it must not matter either
+    # way — the board leg routes, and the marker only rides the hand-off.
+    _stub_github_marker(monkeypatch,
+                        {("acme/noci", 21): (True, ["marker present (author-blind)"])})
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="no-ci orphan", assignee="worker")
         kb.add_comment(conn, tid, "worker",
                        "Opened https://github.com/acme/noci/pull/21")
+        kb.add_comment(conn, tid, "principal-engineer",
+                       f"attestation at head {_NO_CI_HEAD}; receipts on the PR")
         kbd.dispatch_once(conn, dry_run=False)
         assert _status(conn, tid) == "review"
         assert _events(conn, tid, "review_requested") != []
         bodies = _bodies(conn, tid)
         assert "attestation" in bodies.lower()
         assert _NO_CI_HEAD in bodies
-        # F2 (round 1): the synthesized handoff names WHO/WHAT satisfied the
-        # leg — author login and artifact kind ride in the evidence.
-        assert "by principal-engineer" in bodies
-        assert "artifact: issue comment" in bodies
+        # The hand-off names WHO satisfied the leg — the BOARD author, the
+        # profile-bound fact, not a shared-login GitHub body.
+        assert "authored by 'principal-engineer'" in bodies
+        assert "supplementary" in bodies.lower()
 
 
-def test_no_ci_repo_without_attestation_keeps_holding(kanban_home, monkeypatch) -> None:
-    """Absence of an attestation keeps the hold — fail closed is the default
-    posture even on a repo with no CI (never "no news is good news")."""
+def test_no_ci_repo_author_role_board_comment_keeps_holding(kanban_home, monkeypatch) -> None:
+    """The probe's shape (t_7c616cfd review): the author's own attestation —
+    here on the board, plus a PRESENT GitHub marker that the OLD author-blind
+    leg accepted — must NOT route. Authorship is the whole point: only the
+    reviewer profile's board comment counts."""
+    _config(monkeypatch, route_after_s=0, escalate_after_s=10 ** 9,
+            no_ci_repos=["acme/noci5"])
+    _stub_prs(monkeypatch, {("acme/noci5", 27): {"status": "open", "head": _NO_CI_HEAD}})
+    _stub_ci(monkeypatch, "pending")
+    _stub_github_marker(monkeypatch,
+                        {("acme/noci5", 27): (True, ["marker present (author-blind)"])})
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="author attests own card", assignee="worker")
+        kb.add_comment(conn, tid, "worker",
+                       "Opened https://github.com/acme/noci5/pull/27")
+        kb.add_comment(conn, tid, "worker",
+                       f"attestation at head {_NO_CI_HEAD} — my own receipts")
+        res = kbd.dispatch_once(conn, dry_run=False)
+        assert _status(conn, tid) == "ready"
+        assert dict(res.respawn_guarded).get(tid) == "active_pr"
+        assert _events(conn, tid, "review_requested") == []
+
+
+def test_no_ci_repo_wrong_sha_board_comment_keeps_holding(kanban_home, monkeypatch) -> None:
+    """A reviewer-profile attestation naming ANOTHER head does not count: a
+    pushed fix invalidates it exactly like a stale green check."""
+    _config(monkeypatch, route_after_s=0, escalate_after_s=10 ** 9,
+            no_ci_repos=["acme/noci6"])
+    _stub_prs(monkeypatch, {("acme/noci6", 28): {"status": "open", "head": _NO_CI_HEAD}})
+    _stub_ci(monkeypatch, "pending")
+    _stub_github_marker(monkeypatch, {})
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="stale attestation", assignee="worker")
+        kb.add_comment(conn, tid, "worker",
+                       "Opened https://github.com/acme/noci6/pull/28")
+        kb.add_comment(conn, tid, "principal-engineer",
+                       f"attestation at head {_OTHER_HEAD}")
+        res = kbd.dispatch_once(conn, dry_run=False)
+        assert _status(conn, tid) == "ready"
+        assert dict(res.respawn_guarded).get(tid) == "active_pr"
+        assert _events(conn, tid, "review_requested") == []
+
+
+def test_no_ci_repo_without_board_attestation_keeps_holding(kanban_home, monkeypatch) -> None:
+    """Absence of a board attestation keeps the hold — fail closed is the
+    default posture even on a repo with no CI (never 'no news is good
+    news'), marker on GitHub or not."""
     _config(monkeypatch, route_after_s=0, escalate_after_s=10 ** 9,
             no_ci_repos=["acme/noci2"])
     _stub_prs(monkeypatch, {("acme/noci2", 22): {"status": "open", "head": "1" * 40}})
     _stub_ci(monkeypatch, "pending")
-    _stub_attestation(monkeypatch, {("acme/noci2", 22): (False, ["attestation absent"])})
+    _stub_github_marker(monkeypatch, {})
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="no-ci unattested", assignee="worker")
         kb.add_comment(conn, tid, "worker",
@@ -527,18 +580,23 @@ def test_no_ci_repo_without_attestation_keeps_holding(kanban_home, monkeypatch) 
         assert _events(conn, tid, "blocked") == []
 
 
-def test_no_ci_repo_attestation_unreadable_keeps_holding(kanban_home, monkeypatch) -> None:
-    """An attestation read that cannot be established holds the card: fail
-    closed on silence AND on failure, never route on a fact we could not read."""
+def test_no_ci_repo_board_read_unreadable_keeps_holding(kanban_home, monkeypatch) -> None:
+    """A board read that cannot be established holds the card EVEN with a
+    reviewer attestation comment sitting on the card: fail closed on failure,
+    never route on a fact we could not read."""
     _config(monkeypatch, route_after_s=0, escalate_after_s=10 ** 9,
             no_ci_repos=["acme/noci3"])
     _stub_prs(monkeypatch, {("acme/noci3", 23): {"status": "open", "head": "3" * 40}})
-    _stub_attestation(monkeypatch,
-                      {("acme/noci3", 23): PipelineError("simulated: reviews down")})
+    _stub_github_marker(monkeypatch, {})
+    monkeypatch.setattr(pr_hold, "read_board_attestation",
+                        lambda *a, **k: (_ for _ in ()).throw(
+                            RuntimeError("simulated: board read down")))
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="no-ci unreadable", assignee="worker")
         kb.add_comment(conn, tid, "worker",
                        "Opened https://github.com/acme/noci3/pull/23")
+        kb.add_comment(conn, tid, "principal-engineer",
+                       "attestation at head " + "3" * 40)
         res = kbd.dispatch_once(conn, dry_run=False)
         assert _status(conn, tid) == "ready"
         assert dict(res.respawn_guarded).get(tid) == "active_pr"
@@ -577,12 +635,13 @@ def test_ci_repo_still_refused_on_silence_with_no_ci_list(kanban_home, monkeypat
 
 
 def test_no_ci_repo_escalation_names_the_attestation(kanban_home, monkeypatch) -> None:
-    """Escalation (D) on a no-CI repo must tell a human the attestation form —
-    telling them to wait for CI green would send them chasing a ghost."""
+    """Escalation (D) on a no-CI repo must tell a human the BOARD attestation
+    form — telling them to wait for CI green (or for a GitHub marker) would
+    send them chasing a ghost."""
     _config(monkeypatch, route_after_s=10 ** 9, escalate_after_s=0,
             no_ci_repos=["acme/noci4"])
     _stub_prs(monkeypatch, {("acme/noci4", 26): {"status": "open", "head": "6" * 40}})
-    _stub_attestation(monkeypatch, {("acme/noci4", 26): (False, ["attestation absent"])})
+    _stub_github_marker(monkeypatch, {})
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="no-ci escalation", assignee="worker")
         kb.add_comment(conn, tid, "worker",
@@ -592,4 +651,7 @@ def test_no_ci_repo_escalation_names_the_attestation(kanban_home, monkeypatch) -
         assert blocked != []
         reason = blocked[0][1].get("reason", "")
         assert "attestation" in reason.lower()
+        assert "on this card" in reason.lower()
         assert "acme/noci4" in reason
+        # The held-state clause reports the BOARD attestation state, not CI.
+        assert "attestation=absent" in reason

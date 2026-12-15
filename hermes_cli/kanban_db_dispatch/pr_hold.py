@@ -1,5 +1,6 @@
 # house: t_08f15124 — a card held by active_pr must never sit in ready silently
 # house: t_7c616cfd — no-CI repos route on the reviewer attestation at head; unattested still holds
+# house: t_02d5f3a3 — the attestation is read from the CARD (reviewer-profile authorship); the GitHub marker is supplementary only
 """PR-hold resolution: the dispatcher-side companion of the ``active_pr`` respawn guard.
 
 The guard (``kanban_db_respawn_guard.check_respawn_guard`` step 4) is a pure DB
@@ -23,18 +24,25 @@ D — Escalate when routing cannot happen. Hold older than ``escalate_after_s``
     with B's preconditions unmet (PR unreadable, CI red or pending):
     ``block_task(kind="needs_input")`` naming the PR, plus one ``heal_pr_hold``
     WARNING line on the healer digest logger.
-E — No-CI repos (t_7c616cfd). ``elight/hermes-agent`` left per-PR CI on Evan's
-    2026-12-14 ruling: a repo listed in ``kanban.pr_hold.no_ci_repos`` has no
-    green CI status to wait for, and B could never fire — the hold would be
-    permanent (the measured t_28a431d3 1,862 s preview becomes the forever
-    case). There the green-equivalent is the software-lifecycle reviewer
-    attestation at head: review activity on the PR plus an attestation body
-    naming the CURRENT head sha (``pr_pipeline.attestation_at_head``).
-    Attested: B routes. Unattested or unreadable: the hold stays — fail closed
-    survives the exception; only the reading changes, never the posture. D's
-    reason then names the attestation form, because telling a human to wait for
-    CI green on a no-CI repo sends them chasing a ghost. Every unlisted repo
-    (llmbox above all) keeps demanding a real green CI.
+E — No-CI repos (t_7c616cfd, identity fixed by t_02d5f3a3). ``elight/hermes-agent``
+    left per-PR CI on Evan's 2026-12-14 ruling: a repo listed in
+    ``kanban.pr_hold.no_ci_repos`` has no green CI status to wait for, and B
+    could never fire — the hold would be permanent (the measured t_28a431d3
+    1,862 s preview becomes the forever case). There the green-equivalent is
+    the reviewer's BOARD attestation: a comment on THIS CARD authored by the
+    reviewer profile (board authorship is profile-bound; every GitHub actor on
+    this fleet posts as ``elight`` under the shared login, so a GitHub body
+    proves its marker and never its author — the t_7c616cfd probe measured the
+    PR author's own comment attesting) whose body carries the attestation
+    marker and names the CURRENT head sha (``pr_pipeline.board_attestation_at_head``).
+    Attested: B routes. Absent or unreadable: the hold stays — fail closed
+    survives the exception; only the reading changes, never the posture. The
+    GitHub comment/review marker leg (``read_attestation_state``) is still read
+    on the route for the hand-off comment as SUPPLEMENTARY evidence, never
+    sufficient alone. D's reason then names the board-attestation form, because
+    telling a human to wait for CI green on a no-CI repo sends them chasing a
+    ghost. Every unlisted repo (llmbox above all) keeps demanding a real green
+    CI.
 
 Config ``kanban.pr_hold`` — default-ON (the reviewer ruling: a dark flag leaves
 the ready-forever trap armed for every card that does not opt in; ``enabled:
@@ -171,14 +179,34 @@ def read_ci_state(repo: str, sha: str) -> tuple[str, list]:
 
 def read_attestation_state(repo: str, number: int,
                            head: str) -> tuple[bool, list]:
-    """Reviewer attestation at the PR's current head (t_7c616cfd):
-    ``(attested, evidence_lines)`` — the no-CI repos' green-CI equivalent.
+    """The SUPPLEMENTARY GitHub marker leg (t_02d5f3a3): reviewer attestation
+    visible on the PR at its current head — ``(attested, evidence)``.
 
+    Never sufficient alone: GitHub authorship is identity-blind under the
+    shared ``elight`` login, so this leg rides the report as evidence of the
+    marker, while :func:`read_board_attestation` is the fact that gates.
     Raises :class:`hermes_cli.pr_pipeline.PipelineError` when the fact cannot
-    be established; the caller holds. Silence (no attestation) reads False,
-    never "absent evidence is consent".
+    be established; a route run then reports the leg unreadable (the board leg
+    still decides). Silence (no attestation) reads False, never "absent
+    evidence is consent".
     """
     return _client().attestation_at_head(repo, number, head)
+
+
+def read_board_attestation(conn, task_id: str, head: str, reviewer: str):
+    """The identity-bound attestation fact (t_02d5f3a3): a comment on THIS
+    CARD authored by the reviewer profile naming the head sha.
+
+    ``(attested, evidence_lines)`` from ``pr_pipeline.board_attestation_at_head``
+    over ``kanban_db.list_comments`` — a local read, no network, fresh every
+    tick (no TTL: a reviewer posting mid-window must route on the next one).
+    Raises whatever the board read raises; the caller maps that to UNREADABLE
+    and keeps holding.
+    """
+    from hermes_cli import kanban_db as _kb
+
+    return _pp.board_attestation_at_head(
+        _kb.list_comments(conn, task_id), head, reviewer)
 
 
 def pr_repos_in_text(text: str) -> list:
@@ -224,9 +252,24 @@ def _ci_for(repo: str, head: str) -> Optional[tuple]:
 
 
 def _att_for(repo: str, number: int, head: str) -> Optional[tuple]:
-    """``(attested, evidence)`` for a no-CI repo, or None when unreadable."""
+    """SUPPLEMENTARY ``(attested, evidence)`` GitHub marker leg, or None when
+    unreadable. Never decides (t_02d5f3a3); TTL-cached because it costs the
+    network the board leg no longer does."""
     return _cached("att", (repo, number, head),
                    lambda: read_attestation_state(repo, number, head))
+
+
+def _board_att_for(conn, task_id: str, head: str, reviewer: str) -> Optional[tuple]:
+    """``(attested, evidence)`` from the card's own comments, or None when the
+    board read fails — UNREADABLE is not attestation, the caller holds. Local
+    read: uncached, so a reviewer attestation posted between ticks routes on
+    the very next one."""
+    try:
+        return read_board_attestation(conn, task_id, head, reviewer)
+    except Exception as exc:  # health: allow BLE001 — an unreadable board is never an attestation: hold
+        _DIGEST.warning("heal_pr_hold read_failed kind=board_att task=%s error=%s: %s",
+                        task_id, type(exc).__name__, exc)
+        return None
 
 
 # --- board-side reads ---------------------------------------------------------
@@ -307,10 +350,12 @@ def _hold_age_s(conn, task_id: str, since: int) -> int:
 def _route_to_review(conn, task_id, age, settings: _Settings, board) -> bool:
     """B: first open PR with CI green at head routes the card to review.
 
-    For a repo on the ``kanban.pr_hold.no_ci_repos`` list (t_7c616cfd) the
-    green-equivalent is the reviewer attestation at head — the attested route
-    carries the attestation evidence instead of a CI state, and nothing else
-    about the transition changes.
+    For a repo on the ``kanban.pr_hold.no_ci_repos`` list the green-equivalent
+    is the reviewer's BOARD attestation (t_02d5f3a3): a comment on this card
+    authored by the reviewer profile naming the head. The GitHub marker leg is
+    still read on an attested route and named in the hand-off as supplementary
+    evidence — never sufficient, never a blocker. Nothing else about the
+    transition changes.
 
     Returns True only when the transition actually happened. A refused
     hand-off (kernel gate, race) keeps the hold and says why on the digest
@@ -320,12 +365,16 @@ def _route_to_review(conn, task_id, age, settings: _Settings, board) -> bool:
     for repo, number, url, state in _open_with_head(conn, task_id):
         head = state["head"]
         if _pp.is_no_ci_repo(repo):
-            att = _att_for(repo, number, head)
+            att = _board_att_for(conn, task_id, head, settings.reviewer)
             if att is None or not att[0]:
                 continue
-            green_note = "attestation=attested"
-            green_evidence = ("- Reviewer attestation at head: ATTESTED "
-                              f"({'; '.join(att[1])})")
+            gh_att = _att_for(repo, number, head)
+            gh_note = ("github marker leg UNREADABLE" if gh_att is None else
+                       f"github marker {'present' if gh_att[0] else 'absent'}")
+            green_note = "attestation=board-attested"
+            green_evidence = ("- Reviewer attestation on this card: ATTESTED "
+                              f"({'; '.join(att[1])}; {gh_note}, supplementary "
+                              "only — GitHub authorship is identity-blind)")
         else:
             ci = _ci_for(repo, head)
             if ci is None or ci[0] != "success":
@@ -377,7 +426,8 @@ def _escalate(conn, task_id, age, board) -> None:
         f"respawn guard (active_pr) held this card for ~{age}s without routing: "
         f"{'; '.join(parts)}; auto-route preconditions not met (needs an open "
         f"PR with CI green at head — for a repo on kanban.pr_hold.no_ci_repos, "
-        f"a reviewer attestation naming the head sha). Merge or close the PR, "
+        f"a comment ON THIS CARD authored by the reviewer profile carrying the "
+        f"attestation marker and naming the head sha). Merge or close the PR, "
         f"or reassign the card to continue the branch.")
     try:
         _kb.block_task(conn, task_id, reason=reason, kind="needs_input")
@@ -407,12 +457,15 @@ def _open_with_head(conn, task_id):
 def _describe_held(conn, task_id) -> list:
     """One honest clause per PR the hold rides: ``owner/repo#N state=S ci=C``.
 
-    A no-CI repo (t_7c616cfd) reports ``attestation=present|absent|unknown``
-    in place of ``ci=`` — it has no CI to name, and an escalation reader must
-    see which fact is missing."""
+    A no-CI repo reports ``attestation=present|absent|unknown`` in place of
+    ``ci=`` — the state of the BOARD attestation (t_02d5f3a3: reviewer-profile
+    comment on this card naming the head), because that is the fact B is
+    waiting on, and an escalation reader must see which fact is missing.
+    unknown = the board read itself failed."""
     refs = _newest_pr_refs(conn, task_id)
     if refs is None:
         return ["<unreadable>"]
+    reviewer = _settings().reviewer
     parts = []
     for repo, number, url in refs[1]:
         state = _pr_state(repo, number)
@@ -420,7 +473,7 @@ def _describe_held(conn, task_id) -> list:
             parts.append(f"{repo}#{number} state=unreadable ci=unknown")
             continue
         if _pp.is_no_ci_repo(repo):
-            att = (_att_for(repo, number, state["head"])
+            att = (_board_att_for(conn, task_id, state["head"], reviewer)
                    if state.get("head") else None)
             att_state = ("unknown" if att is None
                          else ("present" if att[0] else "absent"))
