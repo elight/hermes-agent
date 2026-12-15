@@ -39,6 +39,9 @@ _NON_MIRROR_DIRS = {
     "fakes", "fixtures", "install", "integration", "manual",
     "monitoring", "perf_guards", "scripts", "secret_sources",
     "security", "skills", "verify", "website", "computer_use",
+    # Cross-cutting unit suites with no single source package (perf-telemetry's
+    # package landed here when the flat file crossed the 2,000-line cap).
+    "unit",
     # Playwright browser smoke track (JS specs, driven by scripts/run-nmm-smoke.sh);
     # it tests the product UI end-to-end and mirrors no Python source package.
     "smoke",
