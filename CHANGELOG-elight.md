@@ -177,6 +177,44 @@ earlier history.
   [elight/hermes-reconciler#81](https://github.com/elight/hermes-reconciler/pull/81),
   merged as `4e17893758106038a1c9d463e562115aa4fe98cd` on 2026-12-14.)
 
+- **35 tests that failed on a clean checkout of main now pass, and why
+  CI kept saying green is on the record.** The PR gate
+  (`.woodpecker/gate.yaml`) has no pytest step at all: its steps end in
+  `scripts/check`, and that is lint/health only (`_CHECKS` = guards,
+  diff-guards, ruff, health — scripts/check:128). The one full-suite
+  pipeline (`.woodpecker/nmm-suite.yaml`) runs solely on branch `nmm`,
+  and as of this merge every completed run from pipeline 711
+  (2026-12-10) on was a failure, cancel, or kill (84 runs enumerated
+  2026-12-09 through 2026-12-13: zero successes). The failures were
+  invisible, not new. All 35 were stale test code drifting from
+  intentional production changes; the +64/-26 diff adds no skip, no
+  marker, and no deadline. The biggest family — 28 reds across six
+  "lagging store" fixtures — built an old-shaped database by dropping
+  a `sessions` column that the projection-epoch trigger (PR #285,
+  merged 2026-12-10) still references; SQLite refuses that,
+  reproduced on 3.40.1 and 3.53.1. A new shared helper
+  (`tests/fixtures/storage_schema.py`) drops the referencing triggers
+  and indexes first, which is the true pre-epoch store shape;
+  production's schema catch-up recreates the triggers on the next
+  open, so these tests still exercise the real repair path. Three
+  gateway session tests faked a routing record with an object that no
+  longer serializes — routing entries now persist through
+  `SessionEntry.to_dict` — and now use the real class. Two TUI
+  `config.set` tests called through a dispatch path that moved to the
+  RPC pool (PR #230); they use the file's existing synchronous
+  dispatch, line-neutral (4+/4-) against its 22201-line pin. One
+  bot-chat fixture was missing `cwd`, a field the session-row
+  contract has since grown. And one red was
+  `tests/persistence_sqlite/test_logger_names.py` — correct to be
+  red: `persistence/sqlite/deltas.py` logged under its own module
+  name while its 17 siblings under `persistence/sqlite` log under
+  `hermes_state`, so `hermes logs --component state` never showed it.
+  It now logs under `hermes_state`, the only production line in the
+  diff. All 35 re-verified green per-file at current main on
+  2026-12-15. (Card `t_8ac64f37`; PR
+  [#397](https://github.com/elight/hermes-agent/pull/397), merged as
+  `3792880426a99d8bae134e70e589dab0392daa78` on 2026-12-13.)
+
 ### Docs
 
 - **Fork-sync names the upstream release machinery and CI robots dormant: do
