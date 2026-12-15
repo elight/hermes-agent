@@ -18,7 +18,8 @@ from typing import Literal, NamedTuple, Optional
 # stays module-visible here: _systemd_scope_argv looks it up in this module's globals,
 # and it is the same function object whose module globals (Path, os.sysconf, os.environ)
 # the cap-sizing tests patch.
-from tools.process_registry_cgroup import _worker_memory_max_bytes
+from tools.process_registry_cgroup import (
+    _worker_memory_max_bytes, cpu_weight_properties, note_cpu_weight_rejection)
 
 logger = logging.getLogger(__name__)
 
@@ -57,13 +58,17 @@ def _systemd_scope_argv(binary: str, unit_name: str, *argv: str) -> list[str]:
     ``MemorySwapMax=0`` makes ``MemoryMax`` lethal: with swap allowed, a runaway at the
     cap thrashes (reclaim stalls, host-wide IO pressure) instead of being OOM-killed —
     measured live on a swap-enabled host where a scope sat pinned at 4 GiB for a full
-    minute (t_0deb97a1). No swap means the cap throttles, exactly like the unit cgroup."""
+    minute (t_0deb97a1). No swap means the cap throttles, exactly like the unit cgroup.
+    ``CPUWeight=`` (config ``process.worker_cpu_weight``, default 50) makes worker
+    scopes yield CPU to the gateway/serve slice under contention (t_bf3a5f0f);
+    dropped automatically on hosts whose systemd rejects the property."""
     no_expand = ["--expand-environment=no"] if _SYSTEMD_RUN_NO_EXPAND else []
     return [
         binary, "--user", "--scope", "--quiet", *no_expand, "--unit", unit_name, "--collect",
         "--property", "MemoryAccounting=yes",
         "--property", f"MemoryMax={_worker_memory_max_bytes()}",
         "--property", "MemorySwapMax=0",
+        *cpu_weight_properties(),
         "--", *argv,
     ]
 
@@ -159,7 +164,7 @@ def _systemd_run_user_scope_available() -> bool:
                 if binary:
                     # Unique unit avoids collisions; the timeout bounds D-Bus.
                     probe_unit = f"hermes-probe-scope-{os.getpid()}-{uuid.uuid4().hex[:8]}"
-                    for _attempt in range(2):
+                    for _attempt in range(3):
                         result = subprocess.run(
                             _systemd_scope_argv(binary, probe_unit, "/bin/sh", "-c", "exit 0"),
                             stdin=subprocess.DEVNULL, capture_output=True,
@@ -167,11 +172,17 @@ def _systemd_run_user_scope_available() -> bool:
                             env=systemd_user_bus_env(),
                             check=False,
                         )
-                        if not (result.returncode and _SYSTEMD_RUN_NO_EXPAND
-                                and b"expand-environment" in (result.stderr or b"")):
+                        if not result.returncode:
                             break
-                        # systemd < 254 rejects the option: drop it and probe again.
-                        _SYSTEMD_RUN_NO_EXPAND = False
+                        stderr = result.stderr or b""
+                        if _SYSTEMD_RUN_NO_EXPAND and b"expand-environment" in stderr:
+                            # systemd < 254 rejects the option: drop it and probe again.
+                            _SYSTEMD_RUN_NO_EXPAND = False
+                            continue
+                        if note_cpu_weight_rejection(stderr):
+                            # No cpu controller: drop CPUWeight and probe again (t_bf3a5f0f).
+                            continue
+                        break
                     available = result.returncode == 0
                     if not available:
                         logger.debug(
