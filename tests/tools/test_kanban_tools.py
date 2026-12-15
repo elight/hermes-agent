@@ -61,7 +61,9 @@ def worker_env(monkeypatch, tmp_path):
     kb.init_db()
     conn = kbc.connect()
     try:
-        tid = kb.create_task(conn, title="worker-test", assignee="test-worker")
+        # The deliverable gate (hermes_cli.kanban_deliverable_gate) refuses fixture-card
+        # completions with nothing durable; these fixtures honestly declare that.
+        tid = kb.create_task(conn, title="worker-test", assignee="test-worker", body="deliverable: none")
         kb.claim_task(conn, tid)
         run_id = kb._current_run_id(conn, tid)
     finally:
@@ -1050,7 +1052,7 @@ def test_orchestrator_complete_any_task_allowed(monkeypatch, tmp_path):
     kb.init_db()
     conn = kbc.connect()
     try:
-        tid = kb.create_task(conn, title="child to close out")
+        tid = kb.create_task(conn, title="child to close out", body="deliverable: none")
         conn.execute("UPDATE tasks SET status='ready' WHERE id=?", (tid,))
         conn.commit()
     finally:
