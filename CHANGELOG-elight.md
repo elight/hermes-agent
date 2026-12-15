@@ -176,6 +176,30 @@ earlier history.
   send-as-yourself. (Card `t_4a216c7b`; PR
   [elight/hermes-reconciler#81](https://github.com/elight/hermes-reconciler/pull/81),
   merged as `4e17893758106038a1c9d463e562115aa4fe98cd` on 2026-12-14.)
+- **Ship chain: a reviewer GO carried only in the `kanban_complete`
+  summary silently stalls the merge gate; re-stamping the comment lane
+  released PR #382.** `deploy_gate` reads verdicts from card comments
+  only — it calls `pr_pipeline.verdict_from_comments`
+  (`hermes_cli/deploy_gate.py:215`, `hermes_cli/pr_pipeline.py:62`) and
+  never touches `verdict_from_first_line` (`pr_pipeline.py:85`), the
+  parser built for the sanctioned `kanban_complete` hand-off. PR #382
+  sat refused on 2026-12-14 although its round-1 review was a GO: the
+  gate printed `card t_23b58d2f: latest principal-engineer verdict =
+  None` and stopped the merge. One comment whose first line is exactly
+  `[principal-engineer] VERDICT: go` — posted after re-measuring the
+  drift versus main (86 files past merge-base `742c0fb256`, zero
+  overlap with the PR's 9 files, `git merge-tree` exit 0) — passed the
+  gate's own seam, and ops merged #382 (kanban: `link` now enforces and
+  inherits the feature tag, the slug-class wording is corrected on all
+  five surfaces, `kanban_list` filters by feature) at fold head
+  `462a4963029899605dbf8a8a2d3723afe03f68f0`, its nine reviewed files
+  byte-frozen from head `a5994b4779` to the merge commit; the PR
+  stacked on it, #403, followed 41 minutes later. The gate-semantics
+  fix — accepting the completion-summary lane too — is carded as
+  `t_fd733cdd`; until it lands, verdicts must travel as comments.
+  (Card `t_4d3651e1`; PR
+  [#382](https://github.com/elight/hermes-agent/pull/382), merged as
+  `df9c0e3996939d6fa5f88f0db62dc6928cf49de5` on 2026-12-14.)
 
 ### Docs
 
