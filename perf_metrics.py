@@ -440,11 +440,11 @@ def render() -> str:
                     "Seconds of one turn-build leg (t_e4c49984), one observation per leg per "
                     "turn: worker_spawn, imports, plugin_load, tool_registry, mcp_discovery, "
                     "context_build, memory_recall, provider_select, first_token_wait (anything "
-                    "else folds to other). The gap between sending a message and the model's "
-                    "first token is this sum, not any single request. Labels are the complete "
-                    "cardinality budget: NO session label, and (profile, model, surface) "
-                    "combinations are capped. Ladder runs to 300 s because a cold build has "
-                    "been measured past 30.",
+                    "else folds to other). first_token_wait is the WHOLE wait -- turn start "
+                    "(spawn on the managed path) to first token; other legs are sub-measures "
+                    "inside it -- never sum them. Labels are the complete cardinality budget: "
+                    "NO session label, and (profile, model, surface) combinations are capped. "
+                    "Ladder runs to 300 s because a cold build has been measured past 30.",
                     _TURN_LEG, BUCKETS_TURN_LEG_S, proc,
                     labels=("leg", "profile", "model", "surface", "proc"))
         out.append("# HELP hermes_perf_events_total ADR-293 event-count-kind exchanges "
