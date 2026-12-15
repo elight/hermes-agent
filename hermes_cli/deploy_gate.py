@@ -1,4 +1,5 @@
 # house: t_c5701324 — pre-merge deploy gate: no go verdict / no green CI at head = no merge
+# house: t_7c616cfd — no-CI repos satisfy the CI leg only by reviewer attestation at head, never by silence
 """Pre-merge gate for the deployer seat (card t_c5701324, docs/ops/deploy-runbook.md).
 
 The board hand-off (reviewer posts ``[<profile>] VERDICT: go`` then reassigns the card to
@@ -14,7 +15,11 @@ this command, which refuses — in writing, with evidence — unless all four ho
 2. CI is green at the PR's CURRENT head commit — both GitHub CI sources are read
    and the worse wins: commit statuses (Woodpecker) AND Actions check-runs
    (Evan's standing rule: green CI on the PR's final head; a stale green does not
-   survive a pushed fix; silence in both sources is never green);
+   survive a pushed fix; silence in both sources is never green). For a repo on
+   ``kanban.pr_hold.no_ci_repos`` (t_7c616cfd — ``elight/hermes-agent`` left
+   per-PR CI) this leg is the reviewer attestation at head instead: review
+   activity plus an attestation body naming the CURRENT head sha; absence and
+   silence refuse exactly like a missing green check;
 3. the PR body carries a ``## Rollback`` section with concrete steps — or, for an irreversible
    data migration, the ``IRREVERSIBLE DATA MIGRATION`` marker plus the four labelled fields
    (data store, backup command, backup lands, restore command);
@@ -338,6 +343,7 @@ def evaluate(
     comments: Iterable[Any],
     task_sources: Any = None,
     drift: Any,
+    no_ci: bool = False,
 ) -> Report:
     """Pure gate logic; ``gh`` is a ``pr_pipeline.GitHub`` (or test stand-in),
     ``comments`` the card's comments in ascending time order
@@ -345,7 +351,10 @@ def evaluate(
     the task-row hand-off facts (``None`` = not read: comment lane only), and
     ``drift`` a ``MainDriftProbe`` (or test stand-in) answering the merge-time
     main-drift rule — there is no default for ``drift`` on purpose: a gate that
-    silently skips the drift probe would be the hole this closed."""
+    silently skips the drift probe would be the hole this closed. ``no_ci``
+    marks the repo as listed in ``kanban.pr_hold.no_ci_repos`` (t_7c616cfd):
+    the CI leg is then satisfied ONLY by a reviewer attestation at head, never
+    by the silence that replaced CI."""
     report = Report(ok=False, undecided=False)
     verdict_evidence, verdict_reasons = _verdict_lane(
         task_id, profile, comments, task_sources)
@@ -370,23 +379,47 @@ def evaluate(
         report.reasons.append(f"PR #{pr_number} carries no head sha: cannot verify CI or merge")
         return _finalize(report)
 
-    try:
-        ci_state, non_green, ci_sources = gh.ci_state_at_head(repo, head)
-    except pr_pipeline.PipelineError as exc:
-        report.undecided = True
-        report.reasons.append(f"cannot read CI status at {head[:10]}: {exc}")
-        return report
-    report.evidence.append(
-        f"CI at {head}: {ci_state}"
-        + (f" [{'; '.join(ci_sources)}]" if ci_sources else "")
-        + (f" (non-green: {', '.join(non_green)})" if non_green else "")
-    )
-    if ci_state != "success":
-        report.reasons.append(
-            f"CI is not green at the PR's final head {head[:10]} (state={ci_state}"
-            + (f", non-green: {', '.join(non_green)})" if non_green else ")")
-            + " — Evan's standing rule: never merge without green CI on the final head"
+    if no_ci:
+        # t_7c616cfd: the repo left per-PR CI. The CI leg is the reviewer
+        # attestation at head — silence NEVER satisfies it. The fail-closed
+        # posture is unchanged; only the fact being read changes.
+        report.evidence.append(
+            f"repo {repo} is on kanban.pr_hold.no_ci_repos: no per-PR CI — the "
+            f"CI leg is the reviewer attestation at head {head[:10]}"
         )
+        try:
+            attested, att_evidence = gh.attestation_at_head(repo, pr_number, head)
+        except pr_pipeline.PipelineError as exc:
+            report.undecided = True
+            report.reasons.append(f"cannot read reviewer attestation at {head[:10]}: {exc}")
+            return report
+        report.evidence.extend(f"attestation: {line}" for line in att_evidence)
+        if not attested:
+            report.reasons.append(
+                f"no reviewer attestation at the PR's final head {head[:10]}: this repo "
+                "has no per-PR CI, and silence never substitutes for the gate — the "
+                "reviewer must post the attestation (tests-built statement + reviewer-run "
+                "targeted checks naming the head sha, software-lifecycle hermes-agent "
+                "rule) AT THIS HEAD, then rerun the gate"
+            )
+    else:
+        try:
+            ci_state, non_green, ci_sources = gh.ci_state_at_head(repo, head)
+        except pr_pipeline.PipelineError as exc:
+            report.undecided = True
+            report.reasons.append(f"cannot read CI status at {head[:10]}: {exc}")
+            return report
+        report.evidence.append(
+            f"CI at {head}: {ci_state}"
+            + (f" [{'; '.join(ci_sources)}]" if ci_sources else "")
+            + (f" (non-green: {', '.join(non_green)})" if non_green else "")
+        )
+        if ci_state != "success":
+            report.reasons.append(
+                f"CI is not green at the PR's final head {head[:10]} (state={ci_state}"
+                + (f", non-green: {', '.join(non_green)})" if non_green else ")")
+                + " — Evan's standing rule: never merge without green CI on the final head"
+            )
 
     _check_main_drift(report, pr=pr, repo=repo, pr_number=pr_number, probe=drift)
     if report.undecided:
@@ -462,9 +495,11 @@ def main(argv: list[str] | None = None, *, gh: Any = None,
          drift_probe: Any = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m hermes_cli.deploy_gate",
-        description="Refuse a merge unless the card says go, CI is green at the PR head, the "
-                    "PR body carries a concrete ## Rollback plan, and origin's base branch "
-                    "is still an ancestor of the PR head (no unreviewed merge product).",
+        description="Refuse a merge unless the card says go, CI is green at the PR head "
+                    "(or, for a repo on kanban.pr_hold.no_ci_repos, the reviewer "
+                    "attestation at head), the PR body carries a concrete ## Rollback "
+                    "plan, and origin's base branch is still an ancestor of the PR head "
+                    "(no unreviewed merge product).",
     )
     parser.add_argument("--repo", help="owner/name (default: resolve from CI env or origin)")
     parser.add_argument("--pr", type=int, required=True, help="pull request number to merge")
@@ -498,6 +533,7 @@ def main(argv: list[str] | None = None, *, gh: Any = None,
         repo=repo, pr_number=args.pr, task_id=args.task,
         profile=args.reviewer_profile, gh=github, comments=comments,
         task_sources=task_sources, drift=probe,
+        no_ci=pr_pipeline.is_no_ci_repo(repo),
     )
     for line in report.evidence:
         print(f"[gate] {line}")

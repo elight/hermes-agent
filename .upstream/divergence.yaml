@@ -243,3 +243,32 @@ entries:
     area: ci-platform
     date: 2026-12-11
     status: house-deleted
+
+  # ── no-CI repos / reviewer attestation (t_7c616cfd) — elight/hermes-agent left per-PR
+  #    CI on Evan's ruling 2026-12-14; wherever a gate demanded CI green, the reviewer
+  #    attestation at head is the green for listed repos. Fail-closed posture unchanged.
+  - path: hermes_cli/pr_pipeline.py
+    card: t_7c616cfd
+    intent: reviewer-attestation reader + kanban.pr_hold.no_ci_repos shared by all three CI consumers
+    area: deploy-gates
+    date: 2026-12-15
+  - path: tests/hermes_cli/test_pr_pipeline_attestation.py
+    card: t_7c616cfd
+    intent: attestation-form contract tests; upstream carries no no-CI machinery to test against
+    area: deploy-gates
+    date: 2026-12-15
+  - path: hermes_cli/deploy_gate.py
+    card: t_7c616cfd
+    intent: no-CI repos satisfy the CI leg only by attestation at head, never by silence
+    area: deploy-gates
+    date: 2026-12-15
+  - path: hermes_cli/kanban_db_dispatch/pr_hold.py
+    card: t_7c616cfd
+    intent: auto-route/escalation accept the attestation form for no-CI repos (without CI the hold could never lift)
+    area: kanban-dispatch
+    date: 2026-12-15
+  - path: hermes_cli/kanban_db_context.py
+    card: t_7c616cfd
+    intent: deployer-seat wording swaps to the attestation form for no-CI repos; CI-repo wording byte-identical
+    area: kanban-dispatch
+    date: 2026-12-15

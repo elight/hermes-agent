@@ -1,4 +1,5 @@
 # house: t_c5701324 — shared PR-pipeline mechanics; the CI gate and deploy gate must not drift
+# house: t_7c616cfd — reviewer attestation (attestation_at_head) is the no-CI repos' green; readers must not drift
 """Shared mechanics for the ship-pipeline gates (card t_c5701324).
 
 The pipeline ends ``reviewer go -> ops merges -> ops deploys main -> verify``. Two mechanical
@@ -17,6 +18,12 @@ are public, so lookups run unauthenticated unless ``GH_TOKEN``/``GITHUB_TOKEN`` 
 repos: export a token in the step's environment). Every fetch failure surfaces as
 ``PipelineError`` and BOTH callers treat "cannot decide" as "do not ship" — a gate that skips
 on network trouble gates nothing (``.woodpecker/gate.yaml`` learned that the hard way).
+
+Card t_7c616cfd adds the exception: ``elight/hermes-agent`` left per-PR CI (Evan's ruling
+2026-12-14). For any repo listed in ``kanban.pr_hold.no_ci_repos`` this module also answers
+the reviewer-attestation question (``attestation_at_head``) — the form the software-lifecycle
+skill defines as that repo's CI-green equivalent. The fail-closed posture is shared by both
+readings: silence, absence, and unreadable all refuse; only the fact being read changes.
 
 The hand-off contract this code enforces is written down in ``docs/ops/deploy-runbook.md``.
 """
@@ -171,6 +178,72 @@ def check_rollback_section(body: str) -> list[str]:
                     f"from it has worked, so all four fields are mandatory"
                 )
     return reasons
+
+
+# --- reviewer attestation: the no-CI repos' green (card t_7c616cfd) -----------------------
+
+#: The handshake word. A reviewer body counts as an attestation only when it
+#: carries this marker AND names the current head sha (software-lifecycle
+#: skill, hermes-agent paragraph: tests-built statement + reviewer-run targeted
+#: checks, posted on the PR at the final head).
+ATTESTATION_MARKER = "attestation"
+
+#: GitHub's abbreviated-sha convention: 7..40 hex chars, word-delimited.
+_SHA_TOKEN_RE = re.compile(r"\b[0-9a-fA-F]{7,40}\b")
+
+#: Comment pages scanned newest-first. An attestation by definition postdates
+#: the final head push, so the recent window is the honest search space; 300
+#: comments is far past any measured PR, and finding nothing reads exactly
+#: like a missing green check would — fail closed, no error.
+_COMMENTS_MAX_PAGES = 3
+
+
+def attestation_match(body: str | None, head_sha: str) -> bool:
+    """True when ``body`` is a reviewer attestation naming THIS head.
+
+    The body must carry the marker word (case-insensitive) AND name the head
+    sha — full or any >=7-char hex prefix of it. An attestation naming an
+    older head is void exactly like a green check at an old sha; a body
+    without the marker is noise no matter which sha it quotes.
+    """
+    text = body or ""
+    lowered = text.lower()
+    if ATTESTATION_MARKER not in lowered:
+        return False
+    head = (head_sha or "").strip().lower()
+    if len(head) < 7:
+        return False
+    if head in lowered:
+        return True
+    return any(head.startswith(tok.lower()) for tok in _SHA_TOKEN_RE.findall(text))
+
+
+def no_ci_repos() -> frozenset:
+    """``kanban.pr_hold.no_ci_repos``: repos that left per-PR CI (t_7c616cfd).
+
+    A late, forgiving config read — this module stays import-cheap for the CI
+    step and the dispatcher alike. Missing or malformed answers the empty set:
+    the global fail-closed posture ("silence is never green") stays intact for
+    every repo that is not explicitly listed.
+    """
+    block: object = {}
+    try:
+        from hermes_cli.config import load_config
+        kanban = (load_config() or {}).get("kanban") or {}
+        block = kanban.get("pr_hold") or {}
+    except Exception:  # health: allow BLE001 -- a missing or broken config must never break a gate read
+        block = {}
+    raw = block.get("no_ci_repos") if isinstance(block, dict) else None
+    if not isinstance(raw, list):
+        return frozenset()
+    return frozenset(
+        name.strip().lower() for name in raw
+        if isinstance(name, str) and "/" in name.strip())
+
+
+def is_no_ci_repo(repo: str | None, names: frozenset | None = None) -> bool:
+    """Case-insensitive membership of ``repo`` in the no-CI list."""
+    return (repo or "").strip().lower() in (no_ci_repos() if names is None else names)
 
 
 # --- GitHub reads ----------------------------------------------------------------------
@@ -457,6 +530,65 @@ class GitHub:
                 )
             page += 1
 
+    def _fetch_issue_comments_desc(self, repo: str, number: int) -> list[dict]:
+        """Newest PR issue comments, up to ``_COMMENTS_MAX_PAGES`` pages.
+
+        Newest-first on purpose: an attestation by definition postdates the
+        final head push. Finding none in the window is the fact "no
+        attestation here" — a False, not an error; the gates fail closed on it
+        exactly as they do on a missing green check.
+        """
+        out: list[dict] = []
+        for page in range(1, _COMMENTS_MAX_PAGES + 1):
+            batch = self._get(
+                f"/repos/{repo}/issues/{number}/comments"
+                f"?per_page=100&sort=created&direction=desc&page={page}"
+            )
+            batch = batch if isinstance(batch, list) else []
+            out.extend(batch)
+            if len(batch) < 100:
+                break
+        return out
+
+    def attestation_at_head(self, repo: str, number: int,
+                            head_sha: str) -> tuple[bool, list[str]]:
+        """The no-CI repos' green (t_7c616cfd): reviewer attestation at THIS head.
+
+        Form (software-lifecycle skill, hermes-agent paragraph): the PR shows
+        review activity — at least one submitted review or a pending review
+        request — AND a review or issue-comment body attesting at the CURRENT
+        head sha. Returns ``(attested, evidence_lines)``; every read failure
+        raises ``PipelineError`` — UNREADABLE never attests, and absence keeps
+        the reading gate in its fail-closed branch.
+        """
+        reviews = self._get(f"/repos/{repo}/pulls/{number}/reviews?per_page=100")
+        reviews = reviews if isinstance(reviews, list) else []
+        requested = self._get(f"/repos/{repo}/pulls/{number}/requested_reviewers")
+        users = requested.get("users") if isinstance(requested, dict) else None
+        users = users if isinstance(users, list) else []
+        comments = self._fetch_issue_comments_desc(repo, number)
+
+        evidence = [f"review state: {len(reviews)} review(s), {len(users)} pending request(s)"]
+        attested_by: list[str] = []
+        for rv in reviews:
+            if isinstance(rv, dict) and attestation_match(rv.get("body"), head_sha):
+                login = ((rv.get("user") or {}).get("login")) or "?"
+                attested_by.append(f"attestation in review body by {login} names this head")
+        for cm in comments:
+            if isinstance(cm, dict) and attestation_match(cm.get("body"), head_sha):
+                login = ((cm.get("user") or {}).get("login")) or "?"
+                attested_by.append(f"attestation in comment by {login} names this head")
+        if attested_by:
+            evidence.extend(attested_by)
+        else:
+            evidence.append(
+                f"attestation at head {head_sha[:10]}: ABSENT (no body carries the "
+                f"'{ATTESTATION_MARKER}' marker naming this head)")
+        if not reviews and not users:
+            evidence.append("no review submitted and none requested — the "
+                            "attestation form needs the review state too")
+        return bool(attested_by) and bool(reviews or users), evidence
+
 
 _SLUG_PART = re.compile(r"^[\w.-]+$")
 
@@ -537,13 +669,17 @@ def summarize_pull(pr: dict) -> str:
 
 
 __all__ = [
+    "ATTESTATION_MARKER",
     "MIGRATION_FIELDS",
     "NO_SECTION",
     "NO_STEPS",
     "GitHub",
     "PipelineError",
+    "attestation_match",
     "check_rollback_section",
     "commit_sha",
+    "is_no_ci_repo",
+    "no_ci_repos",
     "resolve_repo",
     "rollback_section",
     "summarize_pull",

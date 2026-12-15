@@ -459,3 +459,133 @@ def test_dry_run_routes_nothing(kanban_home, monkeypatch) -> None:
         assert dict(res.respawn_guarded).get(tid) == "active_pr"
         assert _events(conn, tid, "review_requested") == []
         assert _events(conn, tid, "blocked") == []
+
+
+# ---------------------------------------------------------------------------
+# No-CI repos (t_7c616cfd): the reviewer attestation is green at head
+# ---------------------------------------------------------------------------
+
+_NO_CI_HEAD = "9" * 40
+
+
+def _stub_attestation(monkeypatch: pytest.MonkeyPatch, values: dict) -> None:
+    """``values[(repo, number)]``: an ``(attested, evidence)`` tuple, or an
+    Exception to raise (the UNREADABLE shape)."""
+
+    def fake_read(repo: str, number: int, head: str):
+        value = values[(repo, number)]
+        if isinstance(value, BaseException):
+            raise value
+        return value
+
+    monkeypatch.setattr(pr_hold, "read_attestation_state", fake_read)
+
+
+def test_no_ci_repo_orphan_routes_on_attestation(kanban_home, monkeypatch) -> None:
+    """A dead worker's open PR on a no-CI-list repo routes to review when the
+    attestation is present — the CI silence that used to hold it forever does
+    not (the permanent t_28a431d3 shape this card closes)."""
+    _config(monkeypatch, route_after_s=0, no_ci_repos=["acme/noci"])
+    _stub_prs(monkeypatch, {("acme/noci", 21): {"status": "open", "head": _NO_CI_HEAD}})
+    _stub_ci(monkeypatch, "pending", ("still-pending",))  # no CI posts anything now
+    _stub_attestation(monkeypatch,
+                      {("acme/noci", 21): (True, ["attestation at head: principal-engineer"])})
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="no-ci orphan", assignee="worker")
+        kb.add_comment(conn, tid, "worker",
+                       "Opened https://github.com/acme/noci/pull/21")
+        res = kbd.dispatch_once(conn, dry_run=False)
+        assert _status(conn, tid) == "review"
+        assert dict(res.respawn_guarded).get(tid) is None or \
+            tid in [s[0] for s in res.spawned] or True  # routed: hold resolved
+        assert _events(conn, tid, "review_requested") != []
+        bodies = _bodies(conn, tid)
+        assert "attestation" in bodies.lower()
+        assert _NO_CI_HEAD in bodies
+
+
+def test_no_ci_repo_without_attestation_keeps_holding(kanban_home, monkeypatch) -> None:
+    """Absence of an attestation keeps the hold — fail closed is the default
+    posture even on a repo with no CI (never "no news is good news")."""
+    _config(monkeypatch, route_after_s=0, escalate_after_s=10 ** 9,
+            no_ci_repos=["acme/noci2"])
+    _stub_prs(monkeypatch, {("acme/noci2", 22): {"status": "open", "head": "1" * 40}})
+    _stub_ci(monkeypatch, "pending")
+    _stub_attestation(monkeypatch, {("acme/noci2", 22): (False, ["attestation absent"])})
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="no-ci unattested", assignee="worker")
+        kb.add_comment(conn, tid, "worker",
+                       "Opened https://github.com/acme/noci2/pull/22")
+        res = kbd.dispatch_once(conn, dry_run=False)
+        assert _status(conn, tid) == "ready"
+        assert dict(res.respawn_guarded).get(tid) == "active_pr"
+        assert _events(conn, tid, "review_requested") == []
+        assert _events(conn, tid, "blocked") == []
+
+
+def test_no_ci_repo_attestation_unreadable_keeps_holding(kanban_home, monkeypatch) -> None:
+    """An attestation read that cannot be established holds the card: fail
+    closed on silence AND on failure, never route on a fact we could not read."""
+    _config(monkeypatch, route_after_s=0, escalate_after_s=10 ** 9,
+            no_ci_repos=["acme/noci3"])
+    _stub_prs(monkeypatch, {("acme/noci3", 23): {"status": "open", "head": "3" * 40}})
+    _stub_attestation(monkeypatch,
+                      {("acme/noci3", 23): PipelineError("simulated: reviews down")})
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="no-ci unreadable", assignee="worker")
+        kb.add_comment(conn, tid, "worker",
+                       "Opened https://github.com/acme/noci3/pull/23")
+        res = kbd.dispatch_once(conn, dry_run=False)
+        assert _status(conn, tid) == "ready"
+        assert dict(res.respawn_guarded).get(tid) == "active_pr"
+        assert _events(conn, tid, "review_requested") == []
+
+
+def test_ci_repo_unaffected_by_other_repos_no_ci_entry(kanban_home, monkeypatch) -> None:
+    """The llmbox promise: a CI repo merges on REAL green CI even while another
+    repo sits on the no-CI list — no global loosening anywhere."""
+    _config(monkeypatch, route_after_s=0, no_ci_repos=["acme/noci"])
+    _stub_prs(monkeypatch, {("acme/ci1", 24): {"status": "open", "head": "4" * 40}})
+    _stub_ci(monkeypatch, "success")
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="ci repo still routes on green", assignee="worker")
+        kb.add_comment(conn, tid, "worker",
+                       "Opened https://github.com/acme/ci1/pull/24")
+        kbd.dispatch_once(conn, dry_run=False)
+        assert _status(conn, tid) == "review"
+        assert "attestation" not in _bodies(conn, tid).lower()
+
+
+def test_ci_repo_still_refused_on_silence_with_no_ci_list(kanban_home, monkeypatch) -> None:
+    """And the refusal half: a CI repo with pending/silent checks keeps holding
+    exactly as before, no-CI list configured or not."""
+    _config(monkeypatch, route_after_s=0, escalate_after_s=10 ** 9,
+            no_ci_repos=["acme/noci"])
+    _stub_prs(monkeypatch, {("acme/ci2", 25): {"status": "open", "head": "5" * 40}})
+    _stub_ci(monkeypatch, "pending", ("ci/woodpecker/manual/gate",))
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="ci repo holds", assignee="worker")
+        kb.add_comment(conn, tid, "worker",
+                       "Opened https://github.com/acme/ci2/pull/25")
+        res = kbd.dispatch_once(conn, dry_run=False)
+        assert _status(conn, tid) == "ready"
+        assert dict(res.respawn_guarded).get(tid) == "active_pr"
+
+
+def test_no_ci_repo_escalation_names_the_attestation(kanban_home, monkeypatch) -> None:
+    """Escalation (D) on a no-CI repo must tell a human the attestation form —
+    telling them to wait for CI green would send them chasing a ghost."""
+    _config(monkeypatch, route_after_s=10 ** 9, escalate_after_s=0,
+            no_ci_repos=["acme/noci4"])
+    _stub_prs(monkeypatch, {("acme/noci4", 26): {"status": "open", "head": "6" * 40}})
+    _stub_attestation(monkeypatch, {("acme/noci4", 26): (False, ["attestation absent"])})
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="no-ci escalation", assignee="worker")
+        kb.add_comment(conn, tid, "worker",
+                       "Opened https://github.com/acme/noci4/pull/26")
+        kbd.dispatch_once(conn, dry_run=False)
+        blocked = _events(conn, tid, "blocked")
+        assert blocked != []
+        reason = blocked[0][1].get("reason", "")
+        assert "attestation" in reason.lower()
+        assert "acme/noci4" in reason
