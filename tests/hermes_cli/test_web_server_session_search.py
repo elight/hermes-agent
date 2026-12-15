@@ -1,4 +1,5 @@
 import asyncio
+import time
 from dataclasses import fields as _fields
 from types import SimpleNamespace
 
@@ -455,3 +456,32 @@ def test_search_caps_results_at_limit_across_lanes(monkeypatch):
 
     assert [r["session_id"] for r in response["results"]] == ["C"]
     assert response["truncated"] is False
+
+
+def test_lineage_roots_midchain_cycle_roots_at_revisited_ancestor():
+    """Pin the batched walk's cycle answer for X -> A -> B -> A (t_1f8bfc8c).
+
+    Rotation always stamps a child's ``started_at`` strictly after its parent's
+    ``ended_at``, so mutual compression edges require every boundary timestamp
+    equal — data only corruption produces. This fixture builds exactly that
+    (A.started = B.ended = B.started = A.ended), so it exercises the walk's
+    cycle guard. The batched walk roots X at the revisited ancestor (A); the
+    pre-batch per-hop walk (base 0eaf5d6146d, nested ``compression_root``)
+    instead answered the id it started from (X). The pin is on the NEW
+    behaviour: deterministic answer, natural termination (``complete`` True,
+    no ``_ROOT_WALK_CAP`` cut) on corrupt data.
+    """
+    t = 1000.0
+    rows = {
+        "X": _record(session_id="X", parent_session_id="A", started_at=t),
+        "A": _record(session_id="A", parent_session_id="B", started_at=t,
+                     ended_at=t, end_reason="compression"),
+        "B": _record(session_id="B", parent_session_id="A", started_at=t,
+                     ended_at=t, end_reason="compression"),
+    }
+    store = SimpleNamespace(sessions=SimpleNamespace(get=rows.get))
+
+    roots, complete = _rt_sessions._lineage_roots(store, ["X"], time.monotonic() + 30)
+
+    assert complete is True  # the visited guard ends the walk; no budget/cap cut
+    assert roots == {"X": "A"}  # revisited ancestor — NOT the start id the old walk gave
