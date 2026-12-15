@@ -18,6 +18,22 @@ earlier history.
 
 ### Fixed
 
+- **Dashboard cron list: the `/api/cron/jobs` poll path got ~16x cheaper
+  in-process and no longer re-reads every profile's `jobs.json` on every
+  poll.** The all-profiles list re-read every installed profile's cron store
+  on every poll (~6.5 polls/min fleet-wide; 19 profiles / 120 jobs measured
+  489–718 ms of pure compute per sweep on the fleet host, 3.0 s mean / 9.2 s
+  p95 in service behind the gateway, ~7 % of fleet service time). Each
+  profile's list slice is now served from the shared dashboard response
+  cache: a write this process made (create/update/pause/resume/remove/cancel/
+  fire-failure) drops that profile's slice so the dashboard sees its own edit
+  on the next poll; out-of-band writes (scheduler fires, the CLI) are seen the
+  next poll once `jobs.json` settles; the ticker-heartbeat age in the list is
+  still re-read on every poll, so the "scheduler stopped ticking" diagnostic
+  never serves a stale age. The shared kill switch `HERMES_SESSION_LIST_
+  CACHE_TTL_S=0` disables this fold along with the session-list siblings; the
+  180 s TTL bounds same-tick write visibility and is a backstop, not the
+  freshness design. (Card `t_e6386ba6`; issue 8989.)
 - **Desktop: a watched kanban worker chat opens as a read-only transcript
   instead of a "Couldn't open this session" retry storm.** While the board's
   dispatcher runs a worker chat, the server refuses to open that chat as a

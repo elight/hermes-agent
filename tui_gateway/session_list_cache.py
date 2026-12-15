@@ -673,9 +673,21 @@ API_SESSIONS = ResponseCache()
 # scan lands on one background leg per key.
 SIDEBAR = ResponseCache()
 SIDEBAR_SLICES = ResponseCache(max_entries=_MAX_PROFILE_ROWS_ENTRIES)
+# GET /api/cron/jobs (t_e6386ba6, card 8989): per-profile RAW job records — the
+# assembled all-profiles answer is merged per request from these slices. Freshness
+# gate is the profile's ``cron/jobs.json`` file signature: unlike state.db it is a
+# small store rewritten only when a job changes, so a settled matching signature
+# really is proof nothing moved (the deliberate exception to the "never gate on a
+# file signature" rule above). A SETTLED out-of-band write is visible the next poll
+# (the stat proves the move); a racy-window write and audit drift are bounded by
+# TTL. In-process cron mutations bust the owning home (:func:`bust_profile_cron_jobs`)
+# and are visible on the next poll. The ticker-heartbeat age is deliberately NOT part
+# of the payload — the route re-reads that marker every poll, so a cached age can
+# never fake ticker liveness.
+CRON_JOBS = ResponseCache(max_entries=_MAX_PROFILE_ROWS_ENTRIES)
 
 _ALL = (PROJECTS_TREE, PROFILES_SESSIONS, PROFILES_SESSION_ROWS, API_SESSIONS,
-        SIDEBAR, SIDEBAR_SLICES)
+        SIDEBAR, SIDEBAR_SLICES, CRON_JOBS)
 
 
 def reset() -> None:
@@ -713,3 +725,18 @@ def bust_profile_tree(profile_home) -> None:
         PROJECTS_TREE.bust(spelling)
         SIDEBAR_SLICES.bust(spelling)
     SIDEBAR.clear()
+
+
+def bust_profile_cron_jobs(profile_home) -> None:
+    """Write-side invalidation for the cron job list (t_e6386ba6) after a cron
+    mutation THIS process committed through ``web_server_cron._call_cron_for_profile``
+    (create/update/pause/resume/remove/cancel/fire-failure): the dashboard's own
+    write must show on the NEXT poll, read-after-write, exactly as
+    :func:`bust_profile_tree` promises for pins.
+
+    Per-profile keys only — the ``?profile=all`` answer is merged per request from
+    these slices, so no assembled entry exists to clear. Both home spellings busted
+    for the same one-``resolve()`` reason as :func:`bust_profile_tree`."""
+    path = Path(profile_home)
+    for spelling in dict.fromkeys((str(path), str(path.resolve()))):
+        CRON_JOBS.bust(spelling)
