@@ -199,6 +199,7 @@ def scope_oom_killed_journal(unit: str) -> bool:
             # small tail window (t_f96e9788 review nit). ``--output=cat`` keeps
             # 200 lines cheap, and this runs only after a death-shaped exit code.
             ["journalctl", "--user", "-u", unit, "-n", "200", "--no-pager", "--output=cat"],
+            stdin=subprocess.DEVNULL,  # house rule: no child inherits our TTY stdin
             capture_output=True, text=True, timeout=5, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return False
