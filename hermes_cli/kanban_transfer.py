@@ -71,9 +71,9 @@ def _snapshot_db(source: Path, target: Path) -> None:
     if not source.is_file():
         raise FileNotFoundError(f"no board database at {source}")
     from sqlite_support import read_only_db_uri
-    with contextlib.closing(sqlite3.connect(read_only_db_uri(source), uri=True)) as src, \
-            contextlib.closing(sqlite3.connect(str(target))) as dst:
-        src.backup(dst)
+    with contextlib.closing(sqlite3.connect(read_only_db_uri(source), uri=True)) as src:  # health: allow HX015 -- kanban board db, not the session store
+        with contextlib.closing(sqlite3.connect(str(target))) as dst:
+            src.backup(dst)
 
 
 def _scrub_local_state(conn: sqlite3.Connection) -> None:
