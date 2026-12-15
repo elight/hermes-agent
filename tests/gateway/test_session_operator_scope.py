@@ -47,8 +47,11 @@ async def test_operators_share_local_sessions_without_reassigning_receipts(tmp_p
         await mutate_session(authority, peer, ref, edit)
         assert resolve_titled_session(authority, peer, 'Bot Chat') == ref
         assert _profiles(authority, peer, tmp_path, {})['profiles'][0]['canonical_session']['id'] == ref.session_id
-        with pytest.raises(AuthorityRefusal, match='revision_conflict'):
-            await mutate_session(authority, peer, ref, {**edit, 'request_id': 'stale'})
+        # t_4b7c3a01: the peer's stale rename commits (the sidebar family is exempt from the
+        # revision fence) — sharing proves itself by ownership never being reassigned: the row
+        # still belongs to its creator, whoever toggled a flag last.
+        await mutate_session(authority, peer, ref, {**edit, 'request_id': 'stale'})
+        assert authority.sessions[ref.session_id].source.user_id == owner.subject
         with pytest.raises(AuthorityRefusal, match='stale_generation'):
             await authority.interrupt(peer, ref, -1)
         for actor in (owner, peer):

@@ -75,6 +75,9 @@ _DEFAULT_GATED_ROUTES = (
 LANE_SIZE = env_int("HERMES_FANOUT_LANE_SIZE", 8)
 QUEUE_CAP = env_int("HERMES_FANOUT_LANE_QUEUE", 16)
 WARN_S = env_float("HERMES_FANOUT_LANE_WARN_S", 5.0)
+# ASGI scope key carrying this request's lane-admission wait in ms (set on admit,
+# read by the perf middleware's finish_http — card t_e93030ef).
+LANE_WAIT_SCOPE_KEY = "hermes....t_ms"
 RETRY_AFTER_S = env_int("HERMES_FANOUT_LANE_RETRY_AFTER_S", 2)
 
 # health: allow HX002, HX005 -- operator saturation valves mirroring HERMES_PROFILE_SCAN_* (this lane pairs with that pool; the kill switch must be settable via the unit's Environment= before config resolution, and works with a broken config; numeric settings, not secrets, and HERMES_FANOUT_LANE_ROUTES overrides the gated path set). Knobs parse at import but are read at CALL time as module attributes (the documented test/operator seam mirroring profile_scan_pool); a launch-profile-pinned number is what an admission gate needs — mid-flight size changes would make the queue math unsound.
@@ -260,6 +263,11 @@ class FanoutLaneMiddleware:
             _warn("slow-wait",
                   "fan-out lane wait %.1fs for %s (in_flight=%d queued=%d size=%d)",
                   waited, scope["path"], snap["in_flight"], snap["queued"], snap["size"])
+        # t_e93030ef: the perf middleware reads this after downstream returns and
+        # lands it on the exchange record (lane_wait_ms). The WARN_S line above
+        # only fires past 5 s — the whole 2026-12-14 sidebar tail sat UNDER it,
+        # which is exactly why the per-op number has to exist.
+        scope[LANE_WAIT_SCOPE_KEY] = round(waited * 1000.0, 3)
         try:
             await self.app(scope, receive, send)
         finally:

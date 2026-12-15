@@ -219,7 +219,7 @@ app = FastAPI(title="Hermes Agent", version=get_version_info().base_version, lif
 # (RCA t_12bfd89c: 95 minutes of full stall, zero journal lines). Added FIRST =
 # innermost: the auth gates run first (unauthenticated floods cannot occupy queue
 # seats), the lane gate runs last before route dispatch.
-from hermes_cli.fanout_lane import FanoutLaneMiddleware
+from hermes_cli.fanout_lane import FanoutLaneMiddleware, LANE_WAIT_SCOPE_KEY
 
 app.add_middleware(FanoutLaneMiddleware)
 
@@ -604,12 +604,19 @@ async def _perf_telemetry_middleware(request: Request, call_next):
     # below answer to the same id; the finally keeps a keep-alive task clean.
     rid_token = perf_telemetry.begin_request(proto="http", surface="dashboard",
                                              op=perf_telemetry.normalize_op(path), conn=conn)
+    # Dispatch stamps (card t_e93030ef): the holder rides the SAME context copy the
+    # worker thread gets, so a route that calls perf_telemetry.note_handler_start()
+    # hands back its handler-start; finish_http splits the leg into wait vs run and
+    # adds the lane-admission slice the fan-out gate leaves on the scope. Routes
+    # that do not stamp produce nothing.
+    dispatch_token = perf_telemetry.bind_dispatch(t0)
     try:
         try:
             response = await call_next(request)
         except Exception:
             perf_telemetry.finish_http(t0, surface="dashboard", path=path, route=route,
-                                       conn=conn, status="error")
+                                       conn=conn, status="error",
+                                       lane_wait_ms=request.scope.get(LANE_WAIT_SCOPE_KEY))
             raise
         # call_next hands back Starlette's _StreamingResponse wrapper whose media_type attribute is
         # None — the content-type header is the only truth about an SSE lane through BaseHTTPMiddleware.
@@ -620,10 +627,12 @@ async def _perf_telemetry_middleware(request: Request, call_next):
         perf_telemetry.finish_http(t0, surface="dashboard", path=path, route=route, conn=conn,
                                    status=response.status_code,
                                    streaming=response.headers.get("content-type", "").startswith("text/event-stream"),
-                                   long_poll=long_poll)
+                                   long_poll=long_poll,
+                                   lane_wait_ms=request.scope.get(LANE_WAIT_SCOPE_KEY))
         return response
     finally:
         perf_telemetry.end_request(rid_token)
+        perf_telemetry.reset_dispatch(dispatch_token)
 
 
 def _is_trusted_local_origin(origin: str) -> bool:

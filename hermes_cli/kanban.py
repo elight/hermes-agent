@@ -722,6 +722,11 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
     # dead config for the embedded dispatcher; kanban.max_in_flight_per_profile
     # is only read by the kanban-one-card plugin).
     caps = _dispatch_cap_lines(home_cfg)
+    # t_efa01e15: shared-workspace scan junk and silent "unknown" deferrals.
+    # A month of workspaces kept forever hid in WARNING lines nobody reads;
+    # the hygiene report makes it a named, per-board signal on this command.
+    from hermes_cli import kanban_db_workspace as kbw
+    hygiene = kbw.board_db_hygiene_report()
 
     if getattr(args, "json", False):
         # Per-task rows unchanged; the home-scope allowlist rides as a trailing row
@@ -729,11 +734,14 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
         _print_json([{"task_id": tid, **meta.get(tid, {}), "diagnostics": [d.to_dict() for d in dl]}
                      for tid, dl in diags_by_task.items()]
                     + [{"task_id": None, "dispatch_profiles": allowlist,
-                        "dispatch_caps": caps, "diagnostics": []}])
+                        "dispatch_caps": caps, "workspace_recycling": hygiene,
+                        "diagnostics": []}])
         return 0
 
     print(f"kanban.dispatch_profiles: {allowlist}")
     for line in caps:
+        print(line)
+    for line in kbw.render_hygiene_lines(hygiene):
         print(line)
     if not diags_by_task:
         print("No active diagnostics on this board.")
