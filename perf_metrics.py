@@ -148,6 +148,12 @@ _STREAM_TTFB: dict[tuple, list] = {}
 _STREAM_TOTAL: dict[tuple, list] = {}
 _STREAM_FRAMES: dict[tuple, list] = {}
 _EVENTS: dict[tuple, int] = {}
+# Rejected model calls: a non-retryable 4xx the provider returned for THIS request shape
+# (t_2accb7a2 — the 2026-12-12 reasoning-effort 400 storm was invisible on the dash, and
+# an hour of log-diving found it). op is ``<provider>/<model>`` (the provider path), the
+# increment is one per rejected model call, and status_class is always ``error`` (the
+# family only counts rejections). Folded under the same op-cap law as every other family.
+_LLM_REJECTIONS: dict[tuple, int] = {}
 # op -> total observations across every family (excludes UNMATCHED); the eviction
 # ranking for the fold. Kept alongside the families under the one lock.
 _OP_TOTALS: dict[str, int] = {}
@@ -238,6 +244,30 @@ def observe(*, kind: str, proto: str, surface: str, op: str, ms=None, status=Non
         _FAILED += 1
 
 
+def note_llm_rejection(*, provider: str, model: str, status) -> None:
+    """One model call the provider rejected outright: a NON-retryable 4xx for the exact
+    request shape (t_2accb7a2). Bumped from ``agent.turn_api_error`` right after
+    classification, so a storm of identical rejected requests reads as a spike on
+    ``hermes_perf_llm_rejections_total`` instead of an hour of log-diving.
+
+    Deliberately NOT in ``observe()``'s closed kind vocabulary: that function is the
+    perf_telemetry dispatch mirror; this is a different producer (the agent loop). The
+    label vocabulary and the op-cap fold law are shared, unchanged. Never raises."""
+    global _FAILED
+    try:
+        op = f"{str(provider or 'unknown').strip()[:48] or 'unknown'}/{str(model or '?').strip()[:48] or '?'}"
+        with _LOCK:
+            _admit_op_locked(op)
+            key = ("http", "provider", op, "error")
+            _LLM_REJECTIONS[key] = _LLM_REJECTIONS.get(key, 0) + 1
+            if op != UNMATCHED:
+                _OP_TOTALS[op] = _OP_TOTALS.get(op, 0) + 1
+        if not _writer_started:
+            start_writer()
+    except Exception:  # health: allow BLE001 -- same boundary: a metric must never fail the turn it measures
+        _FAILED += 1
+
+
 def _bump_locked(table: dict, key: tuple, buckets: tuple, op: str, value: float) -> None:
     """Histogram bump, LOCK HELD. Admits ``op`` first (the fold may rewrite keys).
 
@@ -295,6 +325,9 @@ def _fold_op_into_unmatched_locked(victim: str) -> None:
     for key in [k for k in _EVENTS if k[2] == victim]:
         fold_key = key[:2] + (UNMATCHED,)
         _EVENTS[fold_key] = _EVENTS.get(fold_key, 0) + _EVENTS.pop(key)
+    for key in [k for k in _LLM_REJECTIONS if k[2] == victim]:
+        fold_key = key[:2] + (UNMATCHED,) + key[3:]
+        _LLM_REJECTIONS[fold_key] = _LLM_REJECTIONS.get(fold_key, 0) + _LLM_REJECTIONS.pop(key)
 
 
 # ── exposition ───────────────────────────────────────────────────────────────
@@ -373,6 +406,15 @@ def render() -> str:
                             for name, value in zip(("proto", "surface", "op", "proc"),
                                                    key + (proc,)))
             out.append(f"hermes_perf_events_total{{{base}}} {_EVENTS[key]}")
+        out.append("# HELP hermes_perf_llm_rejections_total Non-retryable 4xx model-call "
+                   "rejections per provider path (op=<provider>/<model>) — t_2accb7a2: the "
+                   "next invalid-request storm is a spike here, not an hour of log-diving.")
+        out.append("# TYPE hermes_perf_llm_rejections_total counter")
+        for key in sorted(_LLM_REJECTIONS):
+            base = ",".join(f'{name}="{_esc(value)}"'
+                            for name, value in zip(("proto", "surface", "op", "status_class", "proc"),
+                                                   key + (proc,)))
+            out.append(f"hermes_perf_llm_rejections_total{{{base}}} {_LLM_REJECTIONS[key]}")
         out.append("# HELP hermes_perf_metrics_last_write_timestamp_seconds Unix time of "
                    "this process's last textfile write. Going STALE means the writer died — "
                    "a different failure than 'flat traffic' (hermes_gateway_cgroup_metrics_"
@@ -576,6 +618,7 @@ def reset() -> None:
                       _STREAM_FRAMES):
             table.clear()
         _EVENTS.clear()
+        _LLM_REJECTIONS.clear()
         _OP_TOTALS.clear()
         _FAILED = _FOLDED_OPS = _WRITE_FAILED = 0
         _fold_warned = False

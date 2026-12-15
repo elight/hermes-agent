@@ -130,6 +130,21 @@ def handle_api_error(
         base_url=str(getattr(agent, "base_url", "") or ""),
         api_key=getattr(agent, "api_key", None),
     )
+    # Rejected-request metric (t_2accb7a2): a NON-retryable 4xx is the provider refusing
+    # this exact request shape — the shape a retry loop must never re-send. Counting it per
+    # provider path puts the next 400-storm on the hermes-agent perf dash as a spike. The
+    # reasoning-rung reasons are counted too: the classifier marks them retryable because a
+    # repair exists, but the endpoint still rejected the request shape that was sent.
+    try:
+        _status_class = int(getattr(classified, "status_code", None) or status_code or 0)
+        if 400 <= _status_class < 500 and (
+                not classified.retryable
+                or classified.reason is FailoverReason.reasoning_mandatory):
+            from perf_metrics import note_llm_rejection
+            note_llm_rejection(provider=getattr(agent, "provider", "") or "",
+                               model=getattr(agent, "model", "") or "", status=_status_class)
+    except Exception:  # health: allow BLE001 -- metrics must never steer the recovery path
+        logger.debug("llm-rejection metric bump failed", exc_info=True)
     logger.debug(
         "Error classified: reason=%s status=%s retryable=%s compress=%s rotate=%s fallback=%s",
         classified.reason.value, classified.status_code,

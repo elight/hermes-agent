@@ -54,3 +54,14 @@ def _fast_retry_backoff(request, monkeypatch):
     # server-error retries don't burn real wall-clock seconds.
     from agent import retry_utils as _retry_utils
     monkeypatch.setattr(_retry_utils, "jittered_backoff", lambda *a, **k: 0.0)
+
+
+@pytest.fixture(autouse=True)
+def _reset_effort_rejection_memo():
+    """Isolate the process-wide reasoning-effort storm cooldown (t_2accb7a2) between tests:
+    it is global by design (one gateway process), so rejections counted in one test must not
+    arm a cooldown that suppresses the same (route, effort) shape in the next."""
+    from agent.route_verdicts import reset_route_effort_memo
+    reset_route_effort_memo()
+    yield
+    reset_route_effort_memo()
