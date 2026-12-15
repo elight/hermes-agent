@@ -27,6 +27,21 @@ Message traffic NEVER touches this file: membership/identity transactions declar
 their ids inside the transaction (``note_list_mutation``) and only the FIRST message of
 a session qualifies; a 500-message burst leaves the gate stat byte-identical.
 
+Push, not TTL (Evan, 2026-12-14, t_b7739a48): every tap ALSO lands a row in a second
+table in the SAME transaction::
+
+    events(session_id TEXT PRIMARY KEY, rev INTEGER NOT NULL, ts INTEGER NOT NULL)
+
+``deltas`` is a read+clear queue with exactly ONE consumer (the cache gate); a push
+fan-out that consumed from it would starve the gate. ``events`` is the non-destructive
+push queue: the gateway's change watcher reads it by revision cursor (SELECT only) and
+broadcasts one ``session.changed`` event per row, so a delete in one client drops the
+row in every connected client without waiting for any poll. One mutation = one ``rev``
+(``MAX(rev)+1``, monotonic because every writer transaction serialises on this tiny
+DB); a session re-touched keeps ONE latest-wins row. Pruning never drops the newest
+row, so ``rev`` never regresses. The consume/truncate paths below touch ``deltas``
+only — the two consumers share the writer transaction, never each other's queue.
+
 Why journal_mode=DELETE (measured on sqlite 3.46, 2026-12-11): a WAL-mode deltas DB
 does NOT move the main file's mtime/size on commit (the commit lands in ``-wal``; the
 main file only moves at checkpoint), so the stat gate would be blind exactly when it
@@ -55,6 +70,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 import threading
+import time
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -76,7 +92,15 @@ _WRITER_BUSY_TIMEOUT_MS = 1000
 # damage). OFF keeps writer latency at a pure page-cache write.
 _WRITER_SYNCHRONOUS = "OFF"
 
-_SCHEMA_SQL = "CREATE TABLE IF NOT EXISTS deltas(session_id TEXT PRIMARY KEY)"
+_SCHEMA_SQL = (
+    "CREATE TABLE IF NOT EXISTS deltas(session_id TEXT PRIMARY KEY)",
+    # Push queue (t_b7739a48): one latest-wins row per session touched, bumped to a
+    # fresh revision per mutation. Read by cursor, never cleared by the cache gate;
+    # pruning keeps the newest row so MAX(rev) — the revision anchor — never moves
+    # backwards, across restarts included (the counter IS this table).
+    "CREATE TABLE IF NOT EXISTS events(session_id TEXT PRIMARY KEY, rev INTEGER NOT NULL,"
+    " ts INTEGER NOT NULL)",
+)
 
 # Per-process writer handles, keyed by resolved deltas path. Writers are every
 # process that mutates sessions (gateway, workers, cron, ACP, CLI, housekeeping);
@@ -116,7 +140,8 @@ def _connect(deltas_path: Path, *, write: bool) -> sqlite3.Connection:
             else "PRAGMA synchronous=NORMAL"
         )
         conn.execute(f"PRAGMA busy_timeout={_WRITER_BUSY_TIMEOUT_MS}")
-        conn.execute(_SCHEMA_SQL)
+        for statement in _SCHEMA_SQL:
+            conn.execute(statement)
     except BaseException:
         conn.close()
         raise
@@ -235,15 +260,28 @@ def _take_writer(
 def _tap_once(
     entry: _WriterHandle, rows: list[tuple[str]]
 ) -> tuple[str, Optional[sqlite3.Error]]:
-    """One INSERT-OR-IGNORE + commit against a writer handle, serialised by the
-    handle lock. Outcomes: ``ok`` (committed), ``stale`` (the connection was
-    closed under us by an evict race — reopen and re-drive; NOT file damage),
-    ``drop`` (busy/locked — tombstone dropped, the TTL backstop bounds it),
-    ``damage`` (caller discards and recreates)."""
+    """One tap: INSERT-OR-IGNORE the tombstones AND land the push-queue event rows at
+    one fresh revision, committed together, serialised by the handle lock. Outcomes:
+    ``ok`` (committed), ``stale`` (the connection was closed under us by an evict
+    race — reopen and re-drive; NOT file damage), ``drop`` (busy/locked — tombstone
+    dropped, the TTL backstop bounds it), ``damage`` (caller discards and recreates).
+
+    The revision rides the ``events`` table (t_b7739a48): ``MAX(rev)+1`` read AFTER
+    the deltas INSERT runs inside the open write transaction, so writers serialise
+    on the DB lock and every mutation gets a unique, monotonic revision — the fence
+    a late client snapshot is judged against."""
     with entry.lock:
         try:
             entry.conn.executemany(
                 "INSERT OR IGNORE INTO deltas(session_id) VALUES (?)", rows
+            )
+            rev = entry.conn.execute(
+                "SELECT COALESCE(MAX(rev), 0) + 1 FROM events"
+            ).fetchone()[0]
+            now_ns = time.time_ns()
+            entry.conn.executemany(
+                "INSERT OR REPLACE INTO events(session_id, rev, ts) VALUES (?, ?, ?)",
+                [(sid, rev, now_ns) for (sid,) in rows],
             )
             entry.conn.commit()
             return "ok", None
@@ -406,6 +444,100 @@ def deltas_dirty(state_db_path: Path | str) -> Optional[bool]:
         try:
             conn.close()
         except Exception:  # health: allow BLE001 S110 -- probe result already decided; close of a disposable read handle is noise
+            pass
+
+
+def read_delta_events(
+    state_db_path: Path | str, after: tuple[int, str], limit: int
+) -> Optional[list[tuple[str, int]]]:
+    """``(session_id, rev)`` push-queue rows after the resume point ``(rev, sid)``,
+    oldest first (ties by session id, so the page order is total), at most ``limit``
+    — the push queue read for the gateway's client fan-out (t_b7739a48).
+
+    The resume point is the pair, not just the revision: one mutation = one revision
+    shared by every session it touched, so a LIMIT page that splits a revision must
+    still continue exactly where it stopped — no loss, no duplicate.
+
+    Non-destructive by law: this SELECTs only. The queue belongs to the watcher's own
+    cursor; the cache gate's :func:`consume_deltas` never sees this table. Returns
+    None (DEFERRED) on lock/busy or an unreadable file — a reader must never damage
+    the DB it watches, and there is nothing to repair here the writer's self-heal
+    would not fix on the next tap. The caller keeps its cursor and retries on the
+    next watch tick."""
+    try:
+        conn = _connect(deltas_path_for(state_db_path), write=False)
+    except sqlite3.Error:
+        return None
+    try:
+        after_rev, after_sid = after
+        return [
+            (row[0], row[1])
+            for row in conn.execute(
+                "SELECT session_id, rev FROM events"
+                " WHERE rev > ? OR (rev = ? AND session_id > ?)"
+                " ORDER BY rev, session_id LIMIT ?",
+                (after_rev, after_rev, after_sid, limit),
+            ).fetchall()
+        ]
+    except sqlite3.Error:
+        return None
+    finally:
+        try:
+            conn.close()
+        except Exception:  # health: allow BLE001 S110 -- read result already decided; close of a disposable handle is noise
+            pass
+
+
+def max_delta_event_rev(state_db_path: Path | str) -> Optional[int]:
+    """The newest revision in the push queue (0 when empty), or None when unreadable.
+    The watcher seeds a first-sighted profile's cursor here: events before a client
+    connect are the connect/resync full-list refresh's job, never replay material."""
+    try:
+        conn = _connect(deltas_path_for(state_db_path), write=False)
+    except sqlite3.Error:
+        return None
+    try:
+        return int(conn.execute("SELECT COALESCE(MAX(rev), 0) FROM events").fetchone()[0])
+    except sqlite3.Error:
+        return None
+    finally:
+        try:
+            conn.close()
+        except Exception:  # health: allow BLE001 S110 -- read result already decided; close of a disposable handle is noise
+            pass
+
+
+def prune_delta_events(
+    state_db_path: Path | str, *, up_to_rev: int, older_than_ns: int
+) -> None:
+    """Drop consumed, aged event rows: rev already passed by a watcher (``up_to_rev``),
+    older than the retention horizon, and NOT the newest row. Keeping the newest row
+    is the monotonicity anchor — ``rev`` is ``MAX(rev)+1``, so deleting the maximum
+    would let revisions rewind and a client cursor could skip events. Rows a lagging
+    watcher has not cursor-passed stay (its own reads are unaffected; a watcher that
+    lags past the horizon converges through the TTL backstop like a lost tombstone —
+    this queue is disposable state by the module law). Best-effort: any lock/error
+    defers the prune to the next pass, never raises."""
+    try:
+        conn = _connect(deltas_path_for(state_db_path), write=True)
+    except sqlite3.Error:
+        return
+    try:
+        conn.execute(
+            "DELETE FROM events WHERE rev <= ? AND ts < ?"
+            " AND rev < (SELECT COALESCE(MAX(rev), 0) FROM events)",
+            (up_to_rev, older_than_ns),
+        )
+        conn.commit()
+    except sqlite3.Error:
+        try:
+            conn.rollback()
+        except Exception:  # health: allow BLE001 S110 -- rollback best effort on the disposable deltas DB
+            pass
+    finally:
+        try:
+            conn.close()
+        except Exception:  # health: allow BLE001 S110 -- prune is best-effort; close of a fresh short-lived handle is noise
             pass
 
 
