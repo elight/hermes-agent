@@ -180,12 +180,13 @@ earlier history.
 - **35 tests that failed on a clean checkout of main now pass, and why
   CI kept saying green is on the record.** The PR gate
   (`.woodpecker/gate.yaml`) has no pytest step at all: its steps end in
-  `scripts/check`, and that is lint/health only (`_CHECKS` = guards,
-  diff-guards, ruff, health — scripts/check:128). The one full-suite
-  pipeline (`.woodpecker/nmm-suite.yaml`) runs solely on branch `nmm`,
-  and as of this merge every completed run from pipeline 711
-  (2026-12-10) on was a failure, cancel, or kill (84 runs enumerated
-  2026-12-09 through 2026-12-13: zero successes). The failures were
+  `scripts/check`, and that is lint/health only (the `_CHECKS` list
+  in scripts/check — guards, diff-guards, ruff, health). The one
+  full-suite pipeline (`.woodpecker/nmm-suite.yaml`) runs solely on
+  branch `nmm`, and at the lane's last enumeration (2026-12-15
+  18:12 UTC) every completed run from pipeline 711 (2026-12-10) on
+  was a failure, cancel, or kill (84 runs enumerated 2026-12-09
+  through 2026-12-13: zero successes). The failures were
   invisible, not new. All 35 were stale test code drifting from
   intentional production changes; the +64/-26 diff adds no skip, no
   marker, and no deadline. The biggest family — 28 reds across six
@@ -207,7 +208,7 @@ earlier history.
   contract has since grown. And one red was
   `tests/persistence_sqlite/test_logger_names.py` — correct to be
   red: `persistence/sqlite/deltas.py` logged under its own module
-  name while its 17 siblings under `persistence/sqlite` log under
+  name while its 18 siblings under `persistence/sqlite` log under
   `hermes_state`, so `hermes logs --component state` never showed it.
   It now logs under `hermes_state`, the only production line in the
   diff. All 35 re-verified green per-file at current main on
