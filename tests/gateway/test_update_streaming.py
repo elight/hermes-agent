@@ -356,6 +356,9 @@ class TestCmdUpdateGatewayMode:
         monkeypatch.setattr(main, "PROJECT_ROOT", root)
         # Isolate host/service phases; options, Git, stash and prompt dispatch stay real.
         monkeypatch.setattr(main, "_update_preflight_handled", lambda args: False)
+        # A faked checkout root != this venv's owning install: stub the retarget seam so it
+        # cannot re-exec pytest's argv onto the real CLI (t_8723b1b9, same as test_update_channel).
+        monkeypatch.setattr("hermes_cli.update_owning_install.retarget_to_owning_install", lambda _root: None)
         monkeypatch.setattr(main, "_install_hangup_protection", lambda **kw: None)
         monkeypatch.setattr(main, "_finalize_update_output", lambda state: None)
         monkeypatch.setattr(main, "_run_pre_update_backup", lambda args: None)

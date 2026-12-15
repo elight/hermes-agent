@@ -164,6 +164,10 @@ def _run_completion(tmp_path: Path, mode: str, *, sqlite: str | None = None) -> 
                      XDG_CONFIG_HOME=str(cell / "home/.config"), XDG_CACHE_HOME=str(cell / "home/.cache"),
                      XDG_STATE_HOME=str(cell / "home/.local/state"),
                      HERMES_GATEWAY_LOCK_DIR=str(cell / "home/.local/state/hermes/gateway-locks"))
+    # The child runs the cell's source tree on this interpreter on purpose — that is the
+    # documented opt-out of the owning-install retarget (see owning_install_root): the tree
+    # under test goes on PYTHONPATH, so the venv's owner cannot hijack the CLI under test.
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, [env.get("PYTHONPATH", ""), str(cell / "source")]))
     if sqlite is not None:
         payload = json.dumps({"base_prefix": sys.base_prefix, "executable": sys.executable,
                               "python_version": list(sys.version_info[:3]),

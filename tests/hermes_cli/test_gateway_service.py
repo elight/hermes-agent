@@ -2885,6 +2885,10 @@ class TestUnitAnchoredServiceIdentity:
         monkeypatch.setattr(gateway_cli, "_SYSTEM_UNIT_DIR", unit_dir)
         monkeypatch.setattr(os, "geteuid", lambda: 0)
         monkeypatch.setattr(hermes_constants, "_get_platform_default_hermes_home", lambda: root_home)
+        # Unit-name profile suffix derives from the ACTIVE profile home; under a harness HOME that is
+        # not a recorded default install, get_service_name() picks a -<hash> suffix and the base-named
+        # unit file reads as absent (t_8723b1b9: direwolf probe home). This test is about the sync.
+        monkeypatch.setattr(gateway_cli, "_profile_suffix", lambda: "")
         monkeypatch.delenv("HERMES_HOME", raising=False)
 
         pre_sync_name = gateway_cli.get_service_name()
