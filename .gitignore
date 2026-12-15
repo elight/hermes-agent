@@ -340,3 +340,4 @@ infografico/
 /pm/.lock.json.lock
 
 apps/desktop/.dist-build*
+# ci-observe probe marker (card t_9d1f0d20, throwaway; do not merge)
