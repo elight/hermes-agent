@@ -163,7 +163,12 @@ full suite on every new `nmm` commit") is live rather than intended.
 > leaves per-PR CI: `.woodpecker/gate.yaml` and `.woodpecker/nmm-suite.yaml`
 > are deleted (divergence ledger: `house-deleted` — re-adding them without a
 > new ruling fails the guard), and llmbox's poller dropped the repo from its
-> watch list (elight/llmbox PR #402). Everything in this section is the
+> watch list (elight/llmbox PR #402). Also dark with them: the drift leg —
+> `scripts/check_upstream_divergence.py --ci`, the ONLY runner of the
+> `house-deleted` pins, lived exclusively in the deleted gate step and
+> `scripts/check` has zero drift coverage, so nothing enforces those pins until
+> the drift leg is re-homed into `scripts/check` (carded t_8234ba65).
+> Everything in this section is the
 > historical design. Consequences that stay live: `check-ci` reads
 > commit statuses and finds none, so it reports `ci_ok_or_pending` forever —
 > silently, never a false card. The catchers for `nmm` regressions are now
@@ -281,8 +286,11 @@ the delete side wins, and the fork never restores Actions files (card
 
 A **clean re-add** of those paths (no text conflict) is not a conflict but is
 equally forbidden: the divergence ledger's `house-deleted` rows turn the
-Woodpecker divergence guard (`scripts/check_upstream_divergence.py`) red on any
-tree that tracks `.github/workflows/` or `.github/actions/` again. The
+divergence guard (`scripts/check_upstream_divergence.py`) red on any
+tree that tracks `.github/workflows/` or `.github/actions/` again — as of
+2026-12-15 that guard runs only when a person or cron invokes it, because its
+CI step was retired (banner above) and re-homing it into `scripts/check` is
+carded (t_8234ba65). The
 resolution is to delete the resurrected files — never to annotate the ledger row
 and ship. The kept `.github/` files (`CODEOWNERS`, issue/PR templates,
 `actionlint.yaml`, `blob-size-allowlist.txt`, `dependabot.yml`, `scripts/`)

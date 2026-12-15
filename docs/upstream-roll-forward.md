@@ -226,8 +226,10 @@ is Woodpecker, and a resurrected workflow file is a zombie-run factory (card
   the delete side wins, always. The fork never restores Actions files.
 * A **clean re-add** (upstream adds workflow/action files back with no text
   conflict) is *not* a conflict, but it is still forbidden. The divergence
-  ledger's `house-deleted` rows turn the Woodpecker divergence guard red on any
-  tree that tracks `.github/workflows/` or `.github/actions/` again. Resolve it
+  ledger's `house-deleted` rows turn the divergence guard red on any
+  tree that tracks `.github/workflows/` or `.github/actions/` again (since
+  2026-12-15 the guard runs only when invoked by hand — its CI step was
+  retired with per-PR CI; re-homing is carded as t_8234ba65). Resolve it
   by deleting the resurrected files — never by annotating the row and shipping.
 * The kept `.github/` files (`CODEOWNERS`, `ISSUE_TEMPLATE/`,
   `PULL_REQUEST_TEMPLATE.md`, `actionlint.yaml`, `blob-size-allowlist.txt`,

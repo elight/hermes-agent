@@ -24,7 +24,12 @@ and (b) reviewer-run targeted checks pass: `scripts/check` on the changed
 files, the diff's own test files, and their neighborhood, with the commands
 and result tails posted on the PR. The machinery (`deploy_gate`, the board's
 pr-hold, worker prompts) reads that attestation mechanically for repos listed
-in `kanban.pr_hold.no_ci_repos`; silence and absence still refuse. The
+in `kanban.pr_hold.no_ci_repos`; silence and absence still refuse. The GitHub
+leg is a marker tripwire — every fleet actor posts to GitHub as `elight` under
+shared auth, so the reader cannot prove WHO wrote an attesting body and instead
+names each hit's author login, artifact kind, and review state in the gate
+evidence for the reader to judge; the identity-bound gate is the board's
+VERDICT lane. The
 wording of record is the hermes-agent paragraph of the fleet
 `software-lifecycle` skill; this paragraph mirrors it — fix the skill first.
 
