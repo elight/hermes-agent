@@ -18,15 +18,16 @@ B — Route an orphaned PR to review. Hold older than ``route_after_s`` with the
     PR open and CI green at head: hand the card to review through the normal
     ``request_review`` kernel path, synthesized, with a hand-off comment naming
     the PR (``owner/repo#N``), the head sha and the CI state. Lane-aware
-    (t_624b33f2): a ``deployer_handoff`` with verdict ``go`` at/after the
-    newest PR comment means this is NOT an orphaned implementer — the ship
-    chain named a closer (the deployer seat) whose whole job is merging that
-    PR, and the hold's release condition (the merge) is the very event the
-    hold prevents. That card LIFTS so the dispatcher spawns the deployer.
-    Dispatcher hand-off prose carries no raw ``github.com/.../pull/`` URL,
-    ever: a URL in a comment re-arms the 24 h hold trigger, which is how the
-    original B comment re-held the card it had just resolved (the rule
-    ``_escalate`` already followed; B now follows it too).
+    (t_624b33f2): a card sitting in the deployer seat — PR #313's
+    ``_deployer_seat_active`` state, hand-off verdict ``go`` — is NOT an
+    orphaned implementer: the ship chain named a closer (the deployer seat)
+    whose whole job is merging that PR, and the hold's release condition (the
+    merge) is the very event the hold prevents. That card LIFTS so the
+    dispatcher spawns the deployer. Dispatcher hand-off prose carries no raw
+    ``github.com/.../pull/`` URL, ever: a URL in a comment re-arms the 24 h
+    hold trigger, which is how the original B comment re-held the card it had
+    just resolved (the rule ``_escalate`` already followed; B now follows it
+    too).
 D — Escalate when routing cannot happen. Hold older than ``escalate_after_s``
     with B's preconditions unmet (PR unreadable, CI red or pending):
     ``block_task(kind="needs_input")`` naming the PR, plus one ``heal_pr_hold``
@@ -272,30 +273,36 @@ def _hold_age_s(conn, task_id: str, since: int) -> int:
     return 0
 
 
-def _deployer_lane_lift(conn, task_id: str, since: int) -> bool:
-    """True when a ``deployer_handoff`` with verdict ``go`` is stamped at/after
-    ``since`` (the newest PR comment): the board's own lane record — the ship
-    chain named a closer (the deployer seat) whose whole job is merging that
-    PR — so this is no orphaned implementer.
+def _deployer_lane_lift(conn, task_id: str) -> bool:
+    """True while the card sits in the deployer seat AND the seat's hand-off
+    verdict reads ``go``: the ship chain named a closer whose whole job is
+    merging that PR, so this is no orphaned implementer.
 
-    Pure board read, no GitHub: it mirrors the guard's step-4 handoff
-    exception (the guard lifts the ready lane before this handler usually
-    ever runs; this is the same rule handler-side so a hand-off that lands
-    between the two reads, or a future direct caller, cannot misroute the
-    card). The payload verdict is re-read fail-closed toward the hold: only
-    ``go`` names a closer, and while the kernel stamps no other verdict into
-    this kind (refusals book ``deployer_handoff_refused``), a poison row must
-    read exactly like no row at all.
+    The seat test is PR #313's rule, read through
+    :func:`hermes_cli.kanban_db_respawn_guard._deployer_seat_active` — one
+    policy, one home (t_624b33f2 round-2 ruling: the state read keyed on event
+    ``id`` replaces this handler's round-1 timestamp comparison against the
+    newest PR comment; a hand-off followed by a seat-exit transition no longer
+    lifts). The module attribute is reached late-bound so tests that patch the
+    guard patch this read too. The verdict is re-read fail-closed toward the
+    hold: only ``go`` names a closer, and while the kernel stamps no other
+    verdict into this kind (refusals book ``deployer_handoff_refused``), a
+    poison row must read exactly like no hand-off at all — the card then stays
+    orphaned and B routes it to review, where a human sees it.
     """
     from hermes_cli import kanban_db as _kb
-    from hermes_cli.kanban_db_respawn_guard import _rows_since
+    from hermes_cli import kanban_db_respawn_guard as _guard
 
-    for _t, row in _rows_since(conn, "task_events", task_id, since,
-                               "AND kind = 'deployer_handoff'", cols=", payload"):
-        data = _kb._json_or(row["payload"], {})
-        if isinstance(data, dict) and data.get("verdict") == "go":
-            return True
-    return False
+    task = conn.execute("SELECT assignee FROM tasks WHERE id = ?",
+                        (task_id,)).fetchone()
+    if task is None or not _guard._deployer_seat_active(conn, task_id, task["assignee"]):
+        return False
+    seat = conn.execute(
+        "SELECT payload FROM task_events WHERE task_id = ? "
+        "AND kind = 'deployer_handoff' ORDER BY id DESC LIMIT 1",
+        (task_id,)).fetchone()
+    data = _kb._json_or(seat["payload"], {}) if seat is not None else None
+    return isinstance(data, dict) and data.get("verdict") == "go"
 
 
 # --- actions ------------------------------------------------------------------
@@ -435,7 +442,7 @@ def resolve_pr_hold(conn, task_id, *, dry_run: bool, board: Optional[str] = None
     # Lane check first: a pure board read, and a deployer verdict outranks a
     # PR state we cannot even read — the closer re-gates against GitHub
     # itself when it works (t_624b33f2; :func:`_deployer_lane_lift`).
-    deployer_go = _deployer_lane_lift(conn, task_id, newest_ts)
+    deployer_go = _deployer_lane_lift(conn, task_id)
     open_seen = False
     for repo, number, _url in urls:
         state = _pr_state(repo, number)
