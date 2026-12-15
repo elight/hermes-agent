@@ -38292,6 +38292,26 @@
         "title": "SessionBranchWholeResult",
         "type": "object"
       },
+      "SessionChangedPayload": {
+        "additionalProperties": false,
+        "description": "One session's list-visible facts changed. ``revision`` is the tombstone revision\nfrom the profile's deltas DB: monotonic per profile, so a client can fence a late\nsnapshot that predates the event.",
+        "properties": {
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "session_id",
+          "revision"
+        ],
+        "title": "SessionChangedPayload",
+        "type": "object"
+      },
       "SessionCloseParams": {
         "additionalProperties": false,
         "properties": {
@@ -52974,6 +52994,18 @@
           "name": "payload",
           "schema": {
             "$ref": "#/components/schemas/ReviewSummaryPayload"
+          }
+        }
+      ]
+    },
+    {
+      "name": "session.changed",
+      "summary": "One session's list-visible facts changed (per-session tombstone fan-out): refresh that session's partial ONLY \u2014 a deleted session's partial resolves to nothing, dropping the row is the whole update; never reload the whole list on this signal.",
+      "params": [
+        {
+          "name": "payload",
+          "schema": {
+            "$ref": "#/components/schemas/SessionChangedPayload"
           }
         }
       ]

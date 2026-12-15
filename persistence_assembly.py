@@ -43,7 +43,10 @@ __all__ = [
     "open_profile_repair",
     "open_store_admin",
     "profile_scope",
+    "prune_session_delta_events",
+    "read_session_delta_events",
     "remove_session_deltas",
+    "session_delta_event_max_rev",
     "session_deltas_dirty",
     "storage_health",
     "store_exists",
@@ -710,3 +713,32 @@ def remove_session_deltas(state_db: str | Path) -> None:
     from persistence.sqlite import deltas
 
     return deltas.remove_deltas(state_db)
+
+
+def read_session_delta_events(state_db: str | Path, after: tuple[int, str],
+                              limit: int) -> Optional[list[tuple[str, int]]]:
+    """``(session_id, rev)`` push-queue rows after the resume point ``(rev, sid)``,
+    total order ``(rev, session_id)``, non-destructive (SELECT only): the per-session
+    client fan-out reads by its own cursor and NEVER clears — the tombstones belong
+    to the cache gate alone. None means DEFERRED (locked/unreadable): keep the
+    cursor, retry next tick."""
+    from persistence.sqlite import deltas
+
+    return deltas.read_delta_events(state_db, after, limit)
+
+
+def session_delta_event_max_rev(state_db: str | Path) -> Optional[int]:
+    """Newest push-queue revision (0 when empty), None when unreadable — the silent
+    first-sight seed for a watcher cursor (connect/resync owns everything before it)."""
+    from persistence.sqlite import deltas
+
+    return deltas.max_delta_event_rev(state_db)
+
+
+def prune_session_delta_events(state_db: str | Path, *, up_to_rev: int,
+                               older_than_ns: int) -> None:
+    """Drop cursor-passed, aged event rows, never the newest (the revision anchor).
+    Best-effort housekeeping; defers on any lock."""
+    from persistence.sqlite import deltas
+
+    return deltas.prune_delta_events(state_db, up_to_rev=up_to_rev, older_than_ns=older_than_ns)
