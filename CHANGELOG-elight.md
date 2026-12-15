@@ -204,6 +204,45 @@ earlier history.
   send-as-yourself. (Card `t_4a216c7b`; PR
   [elight/hermes-reconciler#81](https://github.com/elight/hermes-reconciler/pull/81),
   merged as `4e17893758106038a1c9d463e562115aa4fe98cd` on 2026-12-14.)
+- **Session-deltas gate: busy profiles stay cached — the gate file stops
+  unlinking itself under contention.** The invalidation gate shipped 2026-12-12
+  (#353, merged as `8cb24dc6faddbb30c452dfd3f54cf768ae30228f`): a tiny
+  `session_deltas.db` tombstone DB beside each profile's `state.db`. On busy
+  profiles it was deleted and recreated tens of times an hour — measured 22
+  inode transitions per 900 s on one profile, re-confirmed 4 per 180 s on
+  deployed bytes; idle profiles were static. Each churn cycle re-evicted that
+  profile's fan-out/tree cache slices and silently lost pending tombstones
+  (correctness stayed bounded by the backstop TTL; the visible cost was
+  sidebar/fan-out latency). The probe found three unlink engines, none needing
+  real file damage: (1) dominant — the cached writer connection was shared
+  across threads but not opened threadsafe; a second thread's tap raised
+  `ProgrammingError`, the classifier read it as damage, and the discard
+  unlinked the healthy file; (2) `truncate_deltas` discarded on ANY open error,
+  "database is locked" included; (3) a cached handle pinned a dead inode after
+  any external unlink, writing tombstones into it (silent loss). Fix: the
+  writer handle opens with `check_same_thread=False` and serialises every tap
+  under a per-handle lock; `ProgrammingError` is a stale handle (reopen,
+  re-drive), never damage; truncate DEFERS on lock/busy and discards only on
+  real damage; an inode ghost guard before and after each tap reopens and
+  retaps instead of ghost-writing (3 attempts, then the tombstone drops and the
+  TTL bounds it). The probe's premise — readers never create the gate — was
+  disproved on `main` bytes: `observe_gate`'s first-sight truncate creates it
+  (`tui_gateway/session_list_cache.py`), and a profile whose directory cannot
+  host the file degrades to the `fallback-store` signature (cacheable;
+  storm-visible invalidation). The un-cacheability was churn-eviction, not
+  absence. Six new regression tests (truncate-defers-on-lock, alternating
+  thread, ghost-handle reopen, first-sight under lock, gate-less fallback):
+  the deltas suite is 19/19 at head and 4 of them red on main's `deltas.py`;
+  the truncate-defer and ghost-guard mutation controls each go red alone, the
+  two thread-safety legs are redundant (mutate both to see red). Post-deploy
+  acceptance on live fixed bytes (card `t_4bdd6f02`, every leg re-measured
+  digit-for-digit): 0 inode transitions in 929 1 Hz samples x 3 profiles and
+  across all 18 gate-holding profiles (56,034 samples at 2 s polls); the same
+  inodes held 11 h later at the seat's own 59-sample re-probe on 2026-12-14.
+  The surviving sub-second-p95 miss was attributed to gateway-process convoy
+  contention, not churn — a separate lane (PR #407). (Card `t_f527aee3`; PR
+  [#391](https://github.com/elight/hermes-agent/pull/391), merged as
+  `4f907f13a0943a9ed12e13649f3b8d661d0057f2` on 2026-12-13.)
 
 ### Docs
 
