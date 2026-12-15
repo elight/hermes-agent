@@ -396,7 +396,13 @@ def _lineage_roots(store, session_ids, deadline):
     multiplied into ~25-minute calls once the shared read path queued). Stops at branch/delegate
     edges (those stay searchable), as the per-hit walk did. Every id answers; ``complete`` is
     False when the budget or ``_ROOT_WALK_CAP`` cut a walk, and an id still walking resolves to
-    the deepest node visited — what a shorter walk would have reported."""
+    the deepest node visited — what a shorter walk would have reported. Cycles are the ONE
+    ending this walk does not answer as the pre-batch walk did: a cycle entered mid-chain
+    (X -> A -> B -> A) roots at the revisited ancestor (A) here, where the per-hop walk
+    returned the id it started from (X). A mutual compression edge needs boundary timestamps
+    rotation never writes (a child always starts strictly after its parent ends), so a cycle
+    is corrupt data whichever root is reported; both walks terminate on it. Pinned by
+    tests/hermes_cli/test_web_server_session_search.py (t_1f8bfc8c)."""
     cursors = {sid: sid for sid in dict.fromkeys(str(sid) for sid in session_ids if sid)}
     visited = {sid: {sid} for sid in cursors}
     rows, absent, roots = {}, set(), {}
@@ -441,7 +447,9 @@ def _lineage_roots(store, session_ids, deadline):
                 roots[sid] = cur
                 continue
             if parent_id in visited[sid]:
-                roots[sid] = parent_id  # cycle: the revisited ancestor is the root, as the pre-batch walk answered
+                # Cycle: this walk roots at the revisited ancestor; the pre-batch per-hop
+                # walk returned the walk's start id. Corrupt data either way (see docstring).
+                roots[sid] = parent_id
                 continue
             visited[sid].add(cur)
             cursors[sid] = parent_id
@@ -524,7 +532,9 @@ async def search_sessions(
     The response carries ``budget_ms`` and ``truncated``: the search runs inside
     a wall-clock budget and stops adding work (with its partial results) when it
     spends it, so no call is open-ended (t_eb749f12). Lane reads are batched per
-    lineage hop for all hits at once, not per hit.
+    lineage hop for all hits at once, not per hit. An empty ``q`` is the one
+    exception: it short-circuits to ``{"results": []}`` before any budget exists,
+    so that response carries neither field.
     """
     if not q or not q.strip():
         return {"results": []}
