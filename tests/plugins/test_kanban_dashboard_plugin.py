@@ -289,6 +289,7 @@ def test_reopening_parent_demotes_ready_child(client):
 def test_reopening_parent_retracts_review_and_blocks_approval(client):
     with kbc.connect() as conn:
         parent_id = kb.create_task(conn, title="parent", assignee="planner")
+        kb.add_comment(conn, parent_id, "fixture", "deliverable: none")
         assert kb.complete_task(conn, parent_id, result="done")
         child_id = kb.create_task(
             conn,
@@ -304,6 +305,7 @@ def test_reopening_parent_retracts_review_and_blocks_approval(client):
         )
         implementation = kb.claim_task(conn, child_id)
         assert implementation is not None
+        kb.add_comment(conn, child_id, "fixture", "deliverable: none")
         assert kb.request_review(
             conn,
             child_id,
@@ -327,6 +329,7 @@ def test_reopening_parent_retracts_review_and_blocks_approval(client):
         assert reclaimed is not None
         assert reclaimed.outcome == "reclaimed"
         assert kb.claim_review_task(conn, child_id) is None
+        kb.add_comment(conn, child_id, "fixture", "deliverable: none")
         assert not kb.complete_task(conn, child_id, summary="must not approve")
         grandchild = kb.get_task(conn, grandchild_id)
         assert grandchild is not None
@@ -344,6 +347,7 @@ def test_reopening_parent_retracts_review_and_blocks_approval(client):
         assert child.status == "review"
         review = kb.claim_review_task(conn, child_id)
         assert review is not None
+        kb.add_comment(conn, child_id, "fixture", "deliverable: none")
         assert kb.complete_task(
             conn,
             child_id,
@@ -357,6 +361,7 @@ def test_reopening_parent_retracts_review_and_blocks_approval(client):
 def test_reopening_parent_recursively_retracts_done_and_running_descendants(client):
     with kbc.connect() as conn:
         parent_id = kb.create_task(conn, title="root", assignee="planner")
+        kb.add_comment(conn, parent_id, "fixture", "deliverable: none")
         assert kb.complete_task(conn, parent_id, result="done")
         child_id = kb.create_task(
             conn,
@@ -364,6 +369,7 @@ def test_reopening_parent_recursively_retracts_done_and_running_descendants(clie
             assignee="builder",
             parents=[parent_id],
         )
+        kb.add_comment(conn, child_id, "fixture", "deliverable: none")
         assert kb.complete_task(conn, child_id, result="done")
         grandchild_id = kb.create_task(
             conn,
@@ -407,6 +413,7 @@ def test_dashboard_reclaim_of_active_review_preserves_review_phase(client):
         task_id = kb.create_task(conn, title="active review", assignee="reviewer")
         implementation = kb.claim_task(conn, task_id)
         assert implementation is not None
+        kb.add_comment(conn, task_id, "fixture", "deliverable: none")
         assert kb.request_review(
             conn,
             task_id,
@@ -851,6 +858,7 @@ def test_event_dict_includes_run_id(client):
     try:
         kb.claim_task(conn, tid)
         run_id = kb.latest_run(conn, tid).id
+        kb.add_comment(conn, tid, "fixture", "deliverable: none")
         kb.complete_task(conn, tid, summary="wss")
     finally:
         conn.close()
@@ -1012,6 +1020,7 @@ def test_diagnostics_endpoint_surfaces_blocked_hallucination(client):
         real = kb.create_task(conn, title="real", assignee="x", created_by="alice")
         import pytest as _pytest
         with _pytest.raises(kb.HallucinatedCardsError):
+            kb.add_comment(conn, parent, "fixture", "deliverable: none")
             kb.complete_task(
                 conn, parent, summary="phantom",
                 created_cards=[real, "t_ffff00001234"],

@@ -188,6 +188,12 @@
     "kind": "bare_which"
   },
   {
+    "path": "hermes_cli/pr_pipeline.py",
+    "symbol": "_gh_cli_token",
+    "kind": "bare_which",
+    "reason": "gh is an optional external CLI, not a PM-staged runtime tool: a dev box may have no gh at all, and the helper's contract is Never raises (absent gh simply means no cached token)"
+  },
+  {
     "path": "hermes_cli/profiles/__init__.py",
     "symbol": "create_wrapper_script",
     "kind": "bare_which"
