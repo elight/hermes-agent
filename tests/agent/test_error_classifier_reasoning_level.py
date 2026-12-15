@@ -23,6 +23,20 @@ _GROQ_400 = (
     "Error code: 400 - {'error': {'message': \"'reasoning_effort' must be one of 'low', "
     "'medium', or 'high'\", 'type': 'invalid_request_error'}}"
 )
+# Radiance (gozer) radiance-2.1.x: closed set named in prose, and the effort misspelled past
+# the field token ("Unexpected reasoning effort <value>"). This wording 400-stormed the
+# gateway for 14 minutes on 2026-12-12 because NO marker matched it (t_2accb7a2).
+_RADIANCE_21_400 = (
+    "Error code: 400 - {'error': {'message': 'Unexpected reasoning effort medium. Supported "
+    "efforts are xhigh, high, low and off.', 'type': 'BadRequestError', 'param': None, 'code': 400}}"
+)
+# Radiance radiance-2.2.0 validates against the model's CHAT TEMPLATE and says so; measured
+# live on gozer 2026-12-15 ('off' refused; medium/xhigh/low accepted).
+_RADIANCE_22_400 = (
+    "Error code: 400 - {'error': {'message': \"reasoning_effort: 'off' is not a level this "
+    "model's chat template takes. It takes 'low', 'medium' and 'xhigh'; 'none' and 'minimal' "
+    "turn thinking off\", 'type': 'invalid_request_error', 'param': None, 'code': 400}}"
+)
 
 
 class _APIError(Exception):
@@ -31,7 +45,8 @@ class _APIError(Exception):
         self.status_code = status_code
 
 
-@pytest.mark.parametrize("body", [_TOKENPLAN_400, _OFF_LOW_HIGH_MAX_400, _GROQ_400])
+@pytest.mark.parametrize("body", [_TOKENPLAN_400, _OFF_LOW_HIGH_MAX_400, _GROQ_400,
+                                  _RADIANCE_21_400, _RADIANCE_22_400])
 def test_closed_level_set_rejection_is_reasoning_mandatory(body):
     result = classify_api_error(_APIError(body, 400), provider="custom", model="m")
     assert result.reason == FailoverReason.reasoning_mandatory
@@ -43,13 +58,16 @@ def test_closed_level_set_rejection_is_reasoning_mandatory(body):
     "Error code: 400 - 'tool_choice' must be one of none, auto, required",
     # A paired-field constraint, not a closed level set.
     "Error code: 400 - 'reasoning_effort' must be 'none' when 'enable_thinking' is false",
+    # The radiance template wording about a NON-reasoning field is not a reasoning rejection.
+    "Error code: 400 - temperature: 2 is not a level this model's chat template takes. "
+    "Supported efforts are irrelevant here",
 ])
 def test_other_enum_wording_keeps_its_classification(body):
     result = classify_api_error(_APIError(body, 400), provider="custom", model="m")
     assert result.reason != FailoverReason.reasoning_mandatory
 
 
-@pytest.mark.parametrize("body", [_OFF_LOW_HIGH_MAX_400, _GROQ_400])
+@pytest.mark.parametrize("body", [_OFF_LOW_HIGH_MAX_400, _GROQ_400, _RADIANCE_21_400])
 def test_rejected_enabled_level_retries_with_the_route_default(body):
     agent = _WireAgent({"enabled": True, "effort": "medium"})
     assert _wire_reasoning_config(agent) == {"enabled": True, "effort": "medium"}  # the request that 400ed

@@ -641,10 +641,22 @@ _REASONING_REQUIRED_MARKERS = (
 # thinking-OFF encoding because ``none`` is not in it — "'reasoning_effort' must be one of:
 # 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'" (Alibaba token-plan / DashScope
 # routes, code ``invalid_parameter_error``). The field is understood and has to stay on the wire;
-# only the disabled level is invalid, so the floor step-up (the weakest accepted level) is the
-# right recovery. Neither the strip rung nor its "unsupported" wording matches this message, so
-# without these markers the title lane fails outright instead of retrying at the floor.
-_REASONING_LEVEL_REJECTION_MARKERS = ("must be one of", "invalid value for")
+# only the disabled level is invalid, so the recovery is the floor step-up in the auxiliary ladder
+# and the disable-drop in the main loop, not the strip rung and not an abort to the fallback chain.
+# Radiance (gozer) adds two more shapes: 2.1.x names the set in prose — "Unexpected reasoning
+# effort medium. Supported efforts are xhigh, high, low and off." — and 2.2.x validates against
+# the model's chat template — "reasoning_effort: 'off' is not a level this model's chat template
+# takes." Neither matched the enum markers, so a session frozen on a level the endpoint had since
+# dropped 400-stormed the gateway for 14 minutes on 2026-12-12 with no recovery rung (t_2accb7a2).
+_REASONING_LEVEL_REJECTION_MARKERS = (
+    "must be one of", "invalid value for",
+    "supported efforts are", "is not a level",  # radiance closed-set / chat-template wordings
+)
+
+# The wire guard for a storm of these rejections lives in the route-verdict module (one
+# home for route knowledge); re-exported here because the chat lane's imports of this
+# module are the established entry point for endpoint-rejection behaviour.
+from agent.route_verdicts import apply_effort_storm_cooldown  # re-export, used by the chat lane
 
 
 def is_reasoning_level_rejection(error_msg: str) -> bool:

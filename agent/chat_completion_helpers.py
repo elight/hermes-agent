@@ -28,7 +28,7 @@ from hermes_cli.timeouts import get_provider_request_timeout, get_provider_stale
 from hermes_constants import PARTIAL_STREAM_STUB_ID, FINISH_REASON_LENGTH
 from agent.error_classifier import (
     FailoverReason, PROVIDER_STREAM_EMPTY_FRAME_ERROR_CODE, PROVIDER_STREAM_NON_JSON_ERROR_CODE,
-    _extract_status_code)
+    _extract_status_code, apply_effort_storm_cooldown)
 from agent.sdk_transform_bypass import bypass_chat_sdk_request_transform
 from agent.errors import EmptyStreamError
 from agent.chat_completion_local import _streams_llamacpp, stale_giveup
@@ -1333,8 +1333,8 @@ def _reasoning_config_for_wire(agent):
         cfg = {**(cfg or {}), "enabled": False, "effort": "none"}
     # What actually went out: the reasoning-rejection rung reads it to tell a rejected
     # disable (drop the disable) from a rejected level (drop the reasoning fields).
-    agent._wire_reasoning_config = cfg
-    return cfg
+    agent._wire_reasoning_config = apply_effort_storm_cooldown(agent, cfg)
+    return agent._wire_reasoning_config
 
 
 def _alias_tool_search_bridge_for_xai(agent, transport, tools_for_api):
