@@ -347,6 +347,12 @@ def test_deployer_seat_attestation_wording_for_no_ci_repo(conn, seat, monkeypatc
     assert "CI must be green" not in ctx
     assert "attestation" in ctx.lower()
     assert "request review" in ctx.lower()
+    # t_02d5f3a3: the sentence names the BOARD leg — where GitHub authorship is
+    # shared-login-blind, the sufficient attestation is a reviewer-profile
+    # comment on the card naming the head, not a GitHub body.
+    assert "on this card" in ctx.lower()
+    assert "board authorship" in ctx.lower()
+    assert "board attestation" in ctx.lower()
 
 
 def test_deployer_seat_ci_sentence_byte_identical_for_ci_repo(conn, seat, monkeypatch):

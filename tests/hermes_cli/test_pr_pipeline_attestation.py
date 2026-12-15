@@ -241,3 +241,80 @@ def test_no_ci_silence_never_reads_green(_no_real_config) -> None:
     state, non_green, _ev = gh.ci_state_at_head("elight/llmbox", HEAD)
     assert state == "pending"
     assert non_green == []  # silence is pending-forever, not a pass — fail closed
+
+
+# ------------------------------------------------- board attestation (t_02d5f3a3)
+#
+# The identity-bound fact: GitHub authorship is identity-blind under the shared
+# elight login (the t_7c616cfd probe measured the PR author's own comment
+# attesting), so the sufficient attestation for a no-CI repo is a comment on
+# the CARD authored by the reviewer profile naming the head sha. Board
+# authorship is recorded per writing process — profile-bound.
+
+
+from types import SimpleNamespace  # mirrors the kanban_db.Comment record shape
+
+
+def _bc(author: str, body: str, cid: int = 1) -> SimpleNamespace:
+    return SimpleNamespace(id=cid, author=author, body=body)
+
+
+REVIEWER = "principal-engineer"
+OLD = "b" * 40  # a superseded head: an attestation naming it must not carry over
+
+
+def test_board_attestation_reviewer_comment_naming_head_attests() -> None:
+    comments = [
+        _bc("code-monkey", f"receipt: gate green at {HEAD[:10]}"),
+        _bc(REVIEWER, f"attestation at head {HEAD}; receipts on the PR", cid=42),
+    ]
+    ok, evidence = pp.board_attestation_at_head(comments, HEAD, REVIEWER)
+    assert ok is True
+    joined = " ".join(evidence)
+    assert "PRESENT" in joined and "comment 42" in joined
+    assert f"authored by '{REVIEWER}'" in joined
+
+
+def test_board_attestation_author_role_comment_does_not_attest() -> None:
+    """The probe's exact defect shape: the author's own attesting body must
+    never certify — and it stays VISIBLE in the evidence as not counted."""
+    comments = [_bc("code-monkey", f"attestation for reviewers: green at {HEAD[:10]}")]
+    ok, evidence = pp.board_attestation_at_head(comments, HEAD, REVIEWER)
+    assert ok is False
+    joined = " ".join(evidence)
+    assert "ABSENT" in joined
+    assert "not counted" in joined and "code-monkey" in joined
+
+
+def test_board_attestation_wrong_head_does_not_attest() -> None:
+    ok, _evidence = pp.board_attestation_at_head(
+        [_bc(REVIEWER, f"attestation at head {OLD}")], HEAD, REVIEWER)
+    assert ok is False
+
+
+def test_board_attestation_requires_the_marker_word() -> None:
+    """A reviewer comment that merely names the head (a VERDICT line does) is
+    not an attestation — same handshake contract as the GitHub leg."""
+    ok, _evidence = pp.board_attestation_at_head(
+        [_bc(REVIEWER, f"[{REVIEWER}] VERDICT: go — head {HEAD}")], HEAD, REVIEWER)
+    assert ok is False
+
+
+def test_board_attestation_silence_never_attests() -> None:
+    ok, evidence = pp.board_attestation_at_head([], HEAD, REVIEWER)
+    assert ok is False
+    assert "ABSENT" in " ".join(evidence)
+
+
+def test_board_attestation_accepts_abbreviated_head_prefix() -> None:
+    ok, _evidence = pp.board_attestation_at_head(
+        [_bc(REVIEWER, f"attestation at {HEAD[:9]}")], HEAD, REVIEWER)
+    assert ok is True
+
+
+def test_board_attestation_missing_author_never_matches() -> None:
+    """A record without a recorded author is identity-unbound by definition."""
+    body = f"attestation at head {HEAD}"
+    ok, _evidence = pp.board_attestation_at_head(
+        [SimpleNamespace(id=7, body=body)], HEAD, REVIEWER)
+    assert ok is False

@@ -1,5 +1,6 @@
 # house: t_c5701324 — pre-merge deploy gate: no go verdict / no green CI at head = no merge
 # house: t_7c616cfd — no-CI repos satisfy the CI leg only by reviewer attestation at head, never by silence
+# house: t_02d5f3a3 — that attestation is read from the BOARD (profile-bound authorship); the GitHub marker is supplementary only
 """Pre-merge gate for the deployer seat (card t_c5701324, docs/ops/deploy-runbook.md).
 
 The board hand-off (reviewer posts ``[<profile>] VERDICT: go`` then reassigns the card to
@@ -17,9 +18,13 @@ this command, which refuses — in writing, with evidence — unless all four ho
    (Evan's standing rule: green CI on the PR's final head; a stale green does not
    survive a pushed fix; silence in both sources is never green). For a repo on
    ``kanban.pr_hold.no_ci_repos`` (t_7c616cfd — ``elight/hermes-agent`` left
-   per-PR CI) this leg is the reviewer attestation at head instead: review
-   activity plus an attestation body naming the CURRENT head sha; absence and
-   silence refuse exactly like a missing green check;
+   per-PR CI) this leg is the reviewer's BOARD attestation instead (t_02d5f3a3):
+   a comment on THIS card authored by the reviewer profile carrying the
+   attestation marker and naming the CURRENT head sha — board authorship is
+   profile-bound, GitHub authorship is not (every fleet actor posts as ``elight``
+   under the shared login). The GitHub comment/review marker prints as
+   supplementary evidence and never satisfies the leg alone; absence and silence
+   refuse exactly like a missing green check;
 3. the PR body carries a ``## Rollback`` section with concrete steps — or, for an irreversible
    data migration, the ``IRREVERSIBLE DATA MIGRATION`` marker plus the four labelled fields
    (data store, backup command, backup lands, restore command);
@@ -353,8 +358,10 @@ def evaluate(
     main-drift rule — there is no default for ``drift`` on purpose: a gate that
     silently skips the drift probe would be the hole this closed. ``no_ci``
     marks the repo as listed in ``kanban.pr_hold.no_ci_repos`` (t_7c616cfd):
-    the CI leg is then satisfied ONLY by a reviewer attestation at head, never
-    by the silence that replaced CI."""
+    the CI leg is then satisfied ONLY by the reviewer's BOARD attestation — a
+    comment on this card authored by ``profile`` naming the head (t_02d5f3a3);
+    the GitHub marker leg is read for the report but never sufficient, and
+    never by the silence that replaced CI."""
     report = Report(ok=False, undecided=False)
     verdict_evidence, verdict_reasons = _verdict_lane(
         task_id, profile, comments, task_sources)
@@ -380,27 +387,43 @@ def evaluate(
         return _finalize(report)
 
     if no_ci:
-        # t_7c616cfd: the repo left per-PR CI. The CI leg is the reviewer
-        # attestation at head — silence NEVER satisfies it. The fail-closed
-        # posture is unchanged; only the fact being read changes.
+        # t_7c616cfd + t_02d5f3a3: the repo left per-PR CI. The CI leg is the
+        # reviewer's BOARD attestation — a comment on THIS card authored by the
+        # reviewer profile naming this head. Board authorship is profile-bound;
+        # GitHub authorship is not (every fleet actor posts as elight under the
+        # shared login), so the GitHub comment/review marker is printed here as
+        # supplementary evidence and NEVER decides — alone it certifies nothing
+        # about WHO attested. Silence on the board NEVER satisfies the leg; the
+        # fail-closed posture is unchanged; only the fact being read changes.
         report.evidence.append(
             f"repo {repo} is on kanban.pr_hold.no_ci_repos: no per-PR CI — the "
-            f"CI leg is the reviewer attestation at head {head[:10]}"
+            f"CI leg is the reviewer board attestation on card {task_id} at head "
+            f"{head[:10]}"
         )
+        attested, board_evidence = pr_pipeline.board_attestation_at_head(
+            comments, head, profile)
+        report.evidence.extend(board_evidence)
         try:
-            attested, att_evidence = gh.attestation_at_head(repo, pr_number, head)
+            gh_attested, att_evidence = gh.attestation_at_head(repo, pr_number, head)
         except pr_pipeline.PipelineError as exc:
-            report.undecided = True
-            report.reasons.append(f"cannot read reviewer attestation at {head[:10]}: {exc}")
-            return report
-        report.evidence.extend(f"attestation: {line}" for line in att_evidence)
+            report.evidence.append(
+                f"attestation: github marker leg UNREADABLE (supplementary only; "
+                f"the board leg decides): {exc}")
+        else:
+            report.evidence.append(
+                f"attestation: github marker leg {'PRESENT' if gh_attested else 'ABSENT'} "
+                f"(supplementary only — authorship is identity-blind under the shared "
+                f"elight login, never sufficient alone)")
+            report.evidence.extend(f"attestation: {line}" for line in att_evidence)
         if not attested:
             report.reasons.append(
-                f"no reviewer attestation at the PR's final head {head[:10]}: this repo "
-                "has no per-PR CI, and silence never substitutes for the gate — the "
-                "reviewer must post the attestation (tests-built statement + reviewer-run "
-                "targeted checks naming the head sha, software-lifecycle hermes-agent "
-                "rule) AT THIS HEAD, then rerun the gate"
+                f"no board attestation on card {task_id} for the PR's final head "
+                f"{head[:10]}: this repo has no per-PR CI, and silence never "
+                f"substitutes for the gate — the reviewer profile '{profile}' must "
+                f"post a comment ON THIS CARD carrying the attestation marker and "
+                f"naming this head sha (the evidence tails stay on the PR; the "
+                f"GitHub comment/review marker alone never gates: shared-auth "
+                f"authorship proves nothing), then rerun the gate"
             )
     else:
         try:
@@ -496,8 +519,9 @@ def main(argv: list[str] | None = None, *, gh: Any = None,
     parser = argparse.ArgumentParser(
         prog="python -m hermes_cli.deploy_gate",
         description="Refuse a merge unless the card says go, CI is green at the PR head "
-                    "(or, for a repo on kanban.pr_hold.no_ci_repos, the reviewer "
-                    "attestation at head), the PR body carries a concrete ## Rollback "
+                    "(or, for a repo on kanban.pr_hold.no_ci_repos, the reviewer's "
+                    "board attestation on this card naming the head), the PR body "
+                    "carries a concrete ## Rollback "
                     "plan, and origin's base branch is still an ancestor of the PR head "
                     "(no unreviewed merge product).",
     )

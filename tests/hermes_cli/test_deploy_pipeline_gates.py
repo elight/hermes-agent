@@ -642,30 +642,68 @@ class TestDeployGateEvaluate:
 
 
 class TestNoCiRepoAttestation:
-    """Card t_7c616cfd: on a repo listed in ``kanban.pr_hold.no_ci_repos`` the
-    CI leg is the reviewer attestation at head — never silence, and the CI
-    status read is not consulted at all (the repo no longer posts checks)."""
+    """Cards t_7c616cfd + t_02d5f3a3: on a repo listed in
+    ``kanban.pr_hold.no_ci_repos`` the CI leg is the reviewer's BOARD
+    attestation — a comment on this card authored by the reviewer profile
+    naming the head. Never silence, never a GitHub marker alone (every fleet
+    actor posts as ``elight`` under the shared login, so GitHub-side authorship
+    proves nothing); the GitHub marker leg prints as supplementary evidence and
+    never blocks. The CI status read is not consulted at all."""
 
-    def test_attestation_at_head_satisfies_the_ci_leg(self):
-        gh = FakeGitHub(att=(True, ["attestation at head: principal-engineer names the head"]))
-        report = _evaluate(gh, _comments("go"), no_ci=True)
+    @staticmethod
+    def _attesting(author: str = PROFILE, sha: str = SHA, cid: int = 77) -> Comment:
+        return Comment(author, f"attestation at head {sha[:10]}; receipts on the PR",
+                       id=cid)
+
+    def test_board_attestation_naming_head_satisfies_the_ci_leg(self):
+        gh = FakeGitHub(att=(True, ["attestation in comment by elight names the head"]))
+        report = _evaluate(gh, _comments("go") + [self._attesting()], no_ci=True)
         assert report.ok and not report.undecided and not report.reasons
         joined = " | ".join(report.evidence)
-        assert "no_ci_repos" in joined and "attestation at head" in joined
-        assert gh.att_calls == [(REPO, 134, SHA)]
+        assert "no_ci_repos" in joined and "board attestation: PRESENT" in joined
+        assert "supplementary" in joined  # the marker leg prints as what it is
         assert gh.ci_calls == []  # no status read at all on a no-CI repo
 
-    def test_missing_attestation_refuses_never_passes_on_silence(self):
-        gh = FakeGitHub(att=(False, ["attestation absent"]))
+    def test_github_only_attestation_never_gates(self):
+        # The t_7c616cfd probe's shape: the author's own receipt comment (and a
+        # pending review request) attest on the GitHub side. The board is
+        # silent — the gate must refuse even with the GitHub marker PRESENT.
+        gh = FakeGitHub(att=(True, ["attestation in comment by elight names the head"]))
         report = _evaluate(gh, _comments("go"), no_ci=True)
         assert not report.ok and not report.undecided
         joined = " | ".join(report.reasons)
-        assert "attestation" in joined and SHA[:10] in joined
+        assert "no board attestation" in joined and SHA[:10] in joined
+        assert any("supplementary" in e for e in report.evidence)
 
-    def test_unreadable_attestation_is_undecided_not_pass(self):
+    def test_author_role_board_comment_refuses(self):
+        # Board comment by anyone but the reviewer profile — the implementer's
+        # own attestation — is refused, and VISIBLE in the evidence as not
+        # counted (never silently dropped).
+        gh = FakeGitHub()
+        comments = _comments("go") + [self._attesting(author="code-monkey", cid=78)]
+        report = _evaluate(gh, comments, no_ci=True)
+        assert not report.ok and not report.undecided
+        assert any("not counted" in e and "code-monkey" in e for e in report.evidence)
+        assert any("no board attestation" in r for r in report.reasons)
+
+    def test_wrong_sha_board_comment_refuses(self):
+        # A reviewer attestation naming a superseded head does not carry over
+        # to the current head — the stale-green rule in attestation form.
+        gh = FakeGitHub()
+        comments = _comments("go") + [self._attesting(sha="b" * 40, cid=79)]
+        report = _evaluate(gh, comments, no_ci=True)
+        assert not report.ok
+        assert any("no board attestation" in r and SHA[:10] in r
+                   for r in report.reasons)
+
+    def test_unreadable_github_marker_leg_never_blocks_a_board_attestation(self):
+        # The marker leg is supplementary: its failure rides the report as an
+        # evidence line; the board attestation still decides GO.
         gh = FakeGitHub(boom="att")
-        report = _evaluate(gh, _comments("go"), no_ci=True)
-        assert not report.ok and report.undecided
+        report = _evaluate(gh, _comments("go") + [self._attesting()], no_ci=True)
+        assert report.ok and not report.undecided and not report.reasons
+        assert any("UNREADABLE" in e and "supplementary" in e
+                   for e in report.evidence)
 
     def test_no_ci_flag_off_leaves_the_ci_leg_byte_identical(self):
         gh = FakeGitHub(ci=("pending", [], ["statuses: none", "check-runs: none"]))
@@ -680,7 +718,9 @@ class TestNoCiRepoAttestation:
                         att=(True, ["attestation at head: attested"]))
         rc = deploy_gate.main(["--repo", REPO, "--pr", "134", "--task", "t_x",
                                "--repo-dir", "/repo"],
-                              gh=gh, comments_fn=lambda board, task: _comments("go"),
+                              gh=gh,
+                              comments_fn=lambda board, task:
+                                  _comments("go") + [self._attesting()],
                               drift_probe=FakeDrift())
         assert rc == deploy_gate.EXIT_GO
         assert gh.att_calls == [(REPO, 134, SHA)] and gh.ci_calls == []
@@ -690,7 +730,9 @@ class TestNoCiRepoAttestation:
                         att=(True, ["attestation at head: attested"]))
         rc = deploy_gate.main(["--repo", REPO, "--pr", "134", "--task", "t_x",
                                "--repo-dir", "/repo"],
-                              gh=gh, comments_fn=lambda board, task: _comments("go"),
+                              gh=gh,
+                              comments_fn=lambda board, task:
+                                  _comments("go") + [self._attesting()],
                               drift_probe=FakeDrift())
         assert rc == deploy_gate.EXIT_REFUSED
         assert gh.att_calls == []
