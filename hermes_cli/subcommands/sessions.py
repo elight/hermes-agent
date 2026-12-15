@@ -54,6 +54,27 @@ def _add_browse(sessions_subparsers) -> None:
     _flag(browse, "--all", help=_ALL_HELP)
 
 
+def _add_reclaim_reasoning(sessions_subparsers) -> None:
+    sessions_reclaim_reasoning = sessions_subparsers.add_parser("reclaim-reasoning",
+        help="Reclaim disk: drop the duplicate reasoning_content copies left by pre-dedup builds",
+        description="Reasoning text used to be stored twice per assistant row: once in "
+            "the reasoning column and once, byte-identical, in reasoning_content (the "
+            "provider replay carrier). New writes store it once; this rewrites the old "
+            "rows to the same shape. Lossless: readers re-derive the duplicate key on "
+            "load, so every session view, resume and export reads exactly as before. "
+            "The default run is a read-only report; nothing is rewritten without --apply. "
+            "Freed pages reach the disk at the next 'hermes sessions optimize' (VACUUM).")
+    _flag(sessions_reclaim_reasoning, "--apply", default=False,
+        help="Rewrite the store (without it: report rows and bytes only, mutate nothing)")
+    _flag(sessions_reclaim_reasoning, "--yes", "-y", default=False,
+        help="Skip the confirmation prompt before --apply")
+    _flag(sessions_reclaim_reasoning, "--force",
+        help="Apply even while another Hermes process (gateway, Desktop, cron) holds state.db — "
+            "sessions resumed by that writer may adopt their rows once; stopping writers first is safer")
+    sessions_reclaim_reasoning.add_argument("--batch-rows", type=int, default=5000,
+        help="Rows per write transaction (bounds lock hold time and WAL growth)")
+
+
 def build_sessions_parser(subparsers, *, cmd_sessions: Callable) -> None:
     """Attach the ``sessions`` subcommand to ``subparsers``."""
     sessions_parser = subparsers.add_parser(
@@ -191,6 +212,7 @@ def build_sessions_parser(subparsers, *, cmd_sessions: Callable) -> None:
     _flag(sessions_clean_markers, "--no-backup", default=False,
         help="Skip the timestamped state.db backup taken before writing (not recommended)")
 
+    _add_reclaim_reasoning(sessions_subparsers)
     sessions_optimize_storage = sessions_subparsers.add_parser("optimize-storage",
         help="Migrate the search index to the compact v23 layout (reclaims disk on large DBs)",
         description="Rebuild the full-text search index in the compact v23 "

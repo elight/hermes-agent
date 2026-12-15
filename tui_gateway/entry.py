@@ -19,6 +19,7 @@ from tui_gateway._env import env_float
 from tui_gateway._stdin_recovery import handle_spurious_eof
 
 from tui_gateway import server
+import perf_telemetry
 from tui_gateway.event_replay import replay_epoch
 from tui_gateway.server import _CRASH_LOG, _err, dispatch, resolve_skin, write_json
 from tui_gateway.transport import TeeTransport
@@ -395,15 +396,27 @@ def _serve():
         line = raw.strip()
         if not line:
             continue
+        _t_perf = perf_telemetry.now()  # ADR-293: per-exchange round trip (None = knob off)
         try:
             req = json.loads(line)
         except json.JSONDecodeError:
             _write_or_exit(
                 {"jsonrpc": "2.0", "error": {"code": -32700, "message": "parse error"}, "id": None},
                 "parse-error-response write failed (broken stdout pipe)")
+            perf_telemetry.emit_error(proto="stdio", surface="tui_gateway.rpc",
+                                      op="<parse-error>", conn=f"pid{os.getpid()}",
+                                      ms=None if _t_perf is None else (time.monotonic() - _t_perf) * 1000.0,
+                                      err_code=-32700)
             continue
 
         method = req.get("method") if isinstance(req, dict) else None
+        _recv_token = perf_telemetry.bind_receive(_t_perf)  # the stamp is at receive: bind it so
+        # the pool worker that writes a long handler's reply copies it (contextvars ride the
+        # pool's copy_context) and closes finish_pool from arrival, not from submit (t_9d1433b7)
+        # rid (card t_9b6e840a): one id minted at method entry (this loop is the stdio
+        # receive seam), an entry record written here, and the context copies below carry
+        # it to the pool worker's finish_pool. Reset AFTER finish_stdio closes the record.
+        _rid_token = perf_telemetry.note_request_enter(req)
         try:
             resp = dispatch(req)
         except Exception as exc:
@@ -417,9 +430,13 @@ def _serve():
                 f"inline dispatch crash · {time.strftime('%Y-%m-%d %H:%M:%S')} · method={method!r}",
                 lambda f: f.write(traceback.format_exc()))
             resp = _err(rid, -32000, f"handler error: {exc}")
+        finally:
+            perf_telemetry.reset_receive(_recv_token)
         if resp is not None:
             _write_or_exit(
                 resp, f"response write failed for method={method!r} (broken stdout pipe)")
+        perf_telemetry.finish_stdio(_t_perf, req, resp)
+        perf_telemetry.end_request(_rid_token)
 
 
 if __name__ == "__main__":

@@ -281,7 +281,11 @@ class TestWorkerSpawnEnv:
     actually spawning anything.
     """
 
-    def test_default_spawn_sets_env_vars(self, fresh_home, monkeypatch):
+    # dispatch_baseline_env leads the signature: it scrubs the worker-shell
+    # leaks (INVOCATION_ID/SYSTEMD_EXEC_PID push _default_spawn down the
+    # managed-systemd scope branch and it raises for a task with no current
+    # run id) before fresh_home layers its own HERMES_HOME on top.
+    def test_default_spawn_sets_env_vars(self, dispatch_baseline_env, fresh_home, monkeypatch):
         captured = {}
 
         class FakeProc:
@@ -430,3 +434,114 @@ class TestBoardResurrection:
         assert meta["name"] == "My Board"
         assert "keepname" in [b["slug"] for b in kb.list_boards(include_archived=True)]
         assert "keepname" not in [b["slug"] for b in kb.list_boards(include_archived=False)]
+
+
+# ---------------------------------------------------------------------------
+# Registry rows under a dispatcher-pinned / fenced shell (t_c83bbe1e)
+# ---------------------------------------------------------------------------
+
+class TestBoardsListPinnedEnv:
+    """``boards list`` reports on-disk registry truth inside fenced shells.
+
+    A dispatched worker / delegated child carries ``HERMES_KANBAN_DB`` plus
+    ``HERMES_KANBAN_TASK`` / ``HERMES_DELEGATED_CHILD_CONTEXT`` so its own
+    task flows stay pinned to one DB. That process-local pin must not leak
+    into per-board registry rows: it made EVERY slug resolve to the pinned
+    DB, so every row carried the same ``db_path`` and the pinned board's
+    per-status counts (catsdb reporting hermes-agent's numbers).
+    """
+
+    def _seed(self, slug: str, n: int) -> None:
+        with kbc.connect_closing(board=slug) as conn:
+            for i in range(n):
+                kb.create_task(conn, title=f"{slug}-{i}", assignee="dev")
+
+    def _fence(self, monkeypatch, pinned_slug: str) -> None:
+        # Exactly the dispatcher-injected worker environment.
+        monkeypatch.setenv("HERMES_KANBAN_DB", str(kb.board_dir(pinned_slug) / "kanban.db"))
+        monkeypatch.setenv("HERMES_KANBAN_TASK", "t_fence_sim")
+        monkeypatch.setenv("HERMES_DELEGATED_CHILD_CONTEXT", str(kb.kanban_home()))
+
+    def test_registry_rows_are_per_board_under_fence(self, fresh_home, monkeypatch):
+        from hermes_cli import kanban_boards as kboards
+
+        kb.create_board("alpha")
+        kb.create_board("beta")
+        self._seed("alpha", 2)
+        self._seed("beta", 1)
+        kb.set_current_board("alpha")
+        self._fence(monkeypatch, "alpha")
+
+        rows = {b["slug"]: b for b in kb.list_boards()}
+        assert rows["alpha"]["db_path"] != rows["beta"]["db_path"]
+        assert rows["beta"]["db_path"] == str(kb.board_dir("beta") / "kanban.db")
+        # Counts must describe each row's own board, not the pinned DB.
+        assert kboards._board_task_counts("alpha") != kboards._board_task_counts("beta")
+        assert sum(kboards._board_task_counts("alpha").values()) == 2
+        assert sum(kboards._board_task_counts("beta").values()) == 1
+        assert kb.get_current_board() == "alpha"
+
+    def test_cli_json_counts_differ_per_board_under_fence(self, fresh_home):
+        """The card's regression: two boards with different contents must
+        report different counts/db_paths through ``boards list --json``,
+        even when the invoking shell is a dispatcher-fenced worker."""
+        assert _cli(["boards", "create", "alpha"]).returncode == 0
+        assert _cli(["boards", "create", "beta"]).returncode == 0
+        assert _cli(["--board", "alpha", "create", "A1", "--assignee", "dev"]).returncode == 0
+        assert _cli(["--board", "alpha", "create", "A2", "--assignee", "dev"]).returncode == 0
+        assert _cli(["--board", "beta", "create", "B1", "--assignee", "dev"]).returncode == 0
+
+        fenced = {
+            "HERMES_KANBAN_DB": str(kb.board_dir("alpha") / "kanban.db"),
+            "HERMES_KANBAN_TASK": "t_fence_sim",
+            "HERMES_DELEGATED_CHILD_CONTEXT": str(fresh_home),
+        }
+        r = _cli(["boards", "list", "--json"], env_extra=fenced)
+        assert r.returncode == 0, r.stderr
+        rows = {b["slug"]: b for b in json.loads(r.stdout)}
+        assert rows["alpha"]["total"] == 2, rows["alpha"]
+        assert rows["beta"]["total"] == 1, rows["beta"]
+        assert rows["beta"]["db_path"] == str(kb.board_dir("beta") / "kanban.db")
+        # No `boards switch` ran and the fenced env sets no HERMES_KANBAN_BOARD:
+        # the registry's current pointer is the default board.
+        assert [s for s in rows if rows[s]["is_current"]] == ["default"]
+
+    def test_pin_first_machine_flow_keeps_pinned_view(self, fresh_home, monkeypatch):
+        """The gateway notifier wraps its tick in pin_first_board_resolution()
+        and dedupes on the resolved DB path — that explicitly opted-in view
+        must keep aliasing every slug to the pin."""
+        kb.create_board("beta")
+        forced = fresh_home / "pinned.db"
+        monkeypatch.setenv("HERMES_KANBAN_DB", str(forced))
+        with kb.pin_first_board_resolution():
+            assert kb.read_board_metadata("beta")["db_path"] == str(forced)
+
+    def test_plain_pin_does_not_alias_registry_rows(self, fresh_home, monkeypatch):
+        """A plain HERMES_KANBAN_DB pin (no worker/delegate markers) already
+        resolves explicit slugs canonically; pin that behaviour against drift."""
+        kb.create_board("beta")
+        monkeypatch.setenv("HERMES_KANBAN_DB", str(fresh_home / "pinned.db"))
+        assert kb.read_board_metadata("beta")["db_path"] == str(kb.board_dir("beta") / "kanban.db")
+
+    def test_current_file_pointing_at_archived_slug_falls_through(self, fresh_home):
+        """A stale ``kanban/current`` must not make an archived slug current —
+        the same policy ``HERMES_KANBAN_BOARD`` already applies (#43243).
+
+        ``boards switch <archived-slug>`` passes the cheap ``board_exists``
+        check (the tombstone keeps the live directory present), so this state
+        is reachable in production. When it happens, ``boards list`` filtered
+        out the archived row and no row matched the pointer — every row came
+        back ``is_current: false`` (t_c83bbe1e).
+        """
+        kb.create_board("gone")
+        kb.remove_board("gone", archive=True)
+        kb.set_current_board("gone")
+        assert kb.board_exists("gone")  # tombstone satisfies the cheap check
+        assert kb.read_board_metadata("gone")["archived"] is True
+        assert kb.get_current_board() == kb.DEFAULT_BOARD
+
+    def test_list_has_exactly_one_current_row(self, fresh_home):
+        kb.create_board("alpha")
+        kb.set_current_board("alpha")
+        rows = kb.list_boards()
+        assert sum(1 for b in rows if b["slug"] == kb.get_current_board()) == 1

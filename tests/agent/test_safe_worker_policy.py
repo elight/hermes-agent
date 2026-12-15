@@ -321,3 +321,28 @@ def test_private_policy_refuses_late_binding_and_fork_inheritance(tmp_path):
         print(json.dumps({"refused": True}))
     """, "fork")
     assert fork == {"refused": True}
+
+
+def test_warm_spare_identical_rebind_is_a_no_op_and_a_different_config_stays_fatal(tmp_path):
+    """t_28a431d3: the warm spare binds its profile config before pre-importing the runtime;
+    execute() re-binds the session's frozen config on the way in. A content-equal re-bind
+    keeps the original binding (the warm process already paid its imports against it); any
+    different second bind stays fatal — a worker is never re-bound, to another profile,
+    config, or session."""
+    result = run_worker(tmp_path, r'''
+        import json
+        from agent.safe_worker_policy import _bind_worker_config, worker_config_snapshot
+        first = _bind_worker_config({"agent": {"max_turns": 17}, "x": 1})
+        import hermes_cli.config  # a RUNTIME import: the warm hand-off re-binds after these
+        again = _bind_worker_config({"x": 1, "agent": {"max_turns": 17}})  # equal content, different key order
+        assert again is first
+        assert worker_config_snapshot() == {"agent": {"max_turns": 17}, "x": 1}
+        try:
+            _bind_worker_config({"agent": {"max_turns": 18}, "x": 1})
+        except RuntimeError as exc:
+            assert "cannot be rebound" in str(exc)
+        else:
+            raise AssertionError("different config re-bind accepted")
+        print(json.dumps({"refused": True}))
+    ''', "rebind")
+    assert result == {"refused": True}

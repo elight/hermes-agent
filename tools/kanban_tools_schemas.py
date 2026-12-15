@@ -65,8 +65,8 @@ KANBAN_LIST_SCHEMA = _schema(
     "kanban_list",
     (
         "List Kanban task summaries so an orchestrator can discover work to route. Supports the same core filters as the CLI: assignee, "
-        "status, tenant, include_archived, and limit. Returns compact rows "
-        "with ids, title, status, assignee, priority, parent/child ids, and "
+        "status, tenant, feature, include_archived, and limit. Returns compact rows "
+        "with ids, title, status, assignee, priority, feature, parent/child ids, and "
         "counts. Bounded to 50 rows by default, 200 max, with truncation "
         "metadata. Also recomputes ready tasks before listing, matching the "
         "CLI. Orchestrator-only — dispatcher-spawned task workers never see "
@@ -80,6 +80,7 @@ KANBAN_LIST_SCHEMA = _schema(
             "description": "Optional task status filter.",
         },
         "tenant": _prop("string", "Optional tenant/project namespace filter."),
+        "feature": _prop("string", "Optional feature slug filter — only cards tagged with this feature (see kanban_create feature)."),
         "include_archived": _prop("boolean", "Include archived tasks. Defaults to false."),
         "limit": _prop("integer", "Optional maximum rows to return (default 50, max 200)."),
     },
@@ -176,7 +177,10 @@ KANBAN_BLOCK_SCHEMA = _schema(
         "``reason`` is shown to the human on the board. If a task keeps "
         "getting unblocked and re-blocked for the same reason, it is "
         "auto-escalated to triage. Use for genuine blockers only — don't "
-        "block on things you can resolve yourself."
+        "block on things you can resolve yourself. If YOUR OWN run blocked "
+        "this card and the stored reason has since gone stale, call again "
+        "with the corrected reason (same or no ``kind``): it amends the "
+        "reason in place without re-blocking or re-typing the card."
     ),
     {
         "task_id": _prop("string", _DESC_TASK_ID_DEFAULT),
@@ -420,6 +424,16 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "Optional namespace for multi-project isolation. "
                 "Defaults to HERMES_TENANT env if set."
         )),
+        "feature": _prop("string", (
+                "Short feature slug (e.g. 'changelog') naming the feature "
+                "this card builds, so a feature's cards and PRs group "
+                "together. Children inherit the parent's feature unless it "
+                "is set here; a card whose two parents carry different "
+                "features is rejected with both tags named (kanban_link "
+                "re-checks the same rule). Lowercase; must start with a "
+                "letter or digit, then letters, digits, '.', '_' or '-', max 64 "
+                "chars."
+        )),
         "priority": _prop("integer", (
                 "Dispatcher tiebreaker. Higher = picked sooner "
                 "when multiple ready tasks share an assignee."
@@ -493,8 +507,10 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "work. Defaults to false (classic single-shot worker)."
         )),
         "completion_contract": _prop("string", (
-            "Declare at creation: local-only (default), OWNER/REPO for PR publication, or an exact GitHub PR URL. "
-            "PR tasks cannot complete until repository-required exact-head CI passes. On publication pass metadata.published_pr."
+            "Declare at creation: local-only (default), pr-merged (ops merges the named PR via the deploy gate; "
+            "completion refuses until GitHub reports mergedAt non-null), OWNER/REPO for PR publication, or an exact "
+            "GitHub PR URL. PR tasks cannot complete until repository-required exact-head CI passes. On publication "
+            "pass metadata.published_pr."
         )),
         "goal_max_turns": _prop("integer", (
                 "Turn budget for goal_mode workers. Caps how many "
@@ -541,7 +557,10 @@ KANBAN_LINK_SCHEMA = _schema(
         "exist. The child won't promote to 'ready' until all parents "
         "are 'done'. Cycles and self-links are rejected. A running child "
         "is rejected unless the active owning worker is linking its own "
-        "card for a dependency handoff."
+        "card for a dependency handoff. Feature-tag rule: the edge is "
+        "refused when it would leave the child under parents that carry "
+        "different feature tags (both tags are named), and an untagged "
+        "child inherits the tag its parents agree on."
     ),
     {
         "parent_id": {"type": "string", "description": "Parent task id."},
