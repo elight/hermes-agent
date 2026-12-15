@@ -489,19 +489,23 @@ def test_no_ci_repo_orphan_routes_on_attestation(kanban_home, monkeypatch) -> No
     _stub_prs(monkeypatch, {("acme/noci", 21): {"status": "open", "head": _NO_CI_HEAD}})
     _stub_ci(monkeypatch, "pending", ("still-pending",))  # no CI posts anything now
     _stub_attestation(monkeypatch,
-                      {("acme/noci", 21): (True, ["attestation at head: principal-engineer"])})
+                      {("acme/noci", 21): (True, [
+                          "attestation in comment by principal-engineer "
+                          "(artifact: issue comment, no review state) names this head"])})
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="no-ci orphan", assignee="worker")
         kb.add_comment(conn, tid, "worker",
                        "Opened https://github.com/acme/noci/pull/21")
-        res = kbd.dispatch_once(conn, dry_run=False)
+        kbd.dispatch_once(conn, dry_run=False)
         assert _status(conn, tid) == "review"
-        assert dict(res.respawn_guarded).get(tid) is None or \
-            tid in [s[0] for s in res.spawned] or True  # routed: hold resolved
         assert _events(conn, tid, "review_requested") != []
         bodies = _bodies(conn, tid)
         assert "attestation" in bodies.lower()
         assert _NO_CI_HEAD in bodies
+        # F2 (round 1): the synthesized handoff names WHO/WHAT satisfied the
+        # leg — author login and artifact kind ride in the evidence.
+        assert "by principal-engineer" in bodies
+        assert "artifact: issue comment" in bodies
 
 
 def test_no_ci_repo_without_attestation_keeps_holding(kanban_home, monkeypatch) -> None:

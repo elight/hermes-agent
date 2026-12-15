@@ -570,14 +570,25 @@ class GitHub:
 
         evidence = [f"review state: {len(reviews)} review(s), {len(users)} pending request(s)"]
         attested_by: list[str] = []
+        # Every hit is named in full — author login, artifact kind, review
+        # state (F2, t_7c616cfd review round 1). The GitHub leg cannot prove
+        # identity (every fleet actor posts as elight under shared auth), so
+        # the gate's reader — ops is often a cheaper model reading [gate]
+        # evidence literally — must SEE what satisfied it and judge it; the
+        # board verdict lane (t_02d5f3a3) is the identity-bound gate.
         for rv in reviews:
             if isinstance(rv, dict) and attestation_match(rv.get("body"), head_sha):
                 login = ((rv.get("user") or {}).get("login")) or "?"
-                attested_by.append(f"attestation in review body by {login} names this head")
+                state = str(rv.get("state") or "?").lower()
+                attested_by.append(
+                    f"attestation in review body by {login} (review state: {state}) "
+                    f"names this head")
         for cm in comments:
             if isinstance(cm, dict) and attestation_match(cm.get("body"), head_sha):
                 login = ((cm.get("user") or {}).get("login")) or "?"
-                attested_by.append(f"attestation in comment by {login} names this head")
+                attested_by.append(
+                    f"attestation in comment by {login} (artifact: issue comment, "
+                    f"no review state) names this head")
         if attested_by:
             evidence.extend(attested_by)
         else:

@@ -149,6 +149,28 @@ def test_attestation_review_body_alone_can_attest() -> None:
     assert ok is True
 
 
+def test_attestation_evidence_names_author_kind_and_review_state() -> None:
+    """F2 (t_7c616cfd review round 1): the GitHub leg cannot prove identity
+    (every fleet actor posts as elight under shared auth), so it is a marker
+    tripwire whose EVIDENCE must show the reader what satisfied it. Every hit
+    names its author login, artifact kind, and review state — including the
+    implementer-self-attests shape, which is exactly why the board verdict
+    lane (t_02d5f3a3) is the identity-bound gate."""
+    gh, _ = _gh_with([
+        [{"id": 1, "state": "COMMENTED", "user": {"login": "code-monkey"},
+          "body": f"attestation at head {HEAD}: author's own review receipt"}],
+        {"users": []},
+        [{"user": {"login": "code-monkey"},
+          "body": f"attestation at head {HEAD}: author's own comment"}],
+    ])
+    ok, evidence = gh.attestation_at_head("elight/hermes-agent", 42, HEAD)
+    assert ok is True  # genuinely satisfiable by the author — the documented tripwire
+    joined = "\n".join(evidence)
+    assert "attestation in review body by code-monkey (review state: commented)" in joined
+    assert ("attestation in comment by code-monkey "
+            "(artifact: issue comment, no review state)") in joined
+
+
 def test_attestation_unreadable_raises_never_falsifies() -> None:
     """A dead API must raise (callers fail closed), never answer 'attested'."""
     gh, _ = _gh_with([PipelineError("simulated: reviews endpoint down"), {}, {}])
