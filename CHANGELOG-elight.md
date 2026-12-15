@@ -204,6 +204,51 @@ earlier history.
   send-as-yourself. (Card `t_4a216c7b`; PR
   [elight/hermes-reconciler#81](https://github.com/elight/hermes-reconciler/pull/81),
   merged as `4e17893758106038a1c9d463e562115aa4fe98cd` on 2026-12-14.)
+- **Gateway: one routing-index save no longer wipes and rebuilds every row
+  while holding the writer lock.** Saving the routing index deleted its whole
+  scope (`DELETE FROM gateway_routing WHERE scope=?`) and re-inserted every
+  entry inside the one in-process writer mutex that every other gateway write
+  waits on. The live sessions scope holds 12,922 rows carrying 16.6 MB of entry
+  JSON (read-only census, 2026-12-14), so a save that changed one route paid
+  for all of them. The retained gateway logs attribute the writer mutex to
+  `replace_routing_entries` 22 times between 2026-12-13 03:56Z (oldest
+  retained line) and 2026-12-14 10:17Z: holds of 5.3 s to 422.4 s, the worst a
+  run of 12 warnings from 05:33:40Z to 05:40:25Z on one holder thread whose
+  elapsed value climbs on every line — one save holding the writer for 7+
+  minutes. The starved writers on those lines are
+  `coordination:SQLiteCoordinationRepository.sweep_orphaned_completions` (21
+  of 22) and `sessions:touch_session_activity` at the 0.5 s activity patience
+  (1). The counts are a floor: the warning is rate-limited to one per 30 s per
+  database. The save is now differential inside the same single transaction — a
+  fixed handful of set statements over JSON batches. It deletes only keys the
+  save omits or the retirement predicate takes, and upserts with
+  `ON CONFLICT(scope, session_key) DO UPDATE SET entry_json =
+  excluded.entry_json, updated_at = excluded.updated_at WHERE
+  gateway_routing.entry_json IS NOT excluded.entry_json`, so an unchanged
+  route keeps its row and its stamp. The return value (the refused-repoint
+  set) is unchanged. Cherry-picked from upstream with authorship preserved —
+  `6483a42e3b` and `0ceea304fd` (LIEGU0317), `358c56146d` (Teknium), all
+  ancestors of `upstream/main` — for upstream issue
+  [NousResearch/hermes-agent#167938](https://github.com/NousResearch/hermes-agent/issues/167938),
+  still OPEN. Measured by the reviewer on a production-shaped index (12,000
+  routes × 1.28 KB, CPU-bound sibling threads, a waiter writing at the 0.5 s
+  patience): pre-fix the save took 205.81 s, restamped 12,000 of 12,000 rows,
+  refused 738 of 742 waiter writes and logged 7 holder warnings; post-fix
+  1.13 s, 1 row restamped, 0 warnings. Its three regression files
+  (`tests/persistence_sqlite/gateway/test_routing_replace_{delta,diff,scale}.py`)
+  were 3 failed / 3 passed on the pre-fix base and are 6/6 green on `main` at
+  entry time — both runs the reviewer's. Deployed to production 2026-12-14
+  11:32:36 UTC (gateway unit restart, live checkout at the merge sha). This is
+  not the whole cliff: a steady-state save still holds the writer mutex
+  0.34–0.75 s idle and 1.58–1.83 s at 12k routes under CPU load (measured on
+  the shipped code the same day; the accept note sits in
+  `persistence/sqlite/gateway/routing.py`), so a heartbeat can still rarely
+  give up and retry. Zero holder lines naming this function in the 5 h 18 min
+  since the deploy (to 2026-12-14 16:50 UTC) — weak evidence on its own, since
+  the pre-fix storms were episodic and a clean 15 h 53 min gap sits inside the
+  same retained logs. (Card `t_a02fffcd`; PR
+  [#375](https://github.com/elight/hermes-agent/pull/375), merged as
+  `e2c572e619860156e2922100c4d9416d3a186efb` on 2026-12-14.)
 
 ### Docs
 
