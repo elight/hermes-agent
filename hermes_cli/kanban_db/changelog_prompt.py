@@ -22,6 +22,12 @@ non-archived prompt card is reused instead of a second one being filed.
 Extending the feature with a new card raises the generation on its next
 closure, which asks for the next entry.
 
+The lane is serialised (card t_ad761505): every entry writes the same
+``CHANGELOG-elight.md``, so a prompt card filed while older prompt cards are
+still open links behind all of them (oldest first, ``created_at``/``rowid``
+order). The gated card sits in ``todo`` and promotes on its own as the older
+cards close; a refused link is logged, never fatal.
+
 Activation follows the ``hermes_cli.reviewer_roles`` seam and contract: the
 section lives in the BASE-home ``config.yaml`` (workers are profile-scoped;
 the board's policy is owned by the base home). A board without the section —
@@ -190,6 +196,34 @@ def _prompt_body(feature: Optional[str], key: str, members: list[sqlite3.Row],
     return "\n".join(lines)
 
 
+def _older_open_prompt_card_ids(conn: sqlite3.Connection, prompt_id: str) -> list[str]:
+    """Prompt cards filed earlier that are still open — the new card's parents.
+
+    Serialisation law (card t_ad761505): the changelog lane has ONE shared
+    deliverable (``CHANGELOG-elight.md``), so a new prompt card may not run
+    while an older one is open (not ``done``/``archived``; ``review`` counts
+    as open until the entry merges). Order is ``created_at`` oldest first,
+    ``rowid`` breaking same-second ties — two features closing in the same
+    second is exactly the race being closed. When several are open the new
+    card waits on ALL of them, not just the oldest: gating the single oldest
+    would promote the rest together the moment it closes, which is the same
+    race one link later (the PE measured six closures in ~2h).
+    """
+    anchor = conn.execute(
+        "SELECT created_at, rowid AS seq FROM tasks WHERE id = ?", (prompt_id,),
+    ).fetchone()
+    if anchor is None:
+        return []
+    rows = conn.execute(
+        "SELECT id FROM tasks "
+        "WHERE created_by = ? AND status NOT IN ('done', 'archived') AND id != ? "
+        "AND (created_at < ? OR (created_at = ? AND rowid < ?)) "
+        "ORDER BY created_at, rowid",
+        (PROMPT_CREATOR, prompt_id, anchor["created_at"], anchor["created_at"], anchor["seq"]),
+    ).fetchall()
+    return [row["id"] for row in rows]
+
+
 def _fire(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
     from hermes_cli import kanban_db as _kb
 
@@ -237,6 +271,19 @@ def _fire(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
             {"feature": card["feature"], "key": key, "prompt_card": prompt_id,
              "members": member_ids},
         )
+    # Serialise the lane (card t_ad761505): an older prompt card still open
+    # means an older entry is still in flight for the same file. link_tasks
+    # gates the fresh ``ready`` card back to ``todo``; it promotes on its own
+    # when every older card closes. Fail-soft like the rest of this seam: a
+    # refused edge (child already running, cycle) is logged, never allowed to
+    # disturb the filed card or the committed completion behind it.
+    for parent_id in _older_open_prompt_card_ids(conn, prompt_id):
+        try:
+            _kb.link_tasks(conn, parent_id, prompt_id)
+        except Exception as exc:  # health: allow BLE001 -- serialising is best-effort; the filed card stands
+            logger.warning(
+                "changelog_prompt: could not gate %s behind %s (%s)", prompt_id, parent_id, exc,
+            )
     return prompt_id
 
 
