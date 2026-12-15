@@ -629,12 +629,35 @@ def _schema_is_present(conn: sqlite3.Connection) -> bool:
     return row is not None
 
 
+def _discard_self_created_empty(path: Path, existed_before: bool) -> None:
+    """Remove a 0-byte DB husk that a FAILED open just materialised.
+
+    ``sqlite3.connect`` creates the file at open time; if WAL setup or the
+    schema pass raises afterwards, the husk stays on disk forever. Empty
+    board-db stubs are not harmless: tools that scan every board (the
+    shared-workspace safety scan) trip over files that hold no schema, and
+    three such stubs once froze workspace recycling fleet-wide for a month
+    (t_efa01e15). Removal is limited to the exact file this call created
+    (``existed_before`` False) that is STILL empty — a pre-existing file,
+    even an empty one, is somebody else's state and stays untouched.
+    """
+    if existed_before:
+        return
+    try:
+        if path.stat().st_size == 0:
+            path.unlink(missing_ok=True)
+    except OSError:
+        pass  # never mask the original failure with a cleanup problem
+
+
 def _open_configured(path: Path, under_lock) -> tuple[sqlite3.Connection, Any]:
     """Open ``path`` with the kanban PRAGMA set, then run ``under_lock(conn)``.
     WAL activation and ``under_lock`` share the ``_INIT_LOCK`` critical section:
     WAL setup can take an exclusive lock while SQLite creates sidecars for a
     fresh DB, and concurrent gateway startup threads must not race before
-    ``_INITIALIZED_PATHS`` is populated. Closed if anything raises."""
+    ``_INITIALIZED_PATHS`` is populated. Closed if anything raises; a file this
+    call created is removed again if the open fails (no 0-byte husk, t_efa01e15)."""
+    existed_before = path.exists()
     conn = _sqlite_connect(path)
     try:
         conn.row_factory = sqlite3.Row
@@ -660,6 +683,7 @@ def _open_configured(path: Path, under_lock) -> tuple[sqlite3.Connection, Any]:
             out = under_lock(conn)
     except Exception:
         conn.close()
+        _discard_self_created_empty(path, existed_before)
         raise
     return conn, out
 
