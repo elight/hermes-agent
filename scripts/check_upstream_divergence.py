@@ -42,7 +42,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from hermes_cli import pr_pipeline
+# ``pr_pipeline`` (GitHub PR records) is imported lazily inside the --ci path only:
+# --drift/--list/--pre-merge are the OFFLINE modes — scripts/check runs --drift on every
+# judged tree, including minimal fixture trees that carry no network machinery at all
+# (card t_8234ba65 re-homed the drift leg from the retired CI step into scripts/check).
 from hermes_cli import upstream_divergence as ud
 
 
@@ -118,6 +121,7 @@ def _premerge(root: Path, args: argparse.Namespace) -> int:
 
 def _ci(root: Path, args: argparse.Namespace, ledger: list[ud.Entry]) -> int:
     """Gate the current PR: blast radius against the ledger, annotation, risk printout."""
+    from hermes_cli import pr_pipeline  # lazy: only --ci reads GitHub (offline modes import no network machinery)
     try:
         repo = pr_pipeline.resolve_repo(args.repo, cwd=str(root))
         sha = pr_pipeline.commit_sha(args.sha, cwd=str(root))
@@ -172,6 +176,7 @@ def _find_pr(root: Path, repo: str, pr_number: int | None, sha: str) -> dict | N
     included, which are exactly the fields this gate decides on. A lookup that fails
     raises (PipelineError): fail closed, like every other ship gate.
     """
+    from hermes_cli import pr_pipeline  # lazy: --ci path only (see import note at the top)
     gh = pr_pipeline.GitHub()
     if pr_number is not None:
         return gh.pull_request(repo, pr_number)

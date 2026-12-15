@@ -121,6 +121,11 @@ _GUARDS = {
     "lazy-deps": ["scripts/ci/check_lazy_deps_imports.py"],
     "profile-archives": ["scripts/ci/check_profile_archive_boundary.py"],
     "backend-imports": ["scripts/ci/check_backend_imports.py"],
+    # house: t_8234ba65 — the divergence ledger's only enforcement since the Woodpecker
+    # divergence-guard step died with the per-PR CI exit (PR #439): `# house:` markers must
+    # match .upstream/divergence.yaml both ways, and house-deleted paths stay deleted.
+    # Offline (no GitHub reads); --ci stays the PR-label gate for repos that still have CI.
+    "divergence-drift": ["scripts/check_upstream_divergence.py", "--drift"],
 }
 # Guards that judge a diff, not a tree: they get the same base/head as the ratchet
 # (the former Actions blob-size step, inherited into this map).
