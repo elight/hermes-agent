@@ -204,6 +204,49 @@ earlier history.
   send-as-yourself. (Card `t_4a216c7b`; PR
   [elight/hermes-reconciler#81](https://github.com/elight/hermes-reconciler/pull/81),
   merged as `4e17893758106038a1c9d463e562115aa4fe98cd` on 2026-12-14.)
+- **Fleet models: the Hermes fallback chain no longer names a model
+  that cannot boot, and the live fleet reads back without it.** The
+  chain is generated state: `services/rungs/rungs.yaml` renders
+  `fallback_providers:` into
+  `services/hermes-model-config.yaml`, and
+  `services/install-hermes-model-config.sh` writes it onto the default
+  profile plus every profile in scope under `~/.hermes/profiles`. Its
+  one entry was the qfn rung (`custom:gpud` / `qfn-nvfp4-w4a8`), and
+  ADR-266's 2026-12-09 amendment — shipped by this PR — records why
+  that was dead: once llamamoe became the keep-warm that never drains,
+  `/gpu/state` reads `admitted: false, resident_mib: 0` for the qfn
+  rung, so every fallback attempt parked its caller behind a 40 s wait
+  plus 30 s x 3 retries on a one-slot queue whose entry is never
+  stuck-killed. Through the 2026-12-09 congestion incident those
+  stalled threads starved the gateway's kanban owner (~305 s silent)
+  and killed worker writebacks fleet-wide (`t_834cb639`). The chain
+  entry is now the llamamoe rung `llmbox-llamamoe-qwen4`
+  (`custom:gpud` / `qwen4-35b-a3b-mtp`): a different box than the gozer
+  main slot, `parallel.default: 8` so R12's one-slot-last-entry rule
+  does not fire, and the resident tenant there, so a fallback lands
+  warm — the amendment records `POST /v1/chat/completions` HTTP 200 in
+  0.30 s from the Hermes VM at merge time. Five files, +119/-40: the
+  rung file, the generated config, the splice test's `DIRTIED` mirror,
+  the drift checker's chain-history docstring, and that dated
+  amendment. The fix is the repo's, not the fleet's — ops had already
+  retargeted the live configs mid-incident (main config plus 12
+  profiles, backups `*.bak-t_834cb639-*`) — so what remained was a
+  source of truth still declaring the dead route, which the next
+  installer apply would have written back onto every profile. That
+  apply has now run and been read: card `t_90e8fed6` on 2026-12-14
+  13:00–13:02 Eastern against main tip
+  `296f67d7a386f503aae715653e5fbd83e128efe6` reports every in-scope
+  config `already applied -- no change` (zero bytes written) and
+  hand-pinned profiles reported rather than rewritten; re-measured on
+  this box 2026-12-14 14:07 Eastern, zero of the 19 live configs (18
+  profile configs plus the default) name `qfn` and the whole journal
+  holds no `model=qfn-nvfp4-w4a8` line. Retiring the rung itself was
+  separate work (PR #291, ADR-294, merged
+  `b89bb04b1cef2946921d9b55a87428d2dd94d235` on 2026-12-13); `main`
+  now declares the chain as that one llamamoe entry. (Card
+  `t_90e8fed6`; PR
+  [elight/llmbox#292](https://github.com/elight/llmbox/pull/292),
+  merged as `de3f85d4156f95d63fb3c77139d83416dcbd5f86` on 2026-12-09.)
 
 ### Docs
 
