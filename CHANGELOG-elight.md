@@ -249,6 +249,39 @@ earlier history.
   same retained logs. (Card `t_a02fffcd`; PR
   [#375](https://github.com/elight/hermes-agent/pull/375), merged as
   `e2c572e619860156e2922100c4d9416d3a186efb` on 2026-12-14.)
+- **`deploy_gate` no longer reads "no verdict" when the decider's GO
+  lives in the completion summary — a summary-only GO stops stalling the
+  ship chain.** The gate parsed the card's comments only, but the decider
+  seat's sanctioned verdict transport is the `kanban_complete` summary.
+  Measured 2026-12-14: a reviewer GO carried only in the completion
+  summary printed `latest principal-engineer verdict = None` and refused,
+  and PR #382's merge sat stuck until a duplicate verdict comment was
+  hand-posted (card `t_4d3651e1`); #382 merged 2026-12-14 09:38:57 UTC.
+  The verdict lane now reads BOTH sanctioned transports: the comment lane
+  as before (its evidence line now names the id — `(source: comment
+  <id>)`), and the task row — the card's `result` field plus the latest
+  CLOSED run whose `profile` is the reviewer profile (that run-row
+  attribution is the author test, mirroring the comment-author check) —
+  parsed by the existing `pr_pipeline.verdict_from_first_line` through
+  the same `connect_closing` board seam, no new I/O path. A `go` from
+  either lane is a go; two records whose values disagree refuse, citing
+  each location and its first line verbatim; with no verdict anywhere the
+  evidence line and refusal print byte-identically to the old text (a
+  test pins it). Every other refusal — ancestry, main drift, CI-at-head,
+  the `## Rollback` body check — is untouched, and a board read failure
+  still exits UNDECIDED (exit 3; its message now reads "verdict
+  sources"). The lane label for a summary verdict is
+  `(source: completion summary)`. The fix caught its own ship: PR #424's
+  own merge was gated by the still-deployed comments-only build, which
+  read the duplicate comment lane. Measured by the changelog seat
+  2026-12-15 at the merge head: `test_deploy_pipeline_gates.py` 119/119
+  (13 tests new with the PR) and `test_deployer_seat_chain.py` 19/19
+  green; the same test file against the pre-fix module bytes scores
+  12 failed / 107 passed — the 12 exercise the new lane, and the 13th
+  new test is a compat guard that passes on both sides. (Card
+  `t_fd733cdd`; PR
+  [#424](https://github.com/elight/hermes-agent/pull/424), merged as
+  `b8be0fba691a6fc36d5cfb82ca9210d42f74a218` on 2026-12-14.)
 
 ### Docs
 
