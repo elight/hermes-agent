@@ -226,7 +226,7 @@ def _gh_cli_token() -> Optional[str]:
         if exe:
             try:
                 done = subprocess.run(
-                    [exe, "auth", "token"], capture_output=True, text=True,
+                    [exe, "auth", "token"], capture_output=True, text=True, encoding="utf-8",
                     timeout=_GH_CLI_TOKEN_TIMEOUT_S, stdin=subprocess.DEVNULL,
                     check=False,
                 )
@@ -522,7 +522,7 @@ def commit_sha(explicit: str | None = None, *, env: Mapping[str, str] | None = N
     try:
         proc = subprocess.run(
             ["git", "-C", cwd or ".", "rev-parse", "HEAD"],
-            capture_output=True, text=True, timeout=15, check=False,
+            capture_output=True, text=True, encoding="utf-8", timeout=15, check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise PipelineError(f"cannot read HEAD: {exc}") from exc
