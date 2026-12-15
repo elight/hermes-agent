@@ -269,6 +269,8 @@ class SQLiteSessionMaintenance(SessionPortability):
                 conn.execute(f"DELETE FROM messages WHERE session_id IN ({ph})", chunk)
                 conn.execute(f"DELETE FROM sessions WHERE id IN ({ph})", chunk)
                 removed_ids.extend(chunk)
+            for sid in session_ids:  # 8915 v3 membership tap (retention prune)
+                holder.note_list_mutation(sid)
             _delete_unreferenced_system_prompts(conn)
             return len(session_ids)
         with translated():
@@ -278,6 +280,7 @@ class SQLiteSessionMaintenance(SessionPortability):
 
     def prune_empty_ghost_sessions(self, *, media_root: str) -> tuple[SessionId, ...]:
         cutoff = time.time() - 86400
+        holder = self._store.holder()
         def _do(conn):
             ids = [r[0] for r in conn.execute("""
                 SELECT id FROM sessions
@@ -293,6 +296,8 @@ class SQLiteSessionMaintenance(SessionPortability):
             for chunk in _id_chunks(ids):
                 conn.execute(f"DELETE FROM sessions WHERE id IN ({_placeholders(chunk)})", chunk)
             if ids:
+                for sid in ids:  # 8915 v3 membership tap (ghost purge)
+                    holder.note_list_mutation(sid)
                 _delete_unreferenced_system_prompts(conn)
             return ids
         with translated():

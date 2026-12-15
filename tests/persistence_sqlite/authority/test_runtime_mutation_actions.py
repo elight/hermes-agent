@@ -1,14 +1,13 @@
 """Action-specific mutations share the canonical receipt transaction."""
 import sqlite3
 import pytest
-from persistence.core.errors import AuthorityRefusal
 from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite.authority._mutation import mutate_runtime_session
 from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
 from persistence.sqlite.conversation._store.sessions import create_session, get_session
 
 
-def test_sidebar_edit_is_atomic_and_revision_fenced(store):
+def test_sidebar_edit_is_atomic_and_survives_a_bumped_revision(store):
     holder = store.holder()
     create_session(holder, 's', 'test')
     epoch = begin_runtime_epoch(holder, instance_id='owner')
@@ -26,9 +25,12 @@ def test_sidebar_edit_is_atomic_and_revision_fenced(store):
     assert receipt['pinned'] and receipt['hidden'] and receipt['unread']
     peer = StoreHolder(store.store_path)
     try:
-        with pytest.raises(AuthorityRefusal, match='revision_conflict'):
-            mutate_runtime_session(peer, **(args | {'principal_id': 'peer'}))
+        # t_4b7c3a01: the sidebar family is exempt from the revision fence — a peer's edit built
+        # on revision 0 while the row sits at 1 commits (last-write-wins, receipt bumped), it no
+        # longer refuses revision_conflict.
+        bumped, _, replayed = mutate_runtime_session(peer, **(args | {'principal_id': 'peer'}))
+        assert not replayed and bumped['revision'] == 2
         assert mutate_runtime_session(peer, **args)[0] == receipt
     finally:
         peer.close()
-    assert get_session(holder, 's')['runtime_revision'] == 1
+    assert get_session(holder, 's')['runtime_revision'] == 2
