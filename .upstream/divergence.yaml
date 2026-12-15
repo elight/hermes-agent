@@ -7,9 +7,10 @@
 # silent failure: upstream rewrites what we improved, nothing conflicts, the house
 # intent dies unreviewed. Every entry carries WHY the house differs (intent) and which
 # card made it (card); the code carries a matching `house: <card>` marker comment at
-# the divergence point. scripts/check_upstream_divergence.py (CI) fails on drift in
-# either direction, and hermes update may only auto-merge upstream when the merge diff
-# touches ZERO paths listed here.
+# the divergence point. scripts/check's `divergence-drift` leg runs
+# scripts/check_upstream_divergence.py --drift and fails on drift in either direction
+# (the `--ci` PR-label mode serves repos that still run it as a CI step), and hermes update
+# may only auto-merge upstream when the merge diff touches ZERO paths listed here.
 #
 # FORMAT (parsed by hermes_cli/upstream_divergence.parse_ledger — flat subset only):
 #   path   file, or a directory ending in "/" covering everything under it
@@ -271,6 +272,15 @@ entries:
     card: t_7c616cfd
     intent: deployer-seat wording swaps to the attestation form for no-CI repos; CI-repo wording byte-identical
     area: kanban-dispatch
+    date: 2026-12-15
+
+  # ── drift-leg re-home (t_8234ba65) — the Woodpecker divergence-guard step died with the
+  #    per-PR CI exit (PR #439). scripts/check now runs the offline drift check on every
+  #    gated tree, so the markers-vs-ledger and house-deleted pins stay mechanical.
+  - path: scripts/check
+    card: t_8234ba65
+    intent: divergence-drift leg (markers vs ledger + house-deleted pins); upstream's check has no ledger
+    area: upstream-guard
     date: 2026-12-15
 
   # ── board-bound attestation (t_02d5f3a3) — GitHub-side authorship is unprovable on this
