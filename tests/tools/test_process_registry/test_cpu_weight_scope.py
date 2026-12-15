@@ -20,10 +20,10 @@ pytestmark = pytest.mark.skipif(
 @pytest.fixture(autouse=True)
 def _pristine_probe_state(monkeypatch):
     """Module-level probe state is process-global; restore it per test."""
-    monkeypatch.setattr(pr, "_SYSTEMD_RUN_NO_EXPAND", True)
+    monkeypatch.setattr(systemd_scope, "_SYSTEMD_RUN_NO_EXPAND", True)
     monkeypatch.setattr(cgroup, "_CPU_WEIGHT_REJECTED", False)
-    monkeypatch.setattr(pr, "_SYSTEMD_SCOPE_AVAILABLE", None)
-    monkeypatch.setattr(pr, "_SYSTEMD_SCOPE_PROBED_AT", 0.0)
+    monkeypatch.setattr(systemd_scope, "_SYSTEMD_SCOPE_AVAILABLE", None)
+    monkeypatch.setattr(systemd_scope, "_SYSTEMD_SCOPE_PROBED_AT", 0.0)
 
 
 def _scope_properties() -> list[str]:
@@ -104,7 +104,7 @@ class TestProbeFallback:
 
         monkeypatch.setattr("subprocess.run", fake_run)
         monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/systemd-run")
-        monkeypatch.setattr(pr, "systemd_user_bus_env", lambda base_env=None: dict(base_env or {}))
+        monkeypatch.setattr(systemd_scope, "systemd_user_bus_env", lambda base_env=None: dict(base_env or {}))
 
         assert systemd_scope._systemd_run_user_scope_available() is True
         assert len(calls) == 2
@@ -125,7 +125,7 @@ class TestProbeFallback:
 
         monkeypatch.setattr("subprocess.run", fake_run)
         monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/systemd-run")
-        monkeypatch.setattr(pr, "systemd_user_bus_env", lambda base_env=None: dict(base_env or {}))
+        monkeypatch.setattr(systemd_scope, "systemd_user_bus_env", lambda base_env=None: dict(base_env or {}))
 
         assert systemd_scope._systemd_run_user_scope_available() is False
         assert len(calls) == 1  # no drop-retry for unrelated failures
@@ -144,7 +144,7 @@ class TestProbeFallback:
 
         monkeypatch.setattr("subprocess.run", fake_run)
         monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/systemd-run")
-        monkeypatch.setattr(pr, "systemd_user_bus_env", lambda base_env=None: dict(base_env or {}))
+        monkeypatch.setattr(systemd_scope, "systemd_user_bus_env", lambda base_env=None: dict(base_env or {}))
 
         assert systemd_scope._systemd_run_user_scope_available() is True
         assert systemd_scope._SYSTEMD_RUN_NO_EXPAND is False
