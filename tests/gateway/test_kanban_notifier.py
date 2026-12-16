@@ -91,6 +91,10 @@ def test_kanban_notifier_replays_telegram_dm_topic_delivery_metadata(tmp_path, m
     try:
         tid = kb.create_task(
             conn,
+            # The deliverable gate refuses fixture-card completions with nothing
+            # durable (hermes_cli.kanban_deliverable_gate); these fixtures declare that
+            # honestly with the gate's own sentinel so the notifier behavior under test runs.
+            body="deliverable: none",
             title="dm topic task",
             assignee="worker",
             session_id="agent:main:telegram:dm:chat-1",
@@ -179,7 +183,7 @@ def test_non_dispatch_gateway_claims_only_its_profile_subscriptions(
     conn = kbc.connect()
     try:
         foreign_tid = kb.create_task(
-            conn, title="default-owned", assignee="worker",
+            conn, title="default-owned", assignee="worker", body="deliverable: none",
         )
         kbn.add_notify_sub(
             conn,
@@ -191,7 +195,7 @@ def test_non_dispatch_gateway_claims_only_its_profile_subscriptions(
         kb.complete_task(conn, foreign_tid, summary="default done")
 
         owned_tid = kb.create_task(
-            conn, title="writer-owned", assignee="worker",
+            conn, title="writer-owned", assignee="worker", body="deliverable: none",
         )
         kbn.add_notify_sub(
             conn,
@@ -225,7 +229,7 @@ def test_legacy_subscription_requires_confirmed_dispatcher_lock_owner(
     kb.init_db()
     conn = kbc.connect()
     try:
-        task_id = kb.create_task(conn, title="legacy", assignee="worker")
+        task_id = kb.create_task(conn, title="legacy", assignee="worker", body="deliverable: none")
         kbn.add_notify_sub(
             conn,
             task_id=task_id,
@@ -368,6 +372,7 @@ def test_notifier_subscription_survives_done_reopen_until_archive(
         tid = kb.create_task(
             conn,
             title="review continuation",
+            body="deliverable: none",  # fixture card: gate sentinel
             assignee="worker",
             session_id="origin-session",
         )
@@ -469,6 +474,7 @@ def test_notifier_wakeup_uses_subscription_chat_type(tmp_path, monkeypatch):
         tid = kb.create_task(
             conn,
             title="dm requester",
+            body="deliverable: none",  # fixture card: gate sentinel
             assignee="worker",
             session_id="origin-session",
         )
@@ -537,11 +543,11 @@ def test_kanban_notifier_isolates_per_subscription_failure(tmp_path, monkeypatch
     # scan order entirely.
     conn = kbc.connect()
     try:
-        tid_bad = kb.create_task(conn, title="bad task", assignee="worker")
+        tid_bad = kb.create_task(conn, title="bad task", assignee="worker", body="deliverable: none")
         kbn.add_notify_sub(conn, task_id=tid_bad, platform="telegram", chat_id="chat-bad")
         kb.complete_task(conn, tid_bad, summary="done")
 
-        tid_good = kb.create_task(conn, title="good task", assignee="worker")
+        tid_good = kb.create_task(conn, title="good task", assignee="worker", body="deliverable: none")
         kbn.add_notify_sub(conn, task_id=tid_good, platform="telegram", chat_id="chat-good")
         kb.complete_task(conn, tid_good, summary="done")
     finally:
@@ -701,6 +707,10 @@ def _review_handoff_task(
     try:
         tid = kb.create_task(
             conn,
+            # The deliverable gate refuses fixture-card completions with nothing
+            # durable (hermes_cli.kanban_deliverable_gate); these fixtures declare that
+            # honestly with the gate's own sentinel so the notifier behavior under test runs.
+            body="deliverable: none",
             title="implement the thing",
             assignee="worker",
             session_id="agent:main:telegram:dm:chat-1",
