@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Set
 
 from hermes_constants import hermes_home_key, normalize_scope
+import turn_legs
 
 logger = logging.getLogger(__name__)
 
@@ -119,6 +120,7 @@ def _tool_module_candidates(tools_path: Path) -> list[Path]:
     return sorted(candidates)
 
 
+@turn_legs.legged("tool_registry")
 def discover_builtin_tools(tools_dir: Optional[Path] = None) -> list[str]:
     """Import built-in self-registering tool modules and return their module names. The
     per-file AST scan costs ~145 ms over ~100 files, so verdicts are memoized on disk keyed
