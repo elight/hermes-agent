@@ -62,11 +62,14 @@ def _pull(body: str, *, state: str = "open", sha: str = SHA, base_ref: str = "ma
 class FakeGitHub:
     """pr_pipeline.GitHub stand-in returning canned answers (or raising PipelineError)."""
 
-    def __init__(self, *, pr=None, ci=None, boom=None):
+    def __init__(self, *, pr=None, ci=None, boom=None, att=None):
         self._pr = pr if pr is not None else _pull(BODY_OK)
         self._ci = ci if ci is not None else (
             "success", [], ["statuses: 1 green (ci/woodpecker/manual/gate)", "check-runs: none"])
         self._boom = boom
+        self._att = att if att is not None else (True, ["attestation at head: attested"])
+        self.ci_calls = []
+        self.att_calls = []
 
     def pull_request(self, repo, number):
         if self._boom == "pr":
@@ -74,9 +77,16 @@ class FakeGitHub:
         return self._pr
 
     def ci_state_at_head(self, repo, sha):
+        self.ci_calls.append((repo, sha))
         if self._boom == "ci":
             raise PipelineError("simulated: status endpoint down")
         return self._ci
+
+    def attestation_at_head(self, repo, number, head_sha):
+        self.att_calls.append((repo, number, head_sha))
+        if self._boom == "att":
+            raise PipelineError("simulated: attestation read down")
+        return self._att
 
     def open_prs_for_commit(self, repo, sha):
         if self._boom == "prs":
@@ -529,10 +539,28 @@ def _comments(*verdicts):
     return [Comment(PROFILE, f"[{PROFILE}] VERDICT: {v}") for v in verdicts]
 
 
-def _evaluate(gh, comments, drift=None):
+@pytest.fixture(autouse=True)
+def _pin_no_ci_config(monkeypatch):
+    """The no-CI list is a config read; pin it module-wide so no test in this
+    file can silently follow the developer's (or the fleet's post-t_7c616cfd)
+    ``~/.hermes/config.yaml``. Tests that want a no-CI repo say so explicitly."""
+    import hermes_cli.config as cfgmod
+
+    monkeypatch.setattr(cfgmod, "load_config", lambda *a, **k: {})
+
+
+def _set_no_ci(monkeypatch, *repos):
+    import hermes_cli.config as cfgmod
+
+    monkeypatch.setattr(cfgmod, "load_config", lambda *a, **k: {
+        "kanban": {"pr_hold": {"no_ci_repos": list(repos)}}})
+
+
+def _evaluate(gh, comments, drift=None, no_ci=False):
     return deploy_gate.evaluate(repo=REPO, pr_number=134, task_id="t_x",
                                 profile=PROFILE, gh=gh, comments=comments,
-                                drift=drift if drift is not None else FakeDrift())
+                                drift=drift if drift is not None else FakeDrift(),
+                                no_ci=no_ci)
 
 
 class TestDeployGateEvaluate:
@@ -611,6 +639,61 @@ class TestDeployGateEvaluate:
         joined = " | ".join(report.evidence)
         assert "CI at " in joined and "statuses: none" in joined
         assert "check-runs: 2 green (pytest (3.11), pytest (3.12))" in joined
+
+
+class TestNoCiRepoAttestation:
+    """Card t_7c616cfd: on a repo listed in ``kanban.pr_hold.no_ci_repos`` the
+    CI leg is the reviewer attestation at head — never silence, and the CI
+    status read is not consulted at all (the repo no longer posts checks)."""
+
+    def test_attestation_at_head_satisfies_the_ci_leg(self):
+        gh = FakeGitHub(att=(True, ["attestation at head: principal-engineer names the head"]))
+        report = _evaluate(gh, _comments("go"), no_ci=True)
+        assert report.ok and not report.undecided and not report.reasons
+        joined = " | ".join(report.evidence)
+        assert "no_ci_repos" in joined and "attestation at head" in joined
+        assert gh.att_calls == [(REPO, 134, SHA)]
+        assert gh.ci_calls == []  # no status read at all on a no-CI repo
+
+    def test_missing_attestation_refuses_never_passes_on_silence(self):
+        gh = FakeGitHub(att=(False, ["attestation absent"]))
+        report = _evaluate(gh, _comments("go"), no_ci=True)
+        assert not report.ok and not report.undecided
+        joined = " | ".join(report.reasons)
+        assert "attestation" in joined and SHA[:10] in joined
+
+    def test_unreadable_attestation_is_undecided_not_pass(self):
+        gh = FakeGitHub(boom="att")
+        report = _evaluate(gh, _comments("go"), no_ci=True)
+        assert not report.ok and report.undecided
+
+    def test_no_ci_flag_off_leaves_the_ci_leg_byte_identical(self):
+        gh = FakeGitHub(ci=("pending", [], ["statuses: none", "check-runs: none"]))
+        report = _evaluate(gh, _comments("go"))
+        assert not report.ok
+        assert gh.att_calls == []  # CI repos never consult the attestation lane
+        assert gh.ci_calls == [(REPO, SHA)]
+
+    def test_main_takes_the_list_from_config(self, monkeypatch):
+        _set_no_ci(monkeypatch, REPO)
+        gh = FakeGitHub(ci=("pending", [], ["statuses: none", "check-runs: none"]),
+                        att=(True, ["attestation at head: attested"]))
+        rc = deploy_gate.main(["--repo", REPO, "--pr", "134", "--task", "t_x",
+                               "--repo-dir", "/repo"],
+                              gh=gh, comments_fn=lambda board, task: _comments("go"),
+                              drift_probe=FakeDrift())
+        assert rc == deploy_gate.EXIT_GO
+        assert gh.att_calls == [(REPO, 134, SHA)] and gh.ci_calls == []
+
+    def test_main_default_config_keeps_ci_leg_in_force(self):
+        gh = FakeGitHub(ci=("pending", [], ["statuses: none", "check-runs: none"]),
+                        att=(True, ["attestation at head: attested"]))
+        rc = deploy_gate.main(["--repo", REPO, "--pr", "134", "--task", "t_x",
+                               "--repo-dir", "/repo"],
+                              gh=gh, comments_fn=lambda board, task: _comments("go"),
+                              drift_probe=FakeDrift())
+        assert rc == deploy_gate.EXIT_REFUSED
+        assert gh.att_calls == []
 
 
 class TestMainDriftRule:

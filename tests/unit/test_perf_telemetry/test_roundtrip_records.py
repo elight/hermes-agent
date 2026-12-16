@@ -1958,3 +1958,4 @@ def test_knob_off_mints_no_rid_writes_no_entry(off):
     assert token is None
     assert perf_telemetry.current_rid() is None
     assert off.lines() == []
+

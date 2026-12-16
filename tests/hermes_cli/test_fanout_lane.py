@@ -303,3 +303,38 @@ def test_gauge_route_reports_lane_pool_and_swr(_isolate_hermes_home):
     assert "/api/cron/jobs" in body["gated_routes"]
     assert "/api/config" not in body["gated_routes"]
     assert "/api/gateway-connections" not in body["gated_routes"]
+
+
+def test_admitted_request_records_its_lane_wait_on_the_scope(monkeypatch):
+    """t_e93030ef: the perf middleware reads this scope field and lands it on the
+    exchange record (lane_wait_ms) — admission wait must be visible per-op even
+    when it never crosses the WARN_S line (the whole 2026-12-14 sidebar tail sat
+    under 5 s of lane wait, so the warnings said nothing)."""
+    monkeypatch.setattr(fanout_lane, "LANE_SIZE", 1)
+    monkeypatch.setattr(fanout_lane, "QUEUE_CAP", 4)
+    monkeypatch.setattr(fanout_lane, "GATED_ROUTES", frozenset({"/api/fanout/probe"}))
+    seen: dict = {}
+
+    async def inner(scope, receive, send):
+        seen["wait"] = scope.get(fanout_lane.LANE_WAIT_SCOPE_KEY)
+
+    async def scenario():
+        mw = fanout_lane.FanoutLaneMiddleware(inner)
+        scope = {"type": "http", "method": "GET", "path": "/api/fanout/probe"}
+        await mw(scope, None, None)
+        assert seen["wait"] is not None and seen["wait"] >= 0.0
+        # A gated request served on a lane that never queued still records the
+        # (zero) wait: absence of the field would read as "not instrumented".
+        async def inner2(scope, receive, send):
+            seen["zero"] = scope.get(fanout_lane.LANE_WAIT_SCOPE_KEY)
+        await fanout_lane.FanoutLaneMiddleware(inner2)(
+            {"type": "http", "method": "GET", "path": "/api/fanout/probe"}, None, None)
+        assert seen["zero"] is not None and seen["zero"] >= 0.0
+        # Ungated paths pass through untouched — no field invented for them.
+        async def inner3(scope, receive, send):
+            seen["free"] = scope.get(fanout_lane.LANE_WAIT_SCOPE_KEY, "absent")
+        await fanout_lane.FanoutLaneMiddleware(inner3)(
+            {"type": "http", "method": "GET", "path": "/api/local/probe"}, None, None)
+        assert seen["free"] == "absent"
+
+    asyncio.run(scenario())
