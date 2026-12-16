@@ -125,8 +125,8 @@ def test_launch_argv_uses_worker_main_and_keeps_the_sampler_flag(monkeypatch):
         captured["unit_suffix"] = unit_suffix
         return _Dispatch()  # mode != in_process -> proceeds to handoff; we abort inside
 
-    import tools.process_registry as pr
-    monkeypatch.setattr(pr, "restart_safe_gateway_child_argv", fake_argv)
+    from gateway import systemd_scope  # nmm home of the scope family (moved out of tools.process_registry)
+    monkeypatch.setattr(systemd_scope, "restart_safe_gateway_child_argv", fake_argv)
 
     def boom(_execution_id):
         raise RuntimeError("abort-after-argv")
@@ -207,8 +207,8 @@ def test_launch_holds_a_boot_slot_around_spawn_and_ack(monkeypatch):
         mode = "in_process"
         argv = [sys.executable]
 
-    import tools.process_registry as pr
-    monkeypatch.setattr(pr, "restart_safe_gateway_child_argv",
+    from gateway import systemd_scope  # nmm home of the scope family
+    monkeypatch.setattr(systemd_scope, "restart_safe_gateway_child_argv",
                         lambda command, **kw: _Dispatch())
 
     # in_process dispatch returns False before the launch window: no slot is spent on
@@ -277,10 +277,10 @@ def test_boot_slot_closes_before_the_whole_run_wait(monkeypatch, tmp_path, caplo
         mode = "scoped"
         argv = [sys.executable, "-m", "cron.worker_main"]
 
-    import tools.process_registry as pr
-    monkeypatch.setattr(pr, "restart_safe_gateway_child_argv",
+    from gateway import systemd_scope  # nmm home of the scope family
+    monkeypatch.setattr(systemd_scope, "restart_safe_gateway_child_argv",
                         lambda command, **kw: _Dispatch())
-    monkeypatch.setattr(pr, "systemd_user_bus_env", lambda env: env)
+    monkeypatch.setattr(systemd_scope, "systemd_user_bus_env", lambda env: env)
 
     caplog.set_level("WARNING", logger="cron.scheduler")
     assert scheduler._launch_external_cron_worker(

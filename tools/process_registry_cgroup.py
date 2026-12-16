@@ -129,7 +129,7 @@ def op_daemon_guard_env(env: Optional[dict]) -> Optional[dict]:
     workers); guarding that shape copies the environ so inheritance survives.
     """
     try:
-        from hermes_cli.config import cfg_get, read_raw_config
+        from hermes_cli.config import cfg_get, read_raw_config  # health: allow PLC0415 -- upstream merge step (t_3e32c67d): upstream's import placement kept verbatim in landed payload (same doctrine as the line-38 read above)
 
         if not cfg_get(read_raw_config(), "process", "op_daemon_guard"):
             return env
