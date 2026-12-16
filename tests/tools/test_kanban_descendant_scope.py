@@ -18,7 +18,12 @@ ROOT = Path(__file__).resolve().parents[2]
 def _worker_board(tmp_path, monkeypatch):
     db = tmp_path / "assigned.db"
     conn = connect(db)
-    own, foreign = [kb.create_task(conn, title=title) for title in ("own", "foreign")]
+    # Both fixture cards declare the deliverable sentinel: the scope-refusal
+    # tests assert WHICH refusal fires, and the deliverable gate must not be
+    # the reason a scope refusal is asserted on (t_8723b1b9).
+    own, foreign = [
+        kb.create_task(conn, title=title, body="deliverable: none") for title in ("own", "foreign")
+    ]
     for tid in (own, foreign):
         kb.claim_task(conn, tid)
     task = kb.get_task(conn, own)

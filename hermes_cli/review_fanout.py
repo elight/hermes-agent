@@ -467,8 +467,8 @@ def build_seat_env(
     from agent.delegation_context import DELEGATED_CHILD_ENV_MARKER
     env.pop(DELEGATED_CHILD_ENV_MARKER, None)
     env.pop("HERMES_TUI", None)
-    from cron.scheduler_worker_env import pin_hermes_tree_on_pythonpath
-    env = pin_hermes_tree_on_pythonpath(env, Path(project_root_str()))
+    from cron.scheduler_worker_env import finalize_worker_env
+    env = finalize_worker_env(env, Path(project_root_str()))
     from tools.process_registry import systemd_user_bus_env
     env = systemd_user_bus_env(env)
     return env

@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Set
 
 from hermes_constants import hermes_home_key, normalize_scope
+import turn_legs
 from tools.context import hosted_tool_refusal, run_async
 
 logger = logging.getLogger(__name__)
@@ -128,6 +129,7 @@ _TOOL_MODULES: tuple[str, ...] = (
 )
 
 
+@turn_legs.legged("tool_registry")
 def discover_builtin_tools() -> list[str]:
     """Import the built-in tool modules and return the names of those that imported. A module that
     fails to import is logged and skipped, so the rest still register."""

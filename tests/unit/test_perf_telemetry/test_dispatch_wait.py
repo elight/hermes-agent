@@ -174,3 +174,91 @@ def test_dispatch_wait_observes_status_class_error_on_5xx(capture, metrics):
     assert _count(text, "hermes_perf_dispatch_wait_seconds",
                   [("proto", "http"), ("surface", "dashboard"), ("op", "/api/h"),
                    ("status_class", "error")]) == 1
+
+
+# ── the ws lane pair (card t_10431cf3) ───────────────────────────────────────
+# The Dec-15 night starved the ws multiplexed lane (5 sockets' 1-5 s polls,
+# session.list p95 past the 30 s ceiling, host idle). Same subtraction as the
+# http pair above; the close helpers are finish_ws/finish_pool, and the stamps
+# are the read loop's honest-clock receive and _dispatch_one's entry.
+
+class _WsTransport:
+    perf_proto = "ws"
+    _peer = "127.0.0.1:55555"
+
+
+def test_finish_ws_closes_the_dispatch_pair_for_the_ws_lane(capture, metrics):
+    t0 = time.monotonic() - 0.05
+    token = perf_telemetry.bind_dispatch(t0)
+    try:
+        perf_telemetry.note_handler_start()
+        perf_telemetry.finish_ws(t0, {"jsonrpc": "2.0", "id": 1, "method": "session.list"},
+                                 {"jsonrpc": "2.0", "id": 1, "result": {}}, _WsTransport())
+    finally:
+        perf_telemetry.reset_dispatch(token)
+    lines = [ln for ln in capture.lines() if "kind=dispatch-wait" in ln]
+    assert len(lines) == 1, capture.lines()
+    assert "op=session.list" in lines[0] and "proto=ws" in lines[0]
+    assert "conn=127.0.0.1:55555" in lines[0]
+    text = metrics.render()
+    labels = [("proto", "ws"), ("surface", "tui_gateway.rpc"),
+              ("op", "session.list"), ("status_class", "ok")]
+    assert _count(text, "hermes_perf_dispatch_wait_seconds", labels) == 1
+    assert _count(text, "hermes_perf_request_duration_seconds", labels) == 1
+
+
+def test_finish_ws_notification_emits_no_wait(capture, metrics):
+    """A notification closes as an event-count (no duration by Decision 2); a
+    wait series would name a leg that was never timed."""
+    t0 = time.monotonic() - 0.05
+    token = perf_telemetry.bind_dispatch(t0)
+    try:
+        perf_telemetry.note_handler_start()
+        perf_telemetry.finish_ws(t0, {"jsonrpc": "2.0", "method": "client.activity"},
+                                 None, _WsTransport())
+    finally:
+        perf_telemetry.reset_dispatch(token)
+    assert not [ln for ln in capture.lines() if "kind=dispatch-wait" in ln]
+    assert not any(ln.startswith("hermes_perf_dispatch_wait_seconds_count")
+                   for ln in metrics.render().splitlines())
+
+
+def test_finish_pool_closes_the_pair_from_the_worker_context(capture, metrics):
+    """The pool worker runs in a COPY of the dispatch context; the mutable holder
+    is shared (t_e93030ef carrier pattern), so the wait the loop-thread bound reads
+    back at the worker's reply write — and stays distinct from the full ms."""
+    t_recv = time.monotonic() - 2.0   # frame arrived 2 s ago (that was the lane wait)
+    t_submit = time.monotonic() - 1.0  # dispatch reached it 1 s ago (handler just ran)
+    token = perf_telemetry.bind_dispatch(t_recv)
+    try:
+        perf_telemetry.note_handler_start()
+        perf_telemetry.finish_pool(t_submit, "subagent.list", _WsTransport(),
+                                   {"jsonrpc": "2.0", "id": 2, "result": {}},
+                                   {"session_id": "s1"})
+    finally:
+        perf_telemetry.reset_dispatch(token)
+    lines = [ln for ln in capture.lines() if "kind=dispatch-wait" in ln]
+    assert len(lines) == 1, capture.lines()
+    assert "op=subagent.list" in lines[0]
+    wait = re.search(r" ms=([\d.]+)", lines[0])
+    assert wait is not None, lines[0]
+    wait_ms = float(wait.group(1))
+    assert 1900.0 <= wait_ms <= 3000.0, lines[0]  # receipt → dispatch entry, not → reply
+    text = metrics.render()
+    labels = [("proto", "ws"), ("surface", "tui_gateway.rpc"),
+              ("op", "subagent.list"), ("status_class", "ok")]
+    assert _count(text, "hermes_perf_dispatch_wait_seconds", labels) == 1
+    assert _count(text, "hermes_perf_request_duration_seconds", labels) == 1
+
+
+def test_unbound_ws_closes_emit_no_wait_record(capture, metrics):
+    """stdio pool legs and callers that never bind carry no stamps: absent
+    instrumentation reads as absent data, never as zero wait."""
+    t0 = time.monotonic() - 0.01
+    perf_telemetry.finish_ws(t0, {"jsonrpc": "2.0", "id": 1, "method": "session.list"},
+                             {"jsonrpc": "2.0", "id": 1, "result": {}}, _WsTransport())
+    perf_telemetry.finish_pool(t0, "process.list", _WsTransport(),
+                               {"jsonrpc": "2.0", "id": 2, "result": {}}, None)
+    assert not [ln for ln in capture.lines() if "kind=dispatch-wait" in ln]
+    assert not any(ln.startswith("hermes_perf_dispatch_wait_seconds_count")
+                   for ln in metrics.render().splitlines())

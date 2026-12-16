@@ -74,6 +74,7 @@ def prompt_version_ref(repo_root: str, prompt_relpath: str) -> str:
             check=True,
             capture_output=True,
             text=True,
+            encoding="utf-8",
             timeout=GIT_LOG_TIMEOUT_SECONDS,
         ).stdout.strip()
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
