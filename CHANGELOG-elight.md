@@ -281,6 +281,40 @@ earlier history.
   same retained logs. (Card `t_a02fffcd`; PR
   [#375](https://github.com/elight/hermes-agent/pull/375), merged as
   `e2c572e619860156e2922100c4d9416d3a186efb` on 2026-12-14.)
+- **Gateway routing save: a whole-index save no longer rewrites and
+  fsyncs the ~19.6 MB `sessions.json` mirror when the mirror already
+  holds exactly those bytes.** Every whole-index save of the routing
+  index also rewrote and fsynced the ENTIRE legacy JSON mirror — even a
+  save whose document was byte-identical, e.g. an empty diff. On the
+  fleet host that is a 19,610,297-byte atomic write + fsync per save
+  (`~/.hermes/sessions/sessions.json`, measured 2026-12-15; behind it
+  12,451 sessions-scope rows / 15,924,502 bytes of `entry_json` in
+  state.db, same instant). The save now digests the exact mirror
+  document (sha256 over canonical JSON: sorted keys, compact
+  separators) and compares it with the digest recorded after the last
+  successful atomic write; equal means no mirror write at all. The
+  state.db-failed fallback is untouched — there the mirror is the only
+  durable copy, so it always rewrites in full and its failure still
+  raises; a mirror failure after a committed DB write stays log-only.
+  The recorded digest is invalidated when retired-route stripping
+  rewrites the mirror, and an exists-guard re-creates an externally
+  deleted file. Honest residuals: a no-op save still pays one
+  serialization + digest of the whole index (what is eliminated is the
+  multi-MB write + fsync), a content-changing save still costs exactly
+  one full rewrite (unavoidable for a single-file mirror), and the
+  digest is process-local, so an external writer can leave the mirror
+  stale until the next content change — harmless, because state.db is
+  the primary store and sessions.json is only the pre-migration
+  fallback readers probe after it (`gateway/mirror.py:79`). Pinned by
+  `tests/gateway/test_sessions_json_mirror_gate.py` (7 legs: 7/7 green
+  at current main; swapping the pre-fix module back in reddens exactly
+  the two skip-pinning legs — re-measured for this entry). Retiring the
+  mirror entirely (upstream issue NousResearch/hermes-agent#167938,
+  recommendation 2 — OPEN at entry time) stays the existing
+  `gateway.write_sessions_json` knob: a durability call on Evan's desk,
+  deliberately not shipped here. (Card `t_e3f92064`; PR
+  [#415](https://github.com/elight/hermes-agent/pull/415), merged as
+  `44f14d883918eb9d7b290b473db5970162a9e8a9` on 2026-12-14.)
 
 ### Docs
 
