@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- t_98b913c8 shared-class-method hijack conversion (server_requests threading-namespace Event shim + telemetry pin) adds ~18 test-only lines to this 2.1k-line file already over the 2000 target; the folder-split remedy is a dedicated refactor card — a whole-file move must not ride a hermeticity PR that has to stay scope-clean and bisectable (same allowance shape as tests/tui_gateway/test_tui_gateway_server.py:1, t_1975c114).
 """Tests for tui_gateway JSON-RPC protocol plumbing."""
 
 import contextlib
