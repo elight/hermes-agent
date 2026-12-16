@@ -30,6 +30,7 @@ from types import SimpleNamespace
 import pytest
 
 from hermes_cli import gateway_client, kanban_worker_client
+from tests.waiting import wait_until
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="POSIX child reaping; no child table on Windows")
 
@@ -130,8 +131,17 @@ def test_children_never_adopted_are_left_alone():
             state = _first_terminal_state(child.pid)
             assert state is not None and "Z" in state, (
                 f"unowned pid {child.pid} was collected by the reaper (state {state})")
-            time.sleep(0.2)
-            assert "Z" in (_proc_state(child.pid) or ""), "custody poller collected a child it never adopted"
+            # Absence-over-time is the behaviour under test: watch through ~10 custody
+            # cycles (POLL_INTERVAL_S=0.02) and require the reap NEVER happens. Wait for
+            # the theft and read the timeout as the pass — condition, not clock (HX013):
+            # any early collect returns from wait_until and fails the raises block.
+            def _collected() -> bool:
+                now = _proc_state(child.pid)
+                return now is None or "Z" not in now
+
+            with pytest.raises(AssertionError, match="timed out"):
+                wait_until(_collected, timeout=0.2, interval=0.02,
+                           what="custody poller to collect the un-adopted child")
         finally:
             child_reaper.POLL_INTERVAL_S = old_interval
             child.wait(timeout=10)
@@ -185,8 +195,12 @@ def test_spawn_site_hands_its_daemon_to_the_reaper(monkeypatch, tmp_path):
     monkeypatch.setattr(start.subprocess, "Popen", lambda *args, **kwargs: child)
     try:
         assert start.spawn_unmanaged_gateway(tmp_path, deadline=time.monotonic() + 5) is child
-        assert _wait_until_gone(child.pid), f"pid {child.pid} left as {_proc_state(child.pid)}"
+        # Same race-free order as the abandoned-child test: poller-cached status first,
+        # then the kernel's table (the pid clears between waitpid and the cached write).
+        assert wait_until(lambda: child.returncode is not None, timeout=5.0,
+                          what="custody poller to cache the exit status")
         assert child.returncode == 0
+        assert _wait_until_gone(child.pid), f"pid {child.pid} left as {_proc_state(child.pid)}"
     finally:
         child.poll()
 
@@ -254,5 +268,12 @@ async def test_child_abandoned_during_the_run_leaves_no_zombie(monkeypatch, tmp_
     monkeypatch.setattr(session_kanban, "worker_result", worker_result)
     rc = await kanban_worker_client.run({"task_id": "t1"}, str(tmp_path / "kanban.db"))
     assert rc == 0
-    assert _wait_until_gone(abandoned[0].pid), f"pid {abandoned[0].pid} left as {_proc_state(abandoned[0].pid)}"
+    # Read the poller's cached status BEFORE the kernel's table: the poller's own waitpid
+    # clears the pid a breath before it assigns returncode on the shared object, so
+    # gone-then-read can sample returncode None mid-write (measured flake 1 of 13 clean
+    # file runs on a loaded box). The cached write happens after the reap, so status-then-
+    # gone asserts the same two facts in a race-free order.
+    assert wait_until(lambda: abandoned[0].returncode is not None, timeout=5.0,
+                      what="custody poller to cache the exit status")
     assert abandoned[0].returncode == 0
+    assert _wait_until_gone(abandoned[0].pid), f"pid {abandoned[0].pid} left as {_proc_state(abandoned[0].pid)}"

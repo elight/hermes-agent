@@ -20,10 +20,13 @@ the same true exit code.
 """
 from __future__ import annotations
 
+import logging
 import os
 import subprocess
 import threading
 import time
+
+logger = logging.getLogger(__name__)
 
 # Seconds between custody polls. A late-reaped child is only ever a short-lived zombie;
 # at this interval the poller's cost is a dict scan every second.
@@ -80,8 +83,15 @@ def adopt(child) -> None:
         with _LOCK:
             _adopted[child.pid] = child
         start()
-    except Exception:  # pragma: no cover - thread creation failure loses reaping, never a spawn
-        pass
+    except (RuntimeError, OSError):  # the only raisers: dict insert cannot fail, Thread.start
+        # raises RuntimeError ("can't start new thread") / OSError on resource exhaustion.
+        # Losing reaping must never fail a spawn that already succeeded.
+        logger.debug(
+            "child custody adoption failed for pid %s; the child may linger as a zombie "
+            "until its parent exits",
+            getattr(child, "pid", "?"),
+            exc_info=True,
+        )
 
 
 def reap_now() -> None:
