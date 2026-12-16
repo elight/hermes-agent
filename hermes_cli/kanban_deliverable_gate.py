@@ -422,7 +422,7 @@ def _commit_paths_since(workspace_path: Optional[str], since: int) -> Optional[s
 def _run_git(cwd: str, *args: str) -> Optional[str]:
     try:
         done = subprocess.run(
-            ("git", "-C", cwd, *args), capture_output=True, text=True,
+            ("git", "-C", cwd, *args), capture_output=True, text=True, encoding="utf-8",
             timeout=_GIT_TIMEOUT_S, check=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:
