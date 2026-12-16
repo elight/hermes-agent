@@ -16,6 +16,41 @@ earlier history.
 
 ## [1.0.1] — pending release
 
+### Added
+
+- **Ship pipeline: a merge needs a recorded go and a rollback plan, and CI
+  enforces both mechanically.** The mechanical half of the
+  "ops merges and deploys on Levi's go" step: a prompt-only rule is skipped
+  by a cheaper model about a third of the time (the ruling recorded in the
+  gate step), so both rules now have gates that cannot be skipped. Two gates
+  share one stdlib-only facts module, `hermes_cli/pr_pipeline.py`, so they
+  cannot drift apart: the card-comment verdict contract (`[<profile>]
+  VERDICT: go` on the first line of a comment; the legacy `approve` spelling
+  is accepted; a later verdict from the profile supersedes earlier ones;
+  prose mentions never count) and the `## Rollback` body rule. (1)
+  `scripts/check_pr_rollback.py`, wired in as a new `rollback-plan` step in
+  `.woodpecker/gate.yaml`, fails any PR whose body carries no concrete
+  `## Rollback` section — list items or fenced commands; bare prose fails; a
+  plan declaring `IRREVERSIBLE DATA MIGRATION` must name Data store / Backup
+  command / Backup lands / Restore command. Deliberately not in
+  `scripts/check`: a PR body does not exist at pre-commit time. (2)
+  `python -m hermes_cli.deploy_gate` is ops's pre-merge check: exit 0 =
+  merge-go, 2 = refused (no `go` verdict on the card, CI not green at the
+  PR's current head, or the rollback rule broken), 3 = cannot-decide,
+  treated exactly like a refusal; an unreadable fact (GitHub 403/404/
+  timeout) fails closed, never through. `docs/ops/deploy-runbook.md` states
+  the hand-off shape — verdict comment first, then
+  `hermes kanban reassign <task> ops` — and the known backup gaps every
+  rollback plan must disclose. The offline suite pins both required
+  refusals, the legacy spelling, pending/stale CI, closed PRs, prose-only
+  rollback, the fail-closed read paths, and all three exit codes: 49 test
+  functions / 52 tests, 52 passed re-run on the merge blob. Merged before
+  `elight-stable-1.0.1-beta` was cut and an ancestor of that tag
+  (verified), so it ships in pending 1.0.1 rather than opening 1.1.0.
+  (Card `t_c5701324`; PR
+  [#136](https://github.com/elight/hermes-agent/pull/136), merged as
+  `15ae7cc0e97144b9c05fa978e4cf0053bf089c79` on 2026-12-06.)
+
 ### Fixed
 
 - **Dashboard cron list: the `/api/cron/jobs` poll path got ~16x cheaper
