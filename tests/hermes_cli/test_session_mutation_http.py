@@ -69,15 +69,18 @@ async def test_http_and_ws_clients_compete_for_one_revision(tmp_path, monkeypatc
                         'session_id': 'session-fixture', 'request_id': 'competitor', 'expected_revision': 0,
                         'operation': 'sidebar', 'payload': {'title': 'Stale'}}}))
                     competing = json.loads(await ws.recv())
-                    assert competing['error']['message'] == 'revision_conflict'
+                    # t_4b7c3a01: a competing viewer's sidebar edit is exempt from the revision
+                    # fence: it commits last-write-wins (its receipt still joins one store).
+                    assert 'error' not in competing, competing
+                    assert competing['result']['revision'] == 2
                 retry = await client.patch('/api/sessions/session-fixture?token=fixture-token', json=body, headers={'Authorization': 'Bearer fixture-token'})
                 assert retry.json() == first.json()
                 denied = await client.patch('/api/sessions/session-fixture', json=body)
                 assert denied.status_code == 401
                 foreign = await client.patch('/api/sessions/session-fixture?token=fixture-token', json=body | {'profile': 'other'}, headers={'Authorization': 'Bearer fixture-token'})
                 assert foreign.status_code in (400, 403, 404)
-                assert session_row(store, 'session-fixture')['runtime_revision'] == 1
-                assert session_row(store, 'session-fixture')['title'] == 'Title'
+                assert session_row(store, 'session-fixture')['runtime_revision'] == 2
+                assert session_row(store, 'session-fixture')['title'] == 'Stale'
         finally:
             server.should_exit = True
             await asyncio.wait_for(task, 10)

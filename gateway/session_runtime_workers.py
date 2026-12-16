@@ -29,6 +29,23 @@ def managed_worker_units(authority):
             for sid, worker in list(getattr(authority, '_managed_workers', {}).items()) if not worker.closed.is_set()]
 
 
+def live_work_cache_keys(runner):
+    """Session identifiers the memory valve must not shed: sessions with a live managed worker, a
+    managed turn still spawning, or an executing claim. Both names are returned — the agent cache
+    keys entries by session key (route) while the managed registries key by session id — so callers
+    test cache keys against this set. A registry that is absent reads empty: the valve behaves as if
+    nothing were pinned (an open valve is safer than a frozen cache; t_a2028186)."""
+    keys = set()
+    for authority in all_authorities(runner):
+        keys.update(sid for sid, worker in list(getattr(authority, '_managed_workers', {}).items())
+                    if not worker.closed.is_set())
+        keys.update(getattr(authority, '_managed_spawning', {}))
+        for sid, live, _ in executing_sessions(authority):
+            keys.add(sid)
+            keys.add(live.route)
+    return keys
+
+
 def wedged_managed_turn_count(runner, timeout):
     """Live managed workers that sent no frame for ``timeout`` seconds and hold no open approval or
     clarify prompt (a human may answer it any time): the restart wait must not hold for them."""

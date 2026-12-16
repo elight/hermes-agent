@@ -16,6 +16,7 @@ import time
 
 from agent.managed_worker import ACTIVITY_FRAME, accept_result, activity_interval, encode_frame, read_frame
 from gateway.session_worker_reservation import owner_worker_subject, reserve_admission_worker
+from hermes_cli.owner_wire_loss import OWNER_WIRE_LOSS_REASONS
 from persistence.core.errors import AuthorityRefusal
 
 # The interpreter only imports psutil before it introduces itself; a child silent this long
@@ -31,6 +32,27 @@ LOSS_RECORD_WAIT_S = 10
 # _die_with_owner); on Windows it exits itself.
 # detached-spawn: ok — covered: the worker kills its own group when its owner dies (_die_with_owner)
 WORKER_POPEN = {'start_new_session': True, 'close_fds': True}
+
+# The reasons an ``error`` frame may carry. The frame loop compares the frame exactly, so this set IS
+# the grammar: an unknown reason, an extra key (a traceback), a non-string reason, or a missing one
+# is not an accepted error and falls through to ``invalid_worker_frame``. ``owner_wire_loss`` was
+# added for t_fce58510 — the worker naming a host fault so the dispatcher never has to guess from
+# crash text — and lives in the taxonomy leaf beside the exception that raises it.
+WORKER_ERROR_REASONS = frozenset({'managed_worker_failed'}) | OWNER_WIRE_LOSS_REASONS
+
+
+def worker_error_reason(frame) -> str | None:
+    """The accepted reason of a worker's ``error`` frame, or None when this is not one.
+
+    Same closed-set discipline the loop used to apply inline with
+    ``frame == {'type': 'error', 'reason': 'managed_worker_failed'}``: exact key set, string value,
+    known reason only. Adding a reason here is a deliberate act — every one of them ends with a run
+    being settled as unknown, which is exactly the charge this file must not hand out lightly."""
+    if isinstance(frame, dict) and set(frame) == {'type', 'reason'} and frame['type'] == 'error':
+        reason = frame['reason']
+        if isinstance(reason, str) and reason in WORKER_ERROR_REASONS:
+            return reason
+    return None
 
 
 class ManagedExecutionUnknown(RuntimeError):
@@ -247,6 +269,12 @@ class ManagedWorker:
                                                  args=(self.process.stderr, path, self.process.pid, lambda: self.secrets))
         self.stderr_drain.start()
 
+    def prime(self, frame):
+        """Pre-seed an already-received frame (a warm spare's hello, consumed by the pool at
+        warm time): the first ``next_frame`` returns it without touching the pipe or the
+        reader thread. Cold workers are never primed."""
+        self._frames.append(frame)
+
     def control(self, frame):
         if self.closed.is_set():
             raise AuthorityRefusal('managed_worker_lost')
@@ -297,8 +325,13 @@ class ManagedWorker:
             stopper.cancel()
             arrived.cancel()
 
-    def interrupt(self):
-        self.control({'type': 'stop'})
+    def interrupt(self, message=None, *, tool_reason=None):
+        # interrupt_compat delivers a profile Stop positionally (message, tool_reason=...); the
+        # worker's real interruption path is the control Stop. A queue-backpressure refusal has
+        # already latched ``stop`` (the read loop escalates on the latch alone) and a closed
+        # worker has nothing left to stop, so neither may raise through teardown (t_960da3ad).
+        with suppress(AuthorityRefusal):
+            self.control({'type': 'stop'})
 
     def respond(self, kind, prompt_id, value):
         self.control({'type': kind, 'prompt_id': prompt_id, 'value': value})
@@ -595,11 +628,39 @@ async def _settle_lost(authority, row, scope, recording):
         await tracked_write(authority, partial(lose_admission_worker, authority, row, scope))
 
 
-async def _spawn_registered_worker(authority, ref, row):
-    """Spawn the turn's child and register it for Stops: ``(worker, process)``, or None when the spawn was cancelled (the
-    interrupted result is already recorded). The generation stays marked spawning until registration."""
+async def _spawn_registered_worker(authority, ref, row, policy=None):
+    """Spawn the turn's child and register it for Stops: ``(worker, process, spare)``, or None
+    when the spawn was cancelled (the interrupted result is already recorded). The generation
+    stays marked spawning until registration. ``spare`` is a consumed warm spare from
+    ``gateway.session_worker_pool`` (already hello'd and config-verified) or None (cold boot)."""
     spawning = _mark_spawning(authority, ref, row)
     generation = row.get('generation')
+    from gateway.session_worker_pool import take_warm_spare
+    spare = take_warm_spare(authority, policy)
+    if spare is not None:
+        try:
+            # One handle per process, per stderr pipe: the pool created the handle and started
+            # the bounded log drain at warm time (an undrained idle pipe can fill and stall the
+            # child mid-import); a spare warmed without an absolute home attaches its drain
+            # here, exactly as the cold spawn does right after Popen.
+            worker = spare.worker or ManagedWorker(spare.process)
+            if spare.worker is None and spare.log_path is not None:
+                worker.drain_stderr(spare.log_path)
+            worker.prime(spare.hello)  # the pool read this hello off the pipe at warm time
+            workers = getattr(authority, '_managed_workers', None)
+            if workers is None:
+                workers = authority._managed_workers = {}
+            workers[ref.session_id] = worker
+            worker.stop_cause = _latched_stop_cause(authority, ref.session_id, generation)
+            spawning.pop(ref.session_id, None)
+            return worker, spare.process, spare
+        except BaseException:
+            from gateway.session_worker_pool import current_pool
+            pool = current_pool()
+            if pool is not None:  # registration failed before the session took the pipe: the
+                pool._retire(spare, 'take registration failed')  # spare dies, cold path retries
+            spawning.pop(ref.session_id, None)
+            raise
     try:
         env = await asyncio.to_thread(_worker_env, authority)
         cwd = (await asyncio.to_thread(Path(__file__).resolve)).parents[1]
@@ -626,7 +687,9 @@ async def _spawn_registered_worker(authority, ref, row):
     workers[ref.session_id] = worker
     spawning.pop(ref.session_id, None)
     worker.stop_cause = _latched_stop_cause(authority, ref.session_id, generation)
-    return worker, process
+    from gateway.session_worker_pool import note_cold_spawn
+    note_cold_spawn(authority)  # took the cold path: warm the pool for the next session
+    return worker, process, None
 
 
 async def admit_managed(authority, ref, row, policy):
@@ -700,10 +763,10 @@ async def execute_managed(authority, ref, row, policy):
         return refusal
     if _stopped_before_spawn(authority, ref, row):
         return ''
-    spawned = await _spawn_registered_worker(authority, ref, row)
+    spawned = await _spawn_registered_worker(authority, ref, row, policy)
     if spawned is None:
         return ''
-    worker, process = spawned
+    worker, process, _spare = spawned
     workers = authority._managed_workers
     # A Stop acknowledged during the env/spawn awaits found no worker and was latched for this
     # generation; consume it in the same step that makes the worker reachable to interrupt_managed.
@@ -712,7 +775,9 @@ async def execute_managed(authority, ref, row, policy):
     scope = None
     try:
         # The interpreter behind the handle introduces itself first; the owner verifies that
-        # identity (alive, same birth, descends from the handle) before reserving for it.
+        # identity (alive, same birth, descends from the handle) before reserving for it. A
+        # warm spare's hello was already consumed at warm time and re-primed at take (see
+        # _spawn_registered_worker), so the first next_frame returns it from the queue.
         hello = await worker.next_frame(HELLO_SECONDS, ack=0)
         if worker.stop.is_set():
             # Stopped before the child could receive controls: hello raced the latch; never bootstrap.
@@ -736,8 +801,11 @@ async def execute_managed(authority, ref, row, policy):
             with authority.sessions[ref.session_id].event_stream.lock:
                 if _prompt_frame(authority, ref, row, worker, frame):
                     continue
-            if frame == {'type': 'error', 'reason': 'managed_worker_failed'}:
-                raise AuthorityRefusal('managed_worker_failed')
+            if (worker_error := worker_error_reason(frame)) is not None:
+                # The reason the worker chose (see ``death_frame``): 'managed_worker_failed' is
+                # today's generic death, 'owner_wire_loss' names the host losing the wire so the
+                # dispatcher books the card as infrastructure instead of charging it a failure.
+                raise AuthorityRefusal(worker_error)
             kind = frame.get('type')
             if kind == 'ready' and set(frame) == {'type', 'pid'} and frame['pid'] == scope['pid']:
                 continue

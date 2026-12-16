@@ -123,3 +123,44 @@ def test_tui_subagent_interrupt_is_an_explicit_hard_stop() -> None:
     assert len(agent.calls) == 1
     assert agent.calls[0][0] == "hard"
     assert subagent_id in agent.calls[0][1]
+
+
+class _ZeroArgHandle:
+    """A ``ManagedWorker``-shaped control handle: ``interrupt()`` takes no message.
+
+    A parked profile's retire path reached one of these through ``authority.adopted`` while its
+    turn was settling; passing the message positionally raised TypeError mid-teardown."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def interrupt(self) -> None:
+        self.calls += 1
+
+
+class _KeywordMessageAgent:
+    """Legacy ABI that spells the message keyword-only."""
+
+    def __init__(self) -> None:
+        self.messages: list[str] = []
+
+    def interrupt(self, *, message: str | None = None) -> None:
+        self.messages.append(message)
+
+
+def test_zero_arg_interrupt_handle_still_receives_the_stop() -> None:
+    handle = _ZeroArgHandle()
+
+    assert request_hard_interrupt(
+        handle, "Profile stopping", tool_reason="gateway shutdown"
+    ) is True
+
+    assert handle.calls == 1, "a no-argument interrupt is the stop; it must be invoked"
+
+
+def test_keyword_only_message_receives_the_message() -> None:
+    agent = _KeywordMessageAgent()
+
+    assert request_hard_interrupt(agent, "stop now") is True
+
+    assert agent.messages == ["stop now"]

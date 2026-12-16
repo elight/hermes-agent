@@ -56,11 +56,29 @@ def _bind(safe_mode: bool, ignore_user_config: bool, config: dict) -> _SafeWorke
     serialized = json.dumps(config, allow_nan=False)
     with _bind_lock:
         if _policy is not None:
-            raise RuntimeError("worker policy is already bound")
+            # Warm-spare hand-off (t_28a431d3): the pool hands a warm spare only a session whose
+            # frozen config equals — content for content — the config it warmed and bound with, on
+            # both the owner's and the worker's side, and the managed worker's execute() re-binds
+            # it on the way in. An identical re-bind keeps the ORIGINAL binding (the warm process
+            # already paid its import cost against it); any other second bind stays fatal. A
+            # worker is never re-bound to a different profile or config, exactly as before.
+            if (_policy.safe_mode == safe_mode and _policy.ignore_user_config == ignore_user_config
+                    and _same_config(_policy.config_json, config)):
+                return _policy
+            raise RuntimeError("worker policy cannot be rebound")
         if _RUNTIME_IMPORTS.intersection(sys.modules):
             raise RuntimeError("worker policy must bind before runtime imports")
         _policy = _SafeWorkerPolicy(os.getpid(), safe_mode, ignore_user_config, serialized)
         return _policy
+
+
+def _same_config(bound_json: str, config: dict) -> bool:
+    """Content equality between the bound serialized config and a fresh dict: JSON object
+    equality, so key order (which no consumer reads as semantics) never rejects a re-bind."""
+    try:
+        return json.loads(bound_json) == config
+    except ValueError:
+        return False
 
 
 def _current_policy() -> _SafeWorkerPolicy | None:

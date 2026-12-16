@@ -27,7 +27,9 @@ from hermes_cli.archive_safe import normalize_archive_parts
 from hermes_cli.backup_atomic import _atomic_output_path, publish_private_tree
 from hermes_cli.backup_integrity import verify_sqlite_integrity
 from hermes_cli.backup_sqlite import _safe_copy_db
-from hermes_cli.backup_staging import prune_backup_staging, reclaim_backup_staging, staged_backup_file, warn_legacy_backup_file
+from hermes_cli.backup_staging import (BackupStagingUnavailable, configured_backup_staging_dir, prune_backup_staging,
+                                       reclaim_backup_staging, reclaim_backup_staging_after_update,
+                                       require_usable_backup_staging_dir, staged_backup_file, warn_legacy_backup_file)
 from hermes_cli.config_backend import drop_other_access, require_file_tooling, supports_file_tooling
 from hermes_cli.home_data_layout import (
     BRIDGE_LOG_PARTS, HOST_MANAGED_ROOT_DIRS, PM_RUNTIME_ROOT_DIRS, PROVIDER_PLUGIN_SNAPSHOT_PARTS, SECRET_CACHE_FILES,
@@ -1071,18 +1073,28 @@ def _create_prefixed_full_backup(
     """Write ``<HERMES_HOME>/backups/<prefix><timestamp>.zip`` and prune older same-prefix zips.
     Returns the path, or ``None`` if nothing to back up, the write failed, or the archive is
     incomplete (kept as ``<prefix><timestamp>.incomplete.zip``, excluded from retention).
-    Never raises."""
+    Never raises for the default destination. When ``updates.backup_staging_dir`` is set its
+    volume is mandatory: unusable raises ``BackupStagingUnavailable`` before anything is
+    written — there is no fallback to this volume, the exact disk the key exists to protect."""
     hermes_root = hermes_home or get_default_hermes_root()
     if not hermes_root.is_dir():
         return None
-    backup_dir = hermes_root / _PRE_UPDATE_BACKUPS_DIR
-    try:
-        backup_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with suppress(OSError):
-            os.chmod(backup_dir, 0o700)
-    except OSError as exc:
-        logger.warning("Could not create %s backup dir %s: %s", what, backup_dir, exc)
-        return None
+    configured = configured_backup_staging_dir()
+    if configured is not None:
+        backup_dir = require_usable_backup_staging_dir(configured)
+        if hermes_root in backup_dir.parents:
+            logger.warning("updates.backup_staging_dir %s sits inside the Hermes home; only a "
+                           "directory named '%s' is auto-excluded from backup walks",
+                           backup_dir, _PRE_UPDATE_BACKUPS_DIR)
+    else:
+        backup_dir = hermes_root / _PRE_UPDATE_BACKUPS_DIR
+        try:
+            backup_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            with suppress(OSError):
+                os.chmod(backup_dir, 0o700)
+        except OSError as exc:
+            logger.warning("Could not create %s backup dir %s: %s", what, backup_dir, exc)
+            return None
     out_path = backup_dir / f"{prefix}{datetime.now().strftime('%Y-%m-%d-%H%M%S')}.zip"
     if _write_full_zip_backup(out_path, hermes_root) is None:
         # Incomplete runs publish straight to ``*.incomplete.zip`` (all-failed runs are discarded);
@@ -1095,9 +1107,11 @@ def _create_prefixed_full_backup(
 
 def create_pre_update_backup(
     hermes_home: Optional[Path] = None, keep: int = _PRE_UPDATE_DEFAULT_KEEP) -> Optional[Path]:
-    """Full zip backup to ``backups/pre-update-<timestamp>.zip``, auto-pruned; ``None`` if nothing
-    was found, the backup failed, or it was incomplete (salvage kept as ``*.incomplete.zip``).
-    Never raises — ``hermes update`` continues anyway."""
+    """Full zip backup to ``backups/pre-update-<timestamp>.zip`` (or the configured
+    ``updates.backup_staging_dir``), auto-pruned; ``None`` if nothing was found, the backup
+    failed, or it was incomplete (salvage kept as ``*.incomplete.zip``). Ordinary failures
+    never raise — ``hermes update`` continues anyway — except when a configured backup
+    volume is unusable: then ``BackupStagingUnavailable`` and the update aborts."""
     return _create_prefixed_full_backup(hermes_home, _PRE_UPDATE_PREFIX, max(keep, 1), "pre-update", "backup")
 
 
@@ -1608,6 +1622,7 @@ def _sibling_profile_homes(invoking_home: Path) -> list[tuple[str, Path]]:
             _get_default_hermes_home,
             _get_profiles_root,
             _PROFILE_ID_RE,
+            named_profile_is_live,
         )
 
         invoking = invoking_home.resolve()
@@ -1622,6 +1637,10 @@ def _sibling_profile_homes(invoking_home: Path) -> list[tuple[str, Path]]:
                     and entry.name != "default"
                     and _PROFILE_ID_RE.match(entry.name)
                     and entry.resolve() != invoking
+                    # Same liveness gate as the profile roster: a tombstoned ghost shell or a
+                    # marker-less stray dir must never be snapshot-touched — the snapshot's lock
+                    # + state-snapshots/ mkdir rebuilds the tree under the tombstone (t_15099569).
+                    and named_profile_is_live(entry)
                 ):
                     homes.append((entry.name, entry))
     except Exception as exc:

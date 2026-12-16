@@ -629,12 +629,35 @@ def _schema_is_present(conn: sqlite3.Connection) -> bool:
     return row is not None
 
 
+def _discard_self_created_empty(path: Path, existed_before: bool) -> None:
+    """Remove a 0-byte DB husk that a FAILED open just materialised.
+
+    ``sqlite3.connect`` creates the file at open time; if WAL setup or the
+    schema pass raises afterwards, the husk stays on disk forever. Empty
+    board-db stubs are not harmless: tools that scan every board (the
+    shared-workspace safety scan) trip over files that hold no schema, and
+    three such stubs once froze workspace recycling fleet-wide for a month
+    (t_efa01e15). Removal is limited to the exact file this call created
+    (``existed_before`` False) that is STILL empty — a pre-existing file,
+    even an empty one, is somebody else's state and stays untouched.
+    """
+    if existed_before:
+        return
+    try:
+        if path.stat().st_size == 0:
+            path.unlink(missing_ok=True)
+    except OSError:
+        pass  # never mask the original failure with a cleanup problem
+
+
 def _open_configured(path: Path, under_lock) -> tuple[sqlite3.Connection, Any]:
     """Open ``path`` with the kanban PRAGMA set, then run ``under_lock(conn)``.
     WAL activation and ``under_lock`` share the ``_INIT_LOCK`` critical section:
     WAL setup can take an exclusive lock while SQLite creates sidecars for a
     fresh DB, and concurrent gateway startup threads must not race before
-    ``_INITIALIZED_PATHS`` is populated. Closed if anything raises."""
+    ``_INITIALIZED_PATHS`` is populated. Closed if anything raises; a file this
+    call created is removed again if the open fails (no 0-byte husk, t_efa01e15)."""
+    existed_before = path.exists()
     conn = _sqlite_connect(path)
     try:
         conn.row_factory = sqlite3.Row
@@ -660,6 +683,7 @@ def _open_configured(path: Path, under_lock) -> tuple[sqlite3.Connection, Any]:
             out = under_lock(conn)
     except Exception:
         conn.close()
+        _discard_self_created_empty(path, existed_before)
         raise
     return conn, out
 
@@ -779,6 +803,15 @@ def connect(db_path: Optional[Path] = None, *, board: Optional[str] = None) -> s
             if resolved not in _INITIALIZED_PATHS:
                 conn.executescript(_kb.SCHEMA_SQL)
                 _migrate_add_optional_columns(conn)
+                # Healer tables are owned by kanban_db_healer (CI fix round:
+                # kanban_db.py is at its FILE_LINES ratchet) but created HERE,
+                # at board init — the approved head's exact timing — so every
+                # board reader (dashboard, tests, the next tick) sees the
+                # complete schema before any healer pass runs. heal_board
+                # never creates. Lazy import: the healer module imports
+                # kanban_db itself.
+                from hermes_cli.kanban_db_healer import ensure_healer_schema
+                ensure_healer_schema(conn)
                 _INITIALIZED_PATHS.add(resolved)
 
         conn, _ = _open_configured(path, _init_if_needed)
@@ -888,6 +921,8 @@ _LATER_TASK_COLUMNS = (
     ("block_recurrences", "block_recurrences INTEGER NOT NULL DEFAULT 0"),
     # Spawn-time start fingerprint of worker_pid (PID-reuse guard; NULL = legacy row).
     ("worker_started_at", "worker_started_at INTEGER"),
+    # Short slug naming the feature the card builds (nullable; card t_50207eb5).
+    ("feature", "feature TEXT"),
 )
 
 _NOTIFY_SUB_COLUMNS = (
@@ -953,6 +988,7 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_tenant ON tasks(tenant)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_idempotency ON tasks(idempotency_key)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_session_id ON tasks(session_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_feature ON tasks(feature)")
 
     # task_events.run_id back-fills as NULL for historical events (they predate
     # runs and can't be attributed).
