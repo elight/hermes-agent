@@ -277,8 +277,3 @@ entries:
     intent: divergence-drift leg (markers vs ledger + house-deleted pins); upstream's check has no ledger
     area: upstream-guard
     date: 2026-12-15
-  - path: scripts/check
-    card: t_14b4e73d
-    intent: woodpecker-wiring leg pins the shipped .woodpecker wiring (clone depth, exact step lists, GH_TOKEN from_secret, manual events, branch gating, role labels); upstream's check runs none of this
-    area: deploy-gates
-    date: 2026-12-15
