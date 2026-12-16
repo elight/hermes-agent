@@ -686,8 +686,8 @@ def test_launch_external_worker_pin_extends_the_sanitized_env_not_os_environ(
     # Wheel / pipx layout: repo_root == purelib -> untouched.
     monkeypatch.setattr(worker_env_mod, "_installed_purelib", lambda: repo_root)
     untouched = {"PYTHONPATH": str(tmp_path / "kept-by-sanitizer")}
-    assert worker_env_mod.pin_hermes_tree_on_pythonpath(dict(untouched), repo_root) == untouched
-    assert "PYTHONPATH" not in worker_env_mod.pin_hermes_tree_on_pythonpath({}, repo_root)
+    assert worker_env_mod.finalize_worker_env(dict(untouched), repo_root) == untouched
+    assert "PYTHONPATH" not in worker_env_mod.finalize_worker_env({}, repo_root)
 
 
 def _commit_generation(repo_root: Path, name: str, *, with_site_packages: bool) -> Path:
@@ -729,7 +729,7 @@ def test_pin_restores_the_committed_generation_site_packages(tmp_path):
     venv = _commit_generation(repo_root, "gen1", with_site_packages=True)
     selected = pm.environments.site_packages(venv)
 
-    env = worker_env_mod.pin_hermes_tree_on_pythonpath(
+    env = worker_env_mod.finalize_worker_env(
         {"PYTHONPATH": str(tmp_path / "kept")}, repo_root
     )
     assert env["PYTHONPATH"].split(os.pathsep) == [
@@ -738,7 +738,7 @@ def test_pin_restores_the_committed_generation_site_packages(tmp_path):
 
     # A runner that owns its dependencies has no committed generation: tree only.
     pm.environments.runtime_facts_path(repo_root).unlink()
-    assert worker_env_mod.pin_hermes_tree_on_pythonpath({}, repo_root) == {
+    assert worker_env_mod.finalize_worker_env({}, repo_root) == {
         "PYTHONPATH": str(repo_root)
     }
 

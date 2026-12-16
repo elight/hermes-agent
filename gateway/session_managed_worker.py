@@ -723,14 +723,26 @@ async def _spawn_registered_worker(authority, ref, row, policy=None):
             spawning.pop(ref.session_id, None)
             raise
     try:
-        env = await asyncio.to_thread(_worker_env, authority)
+        from tools.process_registry_cgroup import op_daemon_guard_env
+        # None on single-profile gateways (inherit the process env); the guard copies
+        # the environ first when it is asked to add its key, so inheritance survives.
+        env = op_daemon_guard_env(await asyncio.to_thread(_worker_env, authority))
         cwd = (await asyncio.to_thread(Path(__file__).resolve)).parents[1]
-        from gateway.session_worker_spawn import acquire_process
+        from gateway.session_worker_spawn import (acquire_process, register_scoped_process,
+                                                  scoped_session_command)
         from gateway.session_managed_worker_log import worker_log_path
         log_path = worker_log_path(authority.profile_id)
-        process = await acquire_process(subprocess.Popen, [sys.executable, '-m', 'agent.managed_worker'],
+        # t_7ecb3de3: cold session workers take the same scoped path as warm spares
+        # (see session_worker_pool._warm_spawn): the session's sidecar tree lands in
+        # the session scope's cgroup, weighted, not in the gateway service's. Identity
+        # verification already tolerates the systemd-run trampoline (hello.ancestors
+        # descend from the handle; _signal_worker signals the verified interpreter),
+        # which is how kanban workers have run for months.
+        argv, unit = scoped_session_command([sys.executable, '-m', 'agent.managed_worker'], "s")
+        process = await acquire_process(subprocess.Popen, argv,
             cwd=cwd, stdin=subprocess.PIPE, env=env, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL if log_path is None else subprocess.PIPE, **WORKER_POPEN)
+        register_scoped_process(unit, process)
     except asyncio.CancelledError:
         # acquire_process owns late-child cleanup; no bootstrap or reservation was sent.
         spawning.pop(ref.session_id, None)
