@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- fork-sync merge (t_596e11dc): this merge advances CI's base to main@66239cfa36 (file there: 1972 lines), under which nmm's lane had already grown the file to 1991; the additive union of both lanes lands at 2010. The growth rides the merged lanes, not any hand-written resolution (this merge's own diff on this file is zero). A topic-module split takes its own card, not this merge.
 """The agent conversation loop — extracted from ``run_agent.AIAgent``.
 
 ``run_conversation(agent, ...)`` drives one user turn (model call, tool dispatch,
