@@ -38,7 +38,7 @@ def _telemetry_off(monkeypatch):
 @pytest.mark.platforms("linux")
 @pytest.mark.parametrize('partial_start', [False, True])
 def test_live_runtime_writers_prevent_final_lock_release(tmp_path, monkeypatch, partial_start):
-    from gateway import run, run_bootstrap
+    from gateway import run
     from gateway.run_bootstrap import _start_gateway_start_cron_and_housekeeping
     from gateway.status import acquire_gateway_runtime_lock, release_gateway_runtime_lock
     from cron import scheduler_provider, scheduler_thread
@@ -71,11 +71,14 @@ def test_live_runtime_writers_prevent_final_lock_release(tmp_path, monkeypatch, 
             threads.append(self)
             return super().start()
 
-    # The startup window spawns through exactly these two modules (verified by traceback
-    # probe): gateway.run_bootstrap builds gateway-housekeeping, cron.scheduler_thread
-    # builds the SupervisedTickerThread. Shimming both covers every thread the old
-    # process-wide Thread.start hijack recorded — and nothing else.
-    for consumer in (run_bootstrap, scheduler_thread):
+    # The startup window spawns through exactly two namespace owners (verified by traceback
+    # probe): gateway-housekeeping is built by _start_gateway_start_cron_and_housekeeping,
+    # whose body pulls threading AT CALL TIME from gateway.run's globals
+    # (run_bootstrap.py:456 `from gateway.run import (..., threading)`) — so run is that
+    # construction's consumer module, NOT run_bootstrap; cron.scheduler_thread builds the
+    # SupervisedTickerThread through its own globals. Shimming both covers every thread the
+    # old process-wide Thread.start hijack recorded — and nothing else.
+    for consumer in (run, scheduler_thread):
         monkeypatch.setattr(consumer, 'threading', _threading_shim(Thread=_RecordingStart))
     runner = SimpleNamespace(config=SimpleNamespace(multiplex_profiles=False), adapters={})
 

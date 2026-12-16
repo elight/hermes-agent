@@ -316,10 +316,13 @@ async def test_plugin_frontend_gets_schema_checked_json_from_its_own_task_with_i
                         raise RuntimeError("can't start new thread")
                     return super().start()
 
-            monkeypatch.setattr(plugin_module, 'threading',
-                                SimpleNamespace(**{**vars(threading), 'Thread': _RefusedPluginThread}))
-            for _ in range(4):
-                assert (await write(session_id='s', text='x'))['data']['reason'] == 'plugin_rpc_failed'
+            # The context() scope keeps the window exactly where the old manual restore put
+            # it: the refused loop only. Writes after it must spawn their real threads.
+            with monkeypatch.context() as m:
+                m.setattr(plugin_module, 'threading',
+                          SimpleNamespace(**{**vars(threading), 'Thread': _RefusedPluginThread}))
+                for _ in range(4):
+                    assert (await write(session_id='s', text='x'))['data']['reason'] == 'plugin_rpc_failed'
         jobs = [(await write(session_id='s', text=f'revenue by month, key {secret}'))['job'] for _ in range(4)]
         # All four answered while their model calls are still held: none waits on the model.
         await async_wait_until(lambda: len(model.requests) == 4, timeout=20, what='the four held model calls')
