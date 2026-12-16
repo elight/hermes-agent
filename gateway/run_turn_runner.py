@@ -28,6 +28,8 @@ from gateway.platforms.base import BasePlatformAdapter
 from gateway.platforms.base_exec_approval import ea_default_reason_text
 from gateway.turn_context import TurnContext
 from hermes_cli.config import cfg_get
+from hermes_constants import profile_name_for_home
+import turn_legs
 from hermes_cli.plugins_dispatch import stream_held
 from utils import is_truthy_value
 
@@ -288,8 +290,10 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
 
     # ── stream consumer / interim commentary wiring ─────────────────────────────────────────
 
-    def _setup_stream_consumer(self, platform_key):
+    def _setup_stream_consumer(self, platform_key, turn_leg_t0=None):
         ctx = self._ctx
+        # One observation per turn: the stamp is cleared on the first text delta (t_e4c49984).
+        _first_delta = [turn_leg_t0]
         if ctx.mute_notification_reply:
             return None, None, None, False
         stream_consumer = None
@@ -366,6 +370,10 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                     return
                 delivered = bool(delta_sinks)
                 if text is not None:
+                    if _first_delta[0] is not None:
+                        # The moment the user stops waiting for "thinking". Cleared once per turn.
+                        turn_legs.observe("first_token_wait", time.monotonic() - _first_delta[0])
+                        _first_delta[0] = None
                     delivered = self._publish_execution("message.delta", {"text": text}) or delivered
                 elif local_viewer_route:
                     # The segment boundary (main's ``_stream_delta(None)`` closes the reply box
@@ -1522,8 +1530,18 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 service_tier = tier
         # The tier stays turn-local (turn_route): one runner serves concurrent turns of every profile.
         runner._reasoning_config = reasoning_config
-        stream_consumer, stream_delta_cb, interim_cb, want_interim = self._setup_stream_consumer(platform_key)
-        turn_route = runner._resolve_turn_agent_config(ctx.message, model, runtime_kwargs, tier=service_tier)
+        # Turn-build legs (t_e4c49984): the wait a user counts starts HERE, before the route is
+        # resolved, so the labels are bound first — from the source's ROUTED home, never the
+        # launch profile (gateway/AGENTS.md § Profile scope). Accounting never fails the turn.
+        with suppress(Exception):
+            turn_legs.bind_turn(
+                profile=profile_name_for_home(self._runner._resolve_profile_home_for_source(ctx.source)),
+                model=model, surface=platform_key)
+        _turn_leg_t0 = time.monotonic()
+        stream_consumer, stream_delta_cb, interim_cb, want_interim = self._setup_stream_consumer(
+            platform_key, _turn_leg_t0)
+        with turn_legs.leg("provider_select"):
+            turn_route = runner._resolve_turn_agent_config(ctx.message, model, runtime_kwargs, tier=service_tier)
         agent, reused_cached_agent = self._resolve_turn_agent(
             turn_route, platform_key, combined_ephemeral, max_iterations, reasoning_config, pr,
         )
