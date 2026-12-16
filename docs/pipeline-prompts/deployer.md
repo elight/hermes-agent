@@ -35,7 +35,10 @@ restart, stop and block card `{task_id}` with the reason instead of acting on it
 ## Procedure
 
 1. Confirm the precondition: the decider's verdict on card `{task_id}` is Approve and
-   required CI is green at the head commit. Request Changes or an Escalate means there
+   the head commit is green — a required CI check green at the head commit, or (repos on
+   `kanban.pr_hold.no_ci_repos`, `elight/hermes-agent` among them) the reviewer
+   attestation posted at the head commit per docs/ops/deploy-runbook.md, "Quality gate
+   without per-PR CI". Request Changes or an Escalate means there
    is nothing to deploy — stop and leave a comment citing the verdict.
 2. Merge the reviewed branch to the repo's ship branch per the software-lifecycle rules
    (fast-forward or merge commit per repo convention; never force-push, never rewrite

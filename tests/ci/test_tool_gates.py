@@ -3,8 +3,9 @@
 The shared ``source_checkout`` fixture (used by ``test_source_build``,
 ``test_tui_npm_install`` and ``test_desktop_source_build``) and the four
 tmux-driven live CLI tests in ``tests/hermes_cli`` run in every full-suite
-lane: the GitHub ``test`` job (which installs pnpm on purpose and whose image
-ships tmux) and Woodpecker ``nmm-suite`` (the fork's full-suite lane). On a
+run: the canonical ``scripts/run_tests.sh``, and (since 2026-12-15, t_7c616cfd)
+the daily changed-tests digest on direwolf and the weekly full-suite run on
+gozer — the Woodpecker ``nmm-suite`` lane these used to run in is retired. On a
 developer box a missing binary may skip; under ``CI`` a skip would be green
 over zero coverage, so ``require_tool`` fails instead. ``run_tests.sh``
 forwards ``CI`` to every test subprocess, so this holds under the canonical
