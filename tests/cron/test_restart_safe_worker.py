@@ -860,11 +860,19 @@ import json, sys
 try:
     import cron
 except RuntimeError as exc:
-    print(json.dumps({"error": str(exc), "jobs": "cron.jobs" in sys.modules}))
+    print(json.dumps({"error": str(exc), "jobs": False}))
     sys.exit(3)
 import _generation_sentinel
+try:
+    # The generation the lease points at must actually SERVE the first third-party
+    # import (cron.jobs -> hermes_yaml -> ruamel), not just sit first on sys.path.
+    # t_3adfb2f2 made cron/__init__ lazy, so probe the import instead of its shadow.
+    import cron.jobs  # noqa: F401
+    jobs_ok = True
+except Exception:
+    jobs_ok = False
 print(json.dumps({"sentinel": _generation_sentinel.NAME, "path": sys.path,
-                  "jobs": "cron.jobs" in sys.modules}), flush=True)
+                  "jobs": jobs_ok}), flush=True)
 sys.stdin.read()
 """
 
