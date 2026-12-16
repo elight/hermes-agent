@@ -535,11 +535,10 @@ def _estimate_chunk_bytes(chunk: Any) -> int:
 
 # ── Cross-turn stale-call circuit breaker (#58962) ─────────────────────
 # A session wedged against an unresponsive provider would otherwise hit the
-# stale detector on every call forever. ``agent._consecutive_stale_streams``
-# is bumped on every stale kill and reset only when a call completes or the
-# provider is swapped (switch_model / try_activate_fallback /
-# restore_primary_runtime — the streak measured the OLD provider). Past the
-# give-up threshold, calls abort immediately with an actionable error.
+# stale detector forever. ``agent._consecutive_stale_streams`` is bumped on every
+# stale kill and reset only when a call completes or the provider is swapped (the
+# streak measured the OLD provider). Past the give-up threshold calls abort and
+# ``agent.model_breaker.note_stale`` benches (provider, model) on disk for the picker.
 
 def _stale_streak(agent) -> int:
     try:
@@ -549,8 +548,9 @@ def _stale_streak(agent) -> int:
 
 
 def _bump_stale_streak(agent) -> None:
-    with contextlib.suppress(Exception):
-        agent._consecutive_stale_streams = _stale_streak(agent) + 1
+    with contextlib.suppress(Exception):  # note_stale never raises; import stays inside
+        from agent import model_breaker
+        model_breaker.note_stale(agent)
 
 
 def _reset_stale_streak(agent) -> None:

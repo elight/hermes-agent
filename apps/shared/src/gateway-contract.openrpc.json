@@ -25622,6 +25622,44 @@
         "title": "MoaReferencePayload",
         "type": "object"
       },
+      "ModelBreaker": {
+        "additionalProperties": false,
+        "description": "``hermes_cli/inventory.py::_apply_breakers`` \u2014 the row's models that are benched\nright now, keyed by model id (the ``models``-scope shape of :class:`ProviderLimit`).",
+        "properties": {
+          "models": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ModelBreakerEntry"
+            },
+            "title": "Models",
+            "type": "object"
+          }
+        },
+        "required": [
+          "models"
+        ],
+        "title": "ModelBreaker",
+        "type": "object"
+      },
+      "ModelBreakerEntry": {
+        "additionalProperties": false,
+        "description": "``hermes_cli/inventory.py::_apply_breakers`` \u2014 one model the cross-turn stale-call\ncircuit breaker has opened for (``agent/model_breaker.py``): sessions aborted their\ncalls after consecutive stale kills. The row stays selectable; clients render their\nown wording (e.g. a \"rate limited\" suffix) from ``backoff_until`` and may hide such\nmodels behind a user setting. State, never a pre-rendered string.",
+        "properties": {
+          "opened_at": {
+            "title": "Opened At",
+            "type": "string"
+          },
+          "backoff_until": {
+            "title": "Backoff Until",
+            "type": "string"
+          }
+        },
+        "required": [
+          "opened_at",
+          "backoff_until"
+        ],
+        "title": "ModelBreakerEntry",
+        "type": "object"
+      },
       "ModelCapabilities": {
         "additionalProperties": false,
         "description": "``hermes_cli/inventory.py::_apply_capabilities``.",
@@ -25994,6 +26032,17 @@
             "anyOf": [
               {
                 "$ref": "#/components/schemas/ProviderLimit"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "breaker": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ModelBreaker"
               },
               {
                 "type": "null"
