@@ -282,3 +282,8 @@ entries:
     intent: divergence-drift leg (markers vs ledger + house-deleted pins); upstream's check has no ledger
     area: upstream-guard
     date: 2026-12-15
+  - path: scripts/check
+    card: t_8629b38a
+    intent: ty gate row withheld until the roll-forward lands lint_baseline.py + ty pin, then registered by follow-up (offline-green measured; no baseline-file re-home)
+    area: upstream-guard
+    date: 2026-12-16

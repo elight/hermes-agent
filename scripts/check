@@ -129,6 +129,21 @@ _GUARDS = {
 }
 # Guards that judge a diff, not a tree: they get the same base/head as the ratchet
 # (the former Actions blob-size step, inherited into this map).
+# house: t_8629b38a — upstream's map also registers the blocking type gate
+# `"ty": ["scripts/ci/lint_baseline.py", "ty-gate"]`. Deliberately NOT registered on this
+# tree yet: that script, scripts/pre_push.py and the ty==1.1.0 dev pin arrive only when the
+# upstream roll-forward lands (none exist on main today; adding the row now would crash
+# every scripts/check run with a missing file). The gate is OFFLINE-capable — it type-checks
+# the base and head trees live (temp base worktree; pinned ty resolved from the synced venv,
+# `uvx ty@<pin>` fallback) — the GitHub-Actions baseline cache matters only to the
+# house-deleted lint.yml `diff --baseline-dir` lane. A repo-committed baseline file was
+# evaluated and REJECTED: baseline meta pins the exact base sha + config hash, so a
+# committed copy can never match and would silently rot. Measured on the roll-forward head
+# (receipts on card t_8629b38a): steady-state PR shape is green in ~36 s (pre-existing ty
+# errors cancel base-vs-head); a whole-fold window reads ~323 base-window errors and must
+# not be shipped green-gated. So: the roll-forward merges WITHOUT this row, then a
+# follow-up PR based on the merged main registers it (acceptance: full scripts/check
+# rc=0 with the ty leg included). Do not blind-re-add the row inside the fold itself.
 _DIFF_GUARDS = {"blob-size": ["scripts/ci/check_blob_size.py"]}
 _CHECKS = (*_GUARDS, *_DIFF_GUARDS, "ruff", "health")
 
