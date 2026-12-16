@@ -2389,9 +2389,8 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     Returns the child's PID so the dispatcher can detect crashes before the
     claim TTL expires; completion is still observed via the worker's own
     ``complete`` / ``block`` transitions. ``board`` scopes the child's
-    ``HERMES_KANBAN_DB`` / ``HERMES_KANBAN_BOARD`` / workspaces_root to the
-    board the task was claimed from (scoping only — cross-board enforcement is
-    the CLI gate, ruling t_5e200bf8).
+    ``HERMES_KANBAN_DB`` / ``HERMES_KANBAN_BOARD`` / workspaces_root to the claimed
+    board — scoping only; cross-board enforcement is the CLI gate (ruling t_5e200bf8).
     """
     if not task.assignee:
         raise ValueError(f"task {task.id} has no assignee")

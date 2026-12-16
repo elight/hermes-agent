@@ -266,8 +266,10 @@ _DELEGATED_CHILD_DENIED_BOARD_ACTIONS: frozenset[str] = frozenset({
 # this gate does not widen read scope. Enforcement lives in the CLI because the
 # env pins are advisory: ``env -u`` strips them, so the gate keys on the fence
 # predicate, never on pin presence — and when the strips leave own-board
-# identity unknowable (no ``HERMES_KANBAN_DB``), the gate FAILS CLOSED and every
-# explicit ``--board`` mutation counts as foreign (round-1 review, PR #72).
+# identity unknowable (no ``HERMES_KANBAN_DB``), the gate FAILS CLOSED: every
+# mutation counts as foreign, whether or not ``--board`` named a target
+# (review rounds 1 AND 2 on PR #72 — the second round caught the gate trusting
+# the ambient current pointer for no-flag mutations).
 
 _XBOARD_ALLOW = "allow-comment"
 _XBOARD_REFUSE = "refuse"
@@ -288,9 +290,9 @@ def _own_board_db_path() -> Optional[Path]:
     operator's ``boards switch`` moves underneath the worker. Deriving own-board
     identity from state the fenced caller can (indirectly) steer is fail-open —
     a worker that ``env -u``'d the pins could make any target look like its own
-    board (review round 1 on PR #72). A security gate fails closed when its
-    identity input is missing: ``None`` callers treat every explicit ``--board``
-    mutation as foreign.
+    board (review rounds 1 and 2 on PR #72). A security gate fails closed when
+    its identity input is missing: ``None`` callers treat every mutation as
+    foreign, whether or not ``--board`` named a target.
     """
     pin = os.environ.get("HERMES_KANBAN_DB", "").strip()
     if not pin:
@@ -324,8 +326,9 @@ def _cross_board_ruling(args: argparse.Namespace) -> str:
     """Classify ``args`` against the cross-board ruling.
 
     Returns ``_XBOARD_ALLOW`` (sanctioned comment onto a foreign board),
-    ``_XBOARD_REFUSE`` (mutation aimed at a foreign board), or ``""`` (ruling
-    not engaged: unfenced execution, read, or same-board target).
+    ``_XBOARD_REFUSE`` (mutation aimed at a foreign board, or any mutation
+    whose target cannot be verified as own board), or ``""`` (ruling not
+    engaged: unfenced execution, read, or same-board target).
     """
     from agent.delegation_context import explicit_board_intent_is_pinned
 
@@ -360,6 +363,15 @@ def _cross_board_ruling(args: argparse.Namespace) -> str:
         return ""
     if action == "comment":
         return _XBOARD_ALLOW if _targets_foreign_board(args) else ""
+    # Round-2 review (PR #72): fail-closed covers the NO-flag shape too. With no
+    # ``--board``, the mutation resolves through the ambient
+    # ``<root>/kanban/current`` pointer — state the fenced caller does not own.
+    # When the DB pin is stripped, the target cannot be verified as own board,
+    # so refuse whether or not the flag was passed (before this leg a
+    # pin-stripped TASK-fenced worker's bare `create` landed on the ambient
+    # current board: the child fast-fail keys on the marker, not TASK).
+    if _own_board_db_path() is None:
+        return _XBOARD_REFUSE
     return _XBOARD_REFUSE if _targets_foreign_board(args) else ""
 
 
