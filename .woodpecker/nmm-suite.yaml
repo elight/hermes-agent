@@ -50,7 +50,14 @@ steps:
       # "green on the fast lane, red on the suite" stops meaning anything.
       # only-system turns the dangling-venv-symlink trap (each step is a fresh
       # container sharing only the workspace) into an immediate error.
-      - UV_PYTHON_PREFERENCE=only-system uv sync --frozen --group dev --group test
+      # --extra acp: tests/acp_adapter/* (77 files, 338 errors on pipelines
+      # 647/697) import the `acp` module at collection. The local test
+      # environment gets it through pm/testenv.py DEFAULT_TEST_EXTRAS=("all",),
+      # but this lane synced bare dev+test groups, so the whole acp family was
+      # red-by-environment (ModuleNotFoundError: No module named 'acp').
+      # The lockfile already pins agent-client-protocol (it is in [all]),
+      # so this changes nothing but the installed closure.
+      - UV_PYTHON_PREFERENCE=only-system uv sync --frozen --group dev --group test --extra acp
 
   - name: check
     image: python:3.14-bookworm
@@ -76,7 +83,18 @@ steps:
       # wrong reason). tmux is promised by tests/fixtures/tool_gates.py: under
       # CI a missing binary fails the gated test instead of skipping it, and
       # the live gateway-chat tests drive tmux directly.
-      - apt-get install -y -qq --no-install-recommends ripgrep ca-certificates nodejs npm git tmux
+      # jq is in the developer-box baseline (this box and llmbox both ship it);
+      # tests that exercise the real approval/terminal path pipe through the
+      # real jq binary, and under this lane's image it was absent — the
+      # "jq-absent" failure class on pipeline 647. Card t_8723b1b9 ruling:
+      # add-to-image, never skip-test over a missing distro tool.
+      - apt-get install -y -qq --no-install-recommends ripgrep ca-certificates nodejs npm git tmux jq
+      # uv is the fourth real binary this container lacked. ~41 census files
+      # (tests/pm, tests/scripts, the nix-admission family) assert the worker
+      # contract needs a REAL uv on PATH; each Woodpecker step is a fresh
+      # container, so the deps step's pip-installed uv never reaches this one.
+      # Same pin as the deps step so suite and lock resolution cannot drift.
+      - pip install -q uv==0.13.5
       # pnpm is the other gated binary (the source-build tests drive the real
       # scripts/build/node-deps.mjs, which refuses any version but the pinned
       # one). Install exactly pm/lock.json's pin instead of a floating npm
@@ -88,6 +106,7 @@ steps:
       # the lane actually had.
       - pnpm -v
       - tmux -V
+      - jq --version
       # scripts/run_tests.sh is the only supported entry point (tests/AGENTS.md):
       # it enforces CI parity — credential vars unset, TZ=UTC, LANG=C.UTF-8,
       # HERMES_HOME pointed at a temp dir, one subprocess per test file. Bare

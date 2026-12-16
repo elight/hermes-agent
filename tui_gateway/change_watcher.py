@@ -4,8 +4,11 @@ rebound onto server.py's globals at install time (method_ctx.bind_module)."""
 
 from __future__ import annotations
 
+import contextlib
 import itertools
+import time
 from pathlib import Path
+from typing import Optional
 
 from .method_ctx import HandlerRegistry, bind_module
 
@@ -275,6 +278,103 @@ def _watched_homes() -> tuple[Path, ...]:
     return (_watcher_home(), *_served_profile_homes)
 
 
+# ── per-session tombstone fan-out (t_b7739a48) ───────────────────────────────
+# Evan's ruling on the ghost-row finding: a session-list change must push a
+# PER-AFFECTED-SESSION event so every client refreshes THAT session's partial
+# immediately — a deleted session's partial resolves to nothing, row removal is
+# the whole update. A full-list reload is BANNED from the delete path (it is what
+# re-bakes ghost rows); it stays the connect/resync mechanism. TTL/poll stays the
+# backstop for lost events, never the primary convergence.
+#
+# Source: the deltas DB's push queue (``events`` table, see the
+# persistence/sqlite/deltas.py module header) — a second table the SAME tap
+# transaction writes, so a fan-out read can never race the cache gate's read+clear
+# of the tombstones (one consumer per table, zero new lock holders). Each pass
+# costs ONE stat per watched profile (the same gate the cache rides); the queue is
+# only opened when the gate moved.
+#
+# Law per (state.db): first sight of the deltas FILE seeds the resume cursor
+# silently — events written before this gateway booted are the connect/resync
+# full-list refresh's job, never replay material — while a file that APPEARS after
+# watching started reads from zero (the first delete after boot is live traffic).
+# A moved gate reads one page (LIMIT); a saturated page leaves the gate UNseen so
+# the next tick continues exactly at the cursor. A DEFERRED read keeps the previous
+# signature AND cursor (retry-next-tick law, same as the cache gate's). Pruning is
+# rate-limited housekeeping and never drops the newest row.
+_SESSION_EVENT_LIMIT = 256  # one page of per-session events per store per pass
+_SESSION_EVENT_PRUNE_INTERVAL_S = 3600.0
+_SESSION_EVENT_RETENTION_NS = 24 * 3_600 * 1_000_000_000
+
+# state.db path -> (gate signature, resume point (rev, session_id), continuation
+# pending). Signature None means the deltas file was absent at the last look:
+# watching, and the file appearing is live traffic (read from zero). Continuation
+# pending (a saturated page) forces the next pass to read regardless of the stat.
+_session_event_state: dict[str, tuple[Optional[tuple], tuple[int, str], bool]] = {}
+_session_event_pruned_at: dict[str, float] = {}
+
+
+def _broadcast_session_events_if_changed(now: float | None = None) -> None:
+    """Fan one ``session.changed`` event per queued per-session tombstone to every
+    connected client (payload: the session id + its revision fence). Called from
+    the change-watcher loop, cadence 0.5 s; one stat per watched store decides."""
+    from persistence_assembly import (
+        deltas_gate_signature,
+        prune_session_delta_events,
+        profile_scope,
+        read_session_delta_events,
+        session_delta_event_max_rev,
+        store_location,
+    )
+    from utils import mtime_is_racy
+
+    now = time.monotonic() if now is None else now
+    for root in _watched_homes():
+        with contextlib.suppress(Exception):  # one broken profile never blinds the rest
+            db = store_location(profile_scope(home=root))
+            if db is None:
+                continue
+            key = str(db)
+            sig = deltas_gate_signature(db)
+            if sig is None:
+                # No deltas file: nothing has moved, and watching may not CREATE one.
+                # Record the absence so the file appearing counts as live traffic.
+                _session_event_state[key] = (None, (0, ""), False)
+                continue
+            seen = _session_event_state.get(key)
+            if seen is None:  # first sight of a file that predates us: seed silently
+                max_rev = session_delta_event_max_rev(db)
+                if max_rev is None:
+                    continue  # DEFERRED seed: leave the profile UNSEEN and retry next
+                              # tick. A blind cursor from a failed read could replay the
+                              # pre-boot past — and that belongs to connect/resync.
+                _session_event_state[key] = (sig, (max_rev + 1, ""), False)
+                continue
+            prev_sig, cursor, pending = seen
+            if not pending and sig == prev_sig and not mtime_is_racy(sig[0]):
+                continue
+            rows = read_session_delta_events(db, cursor, _SESSION_EVENT_LIMIT)
+            if rows is None:
+                continue  # DEFERRED: signature, cursor and pending all stay — retry next tick
+            if rows:
+                resume = (rows[-1][1], rows[-1][0])
+                pending = len(rows) >= _SESSION_EVENT_LIMIT  # page full: continue next pass
+                _session_event_state[key] = (sig, resume, pending)
+                for sid, rev in rows:
+                    _broadcast_global_event("session.changed",
+                                            {"session_id": sid, "revision": rev})
+                up_to_rev = resume[0] if not pending else resume[0] - 1
+            else:
+                # Gate moved without queueing (an old-code writer, or the cache
+                # gate's own consume write): sessions.changed still covers clients.
+                up_to_rev = cursor[0] - 1
+                _session_event_state[key] = (sig, cursor, False)
+            if up_to_rev >= 1 and now - _session_event_pruned_at.get(
+                    key, -_SESSION_EVENT_PRUNE_INTERVAL_S) >= _SESSION_EVENT_PRUNE_INTERVAL_S:
+                _session_event_pruned_at[key] = now
+                prune_session_delta_events(db, up_to_rev=up_to_rev,
+                                           older_than_ns=time.time_ns() - _SESSION_EVENT_RETENTION_NS)
+
+
 def _sessions_sig():
     """Session-table content across the active and served profile stores.
 
@@ -541,6 +641,7 @@ def _ensure_skin_watcher() -> None:
             time.sleep(0.5)
             _broadcast_skin_if_changed()
             _broadcast_watched_changes()
+            _broadcast_session_events_if_changed()  # per-session tombstone fan-out (t_b7739a48)
             # A failed wake must never end this thread: every push (skin, sessions, groups...) runs on it.
             with contextlib.suppress(Exception):  # health: allow BLE001 -- the driver's own idle poll still runs
                 _wake_room_drivers()

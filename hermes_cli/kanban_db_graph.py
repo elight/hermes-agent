@@ -13,7 +13,8 @@ _FEATURE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 
 def normalize_feature(value: Optional[str]) -> Optional[str]:
     """Trim + lowercase a feature slug; ``None``/blank -> ``None``. Raises
-    ``ValueError`` on anything outside ``[a-z0-9._-]`` or longer than 64."""
+    ``ValueError`` on anything outside the slug shape: lowercase, must start
+    with a letter or digit, then letters/digits/'.'/'_'/'-', max 64."""
     if value is None:
         return None
     slug = str(value).strip().lower()
@@ -21,8 +22,9 @@ def normalize_feature(value: Optional[str]) -> Optional[str]:
         return None
     if not _FEATURE_SLUG_RE.match(slug):
         raise ValueError(
-            "feature must be a short slug like 'changelog': lowercase letters, "
-            f"digits, '.', '_', '-' (max 64 chars); got {value!r}"
+            "feature must be a short slug like 'changelog': lowercase, must "
+            "start with a letter or digit, then letters, digits, '.', '_', "
+            f"'-' (max 64 chars); got {value!r}"
         )
     return slug
 
@@ -196,14 +198,32 @@ def decompose_triage_task(
             _insert_decomposed_child(conn, task_id, root_row, child, author, now)
             for child in children
         ]
-        # Sibling edges within the decomposed graph.
+        # Sibling edges within the decomposed graph. A child->child edge is the
+        # same relation ``link_tasks`` enforces, so it gets the same feature
+        # check (card t_6abdbfc2): validate every edge with ``resolve_feature``
+        # over the child's post-link parent set — the children are rows this
+        # txn just inserted, so their sibling edges are their entire parent
+        # set. A disagreement raises before the edge lands and ``write_txn``
+        # rolls the whole fan-out back: no half-written graph.
         for idx, child in enumerate(children):
+            child_id = child_ids[idx]
+            child_feature = conn.execute(
+                "SELECT feature FROM tasks WHERE id = ?", (child_id,),
+            ).fetchone()["feature"]
+            parents_after: list[str] = []
             for p_idx in child.get("parents") or []:
-                parent_id, child_id = child_ids[p_idx], child_ids[idx]
+                parent_id = child_ids[p_idx]
+                if parent_id not in parents_after:
+                    parents_after.append(parent_id)
+                # Same shape as link_tasks: raises naming both tags when this
+                # edge would leave the child under disagreeing parents.
+                resolve_feature(conn, tuple(parents_after), child_feature)
                 _link(conn, parent_id, child_id)
                 _append_event(conn, child_id, "linked", {"parent": parent_id, "child": child_id})
         # Root waits for the whole graph: link it under EVERY child (simpler
         # than computing leaves; cycle-free since the root is only ever a child).
+        # Feature exemption (card t_6abdbfc2): raw _link on purpose — the root
+        # waiting on children of one feature is the intended PR #364 fan-in.
         for cid in child_ids:
             _link(conn, cid, task_id)
         # Flip the root triage -> todo, assignee -> orchestrator.

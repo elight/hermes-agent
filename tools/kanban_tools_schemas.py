@@ -65,8 +65,8 @@ KANBAN_LIST_SCHEMA = _schema(
     "kanban_list",
     (
         "List Kanban task summaries so an orchestrator can discover work to route. Supports the same core filters as the CLI: assignee, "
-        "status, tenant, include_archived, and limit. Returns compact rows "
-        "with ids, title, status, assignee, priority, parent/child ids, and "
+        "status, tenant, feature, include_archived, and limit. Returns compact rows "
+        "with ids, title, status, assignee, priority, feature, parent/child ids, and "
         "counts. Bounded to 50 rows by default, 200 max, with truncation "
         "metadata. Also recomputes ready tasks before listing, matching the "
         "CLI. Orchestrator-only — dispatcher-spawned task workers never see "
@@ -80,6 +80,7 @@ KANBAN_LIST_SCHEMA = _schema(
             "description": "Optional task status filter.",
         },
         "tenant": _prop("string", "Optional tenant/project namespace filter."),
+        "feature": _prop("string", "Optional feature slug filter — only cards tagged with this feature (see kanban_create feature)."),
         "include_archived": _prop("boolean", "Include archived tasks. Defaults to false."),
         "limit": _prop("integer", "Optional maximum rows to return (default 50, max 200)."),
     },
@@ -428,8 +429,10 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "this card builds, so a feature's cards and PRs group "
                 "together. Children inherit the parent's feature unless it "
                 "is set here; a card whose two parents carry different "
-                "features is rejected with both tags named. Lowercase "
-                "[a-z0-9._-], max 64 chars."
+                "features is rejected with both tags named (kanban_link "
+                "re-checks the same rule). Lowercase; must start with a "
+                "letter or digit, then letters, digits, '.', '_' or '-', max 64 "
+                "chars."
         )),
         "priority": _prop("integer", (
                 "Dispatcher tiebreaker. Higher = picked sooner "
@@ -439,9 +442,10 @@ KANBAN_CREATE_SCHEMA = _schema(
             "type": "string",
             "enum": ["scratch", "dir", "worktree"],
             "description": (
-                "Workspace flavor: 'scratch' (fresh tmp dir, "
-                "default), 'dir' (shared directory, requires "
-                "absolute workspace_path), 'worktree' (git worktree)."
+                "Workspace flavor: 'scratch' (fresh tmp dir, default), "
+                "'dir' (shared absolute workspace_path), 'worktree' (git "
+                "worktree). Boards whose board.json names a project_id "
+                "default tasks to a worktree of that project."
             ),
         },
         "workspace_path": _prop("string", (
@@ -554,7 +558,10 @@ KANBAN_LINK_SCHEMA = _schema(
         "exist. The child won't promote to 'ready' until all parents "
         "are 'done'. Cycles and self-links are rejected. A running child "
         "is rejected unless the active owning worker is linking its own "
-        "card for a dependency handoff."
+        "card for a dependency handoff. Feature-tag rule: the edge is "
+        "refused when it would leave the child under parents that carry "
+        "different feature tags (both tags are named), and an untagged "
+        "child inherits the tag its parents agree on."
     ),
     {
         "parent_id": {"type": "string", "description": "Parent task id."},

@@ -222,3 +222,37 @@ def test_a_handed_room_is_never_renamed_in_the_standalone_store_while_its_gatewa
     assert reply.get("error", {}).get("code") == OWNER_LOST_CODE, reply
     [kept] = list_rooms(storage_handle(get_hermes_home()), placement="shared", include_disbanded=True)
     assert kept["name"] == "Before"
+
+
+def test_a_starting_gateway_refuses_a_list_fast_not_after_a_full_boot(home, monkeypatch):
+    """The 2026-12-15 convoy (t_45e40e59): a client polls ``groups.list`` every few seconds, and a
+    starting gateway made every poll hold an RPC pool worker for the full :data:`READY_WAIT_S` —
+    15-22 polls/min x 20 s held half of serve's 8-worker pool through every restart, and
+    ``session.resume`` paid minutes as collateral. A poll gives up on the short read budget into
+    the SAME retryable refusal; its next poll rides the ready gateway."""
+    import time
+    from tui_gateway import methods_groups_forward
+    _discovery(monkeypatch, "starting")
+    monkeypatch.setattr(methods_groups_forward, "LIST_READY_WAIT_S", 0.2)
+    monkeypatch.setattr(methods_groups_forward, "_READY_POLL_S", 0.01)
+
+    started = time.monotonic()
+    reply = srv._methods["groups.list"](1, {})
+    waited = time.monotonic() - started
+
+    assert reply.get("error", {}).get("code") == methods_groups_forward.OWNER_LOST_CODE, reply
+    assert waited < 1.0, f"a read poll held the pool for {waited:.1f}s"
+    assert waited < methods_groups_forward.READY_WAIT_S / 2
+
+
+def test_a_send_still_waits_out_the_full_budget_for_a_starting_gateway(home, monkeypatch, owner):
+    """The other half of the cut: a write cannot fall back locally (the owner would never see it),
+    so it keeps waiting the full budget — and forwards once the booting gateway answers."""
+    from tui_gateway import methods_groups_forward
+    monkeypatch.setattr(methods_groups_forward, "_READY_POLL_S", 0.02)
+    _discovery(monkeypatch, "starting", "starting", "starting", "ready")
+
+    reply = srv._methods["groups.create"](1, {"room_id": "room-desk", "name": "Desk", "members": MEMBERS})
+
+    assert reply["result"]["room"]["room_id"] == "room-desk"
+    assert [call[0] for call in owner] == ["groups.create"]

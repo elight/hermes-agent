@@ -43,10 +43,12 @@ MB = "c" * 40    # the merge-base of that tip and the PR head (the reviewed base
 
 @dataclass
 class Comment:
-    """Stand-in for kanban_db.Comment: the gate reads .author and .body only."""
+    """Stand-in for kanban_db.Comment: the verdict lane reads .author, .body and .id
+    (the id names the comment lane in the evidence line, card t_fd733cdd)."""
 
     author: str
     body: str
+    id: int = 0
 
 
 def _pull(body: str, *, state: str = "open", sha: str = SHA, base_ref: str = "main",
@@ -60,11 +62,14 @@ def _pull(body: str, *, state: str = "open", sha: str = SHA, base_ref: str = "ma
 class FakeGitHub:
     """pr_pipeline.GitHub stand-in returning canned answers (or raising PipelineError)."""
 
-    def __init__(self, *, pr=None, ci=None, boom=None):
+    def __init__(self, *, pr=None, ci=None, boom=None, att=None):
         self._pr = pr if pr is not None else _pull(BODY_OK)
         self._ci = ci if ci is not None else (
             "success", [], ["statuses: 1 green (ci/woodpecker/manual/gate)", "check-runs: none"])
         self._boom = boom
+        self._att = att if att is not None else (True, ["attestation at head: attested"])
+        self.ci_calls = []
+        self.att_calls = []
 
     def pull_request(self, repo, number):
         if self._boom == "pr":
@@ -72,9 +77,16 @@ class FakeGitHub:
         return self._pr
 
     def ci_state_at_head(self, repo, sha):
+        self.ci_calls.append((repo, sha))
         if self._boom == "ci":
             raise PipelineError("simulated: status endpoint down")
         return self._ci
+
+    def attestation_at_head(self, repo, number, head_sha):
+        self.att_calls.append((repo, number, head_sha))
+        if self._boom == "att":
+            raise PipelineError("simulated: attestation read down")
+        return self._att
 
     def open_prs_for_commit(self, repo, sha):
         if self._boom == "prs":
@@ -527,10 +539,28 @@ def _comments(*verdicts):
     return [Comment(PROFILE, f"[{PROFILE}] VERDICT: {v}") for v in verdicts]
 
 
-def _evaluate(gh, comments, drift=None):
+@pytest.fixture(autouse=True)
+def _pin_no_ci_config(monkeypatch):
+    """The no-CI list is a config read; pin it module-wide so no test in this
+    file can silently follow the developer's (or the fleet's post-t_7c616cfd)
+    ``~/.hermes/config.yaml``. Tests that want a no-CI repo say so explicitly."""
+    import hermes_cli.config as cfgmod
+
+    monkeypatch.setattr(cfgmod, "load_config", lambda *a, **k: {})
+
+
+def _set_no_ci(monkeypatch, *repos):
+    import hermes_cli.config as cfgmod
+
+    monkeypatch.setattr(cfgmod, "load_config", lambda *a, **k: {
+        "kanban": {"pr_hold": {"no_ci_repos": list(repos)}}})
+
+
+def _evaluate(gh, comments, drift=None, no_ci=False):
     return deploy_gate.evaluate(repo=REPO, pr_number=134, task_id="t_x",
                                 profile=PROFILE, gh=gh, comments=comments,
-                                drift=drift if drift is not None else FakeDrift())
+                                drift=drift if drift is not None else FakeDrift(),
+                                no_ci=no_ci)
 
 
 class TestDeployGateEvaluate:
@@ -611,6 +641,61 @@ class TestDeployGateEvaluate:
         assert "check-runs: 2 green (pytest (3.11), pytest (3.12))" in joined
 
 
+class TestNoCiRepoAttestation:
+    """Card t_7c616cfd: on a repo listed in ``kanban.pr_hold.no_ci_repos`` the
+    CI leg is the reviewer attestation at head — never silence, and the CI
+    status read is not consulted at all (the repo no longer posts checks)."""
+
+    def test_attestation_at_head_satisfies_the_ci_leg(self):
+        gh = FakeGitHub(att=(True, ["attestation at head: principal-engineer names the head"]))
+        report = _evaluate(gh, _comments("go"), no_ci=True)
+        assert report.ok and not report.undecided and not report.reasons
+        joined = " | ".join(report.evidence)
+        assert "no_ci_repos" in joined and "attestation at head" in joined
+        assert gh.att_calls == [(REPO, 134, SHA)]
+        assert gh.ci_calls == []  # no status read at all on a no-CI repo
+
+    def test_missing_attestation_refuses_never_passes_on_silence(self):
+        gh = FakeGitHub(att=(False, ["attestation absent"]))
+        report = _evaluate(gh, _comments("go"), no_ci=True)
+        assert not report.ok and not report.undecided
+        joined = " | ".join(report.reasons)
+        assert "attestation" in joined and SHA[:10] in joined
+
+    def test_unreadable_attestation_is_undecided_not_pass(self):
+        gh = FakeGitHub(boom="att")
+        report = _evaluate(gh, _comments("go"), no_ci=True)
+        assert not report.ok and report.undecided
+
+    def test_no_ci_flag_off_leaves_the_ci_leg_byte_identical(self):
+        gh = FakeGitHub(ci=("pending", [], ["statuses: none", "check-runs: none"]))
+        report = _evaluate(gh, _comments("go"))
+        assert not report.ok
+        assert gh.att_calls == []  # CI repos never consult the attestation lane
+        assert gh.ci_calls == [(REPO, SHA)]
+
+    def test_main_takes_the_list_from_config(self, monkeypatch):
+        _set_no_ci(monkeypatch, REPO)
+        gh = FakeGitHub(ci=("pending", [], ["statuses: none", "check-runs: none"]),
+                        att=(True, ["attestation at head: attested"]))
+        rc = deploy_gate.main(["--repo", REPO, "--pr", "134", "--task", "t_x",
+                               "--repo-dir", "/repo"],
+                              gh=gh, comments_fn=lambda board, task: _comments("go"),
+                              drift_probe=FakeDrift())
+        assert rc == deploy_gate.EXIT_GO
+        assert gh.att_calls == [(REPO, 134, SHA)] and gh.ci_calls == []
+
+    def test_main_default_config_keeps_ci_leg_in_force(self):
+        gh = FakeGitHub(ci=("pending", [], ["statuses: none", "check-runs: none"]),
+                        att=(True, ["attestation at head: attested"]))
+        rc = deploy_gate.main(["--repo", REPO, "--pr", "134", "--task", "t_x",
+                               "--repo-dir", "/repo"],
+                              gh=gh, comments_fn=lambda board, task: _comments("go"),
+                              drift_probe=FakeDrift())
+        assert rc == deploy_gate.EXIT_REFUSED
+        assert gh.att_calls == []
+
+
 class TestMainDriftRule:
     """Rule 4 (card t_a4978d29): origin's base tip must be an ancestor of the PR head.
 
@@ -686,6 +771,151 @@ class TestDeployGateMain:
         args = ["--repo", REPO, "--pr", "134", "--task", "t_x"]
         assert deploy_gate.main(args, gh=FakeGitHub(), comments_fn=boom) == \
             deploy_gate.EXIT_UNDECIDED
+
+
+# --- completion-summary verdict lane (card t_fd733cdd: a summary-only GO must not stall) ---
+
+
+@dataclass
+class Run:
+    """Stand-in for kanban_db.Run: the verdict lane reads .id, .profile and .summary only."""
+
+    id: int = 0
+    profile: str | None = None
+    summary: str | None = None
+
+
+GO_SUMMARY = "[principal-engineer] VERDICT: go\nround 1 approved; ship at this head"
+NO_GO_SUMMARY = "[principal-engineer] VERDICT: no-go\nblocked on the drift probe"
+
+
+def _task(result=None, runs=()):
+    return deploy_gate.TaskVerdictSources(result=result, runs=tuple(runs))
+
+
+def _evaluate_task(gh, comments, task, drift=None):
+    return deploy_gate.evaluate(repo=REPO, pr_number=134, task_id="t_x", profile=PROFILE,
+                                gh=gh, comments=comments, task_sources=task,
+                                drift=drift if drift is not None else FakeDrift())
+
+
+class TestCompletionSummaryVerdictLane:
+    """The decider seat's sanctioned transport is kanban_complete, not a comment.
+
+    The gate therefore parses the task row too: the card's ``result`` field and the
+    latest CLOSED run whose ``profile`` is the verdict profile (the run-row profile is
+    the author test). Card t_23b58d2f stalled when the GO lived only in the completion
+    summary; both lanes present and disagreeing must refuse, citing each verdict line
+    and where it was found.
+    """
+
+    def test_comment_only_go_still_passes_with_lane_label(self):
+        comments = [Comment(PROFILE, f"[{PROFILE}] VERDICT: go", id=6137)]
+        report = _evaluate_task(FakeGitHub(), comments, _task())
+        assert report.ok and not report.reasons
+        assert ("card t_x: latest principal-engineer verdict = go "
+                "(source: comment 6137)") in report.evidence
+
+    def test_summary_only_go_passes(self):
+        # The exact t_23b58d2f stall: review recorded via kanban_complete, zero comments.
+        report = _evaluate_task(
+            FakeGitHub(), [], _task(runs=[Run(id=42, profile=PROFILE, summary=GO_SUMMARY)]))
+        assert report.ok and not report.reasons
+        assert ("card t_x: latest principal-engineer verdict = go "
+                "(source: completion summary)") in report.evidence
+
+    def test_card_result_field_go_passes(self):
+        report = _evaluate_task(FakeGitHub(), [], _task(result=GO_SUMMARY))
+        assert report.ok
+
+    def test_summary_only_no_go_refuses(self):
+        report = _evaluate_task(
+            FakeGitHub(), [], _task(runs=[Run(id=42, profile=PROFILE,
+                                              summary=NO_GO_SUMMARY)]))
+        assert not report.ok and not report.undecided
+        assert not any("conflict" in r for r in report.reasons)
+        assert any("the reviewer said stop" in r for r in report.reasons)
+
+    def test_comment_go_vs_summary_no_go_refuses_citing_both(self):
+        comments = [Comment(PROFILE, f"[{PROFILE}] VERDICT: go", id=6137)]
+        report = _evaluate_task(
+            FakeGitHub(), comments,
+            _task(runs=[Run(id=42, profile=PROFILE, summary=NO_GO_SUMMARY)]))
+        assert not report.ok and not report.undecided
+        joined = " | ".join(report.reasons)
+        assert "conflict" in joined
+        assert "comment 6137" in joined and "run 42" in joined
+        assert "'go'" in joined and "'no-go'" in joined
+        assert f"[{PROFILE}] VERDICT: no-go" in joined  # the cited verdict lines
+        # both lanes print as evidence, each labelled with its source
+        assert any("(source: comment 6137)" in e for e in report.evidence)
+        assert any("(source: completion summary)" in e for e in report.evidence)
+
+    def test_summary_from_other_profile_is_ignored(self):
+        runs = [
+            Run(id=1, profile="ops", summary="[ops] VERDICT: go\nmerged by the deployer"),
+            Run(id=2, profile=PROFILE, summary="[ops] VERDICT: go\nquoted another profile"),
+        ]
+        report = _evaluate_task(FakeGitHub(), [], _task(runs=runs))
+        assert not report.ok
+        assert report.evidence[0] == "card t_x: latest principal-engineer verdict = None"
+        assert "conflict" not in " ".join(report.reasons)
+
+    def test_latest_closed_run_of_profile_wins(self):
+        runs = [Run(id=1, profile=PROFILE, summary=GO_SUMMARY),
+                Run(id=2, profile=PROFILE, summary=NO_GO_SUMMARY)]
+        report = _evaluate_task(FakeGitHub(), [], _task(runs=runs))
+        assert not report.ok
+        assert any("the reviewer said stop" in r for r in report.reasons)
+
+    def test_result_field_vs_run_summary_conflict(self):
+        report = _evaluate_task(
+            FakeGitHub(), [],
+            _task(result=GO_SUMMARY, runs=[Run(id=7, profile=PROFILE,
+                                               summary=NO_GO_SUMMARY)]))
+        assert not report.ok
+        joined = " | ".join(report.reasons)
+        assert "conflict" in joined and "result" in joined and "run 7" in joined
+
+    def test_no_verdict_anywhere_keeps_the_legacy_refusal_wording(self):
+        report = _evaluate_task(FakeGitHub(), [], _task())
+        assert report.evidence[0] == "card t_x: latest principal-engineer verdict = None"
+        assert report.reasons[0] == (
+            "no `[...] VERDICT: go` line authored by `principal-engineer` on card t_x: "
+            "the reviewer hand-off has not happened, so there is nothing to deploy")
+
+    def test_evaluate_without_task_sources_still_works(self):
+        report = _evaluate(FakeGitHub(), _comments("go"))  # default task_sources=None
+        assert report.ok
+
+
+class TestDeployGateMainSummaryLane:
+    ARGS = ["--repo", REPO, "--pr", "134", "--task", "t_x", "--repo-dir", "/repo"]
+
+    def _run(self, gh, comments, task):
+        return deploy_gate.main(self.ARGS, gh=gh,
+                                comments_fn=lambda board, task_id: comments,
+                                task_fn=lambda board, task_id: task,
+                                drift_probe=FakeDrift())
+
+    def test_summary_only_go_exits_go(self, capsys):
+        task = _task(runs=[Run(id=42, profile=PROFILE, summary=GO_SUMMARY)])
+        assert self._run(FakeGitHub(), [], task) == deploy_gate.EXIT_GO
+        assert "(source: completion summary)" in capsys.readouterr().out
+
+    def test_summary_no_go_exits_refused(self):
+        task = _task(runs=[Run(id=42, profile=PROFILE, summary=NO_GO_SUMMARY)])
+        assert self._run(FakeGitHub(), [], task) == deploy_gate.EXIT_REFUSED
+
+    def test_task_row_read_failure_is_undecided(self, capsys):
+        def boom(board, task_id):
+            raise RuntimeError("board db locked")
+
+        rc = deploy_gate.main(self.ARGS, gh=FakeGitHub(),
+                              comments_fn=lambda board, task_id: [],
+                              task_fn=boom, drift_probe=FakeDrift())
+        assert rc == deploy_gate.EXIT_UNDECIDED
+        assert "cannot read card t_x" in capsys.readouterr().out
 
 
 # --- MainDriftProbe: the merge-time git ancestry probe (card t_a4978d29) ------------------

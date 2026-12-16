@@ -77,6 +77,13 @@ Rules:
   - Feature tag: every child automatically inherits the root card's feature
     slug (shown as "Feature" below), so a feature's cards and PRs group
     together. Do NOT invent per-child tags — decomposition keeps the tag.
+  - Repo work happens in a git worktree of the single canonical clone at
+    /home/claude/repos/<org>/<repo>. Child bodies must never tell a worker
+    to run a fresh clone (`git clone`, `gh repo clone`) or invent an
+    ad-hoc checkout path — name a branch of that clone instead. When the
+    parent task's instructions carry a fresh-clone or fixed-path rule
+    that conflicts with this, rewrite it into the worktree form; never
+    propagate the stale rule verbatim.
 
 When the task is genuinely a single unit of work (no useful decomposition),
 return:
