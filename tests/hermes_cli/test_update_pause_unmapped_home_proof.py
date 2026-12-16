@@ -55,7 +55,8 @@ def homes_and_spawn(tmp_path):
 
 @pytest.mark.platforms("linux")
 @pytest.mark.spawns_gateway_lookalike  # stub children that sleep; the fixture reaps them
-def test_a_ledger_proven_unmapped_gateway_is_recorded_with_its_home(homes_and_spawn, monkeypatch):
+def test_a_ledger_proven_unmapped_gateway_is_recorded_with_its_home(
+        homes_and_spawn, monkeypatch, indeterminate_updater_checkout):
     home_a, home_b, spawn = homes_and_spawn
     a = spawn(home_a)
     time.sleep(0.05)
@@ -90,7 +91,8 @@ def test_a_ledger_proven_unmapped_gateway_is_recorded_with_its_home(homes_and_sp
 
 @pytest.mark.platforms("linux")
 @pytest.mark.spawns_gateway_lookalike
-def test_a_recorded_but_empty_home_is_never_matched_only_a_pre_home_entry_is(homes_and_spawn):
+def test_a_recorded_but_empty_home_is_never_matched_only_a_pre_home_entry_is(
+        homes_and_spawn, indeterminate_updater_checkout):
     home_a, home_b, spawn = homes_and_spawn
     old = spawn(home_a)
     argv = list(psutil.Process(old.pid).cmdline())

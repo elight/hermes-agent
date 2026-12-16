@@ -14,6 +14,15 @@ from gateway.config import PlatformConfig
 # needing real mautrix APIs mock them individually.
 
 
+# The adapter reads MATRIX_* gating vars from the real environment, and fleet runners carry them
+# (e.g. MATRIX_THREAD_REQUIRE_MENTION=true in ~/.hermes/.env). Start every test from the code
+# defaults; a test's own monkeypatch.setenv runs after this fixture and still wins.
+@pytest.fixture(autouse=True)
+def _hermetic_matrix_env(monkeypatch):
+    for _var in ("MATRIX_REQUIRE_MENTION", "MATRIX_THREAD_REQUIRE_MENTION", "MATRIX_ROOM_MENTION_WAKE"):
+        monkeypatch.delenv(_var, raising=False)
+
+
 def _make_adapter(tmp_path=None):
     """Create a MatrixAdapter with mocked config."""
     from plugins.platforms.matrix.adapter import MatrixAdapter
@@ -46,6 +55,7 @@ def _make_event(
     formatted_body=None,
     thread_id=None,
     mention_user_ids=None,
+    room_mentioned=None,
 ):
     """Create a fake room message event.
 
@@ -58,8 +68,12 @@ def _make_event(
         content["formatted_body"] = formatted_body
         content["format"] = "org.matrix.custom.html"
 
-    if mention_user_ids is not None:
-        content["m.mentions"] = {"user_ids": mention_user_ids}
+    if mention_user_ids is not None or room_mentioned is not None:
+        content["m.mentions"] = {}
+        if mention_user_ids is not None:
+            content["m.mentions"]["user_ids"] = mention_user_ids
+        if room_mentioned is not None:
+            content["m.mentions"]["room"] = room_mentioned
 
     relates_to = {}
     if thread_id:
@@ -89,13 +103,26 @@ class TestIsBotMentioned:
     def test_full_user_id_in_body(self):
         assert self.adapter._is_bot_mentioned("hey @hermes:example.org help")
 
-    def test_localpart_in_body(self):
-        assert self.adapter._is_bot_mentioned("hermes can you help?")
-
+    def test_localpart_in_body_is_not_a_mention(self):
+        """Strict mentions (946b982013, Evan's storm fix): bare words and bare @name tokens
+        wake nobody. Addresses are exactly: full MXID, m.mentions.user_ids, matrix.to pill, @room."""
+        assert not self.adapter._is_bot_mentioned("hermes can you help?")
+        assert not self.adapter._is_bot_mentioned("@hermes can you help?")
 
     def test_matrix_pill_in_formatted_body(self):
         html = '<a href="https://matrix.to/#/@hermes:example.org">Hermes</a> help'
         assert self.adapter._is_bot_mentioned("Hermes help", html)
+
+    def test_room_flag_counts_via_content(self):
+        """m.mentions.room=true (a whole-room @room) addresses every member, bot included."""
+        assert self.adapter._content_mentions_bot("everyone stand up", {"m.mentions": {"room": True}})
+
+    def test_room_flag_false_is_not_a_mention(self):
+        assert not self.adapter._content_mentions_bot("no one in particular", {"m.mentions": {"room": False}})
+
+    def test_room_flag_respects_room_mention_wake_off(self):
+        self.adapter._room_mention_wake = False
+        assert not self.adapter._content_mentions_bot("everyone stand up", {"m.mentions": {"room": True}})
 
 
     # m.mentions.user_ids — MSC3952 / Matrix v1.7 authoritative mentions
@@ -204,6 +231,50 @@ async def test_require_mention_m_mentions_other_user_ignored(monkeypatch):
         "hey alice check this",
         mention_user_ids=["@alice:example.org"],
     )
+
+    await adapter._on_room_message(event)
+    adapter.handle_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_require_mention_room_mention_processes(monkeypatch):
+    """A whole-room @room (m.mentions.room=true) wakes the bot with no personal mention."""
+    monkeypatch.delenv("MATRIX_REQUIRE_MENTION", raising=False)
+    monkeypatch.delenv("MATRIX_FREE_RESPONSE_ROOMS", raising=False)
+    monkeypatch.delenv("MATRIX_ROOM_MENTION_WAKE", raising=False)
+    monkeypatch.setenv("MATRIX_AUTO_THREAD", "false")
+
+    adapter = _make_adapter()
+    event = _make_event("@room status update please", room_mentioned=True)
+
+    await adapter._on_room_message(event)
+    adapter.handle_message.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_room_mention_wake_off_ignores_room_flag(monkeypatch):
+    """room_mention_wake=false restores the old behavior: the room flag wakes nobody."""
+    monkeypatch.delenv("MATRIX_REQUIRE_MENTION", raising=False)
+    monkeypatch.delenv("MATRIX_FREE_RESPONSE_ROOMS", raising=False)
+    monkeypatch.setenv("MATRIX_ROOM_MENTION_WAKE", "false")
+    monkeypatch.setenv("MATRIX_AUTO_THREAD", "false")
+
+    adapter = _make_adapter()
+    event = _make_event("@room status update please", room_mentioned=True)
+
+    await adapter._on_room_message(event)
+    adapter.handle_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_require_mention_room_mention_flag_false_ignored(monkeypatch):
+    """m.mentions.room=false is not a whole-room mention and must not wake the bot."""
+    monkeypatch.delenv("MATRIX_REQUIRE_MENTION", raising=False)
+    monkeypatch.delenv("MATRIX_FREE_RESPONSE_ROOMS", raising=False)
+    monkeypatch.setenv("MATRIX_AUTO_THREAD", "false")
+
+    adapter = _make_adapter()
+    event = _make_event("just talking to alice", room_mentioned=False)
 
     await adapter._on_room_message(event)
     adapter.handle_message.assert_not_awaited()

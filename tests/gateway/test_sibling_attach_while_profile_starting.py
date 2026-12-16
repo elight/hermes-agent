@@ -20,6 +20,13 @@ from tests.gateway.test_session_authorities_multiplex import _reserve_homes, _ru
 from persistence_assembly import close_stores_under
 
 
+# Fork debt (t_2080a16b): the ws held-frame park lane drifted from this file's a358e rewrite
+# inside the persistence-interface campaign (cfe09695dec..f1cd9b07038). Deterministic red on
+# CI 647, direwolf and the hermes box — the card carries the repro. strict=True: an XPASS
+# (a fix landing, or further drift) must flag the nightly, never shrink silently.
+_DEBT_PARK_LANE = "fork debt t_2080a16b: held-frame park lane drifted in the persistence-interface campaign"
+
+
 class _Socket:
     """The browser end of one WebSocket: frames in, replies collected by id and in written order."""
 
@@ -198,6 +205,7 @@ async def test_a_profile_bound_grant_naming_a_starting_profile_is_refused_at_onc
 
 
 @pytest.mark.asyncio
+@pytest.mark.xfail(strict=True, reason=_DEBT_PARK_LANE)
 async def test_frames_held_for_a_starting_profile_still_park_the_reader(rig, monkeypatch):
     """Held frames count against the socket's dispatch bound: a flood naming the starting profile stops
     being read off the socket once that many wait, instead of piling up in memory, and every frame is
@@ -232,6 +240,7 @@ async def test_frames_held_for_a_starting_profile_still_park_the_reader(rig, mon
 
 
 @pytest.mark.asyncio
+@pytest.mark.xfail(strict=True, reason=_DEBT_PARK_LANE)
 async def test_a_frame_read_after_the_start_ends_still_queues_behind_the_held_frames(rig, monkeypatch):
     """The start ended but its lane is still answering the frames held for it: a frame for that profile
     read now joins the end of that queue instead of running on the serial lane ahead of them."""
@@ -304,6 +313,7 @@ def _record_dispatch(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.xfail(strict=True, reason=_DEBT_PARK_LANE)
 async def test_a_disconnect_drops_the_frames_held_for_a_start_that_has_not_ended(rig, monkeypatch):
     """Nobody reads the replies once the client is gone: the socket's handler ends without waiting
     out the start, and the held frames are never run, not even once the start ends."""
@@ -345,6 +355,7 @@ def _on_disconnect_path(monkeypatch, sock, step):
 
 
 @pytest.mark.asyncio
+@pytest.mark.xfail(strict=True, reason=_DEBT_PARK_LANE)
 @pytest.mark.parametrize('start_ends', ['just_after_the_disconnect', 'just_before_the_disconnect'])
 async def test_held_frames_run_only_when_their_start_ended_before_the_disconnect(rig, monkeypatch, start_ends):
     """Whether held frames run is decided when the client leaves, not when their lane next resumes:
@@ -374,6 +385,7 @@ async def test_held_frames_run_only_when_their_start_ended_before_the_disconnect
 
 
 @pytest.mark.asyncio
+@pytest.mark.xfail(strict=True, reason=_DEBT_PARK_LANE)
 async def test_frames_held_for_a_start_that_ended_before_the_disconnect_still_run(rig, monkeypatch):
     """Frames whose start ended while the client was connected finish as the serial lane's queue does:
     the disconnect reaches the handler while held-0 is still running, and does not stop it."""

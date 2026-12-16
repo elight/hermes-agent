@@ -188,17 +188,22 @@ def test_max_spawn_stays_per_board(kanban_home, all_assignees_spawnable):
 
 
 # ---------------------------------------------------------------------------
-# 3. Review lane cannot be starved by a sustained ready backlog (P2)
+# 3. Review lane cannot be starved by a sustained ready backlog (P2).
+#    t_b670a34c: lanes are merged into one (priority DESC, created_at ASC)
+#    queue — fairness is the priority field (fleet convention: review cards
+#    land at p8000), not a per-lane budget reservation.
 # ---------------------------------------------------------------------------
 
 
-def _park_in_review(conn: sqlite3.Connection, title: str, assignee: str) -> str:
-    tid = kb.create_task(conn, title=title, assignee=assignee)
+def _park_in_review(
+    conn: sqlite3.Connection, title: str, assignee: str, *, priority: int = 0,
+) -> str:
+    tid = kb.create_task(conn, title=title, assignee=assignee, priority=priority)
     _set_task_status(conn, tid, "review")
     return tid
 
 
-def test_review_lane_gets_reserved_slot_under_ready_backlog(
+def test_high_priority_review_beats_ready_backlog_under_shared_cap(
     kanban_home, all_assignees_spawnable, monkeypatch,
 ):
     import hermes_cli.config as cfgmod
@@ -211,15 +216,16 @@ def test_review_lane_gets_reserved_slot_under_ready_backlog(
     with kbc.connect() as conn:
         for title in ("ready-1", "ready-2", "ready-3"):
             kb.create_task(conn, title=title, assignee="alice")
-        review_id = _park_in_review(conn, "review-me", "reviewer")
+        review_id = _park_in_review(conn, "review-me", "reviewer", priority=8000)
         res = kbd.dispatch_once(
             conn, spawn_fn=_fake_spawn_factory(spawns), max_in_progress=2,
         )
 
     spawned_ids = [s[0] for s in res.spawned]
-    # Budget 2: one ready + the reserved review slot — never 2×ready.
+    # Merged queue (t_b670a34c D1): the p8000 review outranks every p0 ready —
+    # it spawns FIRST, and only then the highest-ranked ready row. Never 2×ready.
     assert len(spawned_ids) == 2
-    assert review_id in spawned_ids
+    assert spawned_ids[0] == review_id
 
 
 def _guard_review_row(conn: sqlite3.Connection, review_id: str) -> dict:
@@ -244,12 +250,13 @@ def _cap_review_row(conn: sqlite3.Connection, review_id: str) -> dict:
 
 
 @pytest.mark.parametrize("make_unspawnable", [_guard_review_row, _cap_review_row])
-def test_unspawnable_review_does_not_reserve_the_only_ready_slot(
+def test_guarded_review_at_queue_head_does_not_consume_the_slot(
     kanban_home, all_assignees_spawnable, monkeypatch, make_unspawnable,
 ):
-    """A review card the review loop would refuse this tick (respawn guard,
-    per-profile cap) must not consume the fairness reservation — otherwise the
-    ready lane starves every tick while the reserved slot goes unused."""
+    """A review card the queue loop must refuse this tick (respawn guard,
+    per-profile cap) sits at the head without holding a slot — the next queue
+    row gets the budget (t_b670a34c: refusals continue the loop, they do not
+    tax it)."""
     import hermes_cli.config as cfgmod
 
     monkeypatch.setattr(
@@ -260,17 +267,17 @@ def test_unspawnable_review_does_not_reserve_the_only_ready_slot(
     spawns: list = []
     with kbc.connect() as conn:
         ready_id = kb.create_task(conn, title="ready-now", assignee="alice")
-        review_id = _park_in_review(conn, "review-unspawnable", "reviewer")
+        review_id = _park_in_review(conn, "review-unspawnable", "reviewer", priority=8000)
         caps = make_unspawnable(conn, review_id)
         res = kbd.dispatch_once(conn, spawn_fn=_fake_spawn_factory(spawns), **caps)
 
     assert [task_id for task_id, *_ in res.spawned] == [ready_id]
 
 
-def test_unguarded_review_reserves_the_only_ready_slot(
+def test_unguarded_high_priority_review_takes_the_only_slot(
     kanban_home, all_assignees_spawnable, monkeypatch,
 ):
-    """A dispatchable review card still receives the single shared slot."""
+    """A dispatchable p8000 review outranks a p0 ready for the single shared slot."""
     import hermes_cli.config as cfgmod
 
     monkeypatch.setattr(
@@ -281,7 +288,7 @@ def test_unguarded_review_reserves_the_only_ready_slot(
     spawns: list = []
     with kbc.connect() as conn:
         kb.create_task(conn, title="ready-now", assignee="alice")
-        review_id = _park_in_review(conn, "review-now", "reviewer")
+        review_id = _park_in_review(conn, "review-now", "reviewer", priority=8000)
         res = kbd.dispatch_once(
             conn, spawn_fn=_fake_spawn_factory(spawns), max_in_progress=1,
         )
@@ -289,7 +296,7 @@ def test_unguarded_review_reserves_the_only_ready_slot(
     assert [task_id for task_id, *_ in res.spawned] == [review_id]
 
 
-def test_review_reservation_released_when_no_review_work(
+def test_no_review_work_keeps_ready_lane_on_full_budget(
     kanban_home, all_assignees_spawnable, monkeypatch,
 ):
     import hermes_cli.config as cfgmod
@@ -310,7 +317,7 @@ def test_review_reservation_released_when_no_review_work(
     assert len(res.spawned) == 2
 
 
-def test_nonspawnable_review_does_not_tax_ready_budget(
+def test_nonspawnable_review_at_head_does_not_tax_ready_budget(
     kanban_home, monkeypatch,
 ):
     """Review tasks parked for humans (no real profile) release the slot."""
@@ -330,19 +337,20 @@ def test_nonspawnable_review_does_not_tax_ready_budget(
     with kbc.connect() as conn:
         for title in ("ready-1", "ready-2"):
             kb.create_task(conn, title=title, assignee="alice")
-        _park_in_review(conn, "human-review", "some-human")
+        _park_in_review(conn, "human-review", "some-human", priority=8000)
         res = kbd.dispatch_once(
             conn, spawn_fn=_fake_spawn_factory(spawns), max_in_progress=2,
         )
 
-    # Human-lane review is not spawnable → no reservation, ready gets both.
+    # Human-lane review sits at the queue head, is not spawnable, holds no
+    # slot: ready keeps both spawns.
     assert len(res.spawned) == 2
 
 
-def test_review_budget_still_bounded_by_shared_cap(
+def test_review_lane_adds_no_capacity_beyond_shared_cap(
     kanban_home, all_assignees_spawnable, monkeypatch,
 ):
-    """The reservation caps the ready lane; it grants review no extra slots."""
+    """The merged queue shares ONE budget; review rows grant no extra slots."""
     import hermes_cli.config as cfgmod
     monkeypatch.setattr(
         cfgmod, "load_config",
@@ -358,5 +366,5 @@ def test_review_budget_still_bounded_by_shared_cap(
             conn, spawn_fn=_fake_spawn_factory(spawns), max_in_progress=2,
         )
 
-    # Budget 2 total across both lanes, reservation notwithstanding.
+    # Budget 2 total across the one queue, review rows notwithstanding.
     assert len(res.spawned) == 2

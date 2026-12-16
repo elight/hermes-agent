@@ -57,6 +57,17 @@ def _cmd_tail(args: argparse.Namespace) -> int:
     return _poll_loop(args.interval, tick)
 
 
+def _print_reaped(res) -> None:
+    """Reaper outcome lines. One loop over (label, list) keeps _cmd_dispatch
+    under its CC cap while both sweeps stay visible in `dispatch` output."""
+    for label, items in (
+        ("Reaped workers of finished tasks", res.reaped_terminal_workers),
+        ("Reaped run-owned jobs of finished runs", res.reaped_run_jobs),
+    ):
+        if items:
+            print(f"{label}: {', '.join(items)}")
+
+
 def _cmd_dispatch(args: argparse.Namespace) -> int:
     # Honour kanban.default_assignee, kanban.max_in_progress,
     # kanban.max_in_progress_per_profile and kanban.max_spawn with the same
@@ -95,12 +106,15 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         _print_json({
             **{k: getattr(res, k)
                for k in ("reclaimed", "crashed", "timed_out", "stale", "auto_blocked", "promoted",
-                         "reaped_terminal_workers")},
+                         "reaped_terminal_workers", "reaped_run_jobs")},
             "spawned": [
                 {"task_id": tid, "assignee": who, "workspace": ws} for (tid, who, ws) in res.spawned
             ],
             "skipped_unassigned": res.skipped_unassigned,
             "skipped_nonspawnable": res.skipped_nonspawnable,
+            "skipped_parked_profile": [
+                {"task_id": tid, "profile": who} for (tid, who) in res.skipped_parked_profile
+            ],
             "skipped_per_profile_capped": [
                 {"task_id": tid, "assignee": who, "current": current}
                 for (tid, who, current) in res.skipped_per_profile_capped
@@ -110,14 +124,22 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
                 {"task_id": tid, "reason": reason}
                 for (tid, reason) in res.respawn_guarded
             ],
+            "parked_review_rows": [
+                {"task_id": tid, "reason": reason}
+                for (tid, reason) in res.parked_review_rows
+            ],
+            "escalated_review_deadlocks": res.escalated_review_deadlocks,
             "rate_limited": res.rate_limited,
             "skipped_locked": res.skipped_locked,
             "memory_pressure": res.memory_pressure,
+            "cap_overrides": [
+                {"assignee": who, "configured_cap": configured, "effective_cap": effective}
+                for (who, configured, effective) in res.cap_overrides
+            ],
         }, ascii=True)
         return 0
     print(f"Reclaimed:    {res.reclaimed}")
-    if res.reaped_terminal_workers:
-        print(f"Reaped workers of finished tasks: {', '.join(res.reaped_terminal_workers)}")
+    _print_reaped(res)
     for label, items in (
         ("Crashed:     ", res.crashed),
         ("Timed out:   ", res.timed_out),
@@ -141,20 +163,123 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         print(f"Skipped (unassigned): {', '.join(res.skipped_unassigned)}")
     for tid, who, current in res.skipped_per_profile_capped:
         print(f"Deferred ({who} at per-profile cap, {current} running): {tid}")
+    if res.cap_overrides:
+        ov = ", ".join(
+            f"{who}:{'unset' if configured is None else configured}->{effective}"
+            for who, configured, effective in res.cap_overrides
+        )
+        print(f"Cap overridden in-tick by a plugin (configured->effective): {ov}")
     if res.skipped_nonspawnable:
         print(
             f"Skipped (non-spawnable assignee — terminal lane, OK): "
             f"{', '.join(res.skipped_nonspawnable)}"
         )
+    for tid, who in res.skipped_parked_profile:
+        print(
+            f"Deferred (assignee profile '{who}' is parked — no owner gateway; "
+            f"unpark: hermes -p {who} gateway start): {tid}"
+        )
     for tid, reason in res.respawn_guarded:
         print(f"Guarded ({reason}): {tid}")
+    for tid, reason in res.parked_review_rows:
+        print(f"Review parked ({reason}): {tid}")
+    if res.escalated_review_deadlocks:
+        print(
+            "Review ping-pong escalated to evan (two request_changes round "
+            f"trips, no human touch): {', '.join(res.escalated_review_deadlocks)}"
+        )
     if res.rate_limited:
         print(f"Rate-limited (released to ready, no failure counted): {', '.join(res.rate_limited)}")
     if res.skipped_locked:
         print("Skipped: another dispatcher holds this board's lock (no writes this tick)")
     if res.memory_pressure:
         print(f"Memory pressure {res.memory_pressure}: new workers restricted this tick")
+    if res.healed:
+        print(f"Healer engaged: {', '.join(res.healed)}")
     return 0
+
+
+def _cmd_heal(args: argparse.Namespace) -> int:
+    """One healer pass (card t_4765f873). Plain code, no model: crash-parked
+    cards climb the 3/9/27-minute retry ladder then fail loudly; cards sharing
+    one systemic error fingerprint are gathered onto a single incident card
+    and released together; budget-exhausted cards go back to their creator to
+    be split. Deliberate blocks and quota/auth walls are never touched.
+    ``--dry-run`` prints the same intents without writing a single row."""
+    import sqlite3
+    from hermes_cli import kanban_db_healer as heal
+
+    if getattr(args, "all_boards", False):
+        from hermes_cli import kanban_db_boards
+        targets = [str(m.get("slug") or kb.DEFAULT_BOARD)
+                   for m in kanban_db_boards.list_boards(include_archived=False)]
+    else:
+        targets = [kb.get_current_board() or kb.DEFAULT_BOARD]
+
+    rows = []
+    rc = 0
+    for slug in targets:
+        # Resolve an explicit db_path per board. An explicit ``board=`` alone
+        # is NOT enough: ``HERMES_KANBAN_DB`` (injected into every dispatched
+        # worker) outranks the board argument for machine flows, so an agent
+        # running ``heal --all-boards`` would silently re-scan its own board
+        # once per board name. An explicit path outranks the pin.
+        db_path = (kb.kanban_home() / "kanban.db" if slug == kb.DEFAULT_BOARD
+                   else kb.board_dir(slug) / "kanban.db")
+        try:
+            with kbc.connect_closing(db_path=db_path) as conn:
+                res = heal.heal_board(conn, board=slug,
+                                      dry_run=bool(args.dry_run))
+        except sqlite3.OperationalError as exc:
+            _err(f"heal: board {slug}: {exc}")
+            rc = 1
+            continue
+        rows.append({"board": slug, "dry_run": bool(args.dry_run),
+                     "retried": res.retried, "scheduled": res.scheduled,
+                     "failed": res.failed, "groups_opened": res.groups_opened,
+                     "groups_released": res.groups_released,
+                     "groups_rearm_refused": res.groups_rearm_refused,
+                     "budget_routed": res.budget_routed, "quota": res.quota,
+                     "archived_parent": res.archived_parent,
+                     "deliberate_count": len(res.deliberate)})
+        if not args.json:
+            tag = " (dry run — nothing changed)" if args.dry_run else ""
+            print(f"board={slug}{tag}")
+            for r in res.scheduled:
+                print(f"  schedule {r['task_id']} first retry in {r.get('delay_s'):g}s"
+                      f"  [{r.get('fingerprint', '')}]")
+            for r in res.retried:
+                nxt = (f"next in {r.get('delay_s'):g}s" if r.get("delay_s")
+                       else "final rung")
+                print(f"  retry    {r['task_id']} attempt {r.get('attempt')}"
+                      f" ({nxt})  [{r.get('fingerprint', '')}]")
+            for r in res.failed:
+                print(f"  FAIL     {r['task_id']} after {r.get('attempts')} attempts"
+                      f" — left blocked for a human  [{r.get('fingerprint', '')}]")
+            for g in res.groups_opened:
+                print(f"  group    fingerprint [{g['fingerprint']}] members="
+                      f"{','.join(g['members'])} problem_card="
+                      f"{g.get('problem_task_id') or 'planned'}")
+            for g in res.groups_released:
+                print(f"  release  fingerprint [{g['fingerprint']}] released="
+                      f"{','.join(g['members']) or 'none'} held="
+                      f"{','.join(g.get('held') or []) or 'none'}")
+            for g in res.groups_rearm_refused:
+                print(f"  refused  fingerprint [{g['fingerprint']}] members="
+                      f"{','.join(g['members'])} — closed incident: needs a"
+                      f" fresh crash run after release to re-open")
+            for r in res.budget_routed:
+                print(f"  budget   {r['task_id']} -> routed to creator"
+                      f" {r.get('creator') or '?'} for splitting")
+            for r in res.quota:
+                print(f"  quota    {r['task_id']} — quota/auth/cooldown wall,"
+                      f" not retried")
+            for r in res.archived_parent:
+                print(f"  hold     {r['task_id']} — parent archived, never released")
+            print(f"  deliberate: {len(res.deliberate)} card(s) left untouched")
+    if args.json:
+        _print_json(rows)
+    return rc
 
 
 _DAEMON_DEPRECATED = (

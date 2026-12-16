@@ -77,15 +77,22 @@ def test_name_held_by_ended_ancestor_moves_to_the_tip(db):
     assert _title(db, "chat-2") == "Tip name"
 
 
-def test_a_tip_rename_makes_an_older_copy_of_any_segment_stale(db):
-    """Client A read the ended segment, client B then renamed the live tip: A's rename (now landing
-    on that same tip) must refuse instead of silently overwriting B's name."""
+def test_a_tip_rename_commits_over_an_older_copy_and_still_advances_it(db):
+    """A rename is an absolute-value edit (card t_4b7c3a01): client A's stale copy of the ended
+    segment no longer refuses — its rename commits last-write-wins — and the committed rename
+    still advances every segment's revision, so a NON-metadata edit built on A's older copy
+    refuses exactly as before."""
     epoch = _compressed(db)
     stale = db.sessions.get("chat").runtime_revision
     _rename(db, epoch, "chat-2", "B name", "b1")
+    assert mutate(db, epoch, "chat", "A name", "a1", stale)['title'] == "A name"
+    assert _title(db, "chat-2") == "A name"
+    tip = db.sessions.get("chat-2")
+    assert tip.runtime_revision > stale
     with pytest.raises(AuthorityRefusal, match="revision_conflict"):
-        mutate(db, epoch, "chat", "A name", "a1", stale)
-    assert _title(db, "chat-2") == "B name"
+        db.runtime.mutate(epoch, principal_id="human", session_id="chat-2", request_id="m1",
+                          expected_revision=stale, command=rt.Reset(),
+                          expected_generation=tip.runtime_generation, owner=None)
 
 
 def test_clearing_through_an_ended_segment_clears_the_listed_name(db):

@@ -25,6 +25,7 @@ from hermes_cli.observability.shared_metrics_consent import OFFER_VERSION
 from tests.gateway.fixtures.local_recovery_probe import Model
 from tests.gateway.test_normal_runtime_boot import control
 from tests.fixtures.child_env import hermes_child_env
+from tests.fixtures.tool_gates import require_tool
 
 
 @contextlib.contextmanager
@@ -131,6 +132,7 @@ def classic_session(tmp_path):
 
 @pytest.mark.platforms("linux")
 def test_classic_view_title_and_usage_match_main(tmp_path):
+    require_tool("tmux", "the live CLI session runs in tmux")
     with classic_session(tmp_path) as (send, screen, db, session_id):
         send("first question", "RECOVERY_ACK_first question")
         send("second question", "RECOVERY_ACK_second question")
@@ -145,6 +147,7 @@ def test_classic_view_title_and_usage_match_main(tmp_path):
 
 @pytest.mark.platforms("linux")
 def test_classic_view_retry_undo_new_match_main(tmp_path):
+    require_tool("tmux", "the live CLI session runs in tmux")
     with classic_session(tmp_path) as (send, screen, db, session_id):
         send("first question", "RECOVERY_ACK_first question")
         send("second question", "RECOVERY_ACK_second question")
@@ -167,6 +170,7 @@ def test_classic_view_retry_undo_new_match_main(tmp_path):
 def test_classic_view_plan_and_goal_run_on_the_gateway(tmp_path):
     """/plan queues main's plan-mode turn; /goal sets the session's goal and kicks it off. Both reach
     the model as normal turns of this session (the loopback model echoes the user text)."""
+    require_tool("tmux", "the live CLI session runs in tmux")
     with classic_session(tmp_path) as (send, _screen, db, session_id):
         send("first question", "RECOVERY_ACK_first question")
         send("/plan add a cache", "RECOVERY_ACK_[/plan")

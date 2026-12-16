@@ -22,10 +22,16 @@ def test_claim_freezes_task_policy_and_rejects_forgery(tmp_path, monkeypatch):
     workspace = tmp_path / 'workspace'
     workspace.mkdir()
     (workspace / 'pyproject.toml').write_text('[project]\nname = "task"\n')  # a code worktree
+    # create_task validates skills= against the assignee profile
+    # (hermes_cli.kanban_skill_guard); 'default' resolves against this tmp home,
+    # so seed the preloaded fixture skill there.
+    skill = tmp_path / 'skills' / 'owned-skill'
+    skill.mkdir(parents=True, exist_ok=True)
+    (skill / 'SKILL.md').write_text('---\nname: owned-skill\ndescription: Owned fixture\n---\nBody.\n', encoding='utf-8')
     from contextlib import closing
     kb.create_board('owned')  # explicit creation; connect() never creates a board (#43243)
     with closing(connect(board='owned')) as conn:
-        task_id = kb.create_task(conn, title='Owned acceptance', body='Goal criteria', assignee='default',
+        task_id = kb.create_task(conn, title='Owned acceptance', body='Goal criteria\ndeliverable: none', assignee='default',
             workspace_kind='dir', workspace_path=str(workspace), skills=['owned-skill'], goal_mode=True,
             goal_max_turns=3, model_override='loop-model', provider_override='custom')
         kb.recompute_ready(conn)
