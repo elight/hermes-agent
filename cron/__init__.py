@@ -3,26 +3,64 @@ self-scheduled reminders, isolated sessions. The gateway daemon (``hermes gatewa
 the scheduler every 60 seconds; a file lock prevents duplicate execution across processes.
 """
 
-# The restart-safe external worker runs as ``-m cron.scheduler``, which executes this package
-# first: boot PM dependencies before ``cron.jobs`` reaches a third-party import. A no-op
+# The restart-safe external worker runs as ``-m cron.worker_main``, which executes this package
+# first: boot PM dependencies before any cron submodule reaches a third-party import. A no-op
 # unless ``_launch_external_cron_worker`` marked this process. See cron/worker_bootstrap.py.
+# This call stays EAGER and FIRST: #122222/#122290 — the first dependency import must already
+# run under the leased generation. Everything below it is deferred.
 from cron.worker_bootstrap import worker_bootstrap as _boot_external_worker
 
 _boot_external_worker()
 
-from cron.jobs import (
-    create_job,
-    get_job,
-    list_jobs,
-    remove_job,
-    update_job,
-    pause_job,
-    resume_job,
-    trigger_job,
-    rearm_oneshot,
-    JOBS_FILE,
-)
-from cron.scheduler import tick
+# Package attributes resolve lazily (PEP 562). ``from cron import tick`` used to boot
+# cron.jobs (3.4k lines) plus the whole cron.scheduler tree for EVERY importer — the external
+# worker paid that import on every fire before reading its payload (t_3adfb2f2). The names and
+# their types are unchanged; only their import time moves to first use.
+import importlib as _importlib
+from pathlib import Path
+from typing import Callable
+
+# Declared for type checkers and linters; served lazily by __getattr__ below.
+create_job: Callable
+get_job: Callable
+list_jobs: Callable
+remove_job: Callable
+update_job: Callable
+pause_job: Callable
+resume_job: Callable
+trigger_job: Callable
+rearm_oneshot: Callable
+JOBS_FILE: Path
+tick: Callable
+
+_LAZY_ATTRS = {
+    "create_job": "cron.jobs",
+    "get_job": "cron.jobs",
+    "list_jobs": "cron.jobs",
+    "remove_job": "cron.jobs",
+    "update_job": "cron.jobs",
+    "pause_job": "cron.jobs",
+    "resume_job": "cron.jobs",
+    "trigger_job": "cron.jobs",
+    "rearm_oneshot": "cron.jobs",
+    "JOBS_FILE": "cron.jobs",
+    "tick": "cron.scheduler",
+}
+
+
+def __getattr__(name: str):
+    module_name = _LAZY_ATTRS.get(name)
+    if module_name is not None:
+        return getattr(_importlib.import_module(module_name), name)
+    try:  # ``import cron`` then ``cron.scheduler`` (submodule not yet imported)
+        return _importlib.import_module(f"cron.{name}")
+    except ImportError as exc:
+        raise AttributeError(f"module 'cron' has no attribute {name!r}") from exc
+
+
+def __dir__():
+    return sorted(set(globals()) | set(_LAZY_ATTRS))
+
 
 __all__ = [
     "JOBS_FILE",
