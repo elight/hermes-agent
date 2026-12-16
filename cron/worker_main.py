@@ -44,7 +44,7 @@ def main(argv: list[str] | None = None) -> int:
         # time (no scheduler-side test override exists in a fresh worker), minus the
         # whole scheduler tree on the entry path.
         hermes_logging.setup_logging(hermes_home=get_hermes_home(), mode="cron")
-    except Exception:
+    except Exception:  # health: allow BLE001, S110 -- logging bootstrap: a failed setup_logging has no logger to report its own failure (legacy -m cron.scheduler entry has the same shape)
         pass
 
     from cron.scheduler_external_launch import _run_external_worker_payload

@@ -88,21 +88,27 @@ def test_contended_launch_sleeps_the_deterministic_offset_before_queueing():
     slept: list[float] = []
     with launch_boot_slot("job-1", capacity=1, sleep=slept.append):
         slept.clear()
-        with launch_boot_slot("job-2", capacity=1, sleep=slept.append):
+        # Outer slot stays held, so the inner launch queues: cap its queue wait (the
+        # point under test is the OFFSET sleep before queueing, not the fail-open leg,
+        # which test_acquire_timeout_launches_anyway_without_a_slot pins separately).
+        with launch_boot_slot("job-2", capacity=1, sleep=slept.append,
+                              acquire_timeout=0.2):
             pass
     assert slept and slept[0] == boot_offset_seconds("job-2", spread_seconds=8.0)
 
 
 def test_equal_edge_capacity_one_serializes_two_launches():
     """The cap bites at exactly ``capacity`` concurrent holders: with capacity 1 the
-    second launch must observe zero free slots. Flipping the acquire comparison must
-    redden this test."""
+    second launch must observe zero free slots, and must still get through once the
+    holder leaves. Flipping the acquire comparison must redden this test."""
     from cron.scheduler_launch_pace import launch_boot_slot
+    from tests.waiting import wait_until
 
-    inflight = []
-    peak = []
+    inflight: list[str] = []
+    peak: list[int] = []
 
-    def hold(release: threading.Event, tag: str):
+    def hold(release: threading.Event, tag: str, at_gate: threading.Event):
+        at_gate.set()  # body begun; the slot acquire is the very next statement
         with launch_boot_slot(tag, capacity=1, sleep=lambda s: None):
             inflight.append(tag)
             peak.append(len(inflight))
@@ -110,28 +116,48 @@ def test_equal_edge_capacity_one_serializes_two_launches():
             inflight.remove(tag)
 
     ev_a, ev_b = threading.Event(), threading.Event()
-    a = threading.Thread(target=hold, args=(ev_a, "job-a"))
+    gate_a, gate_b = threading.Event(), threading.Event()
+    a = threading.Thread(target=hold, args=(ev_a, "job-a", gate_a))
     a.start()
-    time.sleep(0.2)  # let the first holder settle inside the gate
-    b = threading.Thread(target=hold, args=(ev_b, "job-b"))
+    gate_a.wait(5)
+    assert wait_until(lambda: inflight == ["job-a"], timeout=5,
+                      what="first holder to enter the cap=1 gate")
+
+    b = threading.Thread(target=hold, args=(ev_b, "job-b", gate_b))
     b.start()
-    time.sleep(0.3)
-    assert len(inflight) == 1, f"cap=1 allowed {len(inflight)} simultaneous boots"
+    gate_b.wait(5)
+    # A broken cap would append job-b within microseconds of it reaching the gate:
+    # give over-admission a grace window to manifest, then pin serialisation.
+    try:
+        wait_until(lambda: len(inflight) >= 2, timeout=0.5,
+                   what="over-admission by a broken cap=1 gate (must NOT happen)")
+        violated = True
+    except AssertionError:
+        violated = False
+    assert not violated, f"cap=1 allowed {len(inflight)} simultaneous launches"
     assert inflight == ["job-a"]
+
     ev_a.set()
     a.join(10)
+    # The waiter still gets through once the holder leaves (paced, never starved):
+    assert wait_until(lambda: inflight == ["job-b"], timeout=5,
+                      what="job-b to take the freed slot")
+    ev_b.set()
     b.join(10)
     assert peak == [1, 1]
 
 
 def test_gate_never_exceeds_capacity_under_wave_pressure():
     """Six simultaneous grid-aligned fires, capacity 2: at most two boot sections may
-    be live at any sampled instant."""
+    be live at any sampled instant. Holders park inside the section on an Event (not a
+    sleep) so the sample window is whatever the test makes of it."""
     from cron.scheduler_launch_pace import launch_boot_slot
+    from tests.waiting import wait_until
 
     inflight = 0
     peak = 0
     lock = threading.Lock()
+    release = threading.Event()
 
     def fire(i: int):
         nonlocal inflight, peak
@@ -139,12 +165,26 @@ def test_gate_never_exceeds_capacity_under_wave_pressure():
             with lock:
                 inflight += 1
                 peak = max(peak, inflight)
-            time.sleep(0.05)
+            release.wait(10)  # hold the boot window until the test releases it
             with lock:
                 inflight -= 1
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-        list(pool.map(fire, range(6)))
+        futures = [pool.submit(fire, i) for i in range(6)]
+        assert wait_until(lambda: inflight == 2, timeout=5,
+                          what="two holders inside the cap=2 gate")
+        # Third+ fires queue behind the cap while the first two park inside their
+        # sections; a broken cap lets one in — give it a grace window to show.
+        try:
+            wait_until(lambda: inflight > 2, timeout=0.5,
+                       what="over-admission past cap=2 (must NOT happen)")
+            violated = True
+        except AssertionError:
+            violated = False
+        release.set()
+        for f in futures:
+            f.result(timeout=15)
+    assert not violated, "gate admitted a third concurrent boot"
     assert peak <= 2
 
 

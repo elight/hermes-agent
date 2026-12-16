@@ -47,7 +47,7 @@ def _cron_config() -> dict:
         from hermes_cli.config import load_config_readonly
 
         cfg = load_config_readonly() or {}
-    except Exception:
+    except Exception:  # health: allow BLE001 -- fail-open pacing knob: a config read failure must never stop a cron fire (module docstring contract)
         return {}
     cron_cfg = cfg.get("cron")
     return cron_cfg if isinstance(cron_cfg, dict) else {}

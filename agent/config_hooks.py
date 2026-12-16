@@ -33,5 +33,5 @@ def register_config_hooks(fail_fmt: str, *fail_args, level: int = logging.DEBUG,
         _hooks_cfg = load_config()
         register_from_config(_hooks_cfg, accept_hooks=False)
         register_outbound_webhooks(_hooks_cfg)
-    except Exception:
+    except Exception:  # health: allow BLE001 -- never-raises config boundary extracted verbatim from gateway.run_startup: the traceback IS logged below via exc_info=True
         (log_to or logger).log(level, fail_fmt, *fail_args, exc_info=True)
