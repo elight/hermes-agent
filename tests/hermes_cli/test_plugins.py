@@ -35,6 +35,32 @@ from hermes_cli.middleware import (
 # ── Helpers ────────────────────────────────────────────────────────────────
 
 
+def _threading_shim(**swaps):
+    """The ``threading`` namespace with only the named attributes swapped; every
+    other attribute stays the real thing.
+
+    Install this on the consumer module (here ``hermes_cli.plugins_dispatch``) —
+    never write attributes on the SHARED ``threading`` module or its classes
+    (t_b38f0229 recipe, class-method leg by t_98b913c8): the fail-once fake counts
+    starts, so a global ``Thread.start`` patch made *any* thread in the process
+    burn the one failure — plugin-discovery, telemetry's QueueListener, another
+    test's leftover poller — and the hook worker under test then started fine,
+    turning the assertion into a start-order lottery.
+    """
+    return types.SimpleNamespace(**{**vars(threading), **swaps})
+
+
+@pytest.fixture(autouse=True)
+def _telemetry_off(monkeypatch):
+    """Hermetic telemetry knob: the deployed gateway env exports
+    HERMES_PERF_TELEMETRY=1 and every kanban worker shell inherits it, so
+    "offline" must be a fixture guarantee, not runner luck (t_b38f0229 pin).
+    """
+    import perf_telemetry
+
+    monkeypatch.setattr(perf_telemetry, "ENABLED", False)
+
+
 def test_portable_data_namespace_is_ascii_safe():
     from agent.skill_utils import is_valid_namespace
 
@@ -1578,17 +1604,21 @@ class TestForceReloadSymmetry:
         def policy(**_kwargs):
             calls.append(1)
 
-        real_start = threading.Thread.start
         attempts = 0
 
-        def fail_once(thread):
-            nonlocal attempts
-            attempts += 1
-            if attempts == 1:
-                raise RuntimeError("can't start new thread")
-            return real_start(thread)
+        class _FailOnce(threading.Thread):
+            def start(self):
+                nonlocal attempts
+                attempts += 1
+                if attempts == 1:
+                    raise RuntimeError("can't start new thread")
+                return super().start()
 
-        monkeypatch.setattr(threading.Thread, "start", fail_once)
+        # The hook worker threads are built by hermes_cli/plugins_dispatch.py through
+        # its own threading reference (:412), so the shim counts exactly the spawns
+        # under test and no unrelated thread can burn the one failure.
+        from hermes_cli import plugins_dispatch
+        monkeypatch.setattr(plugins_dispatch, "threading", _threading_shim(Thread=_FailOnce))
 
         mgr = PluginManager()
         mgr._hooks["pre_tool_call"] = [policy]
