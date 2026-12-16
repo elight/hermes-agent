@@ -3769,9 +3769,9 @@ def _launch_external_cron_worker(job: dict) -> bool:
     # (PYTHONSAFEPATH / stale editable mapping, #112729), hand the child the committed
     # dependency generation (#122222), and mark it so its own entry runs the PM dependency
     # boot. See cron/scheduler_worker_env.py and cron/worker_bootstrap.py.
-    from cron.scheduler_worker_env import pin_hermes_tree_on_pythonpath
+    from cron.scheduler_worker_env import finalize_worker_env
     repo_root = Path(project_root_str())
-    worker_env = pin_hermes_tree_on_pythonpath(worker_env, repo_root)
+    worker_env = finalize_worker_env(worker_env, repo_root)
     worker_env[WORKER_MARKER] = "1"
     try:
         stderr_fd = os.open(stderr_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
