@@ -156,7 +156,9 @@ _REQUEST: dict[tuple, list] = {}
 # handler body entry, the lane/auth/thread-handoff leg the duration histogram
 # cannot separate from the run. Same label set, same bucket ladder (a wait that
 # blows the request budget must read on the same ruler); bumps only for routes
-# that stamp (see perf_telemetry.note_handler_start).
+# that stamp (see perf_telemetry.note_handler_start) — since card t_10431cf3
+# that includes every ws RPC frame (the ws read loop's receive stamp is bound
+# as the receipt at dispatch entry; pool replies close from the same holder).
 _DISPATCH_WAIT: dict[tuple, list] = {}
 _STREAM_TTFB: dict[tuple, list] = {}
 _STREAM_TOTAL: dict[tuple, list] = {}

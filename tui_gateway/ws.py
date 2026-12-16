@@ -219,6 +219,20 @@ class WSTransport:
         if ping:
             self.ping_seen = True
 
+    def note_client_identity(self, identity: dict) -> None:
+        """Store the client label announced by ``client.capabilities`` and log ONE attribution line
+        per distinct label (card t_10431cf3: five loopback conns pinned the RPC lane for 7 h and no
+        log line named a single one). ``peer=`` matches the accept line and every perf row's
+        ``conn=``, so one grep joins a storm's slow-RPC rows to a client name + version + profile.
+        An identical re-announcement (a resumed handshake replays it) lands silently; a changed
+        label re-logs. Attribution only: a journal line, never a metric label (cardinality)."""
+        if self.client_identity == identity:
+            return
+        self.client_identity = identity
+        _log.info("ws client-identity peer=%s client=%s version=%s kind=%s profile=%s",
+                  self._peer, identity.get("name") or "-", identity.get("version") or "-",
+                  identity.get("kind") or "-", _announcement_profile_label())
+
     def _on_loop(self) -> bool:
         try:
             return asyncio.get_running_loop() is self._loop
@@ -402,6 +416,20 @@ def _ws_peer_label(ws: Any) -> str:
     return f"{host}:{port}" if port is not None else host
 
 
+def _announcement_profile_label() -> str:
+    """Profile name for the client-identity line: the HOME override this dispatch runs under —
+    the SAME source as the raw perf row's ``profile=`` field — or ``launch`` outside any override.
+    A shared Desktop socket serves many profiles; the announcement names the authority home it was
+    announced into, and per-row ownership stays on the perf rows. Decorative: never raises."""
+    try:
+        from hermes_constants import get_hermes_home_override, profile_name_for_home
+
+        override = get_hermes_home_override()
+        return (profile_name_for_home(override) if override else None) or "launch"
+    except Exception:  # health: allow BLE001 -- attribution field, never at the connection's expense
+        return "unknown"
+
+
 def _is_unknown_method(resp) -> bool:
     error = resp.get("error") if isinstance(resp, dict) else None
     return isinstance(error, dict) and error.get("code") == -32601
@@ -583,6 +611,15 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
         req_id = req.get("id") if isinstance(req, dict) else None
         req_method = req.get("method") if isinstance(req, dict) else None
         recv_token = perf_telemetry.bind_receive(t_perf)
+        # Lane-wait split (card t_10431cf3): bind the frame's receive stamp as the dispatch
+        # receipt and stamp dispatch entry NOW. _dispatch_one is reached only after the
+        # serial-queue / hold-for-start / read-slot waits, so this delta is exactly the
+        # starvation the Dec-15 storm showed (polls pinned >30 s with an idle host): the
+        # close helpers emit kind=dispatch-wait beside the duration record — same
+        # mutable-holder carrier t_e93030ef proved for the http pair, and it rides the
+        # pool's context copy to the worker that writes a pool reply.
+        dispatch_token = perf_telemetry.bind_dispatch(t_perf)
+        perf_telemetry.note_handler_start()
         # rid (card t_9b6e840a): minted HERE — _dispatch_one is the single funnel for every
         # ws frame (serial lane, concurrent-read lane, held-for-start lane) — so the entry
         # line names the method at entry and the context copies made below (to_thread, the
@@ -608,6 +645,7 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
             perf_telemetry.finish_ws(t_perf, req, resp, transport)
         finally:
             perf_telemetry.reset_receive(recv_token)
+            perf_telemetry.reset_dispatch(dispatch_token)
             perf_telemetry.end_request(rid_token)
 
     async def _dispatch_concurrent_read(req: Any, t_perf: float | None = None) -> None:
@@ -755,6 +793,9 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
         # Mark the client attached before the (possibly slow) ready/skin setup so scale-to-zero sees it.
         _note_dashboard_client_activity(force=True)
         _disable_nagle(ws)
+        # The accept precedes any announcement (identity arrives as client.capabilities, an RPC):
+        # when it lands, WSTransport.note_client_identity logs the peer's name/version/profile
+        # under this same peer label — grep it by the conn= port a perf row names (card t_10431cf3).
         _log.info("ws accepted peer=%s", peer)
         transport = WSTransport(ws, asyncio.get_running_loop(), peer=peer, auth_identity=auth_identity)
         authority_connection = _authority_connection(ws, transport, auth_identity, operator)
