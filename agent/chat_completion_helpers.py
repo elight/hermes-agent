@@ -554,8 +554,8 @@ def _stale_streak(agent) -> int:
 
 
 def _bump_stale_streak(agent) -> None:
-    from agent import model_breaker  # late: the leaf module owns the picker bench
-    with contextlib.suppress(Exception):  # note_stale is non-raising; belt and braces
+    with contextlib.suppress(Exception):  # note_stale never raises; import stays inside
+        from agent import model_breaker
         model_breaker.note_stale(agent)
 
 

@@ -164,3 +164,32 @@ def test_garbage_timestamps_are_dropped_not_read(bench_home):
                              "opened_at": "soon", "backoff_until": "whenever"})
     path.write_text(json.dumps(state))
     assert [b["model"] for b in model_breaker.read_live()] == ["claude-sub/opus-5.5"]
+
+
+def test_stale_kill_path_delegates_to_the_breaker(bench_home):
+    # The response path's bump IS the seam: _bump_stale_streak must route through
+    # note_stale (that is what gets the bench on disk for the picker), and a breaker
+    # that explodes must never reach the caller -- the response outranks the label.
+    from agent import chat_completion_helpers as helpers
+
+    seen = []
+
+    def record(agent):
+        seen.append(agent)
+        agent._consecutive_stale_streams = 7  # what note_stale would have bumped
+
+    def explode(agent):
+        raise RuntimeError("breaker on fire")
+
+    original = model_breaker.note_stale
+    agent = _Agent()
+    try:
+        model_breaker.note_stale = record
+        helpers._bump_stale_streak(agent)
+        assert seen == [agent], "the bump must delegate to the breaker, not bump privately"
+        assert agent._consecutive_stale_streams == 7
+
+        model_breaker.note_stale = explode
+        helpers._bump_stale_streak(_Agent())  # must not raise: response path outranks
+    finally:
+        model_breaker.note_stale = original
