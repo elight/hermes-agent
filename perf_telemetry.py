@@ -606,6 +606,22 @@ def finish_stdio(t0: float | None, req: Any, resp: Any) -> None:
          session_id=_session_id_of(_params_of(req), resp))
 
 
+def _emit_ws_lane_wait(transport: Any, op: str, status: Any) -> None:
+    """The ws lane's wait record, beside the duration record (card t_10431cf3): the Dec-15 night
+    pinned ``session.list`` p95 past the 30 s ceiling with an idle host, and the duration family
+    could not say the serial-lane QUEUE was the burn. ``_dispatch_one`` bound the frame's receive
+    stamp and stamped dispatch entry; this is that subtraction — receipt → dispatch start, the
+    queue + hold + read-slot wait before any handler ran. Sibling-family contract from the http
+    pair (t_e93030ef): no stamp, no record — absent instrumentation never reads as zero wait.
+    The holder is the mutable shared object the pool's context copy carries, so a pool worker
+    closing its own reply reads the same stamps the loop thread bound."""
+    wait = dispatch_wait_ms()
+    if wait is None:
+        return
+    emit(proto=_proto_of(transport), surface="tui_gateway.rpc", op=op,
+         conn=_conn_of(transport), kind="dispatch-wait", ms=wait, status=status)
+
+
 def finish_ws(t0: float | None, req: Any, resp: Any, transport: Any) -> None:
     """WS JSON-RPC inline lane: the reply was written by ``handle_ws`` after ``dispatch`` returned.
 
@@ -625,6 +641,7 @@ def finish_ws(t0: float | None, req: Any, resp: Any, transport: Any) -> None:
          conn=_conn_of(transport), ms=(time.monotonic() - t0) * 1000.0,
          status=_rpc_status(resp), err_code=_err_code_of(resp), peers=peers,
          session_id=_session_id_of(_params_of(req), resp))
+    _emit_ws_lane_wait(transport, _method_of(req), _rpc_status(resp))
 
 
 def finish_pool(t0_submit: float | None, method: str, transport: Any, resp: Any,
@@ -652,6 +669,7 @@ def finish_pool(t0_submit: float | None, method: str, transport: Any, resp: Any,
          conn=_conn_of(transport), ms=(time.monotonic() - t0) * 1000.0,
          status=_rpc_status(resp), err_code=_err_code_of(resp), peers=peers,
          session_id=_session_id_of(params, resp))
+    _emit_ws_lane_wait(transport, _method_of({"method": method}), _rpc_status(resp))
 
 
 def finish_http(t0: float | None, *, surface: str, path: str, route: str | None,
