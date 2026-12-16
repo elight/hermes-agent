@@ -9,13 +9,39 @@ from types import SimpleNamespace
 import pytest
 
 
+def _threading_shim(**swaps):
+    """The ``threading`` namespace with only the named attributes swapped; every
+    other attribute stays the real thing.
+
+    Install this on the consumer modules that spawn during the startup window
+    (t_b38f0229 recipe, class-method leg by t_98b913c8) — never write ``start``
+    on the SHARED ``threading.Thread`` class: the old hijack held for the whole
+    window (two subprocess lock probes plus waits included), so every unrelated
+    spawn process-wide was recorded into ``threads`` and joined-alive asserted
+    in the finally — a telemetry QueueListener surviving that loop was a flake
+    waiting for an emit inside the window.
+    """
+    return SimpleNamespace(**{**vars(threading), **swaps})
+
+
+@pytest.fixture(autouse=True)
+def _telemetry_off(monkeypatch):
+    """Hermetic telemetry knob: the deployed gateway env exports
+    HERMES_PERF_TELEMETRY=1 and every kanban worker shell inherits it, so
+    "offline" must be a fixture guarantee, not runner luck (t_b38f0229 pin).
+    """
+    import perf_telemetry
+
+    monkeypatch.setattr(perf_telemetry, "ENABLED", False)
+
+
 @pytest.mark.platforms("linux")
 @pytest.mark.parametrize('partial_start', [False, True])
 def test_live_runtime_writers_prevent_final_lock_release(tmp_path, monkeypatch, partial_start):
-    from gateway import run
+    from gateway import run, run_bootstrap
     from gateway.run_bootstrap import _start_gateway_start_cron_and_housekeeping
     from gateway.status import acquire_gateway_runtime_lock, release_gateway_runtime_lock
-    from cron import scheduler_provider
+    from cron import scheduler_provider, scheduler_thread
 
     home = tmp_path / 'runtime'
     home.mkdir()
@@ -34,15 +60,23 @@ def test_live_runtime_writers_prevent_final_lock_release(tmp_path, monkeypatch, 
     monkeypatch.setattr(scheduler_provider, 'resolve_cron_scheduler', lambda: provider)
     monkeypatch.setattr(scheduler_provider, 'scheduler_for_profile_mode', lambda p, **kw: p)
     monkeypatch.setattr(run, '_start_gateway_housekeeping', lambda *a, **kw: gate.wait(20))
-    original_start = threading.Thread.start
 
-    def start_thread(thread):
-        if thread.name == 'gateway-housekeeping' and partial_start:
-            raise RuntimeError('owned thread-start failure')
-        threads.append(thread)
-        return original_start(thread)
+    class _RecordingStart(threading.Thread):
+        """Records every startup spawn the two consumers below make; the partial-start
+        arm fails the housekeeping spawn exactly as a thread-limit refusal would."""
 
-    monkeypatch.setattr(threading.Thread, 'start', start_thread)
+        def start(self):
+            if self.name == 'gateway-housekeeping' and partial_start:
+                raise RuntimeError('owned thread-start failure')
+            threads.append(self)
+            return super().start()
+
+    # The startup window spawns through exactly these two modules (verified by traceback
+    # probe): gateway.run_bootstrap builds gateway-housekeeping, cron.scheduler_thread
+    # builds the SupervisedTickerThread. Shimming both covers every thread the old
+    # process-wide Thread.start hijack recorded — and nothing else.
+    for consumer in (run_bootstrap, scheduler_thread):
+        monkeypatch.setattr(consumer, 'threading', _threading_shim(Thread=_RecordingStart))
     runner = SimpleNamespace(config=SimpleNamespace(multiplex_profiles=False), adapters={})
 
     async def start():
