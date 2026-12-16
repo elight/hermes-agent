@@ -1242,6 +1242,37 @@ def test_general_logs_keep_routing_after_the_perf_exemption(routed_logging):
     assert "op=session.active_list" in plain and "profile=" not in plain
 
 
+def test_default_install_pins_the_daemon_home_not_the_routing_override(routed_logging,
+                                                                       monkeypatch):
+    """The DEFAULT log dir (production units) must resolve the PROCESS home, never the
+    context-local override (t_02f8ad06).
+
+    Live defect: the raw writer installs on the FIRST emit, and on a gateway boot that
+    emit usually lands inside a profile-scoped worker RPC. install() resolved its
+    default dir through the context-local ``get_hermes_home()``, so the daemon's stream
+    latched into whichever profile spoke first — measured boots pinned the file into
+    ``profiles/ops/logs/`` and ``profiles/code-monkey/logs/`` (never the unit-level
+    ``~/.hermes/logs/`` that Alloy's per-daemon tail targets, llmbox PR #396). The
+    install docstring already promises "never profile-routed"; ``get_process_hermes_home()``
+    (HERMES_HOME of the unit, immune to the override) is what makes that promise true.
+    """
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    # The systemd unit shape: HERMES_HOME names the daemon home, then the first emit
+    # arrives while a worker RPC is served under its profile's HOME override.
+    monkeypatch.setenv("HERMES_HOME", str(routed_logging.main))
+    token = set_hermes_home_override(routed_logging.profile)
+    try:
+        assert perf_telemetry.install() is True
+    finally:
+        reset_hermes_home_override(token)
+
+    assert (routed_logging.main / "logs" / "perf-telemetry.gateway.log").exists(), \
+        "default install() latched the daemon stream somewhere other than the process home"
+    assert not (routed_logging.profile / "logs" / "perf-telemetry.gateway.log").exists(), \
+        "default install() latched the daemon stream into the first-emitting profile's home"
+
+
 # ── Decision 7: always-on bounded metrics (t_208de21a acceptance set) ────────
 #
 # The knob NEVER gates the registry (Evan 2026-12-09: correlation against the other
