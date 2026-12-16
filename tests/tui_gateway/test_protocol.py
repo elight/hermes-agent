@@ -23,6 +23,17 @@ def _restore_stdout():
     sys.stdout = _original_stdout
 
 
+@pytest.fixture(autouse=True)
+def _telemetry_off(monkeypatch):
+    """Hermetic telemetry knob: the deployed gateway env exports
+    HERMES_PERF_TELEMETRY=1 and every kanban worker shell inherits it, so
+    "offline" must be a fixture guarantee, not runner luck (t_b38f0229 pin).
+    """
+    import perf_telemetry
+
+    monkeypatch.setattr(perf_telemetry, "ENABLED", False)
+
+
 @pytest.fixture()
 def server():
     # The sys.modules mocks only need to cover the *initial* import — once
@@ -300,16 +311,23 @@ def test_send_returns_an_answer_committed_after_the_deadline_expired(capture, mo
     cancels: list[dict] = []
     monkeypatch.setattr(server_requests, "_emit", lambda event, sid, payload: cancels.append(payload))
 
-    real_wait = server_requests.threading.Event.wait
+    class _AnsweredDuringTheGap(threading.Event):
+        """The request's own Event: the deadline expires, then the response frame lands
+        before send() re-enters the lock."""
 
-    def answered_during_the_gap(event, timeout=None):
-        # Deadline expires, then the response frame lands before send() re-enters the lock.
-        expired = real_wait(event, timeout)
-        rid = next(iter(server_requests._open))
-        assert server_requests.resolve_response({"id": rid, "result": {"value": "yes"}})
-        return expired
+        def wait(self, timeout=None):
+            expired = super().wait(timeout)
+            rid = next(iter(server_requests._open))
+            assert server_requests.resolve_response({"id": rid, "result": {"value": "yes"}})
+            return expired
 
-    monkeypatch.setattr(server_requests.threading.Event, "wait", answered_during_the_gap)
+    # Namespace shim (t_b38f0229 recipe, t_98b913c8): ServerRequest builds its Event through
+    # THIS module's threading, so the swap reaches exactly the request event. The old hijack
+    # wrote threading.Event.wait on the shared class for the window: any other Event waited
+    # on process-wide (telemetry, shutdown latches, helper waits) would have answered a
+    # server request — or raised StopIteration through an empty _open.
+    monkeypatch.setattr(server_requests, "threading",
+                        types.SimpleNamespace(**{**vars(threading), "Event": _AnsweredDuringTheGap}))
 
     assert server_requests.send("sudo", "s1", {}, timeout=0.001) == {"value": "yes"}
     assert cancels == []
