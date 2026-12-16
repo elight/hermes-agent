@@ -68,7 +68,7 @@ def _worker_cpu_weight() -> int:
     clamped into systemd's 1..10000 range.
     """
     try:
-        from hermes_cli.config import cfg_get, read_raw_config
+        from hermes_cli.config import cfg_get, read_raw_config  # health: allow PLC0415 -- upstream merge step (t_3e32c67d): upstream's import placement kept verbatim in landed payload (same doctrine as the line-38 read above)
 
         value = cfg_get(read_raw_config(), "process", "worker_cpu_weight")
         if value is None:

@@ -1756,7 +1756,7 @@ def _is_shell_token_spliced_gateway_lifecycle(command: str) -> bool:
     launchctl pattern above. See #80269.
     """
     try:
-        from cron.lifecycle_guard import contains_executed_gateway_lifecycle_command
+        from cron.lifecycle_guard import contains_executed_gateway_lifecycle_command  # health: allow PLC0415 -- upstream merge step (t_3e32c67d): upstream's import placement kept verbatim in landed payload; the try/except-false fallback IS the deliberate-lazy contract
     except Exception:
         return False
     return contains_executed_gateway_lifecycle_command(command)
