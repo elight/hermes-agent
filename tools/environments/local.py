@@ -617,7 +617,16 @@ def strip_launch_profile_env(env: dict, target_home: str | Path | None = None, *
         | set(TERMINAL_CONFIG_ENV_MAP.values()) | set(source_supplied_names())
         if not _is_global_env(key.upper()) or key.upper().startswith("TERMINAL_")} - managed_names
     drop_bridge_markers(env)  # the LAUNCH profile's YAML values and their markers, never the target's
-    for key in [k for k in env if k.upper() in residue_names]:
+    # Terminal policy is the profile's config, not the machine's: the child re-bridges its own
+    # ``terminal.*`` section (a managed worker gets the owning profile's frozen scope), so every
+    # inherited ``TERMINAL_*`` is launch residue — PREFIX rule, because a name list cannot see
+    # bridge-derived names (``TERMINAL_DOCKER_IMAGE_PINNED`` is written by
+    # ``apply_terminal_config_to_env`` and absent from ``TERMINAL_CONFIG_ENV_MAP``) or knobs a
+    # config gains later; an agent-shaped shell exporting them handed them to secondary workers.
+    # Same carve-out as the set above: managed ``.env`` / deployment-stamp names are policy for
+    # every profile, not the launch profile's.
+    for key in [k for k in env if k.upper() in residue_names or
+                (k.upper().startswith("TERMINAL_") and k.upper() not in managed_names)]:
         del env[key]
     # Authorization gates are the one residue a name list cannot see: a unit-file ``Environment=``
     # or an operator export never appears in the launch ``.env``, the secret scrub ignores
