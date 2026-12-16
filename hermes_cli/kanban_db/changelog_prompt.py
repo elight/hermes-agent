@@ -28,6 +28,20 @@ still open links behind all of them (oldest first, ``created_at``/``rowid``
 order). The gated card sits in ``todo`` and promotes on its own as the older
 cards close; a refused link is logged, never fatal.
 
+One entry per SHIPPED PR, not per closed card (card t_087f5bd9): a PR that
+ships through several cards (review, deploy/merge, verdict mirror — measured
+2026-12-14: reconciler PR #81 fired three changelog cards) is ONE shipped
+change. The just-closed card's coverage key — every GitHub PR citation
+(``owner/repo#<n>`` shorthand or a pull URL, normalised to lower-case
+``owner/repo#<number>``) found in its body, comments, and run metadata — is
+checked against every non-archived prompt card whose feature's cards carry an
+overlapping citation. On an overlap no new card is filed: the covering card
+gets one comment naming the new member ("also rides this PR; seat decides if
+it adds anything") and the closed card books a ``changelog_prompt_covered``
+event. Nothing covered fires exactly as before; the
+``changelog:<slug>:<generation>`` key still owns the normal path, and the
+overlap check only runs when that key check misses.
+
 Activation follows the ``hermes_cli.reviewer_roles`` seam and contract: the
 section lives in the BASE-home ``config.yaml`` (workers are profile-scoped;
 the board's policy is owned by the base home). A board without the section —
@@ -46,6 +60,7 @@ package would deadlock the cycle — same discipline as ``deployer_seat``).
 from __future__ import annotations
 
 import logging
+import re
 import sqlite3
 from typing import Any, Optional
 
@@ -60,6 +75,7 @@ PROMPT_CREATOR = "changelog-orchestrator"
 _CLOSED_STATUSES = frozenset({"done", "archived"})
 _EVENT_FIRED = "changelog_prompt_fired"
 _EVENT_SKIPPED = "changelog_prompt_skipped"
+_EVENT_COVERED = "changelog_prompt_covered"
 
 
 def _normalize_settings(doc: Any) -> Optional[dict]:
@@ -126,6 +142,52 @@ def _merge_commit(meta: dict) -> Optional[str]:
         if isinstance(value, str) and value.strip():
             return value.strip()
     return None
+
+
+# GitHub PR citations (the coverage key, card t_087f5bd9). The URL arm
+# catches the full pull link the seat posts as a card comment; the ref arm
+# the ``owner/repo#123`` shorthand in prose — its lookbehind stops a longer
+# URL's or path's tail from reading as a citation. Owner/repo classes mirror
+# ``kanban_pr_acceptance._PR``; both arms normalise to lower-case
+# ``owner/repo#<number>`` so the two spellings collide on purpose.
+_PR_CITE_URL = re.compile(
+    r"github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)", re.IGNORECASE,
+)
+_PR_CITE_REF = re.compile(
+    r"(?<![\w./-])([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)#([1-9][0-9]*)", re.IGNORECASE,
+)
+
+
+def _pr_citations(conn: sqlite3.Connection, task_id: str) -> set[str]:
+    """Every GitHub PR a card cites, normalised — the card's coverage key.
+
+    Sources (card t_087f5bd9): the card body, every comment, and every run's
+    metadata JSON (``published_pr`` lives there). This is the board's own
+    record of which shipped PRs a card rode; the same PR spelled as a pull
+    URL or as ``owner/repo#<n>`` shorthand yields the same key.
+    """
+    texts: list[str] = []
+    card = conn.execute("SELECT body FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if card is not None:
+        texts.append(_row_get(card, "body") or "")
+    texts.extend(
+        (row["body"] or "") for row in conn.execute(
+            "SELECT body FROM task_comments WHERE task_id = ?", (task_id,),
+        )
+    )
+    texts.extend(
+        (row["metadata"] or "") for row in conn.execute(
+            "SELECT metadata FROM task_runs WHERE task_id = ?", (task_id,),
+        )
+    )
+    cites: set[str] = set()
+    for text in texts:
+        for pattern in (_PR_CITE_URL, _PR_CITE_REF):
+            for match in pattern.finditer(text):
+                cites.add(
+                    f"{match.group(1).lower()}/{match.group(2).lower()}#{int(match.group(3))}"
+                )
+    return cites
 
 
 def _pr_facts(conn: sqlite3.Connection, member_ids: list[str]) -> dict[str, dict]:
@@ -224,6 +286,85 @@ def _older_open_prompt_card_ids(conn: sqlite3.Connection, prompt_id: str) -> lis
     return [row["id"] for row in rows]
 
 
+def _creator_feature_ids(conn: sqlite3.Connection, creator_id: str) -> list[str]:
+    """The cards of the feature group a prompt card was filed for. An
+    untagged creator is a feature of one (Evan's rule), matching
+    :func:`_group_members`; the group is re-read live, not frozen from the
+    prompt body."""
+    creator = conn.execute("SELECT feature FROM tasks WHERE id = ?", (creator_id,)).fetchone()
+    feature = _row_get(creator, "feature") if creator is not None else None
+    if not feature:
+        return [creator_id]
+    return [
+        _row_get(row, "id") for row in conn.execute(
+            "SELECT id FROM tasks WHERE feature = ?", (feature,),
+        )
+    ]
+
+
+def _covering_prompt_card(
+    conn: sqlite3.Connection, task_id: str, citations: set[str],
+) -> Optional[tuple[str, set[str]]]:
+    """Oldest non-archived changelog card whose feature already cites one of
+    ``citations`` — that shipped content is covered, no new card may fire.
+
+    A covering card's coverage is its own citations (its body lists every
+    member PR; its completion metadata/comment cite the entry PR it shipped)
+    plus the live feature group of the card that triggered it. The
+    just-closed card is EXCLUDED from the group scan: a feature EXTENDED
+    with a fresh member (the next-generation ask) would otherwise read its
+    own brand-new PR back as coverage and never ask for its entry again.
+    """
+    if not citations:
+        return None
+    # creator_task_id is not a tasks column: create_task books it in the
+    # card's ``created`` event payload (kanban_db/__init__.py), same as the
+    # deliverable gate's LIKE probe. Pull both in one query.
+    rows = conn.execute(
+        "SELECT t.id, "
+        "(SELECT e.payload FROM task_events e "
+        " WHERE e.task_id = t.id AND e.kind = 'created' ORDER BY e.id LIMIT 1) "
+        "AS created_payload "
+        "FROM tasks t "
+        "WHERE t.created_by = ? AND t.status != 'archived' "
+        "ORDER BY t.created_at, t.rowid",
+        (PROMPT_CREATOR,),
+    ).fetchall()
+    for row in rows:
+        prompt_id = _row_get(row, "id")
+        covered = _pr_citations(conn, prompt_id)
+        creator_id = _json_dict(_row_get(row, "created_payload")).get("creator_task_id")
+        if not isinstance(creator_id, str):
+            creator_id = None
+        if creator_id and creator_id != task_id:
+            for member_id in _creator_feature_ids(conn, creator_id):
+                if member_id != task_id:
+                    covered |= _pr_citations(conn, member_id)
+        overlap = covered & citations
+        if overlap:
+            return prompt_id, overlap
+    return None
+
+
+def _coverage_note(card: sqlite3.Row, overlap: set[str]) -> str:
+    """The one audit comment the covering card receives (seat decides)."""
+    label = _row_get(card, "feature") or "untagged"
+    return (
+        f"changelog_prompt: card {_row_get(card, 'id')} (feature {label}) also rides "
+        f"{', '.join(sorted(overlap))}; seat decides if it adds anything"
+    )
+
+
+def _coverage_note_present(conn: sqlite3.Connection, prompt_id: str, task_id: str) -> bool:
+    """True when this member card already annotated the covering card — a
+    reopen/re-complete must not stack identical notes."""
+    prefix = f"changelog_prompt: card {task_id} "
+    for row in conn.execute("SELECT body FROM task_comments WHERE task_id = ?", (prompt_id,)):
+        if (_row_get(row, "body") or "").startswith(prefix):
+            return True
+    return False
+
+
 def _fire(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
     from hermes_cli import kanban_db as _kb
 
@@ -253,6 +394,27 @@ def _fire(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
         "ORDER BY created_at DESC LIMIT 1",
         (key,),
     ).fetchone()
+    if existing is None:
+        # One entry per shipped PR, not per closed card (card t_087f5bd9):
+        # the key check missed, so this closure looks like a fresh entry ask.
+        # If a non-archived prompt card's feature already cites a PR this
+        # card rides, the shipped content is covered — annotate that card
+        # and file nothing. (Measured 2026-12-14: three cards of reconciler
+        # PR #81 closed one after another and minted three entry asks.)
+        covered = _covering_prompt_card(conn, task_id, _pr_citations(conn, task_id))
+        if covered is not None:
+            prompt_id, overlap = covered
+            with _kb.write_txn(conn):
+                if not _coverage_note_present(conn, prompt_id, task_id):
+                    _kb.add_comment(
+                        conn, prompt_id, PROMPT_CREATOR, _coverage_note(card, overlap),
+                    )
+                _kb._append_event(
+                    conn, task_id, _EVENT_COVERED,
+                    {"feature": card["feature"], "key": key, "covered_by": prompt_id,
+                     "overlap": sorted(overlap), "members": member_ids},
+                )
+            return prompt_id
     prompt_id = _kb.create_task(
         conn,
         title=f"Changelog entry: {slug}",
