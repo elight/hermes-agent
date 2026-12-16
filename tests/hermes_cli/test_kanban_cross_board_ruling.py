@@ -303,6 +303,57 @@ def test_env_strip_plus_current_pointer_boards_mutation_refuses(
     )
 
 
+# --- Round-2 review (PR #72): the same fail-open survived ONE LAYER DOWN. The
+# gate consulted cross-board intent only when ``--board`` was explicitly named.
+# A TASK-fenced worker with `env -u HERMES_KANBAN_DB -u HERMES_KANBAN_BOARD` and
+# NO flag passed neither the gate (no named target) nor the child fast-fail
+# (marker-keyed), so a bare `create` landed on the ambient
+# ``<root>/kanban/current`` board (PE measured rc=0, sibling 1->2 at
+# 04dfc7bbcd). Doctrine: refuse ANY fenced mutation whose target cannot be
+# verified as the own board — whether or not --board was passed.
+
+NOFLAG_CASES = {
+    "create": lambda b: ("create", "noflag-should-never-exist"),
+    "complete": lambda b: ("complete", b["other_task"]),
+    "block": lambda b: ("block", b["other_task"], "cross"),
+}
+
+
+@pytest.mark.parametrize("shape", ["task", "marker"])
+@pytest.mark.parametrize("case", list(NOFLAG_CASES))
+def test_env_strip_no_flag_current_on_target_still_refuses(
+    run_cli, boards, monkeypatch, shape, case, capsys
+):
+    """Pins stripped, NO --board flag, ambient current == target: the fenced
+    mutation's target is unverifiable, so it refuses naming the ruling and
+    leaves the target board byte-identical (round-2 review, PR #72)."""
+    kb.set_current_board(OTHER)
+    _fence(boards, monkeypatch, shape)
+    for key in _PIN_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    # Guard: meaningful only while the ambient pointer names the target.
+    assert kb.current_board_path().exists() and kb.get_current_board() == OTHER
+
+    before = _snapshot(OTHER, boards["other_task"])
+    before_count = _rows(OTHER, "SELECT COUNT(*) FROM tasks")[0][0]
+    rc = run_cli(*NOFLAG_CASES[case](boards))
+    err = capsys.readouterr().err
+
+    assert rc != 0, (
+        f"env-stripped + no --board + current==target must NOT make {case} legal: rc={rc}"
+    )
+    assert "t_5e200bf8" in err, f"refusal must name the ruling: {err!r}"
+    assert "orchestrator" in err and "gateway" in err, (
+        f"refusal must name the orchestrator/gateway lane: {err!r}"
+    )
+    assert _snapshot(OTHER, boards["other_task"]) == before, (
+        f"refused {case} must leave the current board byte-identical"
+    )
+    assert _rows(OTHER, "SELECT COUNT(*) FROM tasks")[0][0] == before_count, (
+        f"refused {case} must not add rows to the current board"
+    )
+
+
 @pytest.mark.parametrize("shape", ["task", "marker"])
 def test_env_strip_own_slug_also_refuses_accepted_trade(run_cli, boards, monkeypatch, shape, capsys):
     """Fail-closed consequence, INTENTIONAL (round-1 review, PR #72): with the
@@ -365,9 +416,9 @@ def test_same_board_marker_child_denials_unchanged(run_cli, boards, monkeypatch,
     _fence(boards, monkeypatch, "marker")
 
     assert run_cli("comment", boards["own_task"], "own note") != 0
-    assert "delegate_task child contexts" in capsys.readouterr().err
+    assert "fenced from Kanban mutations" in capsys.readouterr().err
     assert run_cli("--board", OWN, "comment", boards["own_task"], "own note") != 0
-    assert "delegate_task child contexts" in capsys.readouterr().err
+    assert "fenced from Kanban mutations" in capsys.readouterr().err
     assert run_cli("--board", OWN, "complete", boards["own_task"]) != 0
     assert _rows(OWN, "SELECT COUNT(*) FROM task_comments")[0][0] == 0
 
@@ -425,7 +476,7 @@ def test_boards_child_denials_unchanged(run_cli, boards, monkeypatch, capsys):
     _fence(boards, monkeypatch, "marker")
     # Same-board pointer mutations keep the pre-ruling child denial verbatim.
     assert run_cli("boards", "switch", OWN) != 0
-    assert "delegate_task child contexts" in capsys.readouterr().err
+    assert "fenced from Kanban mutations" in capsys.readouterr().err
     # Cross-board targets now carry the ruling's named refusal (superset of the
     # old denial: still rc != 0, plus the ruling + lane it must route through).
     assert run_cli("boards", "switch", OTHER) != 0
