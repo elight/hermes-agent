@@ -11,6 +11,17 @@ import hermes_yaml as yaml
 from tests.gateway.test_surface_admission import _authority
 from tests.waiting import async_wait_until
 
+
+@pytest.fixture(autouse=True)
+def _telemetry_off(monkeypatch):
+    """Hermetic telemetry knob: the deployed gateway env exports
+    HERMES_PERF_TELEMETRY=1 and every kanban worker shell inherits it, so
+    "offline" must be a fixture guarantee, not runner luck (t_b38f0229 pin).
+    """
+    import perf_telemetry
+
+    monkeypatch.setattr(perf_telemetry, "ENABLED", False)
+
 _PLUGIN = '''
 import threading
 
@@ -289,18 +300,29 @@ async def test_plugin_frontend_gets_schema_checked_json_from_its_own_task_with_i
             {'id': 1, 'method': 'plugin.chart-demo.chart.write', 'params': params}), 20)
         return reply.get('result', reply.get('error'))
 
-    start = threading.Thread.start
     try:
         assert (await write(text='no session'))['data']['reason'] == 'plugin_rpc_failed'
         if isolation == 'in_process':  # the plugin's own thread cannot start: its slot comes back
-            def refuse(thread):
-                if isinstance(getattr(thread._target, '__self__', None), contextvars.Context):
-                    raise RuntimeError("can't start new thread")
-                return start(thread)
-            monkeypatch.setattr(threading.Thread, 'start', refuse)
-            for _ in range(4):
-                assert (await write(session_id='s', text='x'))['data']['reason'] == 'plugin_rpc_failed'
-            monkeypatch.setattr(threading.Thread, 'start', start)
+            # Namespace shim (t_b38f0229 recipe, class-method leg by t_98b913c8): the refused
+            # threads are built by the loaded chart-demo plugin THROUGH ITS OWN module globals
+            # (reached through the executor leg in gateway/session_plugin_rpc.py). The old
+            # hijack wrote Thread.start on the shared class for four full RPC round trips —
+            # every unrelated spawn in the process ran the predicate inside that window.
+            plugin_module = next(m for name, m in sys.modules.items() if 'chart' in name)
+
+            class _RefusedPluginThread(threading.Thread):
+                def start(self):
+                    if isinstance(getattr(self._target, '__self__', None), contextvars.Context):
+                        raise RuntimeError("can't start new thread")
+                    return super().start()
+
+            # The context() scope keeps the window exactly where the old manual restore put
+            # it: the refused loop only. Writes after it must spawn their real threads.
+            with monkeypatch.context() as m:
+                m.setattr(plugin_module, 'threading',
+                          SimpleNamespace(**{**vars(threading), 'Thread': _RefusedPluginThread}))
+                for _ in range(4):
+                    assert (await write(session_id='s', text='x'))['data']['reason'] == 'plugin_rpc_failed'
         jobs = [(await write(session_id='s', text=f'revenue by month, key {secret}'))['job'] for _ in range(4)]
         # All four answered while their model calls are still held: none waits on the model.
         await async_wait_until(lambda: len(model.requests) == 4, timeout=20, what='the four held model calls')
@@ -316,7 +338,6 @@ async def test_plugin_frontend_gets_schema_checked_json_from_its_own_task_with_i
         assert written[-1] == {'job': sixth, 'chart': {'kind': 'line'}}
         hosted = not any('chart' in name for name in sys.modules)
     finally:
-        monkeypatch.setattr(threading.Thread, 'start', start)
         model.release.set()
         await owner.close()
         model.shutdown()
