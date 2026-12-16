@@ -34,6 +34,34 @@ earlier history.
   CACHE_TTL_S=0` disables this fold along with the session-list siblings; the
   180 s TTL bounds same-tick write visibility and is a backstop, not the
   freshness design. (Card `t_e6386ba6`; issue 8989.)
+- **Kanban: `link` no longer breaks the feature-tag rule that `create`
+  enforces.** The feature tag (a short slug such as `changelog` that groups
+  one feature's cards) arrived with PR #364 along with its rule: a new card
+  inherits the tag its parents agree on, and parents that disagree are
+  refused. `hermes kanban link` and the `kanban_link` tool, which add a
+  parent to a card that already exists, applied neither half: an untagged
+  card linked under a tagged parent stayed untagged, and a card already
+  under an `alpha` parent could be linked under a `beta` parent — the
+  exact parent set `create` refuses — without a word. `link` now runs the
+  same rule over the child's parents, the new one included, before it
+  writes: parents that disagree are refused with both tags named and
+  nothing written (no edge, no tag, no event); an untagged child inherits
+  the tag its parents agree on, and the `linked` event records
+  `feature_inherited`; a child's own tag is never renamed. Two smaller
+  gaps closed with it. The slug rule (must start with a letter or digit)
+  was misstated in five places — the validator's error message and
+  docstring, the `kanban_create` tool schema, the user-guide docs, and the
+  triage specifier prompt — so a refused `_draft` was told `_` is allowed;
+  the rule itself is unchanged. And the `kanban_list` tool gains the
+  `feature` filter the CLI's `list --feature` already had, with `feature`
+  on every row. Measured on throwaway boards: the pre-merge code accepts
+  the `beta` link (child left under both parents) and leaves the untagged
+  child untagged; main refuses the first with parents, tag, and event
+  count unchanged, and tags the second `alpha`. Triage decomposition's
+  sibling edges got the same rule separately (PR #403). (Cards
+  `t_23b58d2f` and `t_182eb2a6`; PR
+  [#382](https://github.com/elight/hermes-agent/pull/382), merged as
+  `df9c0e3996939d6fa5f88f0db62dc6928cf49de5` on 2026-12-14.)
 - **Desktop: a watched kanban worker chat opens as a read-only transcript
   instead of a "Couldn't open this session" retry storm.** While the board's
   dispatcher runs a worker chat, the server refuses to open that chat as a
@@ -176,6 +204,85 @@ earlier history.
   send-as-yourself. (Card `t_4a216c7b`; PR
   [elight/hermes-reconciler#81](https://github.com/elight/hermes-reconciler/pull/81),
   merged as `4e17893758106038a1c9d463e562115aa4fe98cd` on 2026-12-14.)
+- **Gateway: one routing-index save no longer wipes and rebuilds every row
+  while holding the writer lock.** Saving the routing index deleted its whole
+  scope (`DELETE FROM gateway_routing WHERE scope=?`) and re-inserted every
+  entry inside the one in-process writer mutex that every other gateway write
+  waits on. The live sessions scope holds 12,922 rows carrying 16.6 MB of entry
+  JSON (read-only census, 2026-12-14), so a save that changed one route paid
+  for all of them. The retained gateway logs attribute the writer mutex to
+  `replace_routing_entries` 22 times between 2026-12-13 03:56Z (oldest
+  retained line) and 2026-12-14 10:17Z: holds of 5.3 s to 422.4 s, the worst a
+  run of 12 warnings from 05:33:40Z to 05:40:25Z on one holder thread whose
+  elapsed value climbs on every line — one save holding the writer for 7+
+  minutes. The starved writers on those lines are
+  `coordination:SQLiteCoordinationRepository.sweep_orphaned_completions` (21
+  of 22) and `sessions:touch_session_activity` at the 0.5 s activity patience
+  (1). The counts are a floor: the warning is rate-limited to one per 30 s per
+  database. The save is now differential inside the same single transaction — a
+  fixed handful of set statements over JSON batches. It deletes only keys the
+  save omits or the retirement predicate takes, and upserts with
+  `ON CONFLICT(scope, session_key) DO UPDATE SET entry_json =
+  excluded.entry_json, updated_at = excluded.updated_at WHERE
+  gateway_routing.entry_json IS NOT excluded.entry_json`, so an unchanged
+  route keeps its row and its stamp. The return value (the refused-repoint
+  set) is unchanged. Cherry-picked from upstream with authorship preserved —
+  `6483a42e3b` and `0ceea304fd` (LIEGU0317), `358c56146d` (Teknium), all
+  ancestors of `upstream/main` — for upstream issue
+  [NousResearch/hermes-agent#167938](https://github.com/NousResearch/hermes-agent/issues/167938),
+  still OPEN. Measured by the reviewer on a production-shaped index (12,000
+  routes × 1.28 KB, CPU-bound sibling threads, a waiter writing at the 0.5 s
+  patience): pre-fix the save took 205.81 s, restamped 12,000 of 12,000 rows,
+  refused 738 of 742 waiter writes and logged 7 holder warnings; post-fix
+  1.13 s, 1 row restamped, 0 warnings. Its three regression files
+  (`tests/persistence_sqlite/gateway/test_routing_replace_{delta,diff,scale}.py`)
+  were 3 failed / 3 passed on the pre-fix base and are 6/6 green on `main` at
+  entry time — both runs the reviewer's. Deployed to production 2026-12-14
+  11:32:36 UTC (gateway unit restart, live checkout at the merge sha). This is
+  not the whole cliff: a steady-state save still holds the writer mutex
+  0.34–0.75 s idle and 1.58–1.83 s at 12k routes under CPU load (measured on
+  the shipped code the same day; the accept note sits in
+  `persistence/sqlite/gateway/routing.py`), so a heartbeat can still rarely
+  give up and retry. Zero holder lines naming this function in the 5 h 18 min
+  since the deploy (to 2026-12-14 16:50 UTC) — weak evidence on its own, since
+  the pre-fix storms were episodic and a clean 15 h 53 min gap sits inside the
+  same retained logs. (Card `t_a02fffcd`; PR
+  [#375](https://github.com/elight/hermes-agent/pull/375), merged as
+  `e2c572e619860156e2922100c4d9416d3a186efb` on 2026-12-14.)
+- **Gateway routing save: a whole-index save no longer rewrites and
+  fsyncs the ~19.6 MB `sessions.json` mirror when the mirror already
+  holds exactly those bytes.** Every whole-index save of the routing
+  index also rewrote and fsynced the ENTIRE legacy JSON mirror — even a
+  save whose document was byte-identical, e.g. an empty diff. On the
+  fleet host that is a 19,610,297-byte atomic write + fsync per save
+  (`~/.hermes/sessions/sessions.json`, measured 2026-12-15; behind it
+  12,451 sessions-scope rows / 15,924,502 bytes of `entry_json` in
+  state.db, same instant). The save now digests the exact mirror
+  document (sha256 over canonical JSON: sorted keys, compact
+  separators) and compares it with the digest recorded after the last
+  successful atomic write; equal means no mirror write at all. The
+  state.db-failed fallback is untouched — there the mirror is the only
+  durable copy, so it always rewrites in full and its failure still
+  raises; a mirror failure after a committed DB write stays log-only.
+  The recorded digest is invalidated when retired-route stripping
+  rewrites the mirror, and an exists-guard re-creates an externally
+  deleted file. Honest residuals: a no-op save still pays one
+  serialization + digest of the whole index (what is eliminated is the
+  multi-MB write + fsync), a content-changing save still costs exactly
+  one full rewrite (unavoidable for a single-file mirror), and the
+  digest is process-local, so an external writer can leave the mirror
+  stale until the next content change — harmless, because state.db is
+  the primary store and sessions.json is only the pre-migration
+  fallback readers probe after it (`gateway/mirror.py:79`). Pinned by
+  `tests/gateway/test_sessions_json_mirror_gate.py` (7 legs: 7/7 green
+  at current main; swapping the pre-fix module back in reddens exactly
+  the two skip-pinning legs — re-measured for this entry). Retiring the
+  mirror entirely (upstream issue NousResearch/hermes-agent#167938,
+  recommendation 2 — OPEN at entry time) stays the existing
+  `gateway.write_sessions_json` knob: a durability call on Evan's desk,
+  deliberately not shipped here. (Card `t_e3f92064`; PR
+  [#415](https://github.com/elight/hermes-agent/pull/415), merged as
+  `44f14d883918eb9d7b290b473db5970162a9e8a9` on 2026-12-14.)
 
 ### Docs
 
