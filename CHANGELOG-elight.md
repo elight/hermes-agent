@@ -18,6 +18,38 @@ earlier history.
 
 ### Fixed
 
+- **Kanban: changelog-entry cards queue behind each other instead of
+  racing for `CHANGELOG-elight.md`.** Every completed feature fires one
+  changelog card, every one of those cards writes that single file, and
+  `_fire` in `hermes_cli/kanban_db/changelog_prompt.py` filed the card
+  straight into `ready` with no parent at all — the pre-merge blob holds
+  no `link_tasks` call — so parallel cards opened parallel PRs off `main`
+  into the same region of the same file. The board filed 30 of them on
+  2026-12-14 alone; four of the entry PRs still open on 2026-12-16 report
+  `CONFLICTING` against `main`, every one filed before this gate began
+  gating. `_fire` now puts a fresh card behind every prompt card still
+  open when it is filed: one `link_tasks` edge per older open card, oldest
+  first by `created_at` with `rowid` breaking same-second ties, because
+  two features closing in the same second is the race itself. It waits on
+  all of them, not just the oldest — gating the single oldest would
+  promote the rest together the moment it closed — and `link_tasks` walks
+  the new card back from `ready` to `todo`, so it promotes on its own as
+  the older cards close, with no human step. The gate is fail-soft like
+  the rest of that seam: a refused edge (child already running, a cycle)
+  logs a warning and leaves the filed card and the completion behind it
+  untouched. Four cases pin it — a lone card gets no parent, a second
+  serialises behind the open one, a third waits for both, and closing the
+  lead promotes the next — and 16 passed in
+  `tests/hermes_cli/test_kanban_changelog_prompt.py` at `origin/main` on
+  2026-12-16. Production agrees: the card filed 90 s after the merge (this
+  entry's own) arrived with no parent, the next filing 1 h 38 m later
+  landed behind 19 open prompt cards, and all 29 prompt cards filed since
+  sit in `todo` behind 19 to 40 older prompt cards. The lane is strictly
+  serial now, and that is the price: one stalled entry card delays every
+  card behind it — 40 prompt cards were open on 2026-12-16, the newest
+  waiting on 39. (Card `t_ad761505`; PR
+  [#423](https://github.com/elight/hermes-agent/pull/423), merged as
+  `a03873de12ae114f691a63f016613411082a63c1` on 2026-12-14.)
 - **Dashboard cron list: the `/api/cron/jobs` poll path got ~16x cheaper
   in-process and no longer re-reads every profile's `jobs.json` on every
   poll.** The all-profiles list re-read every installed profile's cron store
