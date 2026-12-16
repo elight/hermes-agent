@@ -61,7 +61,9 @@ def worker_env(monkeypatch, tmp_path):
     kb.init_db()
     conn = kbc.connect()
     try:
-        tid = kb.create_task(conn, title="worker-test", assignee="test-worker")
+        # The deliverable gate (hermes_cli.kanban_deliverable_gate) refuses fixture-card
+        # completions with nothing durable; these fixtures honestly declare that.
+        tid = kb.create_task(conn, title="worker-test", assignee="test-worker", body="deliverable: none")
         kb.claim_task(conn, tid)
         run_id = kb._current_run_id(conn, tid)
     finally:
@@ -192,7 +194,9 @@ def test_complete_happy_path(worker_env):
         run = kb.latest_run(conn, worker_env)
         assert run.outcome == "completed"
         assert run.summary == "got the thing done"
-        assert run.metadata == {"files": 2}
+        assert run.metadata == {"files": 2, "deliverables_warning": "no manifest"}
+        # ^ the deliverable gate stamps this by design when a card completes on
+        # the sentinel without a manifest (kanban_deliverable_gate docstring).
     finally:
         conn.close()
 
@@ -901,7 +905,10 @@ def test_worker_lifecycle_through_tools(worker_env):
         assert parent.current_run_id is None
         run = kb.latest_run(conn, worker_env)
         assert run.outcome == "completed"
-        assert run.metadata == {"child_task": child_out["task_id"]}
+        assert run.metadata == {"child_task": child_out["task_id"],
+                                # the deliverable gate stamps this when the card
+                                # completes on the sentinel without a manifest.
+                                "deliverables_warning": "no manifest"}
         # Child is todo (parent just finished, but recompute_ready may
         # have promoted it — complete_task runs recompute internally).
         child = kb.get_task(conn, child_out["task_id"])
@@ -1050,7 +1057,7 @@ def test_orchestrator_complete_any_task_allowed(monkeypatch, tmp_path):
     kb.init_db()
     conn = kbc.connect()
     try:
-        tid = kb.create_task(conn, title="child to close out")
+        tid = kb.create_task(conn, title="child to close out", body="deliverable: none")
         conn.execute("UPDATE tasks SET status='ready' WHERE id=?", (tid,))
         conn.commit()
     finally:

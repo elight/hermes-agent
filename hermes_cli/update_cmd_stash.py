@@ -81,7 +81,7 @@ def _canonical_clone_dir(git_cmd: list[str], root: Path) -> Optional[Path]:
     work. Derived from the remote URL (never hardcoded), covering https://host/org/repo(.git),
     git@host:org/repo(.git) and ssh:// forms; None when origin cannot be read or has no
     org/repo tail, in which case the caller falls back to generic guidance."""
-    result = _git_quiet(git_cmd, ["remote", "get-url", "origin"], root, text=True)
+    result = _git_quiet(git_cmd, ["remote", "get-url", "origin"], root, text=True, encoding="utf-8")
     if result is None or result.returncode != 0 or not result.stdout.strip():
         return None
     tail = result.stdout.strip().rstrip("/").removesuffix(".git")

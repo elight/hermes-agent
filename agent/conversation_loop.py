@@ -37,6 +37,7 @@ from agent.surface_switch import (
 )
 from agent.turn_context import PRE_LLM_BLOCK_EXIT_REASON, PreflightCompressionTimedOut, build_turn_context
 from hermes_cli.observability.shared_metrics_efficiency import record_cache_break, record_prompt_rebuild
+import turn_legs
 from hermes_cli.plugins_dispatch import held_stream_transforms
 from agent.turn_retry_state import TurnRetryState
 from agent.turn_scripted_prelude import Prelude, play_prelude
@@ -1779,6 +1780,17 @@ def _run_conversation_turn(
     return result
 
 
+def _turn_profile_label() -> str:
+    """The profile this turn belongs to, read from the home bound for it.
+
+    Deliberately not ``current_profile_name()``: that answers for the process, and a gateway
+    multiplexes profiles inside one process (``""`` lets ``turn_legs`` fold it to ``unknown``
+    rather than invent an owner).
+    """
+    from hermes_constants import get_hermes_home, profile_name_for_home
+    return profile_name_for_home(get_hermes_home()) or ""
+
+
 def run_conversation(
     agent,
     user_message: Any,
@@ -1808,6 +1820,13 @@ def run_conversation(
     from agent.prompt_cache_lifecycle import end_turn_prompt_cache_warming
     from agent.voice_turn_route import end_voice_turn_route
     from tools.vision_tools_history_budget import native_turn_images
+
+    # Per-leg turn metrics (t_e4c49984) label every leg this turn reports. Bound HERE — the one
+    # entry every surface and every exit envelope passes — and bound from the home THIS turn is
+    # running against, because one gateway process serves many profiles and the launcher's
+    # ambient identity would mislabel every routed turn (gateway/AGENTS.md § Profile scope).
+    turn_legs.bind_turn(profile=_turn_profile_label(), model=getattr(agent, "model", "") or "",
+                        surface=getattr(agent, "platform", "") or "")
 
     # Steer / redirect / interrupt set this mid-turn; the result reports whether the turn ran untouched.
     agent._turn_user_intervened = False

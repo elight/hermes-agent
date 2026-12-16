@@ -31,7 +31,7 @@ def test_claim_freezes_task_policy_and_rejects_forgery(tmp_path, monkeypatch):
     from contextlib import closing
     kb.create_board('owned')  # explicit creation; connect() never creates a board (#43243)
     with closing(connect(board='owned')) as conn:
-        task_id = kb.create_task(conn, title='Owned acceptance', body='Goal criteria', assignee='default',
+        task_id = kb.create_task(conn, title='Owned acceptance', body='Goal criteria\ndeliverable: none', assignee='default',
             workspace_kind='dir', workspace_path=str(workspace), skills=['owned-skill'], goal_mode=True,
             goal_max_turns=3, model_override='loop-model', provider_override='custom')
         kb.recompute_ready(conn)
