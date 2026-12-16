@@ -125,6 +125,17 @@ _GUARDS = {
     "lazy-deps": ["scripts/ci/check_lazy_deps_imports.py"],
     "profile-archives": ["scripts/ci/check_profile_archive_boundary.py"],
     "backend-imports": ["scripts/ci/check_backend_imports.py"],
+    # house: t_8234ba65 — the divergence ledger's only enforcement since the Woodpecker
+    # divergence-guard step died with the per-PR CI exit (PR #439): `# house:` markers must
+    # match .upstream/divergence.yaml both ways, and house-deleted paths stay deleted.
+    # Offline (no GitHub reads); --ci stays the PR-label gate for repos that still have CI.
+    "divergence-drift": ["scripts/check_upstream_divergence.py", "--drift"],
+    # house: t_14b4e73d — Woodpecker wiring self-coverage (decision t_dc7f28e3): pins the
+    # two shipped .woodpecker files' clone/step/secret/event/label contract on every judged
+    # tree. The drift leg reads marker TEXT only, so a step deleted with its comment kept
+    # is invisible to it; the body count (403 pipelines, build 1) says that happens.
+    # A tree without .woodpecker/ (upstream clone, checker fixture) is inert.
+    "woodpecker-wiring": ["scripts/ci/check_woodpecker_wiring.py"],
 }
 # Guards that judge a diff, not a tree: they get the same base/head as the ratchet
 # (the former Actions blob-size step, inherited into this map).

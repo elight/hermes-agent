@@ -633,7 +633,10 @@ class TestSystemdCgroupIsolation:
         monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
         monkeypatch.delenv("DBUS_SESSION_BUS_ADDRESS", raising=False)
         monkeypatch.setattr(pr, "_SYSTEMD_SCOPE_AVAILABLE", None)
-        monkeypatch.setattr(pr, "_default_user_runtime_dir", lambda: runtime_dir)
+        # t_bf3a5f0f carve: the derivation moved to process_registry_bus_env;
+        # patch the seam where the moved code resolves it.
+        monkeypatch.setattr(
+            "tools.process_registry_bus_env._default_user_runtime_dir", lambda: runtime_dir)
         monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/systemd-run")
         derived = pr.systemd_user_bus_env(
             {"DBUS_SESSION_BUS_ADDRESS": "unix:path=/tmp/untrusted-bus"}
@@ -677,7 +680,9 @@ class TestSystemdCgroupIsolation:
 
         request.addfinalizer(_cleanup)
 
-        monkeypatch.setattr(pr, "_default_user_runtime_dir", lambda: pr.Path("/nonexistent/run/user/0"))
+        monkeypatch.setattr(
+            "tools.process_registry_bus_env._default_user_runtime_dir",
+            lambda: pr.Path("/nonexistent/run/user/0"))
         monkeypatch.setattr(pr, "_SYSTEMD_SCOPE_AVAILABLE", True)
         monkeypatch.setattr(pr, "_SYSTEMD_SCOPE_PROBED_AT", pr.time.monotonic())
         spawn_env = pr.systemd_user_bus_env({"XDG_RUNTIME_DIR": str(runtime_dir)})

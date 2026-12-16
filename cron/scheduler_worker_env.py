@@ -1,7 +1,7 @@
-"""Cron: import path of the restart-safe external worker.
+"""Cron: import path and final env shape of the restart-safe external worker.
 
-The worker is spawned as ``sys.executable -m cron.scheduler``. Its entry module is
-``cron.scheduler``, not ``hermes_cli.main``, so nothing bootstraps the gateway's checkout
+The worker is spawned as ``sys.executable -m cron.worker_main`` (legacy dispatchers may still
+spawn ``-m cron.scheduler``). Its entry module is not ``hermes_cli.main``, so nothing bootstraps the gateway's checkout
 onto its ``sys.path``; historically it imported ``cron`` only through the implicit ``-m``
 cwd entry. That entry is gone under ``PYTHONSAFEPATH`` and useless when the venv's
 editable install maps a moved/deleted checkout -- the worker then dies with
@@ -15,6 +15,11 @@ this process's interpreter, which is PM's store Python and owns no third-party
 dependencies, so the committed generation's site-packages is restored here too or the
 child dies at its first dependency import (``No module named 'ruamel'``, #122222) before
 it can publish its ownership acknowledgement.
+
+Every restart-safe launcher (cron's scheduler, the Kanban dispatcher, the review
+fan-out) finalizes the worker env through the single ``finalize_worker_env`` entry
+below, so a policy added here lands on all of them: today that is the PYTHONPATH pin
+and the opt-in 1Password daemon guard (t_7ecb3de3).
 """
 
 from __future__ import annotations
@@ -61,7 +66,7 @@ def _committed_dependency_site_packages(project_root: Path) -> Path | None:
     return selected if selected.is_dir() else None
 
 
-def pin_hermes_tree_on_pythonpath(worker_env: dict, repo_root: Path) -> dict:
+def _pin_pythonpath(worker_env: dict, repo_root: Path) -> None:
     """Prepend ``repo_root`` -- and, when this runner has one, the committed dependency
     generation's ``site-packages`` -- to the worker env's own PYTHONPATH (never
     ``os.environ``'s).
@@ -77,9 +82,23 @@ def pin_hermes_tree_on_pythonpath(worker_env: dict, repo_root: Path) -> dict:
     """
     root = str(repo_root)
     if _installed_purelib() == Path(root).resolve():
-        return worker_env
+        return
     existing = [e for e in worker_env.get("PYTHONPATH", "").split(os.pathsep) if e]
     dependency = _committed_dependency_site_packages(Path(root))
     pinned = [root, *([str(dependency)] if dependency is not None else [])]
     worker_env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys([*pinned, *existing]))
-    return worker_env
+
+
+def finalize_worker_env(worker_env: dict, repo_root: Path) -> dict:
+    """The env exactly as a restart-safe worker receives it: tree pinned, then the
+    opt-in ``op`` daemon guard (``process.op_daemon_guard``, t_7ecb3de3) applied.
+
+    The guard keeps ``op`` calls inside the worker off its session-cache daemon, so a
+    call can never spawn ``op daemon`` into the worker's transient scope and hold the
+    unit alive after the worker exits. Unset config returns the env byte-identical.
+    """
+    _pin_pythonpath(worker_env, repo_root)
+    from tools.process_registry_cgroup import op_daemon_guard_env
+
+    guarded = op_daemon_guard_env(worker_env)  # a dict in is always a dict out; None only mirrors a None env
+    return worker_env if guarded is None else guarded

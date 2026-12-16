@@ -7,9 +7,10 @@
 # silent failure: upstream rewrites what we improved, nothing conflicts, the house
 # intent dies unreviewed. Every entry carries WHY the house differs (intent) and which
 # card made it (card); the code carries a matching `house: <card>` marker comment at
-# the divergence point. scripts/check_upstream_divergence.py (CI) fails on drift in
-# either direction, and hermes update may only auto-merge upstream when the merge diff
-# touches ZERO paths listed here.
+# the divergence point. scripts/check's `divergence-drift` leg runs
+# scripts/check_upstream_divergence.py --drift and fails on drift in either direction
+# (the `--ci` PR-label mode serves repos that still run it as a CI step), and hermes update
+# may only auto-merge upstream when the merge diff touches ZERO paths listed here.
 #
 # FORMAT (parsed by hermes_cli/upstream_divergence.parse_ledger — flat subset only):
 #   path   file, or a directory ending in "/" covering everything under it
@@ -238,3 +239,46 @@ entries:
     area: ci-platform
     date: 2026-12-15
     status: house-deleted
+
+  # ── no-CI repos / reviewer attestation (t_7c616cfd) — elight/hermes-agent left per-PR
+  #    CI on Evan's ruling 2026-12-14; wherever a gate demanded CI green, the reviewer
+  #    attestation at head is the green for listed repos. Fail-closed posture unchanged.
+  - path: hermes_cli/pr_pipeline.py
+    card: t_7c616cfd
+    intent: reviewer-attestation reader + kanban.pr_hold.no_ci_repos shared by all three CI consumers
+    area: deploy-gates
+    date: 2026-12-15
+  - path: tests/hermes_cli/test_pr_pipeline_attestation.py
+    card: t_7c616cfd
+    intent: attestation-form contract tests; upstream carries no no-CI machinery to test against
+    area: deploy-gates
+    date: 2026-12-15
+  - path: hermes_cli/deploy_gate.py
+    card: t_7c616cfd
+    intent: no-CI repos satisfy the CI leg only by attestation at head, never by silence
+    area: deploy-gates
+    date: 2026-12-15
+  - path: hermes_cli/kanban_db_dispatch/pr_hold.py
+    card: t_7c616cfd
+    intent: auto-route/escalation accept the attestation form for no-CI repos (without CI the hold could never lift)
+    area: kanban-dispatch
+    date: 2026-12-15
+  - path: hermes_cli/kanban_db_context.py
+    card: t_7c616cfd
+    intent: deployer-seat wording swaps to the attestation form for no-CI repos; CI-repo wording byte-identical
+    area: kanban-dispatch
+    date: 2026-12-15
+
+  # ── drift-leg re-home (t_8234ba65) — the Woodpecker divergence-guard step died with the
+  #    per-PR CI exit (PR #439). scripts/check now runs the offline drift check on every
+  #    gated tree, so the markers-vs-ledger and house-deleted pins stay mechanical.
+  - path: scripts/check
+    card: t_8234ba65
+    intent: divergence-drift leg (markers vs ledger + house-deleted pins); upstream's check has no ledger
+    area: upstream-guard
+    date: 2026-12-15
+  - path: scripts/check
+    card: t_14b4e73d
+    intent: woodpecker-wiring leg pins the shipped .woodpecker wiring (clone depth, exact step lists, GH_TOKEN from_secret, manual events, branch gating, role labels); upstream's check runs none of this
+    area: deploy-gates
+    date: 2026-12-15

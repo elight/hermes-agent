@@ -401,6 +401,32 @@ def _reset_client_state(monkeypatch):
     process_identity._supervised_pgids.clear()
 
 
+@pytest.fixture(autouse=True)
+def _telemetry_off(monkeypatch):
+    """Hermetic telemetry knob: the deployed gateway env exports
+    HERMES_PERF_TELEMETRY=1 and every kanban worker shell inherits it, so
+    "offline" must be a fixture guarantee, not runner luck (t_b38f0229 pin).
+    """
+    import perf_telemetry
+
+    monkeypatch.setattr(perf_telemetry, "ENABLED", False)
+
+
+def _threading_shim(**swaps):
+    """The ``threading`` namespace with only the named attributes swapped; every
+    other attribute stays the real thing.
+
+    Install this on the consumer module (here ``hermes_cli.process_identity``) —
+    never write attributes on the SHARED ``threading`` module or its classes
+    (t_b38f0229 recipe, class-method leg by t_98b913c8): the fake raises for every
+    start, so a global ``Thread.start`` patch fails every unrelated spawn in the
+    process for the window — telemetry's QueueListener, other fixtures' workers.
+    The consumer builds its waiter/Timer through its own module globals, so the
+    namespace shim covers exactly the spawns the old class hijack intercepted.
+    """
+    return SimpleNamespace(**{**vars(threading), **swaps})
+
+
 @pytest.fixture
 def all_groups_alive(monkeypatch):
     """Answer every liveness probe with "this group exists".
@@ -935,16 +961,23 @@ def test_an_idle_supervisor_stays_for_the_next_command_and_exits_after_the_grace
 def test_a_process_that_cannot_start_a_thread_still_gets_its_child_and_releases_at_once(monkeypatch):
     """The idle grace and the waiter each start a thread. A failure there (thread limit, a patched
     Thread) must never escape spawn_owned after its Popen: the caller would lose the child's handle."""
-    import threading as _threading
-
     monkeypatch.setattr(process_identity, "_SUPERVISOR_IDLE_EXIT_S", 30.0)
     monkeypatch.setattr(process_identity, "register_child", lambda *a, **k: True)
 
-    def no_threads(*_a, **_kw):
-        raise RuntimeError("can't start new thread")
+    class _NoThreads(threading.Thread):
+        def start(self):
+            raise RuntimeError("can't start new thread")
+
+    class _NoTimer(threading.Timer):
+        def start(self):
+            raise RuntimeError("can't start new thread")
 
     with monkeypatch.context() as patched:
-        patched.setattr(_threading.Thread, "start", no_threads)  # only around the spawn and release
+        # only around the spawn and release: process_identity builds the waiter as a Thread
+        # (process_identity.py:916) and the idle release as a Timer (:943), through its own
+        # threading reference — the shim swaps both names. (Timer was only caught by the old
+        # global hijack because Timer subclasses Thread.)
+        patched.setattr(process_identity, "threading", _threading_shim(Thread=_NoThreads, Timer=_NoTimer))
         child = process_identity.spawn_owned([sys.executable, "-c", "pass"], purpose="test")
         assert child.wait(timeout=10) == 0, "spawn_owned did not hand back a working child"
         supervisor = process_identity._supervisor

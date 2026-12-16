@@ -11,11 +11,12 @@ from functools import partial
 
 from gateway.session_messaging_picks import CHAT_PICKS, is_chat_pick
 from gateway.session_persistence import authority_persistence, owner_rule
+# The authority's metadata taxonomy, one copy: the store exempts exactly these operations
+# from the mutation revision fence (persistence.authority.runtime.METADATA_OPERATIONS).
+from persistence.authority.runtime import METADATA_OPERATIONS as _METADATA
 from persistence.core.errors import MUTATION_GUARD_REFUSALS, AuthorityRefusal
 
 logger = logging.getLogger(__name__)
-
-_METADATA = frozenset({'rename', 'archive', 'sidebar'})
 
 # Operations whose commit changes what the projects.tree shows (membership, project
 # assignment, previews): the write-side bust of t_2e52e27b fires for these.

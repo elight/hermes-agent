@@ -89,6 +89,7 @@ from hermes_cli.kanban_review_staleness import warn_stale_reviews
 from hermes_cli.kanban_worker_error import WORKER_OUTPUT_SEP, error_fingerprint as _error_fingerprint
 # Review-lane fan-out (t_1f2a243c): mode resolution + auditor tick (facade pattern, no cycle).
 from hermes_cli.kanban_db_dispatch import pr_hold, review_fanout_lane
+from hermes_cli.kanban_db_dispatch.host_pressure import _system_memory_sample
 
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import Task
@@ -205,6 +206,10 @@ class DispatchResult:
     """Memory pressure that restricted this tick: ``"critical"`` (no new
     workers), ``"elevated"`` (at most one), ``None`` (no restriction).
     Reclaim/promotion bookkeeping still ran; deferred tasks stay queued."""
+    cpu_pressure: Optional[str] = None
+    """Host CPU-load pressure that restricted this tick (t_bf3a5f0f):
+    ``"critical"`` (no new workers), ``"elevated"`` (at most one), ``None``
+    (no restriction). Same defer-not-drop semantics as ``memory_pressure``."""
     parked_review_rows: list[tuple[str, str]] = field(default_factory=list)
     """``(task_id, reason)`` review rows parked by the merged-queue gates
     (t_b670a34c): ``"upstream unshipped: <parent>"`` (D2 — the parent task is
@@ -1592,18 +1597,9 @@ DERIVED_MAX_IN_PROGRESS_FLOOR = 2
 DERIVED_MAX_IN_PROGRESS_CEILING = 8
 
 
-def _system_memory_sample() -> dict:
-    """Best-effort system memory snapshot (KiB values), ``{}`` when unknown.
-
-    Local import keeps ``kanban_db`` importable without the gateway package.
-    Module-level indirection is also the test seam — conftest patches this to
-    ``{}`` so results don't depend on the CI runner's live memory.
-    """
-    try:
-        from gateway.lifecycle_ledger import sample_memory
-        return sample_memory() or {}
-    except Exception:
-        return {}
+# ``_system_memory_sample`` moved to host_pressure.py (t_bf3a5f0f FILE_LINES
+# carve; re-exported at the top so conftest/test patches on this module's
+# attribute still land — facade callers resolve it through these globals).
 
 
 def derive_default_max_in_progress(sample: Optional[Mapping[str, Any]] = None) -> Optional[int]:
@@ -2026,7 +2022,11 @@ def _tick_spawn_budget(
                 "limiting to at most 1 new worker this tick"
             )
             spawn_budget = 1
-    return True, spawn_budget
+    # CPU-load lane (t_bf3a5f0f): the memory guard can't see a CPU convoy —
+    # MemAvailable stays healthy while every runnable queues behind the
+    # voice path. Defer, never drop, same doctrine.
+    from hermes_cli.kanban_db_dispatch import host_pressure  # per-tick lazy import (reload doctrine, healer precedent)
+    return host_pressure.apply_cpu_pace(result, True, spawn_budget)
 
 
 def _lane_rows(conn: sqlite3.Connection, status: str) -> list[sqlite3.Row]:
@@ -2498,8 +2498,8 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     # The worker is `-m hermes_cli.kanban_worker_client` with no console-script bootstrap, and the scrub
     # above strips our PYTHONPATH entries, so a PYTHONPATH-launched dispatcher's child died on
     # `No module named 'hermes_cli'` (#112729). Pinned last, after every other env decision.
-    from cron.scheduler_worker_env import pin_hermes_tree_on_pythonpath
-    env = pin_hermes_tree_on_pythonpath(env, Path(project_root_str()))
+    from cron.scheduler_worker_env import finalize_worker_env
+    env = finalize_worker_env(env, Path(project_root_str()))
     # A worker spawned by a managed systemd gateway must leave the gateway's
     # cgroup before startup; otherwise restarting the service kills the worker
     # that is performing the handoff.
