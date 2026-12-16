@@ -118,7 +118,7 @@ def _worker_memory_max_bytes() -> int:
     host-safe bound (min of this process's cgroup-v2 ``memory.max`` and half of
     physical RAM) may only LOWER it. ``TERMINAL_LOCAL_MEMORY_MAX_MB`` (env, PR
     #57121) still composes: it may tighten further, never widen. No seeded
-    DEFAULT_CONFIG entry: config_defaults.py is at its FILE_LINES cap and the
+    DEFAULT_CONFIG entry: config_defaults was over its FILE_LINES cap then; the
     schema treats runtime knobs without a default as valid (a unset key reads the
     4 GiB code default; setting it in config.yaml is honoured).
     """
