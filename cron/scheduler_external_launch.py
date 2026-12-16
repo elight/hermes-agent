@@ -265,12 +265,13 @@ def _launch_external_cron_worker(job: dict) -> bool:
     # `-m cron.worker_main` has no hermes_cli.main bootstrap; pin this checkout explicitly
     # (PYTHONSAFEPATH / stale editable mapping, #112729), hand the child the committed
     # dependency generation (#122222), and mark it so its own entry runs the PM dependency
-    # boot. See cron/scheduler_worker_env.py and cron/worker_bootstrap.py.
-    from cron.scheduler_worker_env import pin_hermes_tree_on_pythonpath
+    # boot, and apply the single final-env entry's policy (1Password daemon guard,
+    # t_7ecb3de3). See cron/scheduler_worker_env.py and cron/worker_bootstrap.py.
+    from cron.scheduler_worker_env import finalize_worker_env
     from hermes_cli._startup_fast import project_root_str
     from hermes_cli._subprocess_compat import windows_hide_flags
     repo_root = Path(project_root_str())
-    worker_env = pin_hermes_tree_on_pythonpath(worker_env, repo_root)
+    worker_env = finalize_worker_env(worker_env, repo_root)
     worker_env[WORKER_MARKER] = "1"
     handoff = None  # set on the ack paths: the boot window ends at the ack, and the
     # post-handoff wait (the worker's WHOLE run) must not hold a pacing slot.
