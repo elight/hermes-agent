@@ -14,6 +14,62 @@ release; the release tag is applied to the changelog commit at Evan's call.
 Entries are recorded from this file's creation onward and are not exhaustive of
 earlier history.
 
+## [1.1.0] — pending release
+
+### Added
+
+- **eBay data had no sanctioned fetch path: the self-hosted eBay
+  provider now ships a written contract, one client, and a wired
+  reference caller.** In the satellite repo elight/firecrawl-ebay.
+  `docs/api.md` is the contract — every route the service answers
+  (`/health`, `/v0/health/readiness`, `/v2/search`, `/v2/scrape`,
+  `/v2/item/<id>`), each request and response shape, every error class,
+  the limits as configured here (cache TTL 300 s, a 0.5 s minimum gap
+  between any two upstream requests, at most 4 upstream requests in
+  flight for the whole process), and which eBay web flags are forwarded
+  versus refused. Sold/completed history (`LH_Sold`/`LH_Complete`) is
+  refused with HTTP 400 before a fetch is spent — re-verified at
+  entry-writing time: `error_class: redirected_to_signin`,
+  `attempts: 0` — never a silent empty page, and nothing on the path
+  logs into eBay. `ebay_client.py` is the one sanctioned client:
+  importable, plus a CLI (`health`, `search`, `url`, `rows`, `item`,
+  `walk`). eBay can hand page N as a replay of page 1, so the client's
+  `walk()` and the caller's `scan()` both de-duplicate by `id`,
+  first-wins — `walk()` reports `duplicates_dropped` per page,
+  `scan()`'s timings report `kept` after the de-dup — pinned by three
+  offline tests, one over `walk()` and two over `scan()`.
+  `scripts/price_scan.py`, the asking-price-band recipe, is the wired
+  reference caller and carries no fetch code of its own: it imports
+  `EbayProvider`/`ProviderError` from the client and gets every row over
+  HTTP. Measured 2026-12-14 at the reviewed head `5a61ce99`, one query
+  (`tesla v100 32gb`, the same URL on both legs): provider fresh fetch
+  2.22 s / 66 unique rows versus the Firecrawl route 4.43 s / 0 rows —
+  eBay's SORRY page, returned as `success: true` (the self-hosted
+  Firecrawl runs without a stealth proxy; that leg is that route's
+  current state, not a proxy-enabled benchmark). The caller run: 120
+  provider rows, 41 kept past the accessory drop-list, asking band min
+  $313.39 / median $799.89 / max $900.34, exit 0; sold comps are
+  login-gated and refused by design, and the script says so. Offline
+  suite 243 tests, ruff 0.9.6 clean, GitHub Actions pytest green on
+  3.11 and 3.12 at that head. Deployed the same day to the hermes VM
+  (`/opt/firecrawl-ebay`): `deploy/install_systemd.sh` installs the
+  client and the caller into the tree, while the unit's `ExecStart`
+  still runs `ebay_provider.py` alone and imports neither, and
+  `/health` answers `mock: false` (re-checked 2026-12-14; the same read
+  then reported `status: degraded` on 13 consecutive eBay HTTP 429
+  probes — upstream rate-limiting, not a defect in this PR). Not
+  changed here, by design: the one live agent caller — the
+  `product-price-monitor` skill's eBay step (the `mad-shopper` copy;
+  the shared skill dir holds only `SKILL.md`) — still runs
+  `firecrawl scrape`, and the `FIRECRAWL_API_URL` lines still point at
+  Firecrawl. `docs/callers.md` carries the exact change for whoever
+  owns those files, so eBay agent work reaches eBay the old way until
+  that handoff lands. A new feature in its own repo, so per this file's
+  header rule it opens the 1.1.0 line rather than joining 1.0.1.
+  (Card `t_01f51176`; PR
+  [elight/firecrawl-ebay#11](https://github.com/elight/firecrawl-ebay/pull/11),
+  merged as `e3be7e203cea6227e94b9e8d4ad226485bf11c90` on 2026-12-14.)
+
 ## [1.0.1] — pending release
 
 ### Changed
