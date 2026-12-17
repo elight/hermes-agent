@@ -365,3 +365,30 @@ earlier history.
   (Card `t_1db2eb8c`; PR
   [#399](https://github.com/elight/hermes-agent/pull/399), merged as
   `bca3092ed66f07afc00c50b2b355ef7cbe755387` on 2026-12-13.)
+- **Desktop: the two 4132 docblocks stopped promising the refusal expires
+  when the run ends.** In `apps/desktop/src/lib/gateway-rpc.ts`, the
+  refusal constant (`KANBAN_WORKER_RESUME_REFUSAL_CODE = 4132`) and its
+  matching predicate (`isKanbanWorkerResumeRefusal`) carried docblocks —
+  both written in PR #394 itself (blame `02c076afb4a`) — claiming the
+  refusal "is the STEADY STATE while the run lives" and that a true match
+  means "a live dispatcher run" owns the transcript. The second claim was
+  false as a contract: the predicate matches every 4132, and the server
+  sends 4132 for finished workers too. The first was true while a run
+  lives but misleading in time. The server guard
+  (`tui_gateway/methods_session.py::_resume_guard` →
+  `hermes_cli/kanban_resume_guard.py`) keys on PERSISTED kanban
+  provenance — a store query for kanban-owned sessions that never asks
+  whether a run is still alive — so the refusal stands after the run ends
+  (re-read on main at entry time). A reader trusting the old wording
+  would re-add the retry-after-run-end PR #394 had just killed (the
+  reconnect re-dial storm counted in that entry above). These two
+  docblocks were the last survivors of the run-liveness class PR #394's
+  review had killed in five other places; the census grep at the merge
+  blob keeps the class at zero in `apps/desktop/src` (its only hit is an
+  unrelated "live page" comment in `composer-outbox.ts`; the same grep on
+  the pre-fix blob prints the two dead lines). Comment-only: 1 file,
+  +10/−8, all 18 changed lines docblock; the esbuild strip proof shows
+  base and head compile to identical executable bytes (`b55c826d…`).
+  (Card `t_12606bb9`; PR
+  [#406](https://github.com/elight/hermes-agent/pull/406), merged as
+  `b71cd6fcdfaf4bf11b6f77900ee72853d710b303` on 2026-12-14.)
