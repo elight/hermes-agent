@@ -761,6 +761,7 @@ gateway:
     steered_tail: "。メッセージは次のツール呼び出し後に届きます。"
     redirected_head: "↪ 現在の実行をリダイレクトしました"
     redirected_tail: "。ご指摘に沿って調整します。"
+    ack_destination: "（{destination}）"
     subagent_working_head: "⏳ サブエージェントが作業中"
     compressing_head: "⏳ コンテキストを圧縮中"
     queued_head: "⏳ 次のターンにキューしました"

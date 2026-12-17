@@ -761,6 +761,7 @@ gateway:
     steered_tail: ". 메시지는 다음 도구 호출 뒤에 도착해요."
     redirected_head: "↪ 현재 실행 방향을 바꿨어요"
     redirected_tail: ". 수정 사항에 맞춰 조정할게요."
+    ack_destination: " ({destination})"
     subagent_working_head: "⏳ 서브에이전트 작업 중"
     compressing_head: "⏳ 컨텍스트 압축 중"
     queued_head: "⏳ 다음 턴 대기열에 추가됨"

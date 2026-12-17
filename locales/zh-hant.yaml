@@ -761,6 +761,7 @@ gateway:
     steered_tail: "。你的訊息會在下一次工具呼叫後送達。"
     redirected_head: "↪ 已重新導向目前的執行"
     redirected_tail: "。我會依你的修正調整。"
+    ack_destination: "（{destination}）"
     subagent_working_head: "⏳ 子代理工作中"
     compressing_head: "⏳ 正在壓縮上下文"
     queued_head: "⏳ 已排入下一輪佇列"

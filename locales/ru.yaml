@@ -761,6 +761,7 @@ gateway:
     steered_tail: ". Ваше сообщение поступит после следующего вызова инструмента."
     redirected_head: "↪ Текущий запуск перенаправлен"
     redirected_tail: ". Скорректирую работу с учётом вашей правки."
+    ack_destination: " в {destination}"
     subagent_working_head: "⏳ Подагент работает"
     compressing_head: "⏳ Сжимаю контекст"
     queued_head: "⏳ В очереди на следующий ход"

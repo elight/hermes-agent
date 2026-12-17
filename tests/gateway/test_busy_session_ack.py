@@ -237,6 +237,9 @@ class TestBusySessionAck:
         content = call_kwargs.kwargs.get("content") or call_kwargs[1].get("content", "")
         assert "Steered" in content or "steer" in content.lower()
         assert "Interrupting" not in content
+        # t_531eb6b0: the ack must name its destination. This event carries no chat_name,
+        # so the session-key short form ("agent:" namespace stripped) qualifies the receipt.
+        assert sk.split(":", 1)[1] in content
 
     @pytest.mark.asyncio
     async def test_steer_mode_transcribes_voice_before_injection(self, monkeypatch):
@@ -533,5 +536,142 @@ class TestLongRunningNotificationOwnership:
         assert runner._should_emit_long_running_notification("sess", agent, executor_task=None) is True
         setattr(runner, flag, True)
         assert runner._should_emit_long_running_notification("sess", agent, executor_task=None) is False
+
+
+class TestSteerAckDestination:
+    """t_531eb6b0: the steer/redirect busy ack must name the session it steered into.
+
+    "Steered into current run" named no destination; in a multi-bot room ops read it as the
+    claimed card-worker's run when it was the chat session's own turn (ALERTS incident,
+    2026-12-01). The qualifier prefers the human-readable chat name and falls back to the
+    session-key short form; with neither available the ack degrades to the old text.
+    """
+
+    class _CatchingAdapter:
+        def __init__(self):
+            self.sent = []
+
+        async def _send_with_retry(self, *, chat_id, content, **_):
+            self.sent.append(content)
+
+    class _Agent:
+        def steer(self, text):
+            return True
+
+        def get_activity_summary(self):
+            return {}
+
+    @staticmethod
+    def _runner():
+        from gateway.config import GatewayConfig
+        from gateway.run import GatewayRunner
+        return GatewayRunner(config=GatewayConfig())
+
+    @staticmethod
+    def _event(*, chat_name=None, platform=None, chat_type="group", chat_id="!room:example.org"):
+        from gateway.config import Platform
+        from gateway.session import SessionSource
+        source = SessionSource(
+            platform=platform or Platform.MATRIX, chat_id=chat_id,
+            chat_name=chat_name, chat_type=chat_type, user_id="u1",
+        )
+        return MessageEvent(text="steer me", message_type=MessageType.TEXT,
+                            source=source, message_id="m1")
+
+    @pytest.mark.asyncio
+    async def test_steer_ack_names_the_chat_when_chat_name_is_known(self, monkeypatch):
+        monkeypatch.setenv("HERMES_GATEWAY_BUSY_ACK_ENABLED", "true")
+        runner = self._runner()
+        event = self._event(chat_name="ALERTS")
+        key = runner._session_key_for_source(event.source)
+        adapter = self._CatchingAdapter()
+        outcome = runner._BusySteerOutcome("steer", False, False, True, False)
+
+        await runner._busy_interrupt_and_ack(
+            event, key, adapter, runner._session_state(key), self._Agent(), outcome
+        )
+
+        assert len(adapter.sent) == 1
+        assert "Steered into current run in ALERTS · matrix" in adapter.sent[0]
+        # The legible label wins over the raw key; the tail stays untouched.
+        assert key not in adapter.sent[0]
+        assert adapter.sent[0].endswith("Your message arrives after the next tool call.")
+
+    @pytest.mark.asyncio
+    async def test_steer_with_active_subagents_ack_names_the_chat(self, monkeypatch):
+        import threading
+        monkeypatch.setenv("HERMES_GATEWAY_BUSY_ACK_ENABLED", "true")
+        runner = self._runner()
+        event = self._event(chat_name="ALERTS")
+        key = runner._session_key_for_source(event.source)
+        adapter = self._CatchingAdapter()
+        agent = self._Agent()
+        agent._active_children = [object()]
+        agent._active_children_lock = threading.Lock()
+        outcome = runner._BusySteerOutcome("steer", False, False, True, False)
+
+        await runner._busy_interrupt_and_ack(
+            event, key, adapter, runner._session_state(key), agent, outcome
+        )
+
+        assert "active subagent(s) in ALERTS · matrix" in adapter.sent[0]
+
+    @pytest.mark.asyncio
+    async def test_redirect_ack_names_the_chat(self, monkeypatch):
+        monkeypatch.setenv("HERMES_GATEWAY_BUSY_ACK_ENABLED", "true")
+        runner = self._runner()
+        event = self._event(chat_name="ALERTS")
+        key = runner._session_key_for_source(event.source)
+        adapter = self._CatchingAdapter()
+        outcome = runner._BusySteerOutcome("interrupt", False, False, False, True)
+
+        await runner._busy_interrupt_and_ack(
+            event, key, adapter, runner._session_state(key), self._Agent(), outcome
+        )
+
+        assert "Redirected current run in ALERTS · matrix" in adapter.sent[0]
+
+    @pytest.mark.asyncio
+    async def test_steer_ack_falls_back_to_session_key_without_chat_name(self, monkeypatch):
+        from gateway.config import Platform
+        monkeypatch.setenv("HERMES_GATEWAY_BUSY_ACK_ENABLED", "true")
+        runner = self._runner()
+        event = self._event(chat_name=None, platform=Platform.TELEGRAM, chat_type="dm", chat_id="c1")
+        key = runner._session_key_for_source(event.source)
+        adapter = self._CatchingAdapter()
+        outcome = runner._BusySteerOutcome("steer", False, False, True, False)
+
+        await runner._busy_interrupt_and_ack(
+            event, key, adapter, runner._session_state(key), self._Agent(), outcome
+        )
+
+        short_key = key.split(":", 1)[1]  # the always-"agent" namespace marker carries no signal
+        assert f"in {short_key}" in adapter.sent[0]
+        assert "Steered into current run" in adapter.sent[0]
+
+    def test_compose_falls_back_to_unqualified_text_when_nothing_names_the_session(self, monkeypatch):
+        """Missing agent metadata (no chat_name, no session_key): the ack must not raise,
+        must not leak the i18n placeholder, and must match the pre-qualifier text exactly."""
+        from types import SimpleNamespace
+        from gateway.config import Platform
+        # First-touch onboarding hint would append a second paragraph; suppress it.
+        monkeypatch.setattr("agent.onboarding.is_seen", lambda config, flag: True)
+        runner = self._runner()
+        event = SimpleNamespace(source=SimpleNamespace(platform=Platform.TELEGRAM))
+
+        steer_msg = runner._compose_busy_ack_message(
+            event, time.time(), None, None,
+            is_steer_mode=True, is_queue_mode=False, is_redirect_mode=False,
+            demoted_for_subagents=False, demoted_for_compression=False,
+        )
+        assert steer_msg == "⏩ Steered into current run. Your message arrives after the next tool call."
+
+        redirect_msg = runner._compose_busy_ack_message(
+            event, time.time(), None, None,
+            is_steer_mode=False, is_queue_mode=False, is_redirect_mode=True,
+            demoted_for_subagents=False, demoted_for_compression=False,
+        )
+        assert redirect_msg == "↪ Redirected current run. I'll adjust using your correction."
+        assert "{" not in steer_msg + redirect_msg  # placeholder never leaks unformatted
 
 

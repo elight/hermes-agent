@@ -761,6 +761,7 @@ gateway:
     steered_tail: ". Mesajınız bir sonraki araç çağrısından sonra ulaşır."
     redirected_head: "↪ Mevcut çalışma yeniden yönlendirildi"
     redirected_tail: ". Düzeltmenize göre ayarlayacağım."
+    ack_destination: " {destination} içinde"
     subagent_working_head: "⏳ Alt ajan çalışıyor"
     compressing_head: "⏳ Bağlam sıkıştırılıyor"
     queued_head: "⏳ Sonraki tur için sıraya alındı"

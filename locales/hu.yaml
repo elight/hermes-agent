@@ -771,6 +771,7 @@ gateway:
     steered_tail: ". Az üzeneted a következő eszközhívás után ér oda."
     redirected_head: "↪ A futó feladat átirányítva"
     redirected_tail: ". A javításod alapján igazítok."
+    ack_destination: " ({destination})"
     subagent_working_head: "⏳ Az alügynök dolgozik"
     compressing_head: "⏳ Kontextus tömörítése"
     queued_head: "⏳ Sorba állítva a következő körre"
