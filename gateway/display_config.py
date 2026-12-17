@@ -40,6 +40,9 @@ _GLOBAL_DEFAULTS: dict[str, Any] = {
     # Working-state text on text-rendering indicators (Slack assistant status): "full"/true = verb +
     # argument preview, "verb" = verb only (keeps paths out of shared channels), "off"/false = static.
     "live_status": "full",
+    # "💾 Memory updated" background-review notice: off | on (default) | verbose. Not a tier knob —
+    # every surface gets the same default; the gateway turn lane resolves it per-platform (t_abbda2c0).
+    "memory_notifications": "on",
 }
 
 # Tiers: HIGH = editing, personal/team use; MEDIUM = editing but customer-facing;
@@ -227,6 +230,9 @@ _NORMALISERS: dict[str, Any] = {
     "thinking_progress": _norm_bool,
     "cleanup_progress": _norm_cleanup_progress,
     "live_status": _norm_tristate("full", "off", {"full", "verb", "off"}, extra_truthy={"all"}),
+    # Tri-state keyword (like tool_progress): "off" rides in the choice set — YAML bare `off`
+    # arrives as boolean False, and the string "off" is NOT one of the YAML falsy tokens.
+    "memory_notifications": _norm_tristate("on", "off", {"off", "on", "verbose"}),
     "tool_progress_grouping": _norm_choice(("accumulate", "separate")),
     "reasoning_style": _norm_choice(("code", "blockquote", "subtext")),
     "tool_preview_length": _norm_int,
