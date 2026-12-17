@@ -64,7 +64,9 @@ git log --no-merges --format='%h %ad %s' --date=short upstream/main..origin/nmm
     evidence (all 36 `-` rows are empty commits).
 - **churn** (inside the verdict cell) — number of non-merge upstream commits
   since the merge base `c9e055019a` that touch any file this commit touches
-  (measured 2026-12-17). The 31 curated rows' churn numbers are recomputed
+  (measured 2026-12-17). "Touches" counts both sides of a rename: a
+  commit that moves `a` to `b` touches `a` and `b`, upstream-side and
+  row-side alike. The 31 curated rows' churn numbers are recomputed
   against this base; their verdict text is unchanged.
 
 ## Group tally
@@ -173,8 +175,8 @@ tally regenerates exactly.
 | `0bec884a33` | t_7dcb7881 (+2) #163 | refactor(kanban): move the spawnability gates out of the dispatcher facade | untested | ours · cherry+ · churn 0 |
 | `e0216f4be1` | t_6e91f690 (+2) #184 | healer: recognize owner-fault crash loops, route incidents to ops, auto-release on clear (t_6e91f690) | `test_kanban_healer_owner_fault.py` | ours · cherry+ · churn 0 |
 | `a551a7d7c9` | t_6e91f690 (+2) #184 | healer: persist the evidence-gated owner-fault verdict at open (t_6e91f690) | `test_kanban_healer_owner_fault.py` | ours · cherry+ · churn 0 |
-| `fbf5150ac8` | t_3c111494 (+2) #183/#223 | feat(kanban): wire the deployer seat — VERDICT go hands off to ops, completion gates on mergedAt | `test_deployer_seat_chain.py` | ours · cherry+ · churn 25 |
-| `199d221218` | t_c026612c (+1) #178 | feat(dashboard): TCP_USER_TIMEOUT half-open reaper for dashboard legs (t_c026612c) (#178) | `_tcp_user_timeout_child.py`, `test_web_server_tcp_user_timeout.py` | ours · cherry+ · churn 112 |
+| `fbf5150ac8` | t_3c111494 (+2) #183/#223 | feat(kanban): wire the deployer seat — VERDICT go hands off to ops, completion gates on mergedAt | `test_deployer_seat_chain.py` | ours · cherry+ · churn 26 |
+| `199d221218` | t_c026612c (+1) #178 | feat(dashboard): TCP_USER_TIMEOUT half-open reaper for dashboard legs (t_c026612c) (#178) | `_tcp_user_timeout_child.py`, `test_web_server_tcp_user_timeout.py` | ours · cherry+ · churn 113 |
 | `c74a74a84e` | t_b670a34c (+1) #187 | feat(kanban): merge ready+review lanes into one priority queue; add review-lane park/dedup/escalation gates (t_b670a34c) | `test_kanban_host_cap.py`, `test_kanban_review_queue_merge.py` | ours · cherry+ · churn 18 |
 | `b04a948226` | t_1f2a243c (+2) #190 | feat(kanban): programmatic reviewer fan-out and code-only review auditor (t_1f2a243c) | `test_review_auditor.py`, `test_review_fanout.py` | ours · cherry+ · churn 0 |
 | `e5c5d3d641` | t_04714e3c #191 | feat(upstream): divergence ledger + CI guard + narrowed auto-merge | `test_upstream_divergence.py` | ours · cherry+ · churn 28 |
@@ -192,8 +194,8 @@ tally regenerates exactly.
 | `f6a0735770` | t_b8d85cb2 (+1) #240 | fix(browse): a store missing only session_model_usage stays browsable | untested | ours · cherry+ · churn 39 |
 | `d5f56abf05` | t_b8d85cb2 (+1) #240 | fix(persistence): answer the browse drift-gap probe at the assembly door | untested | ours · cherry+ · churn 39 |
 | `12401c7791` | t_fa5d1f82 #225 | perf(launch): stamp the venv once per boot instead of twice across a worker child (#225) | `test_check_runtime_launch_reuse.py`, `test_client_venv_direct_first.py` | ours · cherry+ · churn 25 |
-| `5ac23d9cd6` | t_3ed53b2b (+2) #255 | fix(kanban): back off the third dispatch after two owner-attach deaths on a card | `test_kanban_attach_backoff.py`, `test_kanban_healer.py` | ours · cherry+ · churn 20 |
-| `ea7a7c80d8` | t_08f15124 (+2) #259 | feat(kanban): release the active_pr hold by PR state; auto-route green PRs to review (t_08f15124) | `test_kanban_pr_hold.py` | ours · cherry+ · churn 18 |
+| `5ac23d9cd6` | t_3ed53b2b (+2) #255 | fix(kanban): back off the third dispatch after two owner-attach deaths on a card | `test_kanban_attach_backoff.py`, `test_kanban_healer.py` | ours · cherry+ · churn 21 |
+| `ea7a7c80d8` | t_08f15124 (+2) #259 | feat(kanban): release the active_pr hold by PR state; auto-route green PRs to review (t_08f15124) | `test_kanban_pr_hold.py` | ours · cherry+ · churn 19 |
 | `9c16c7e3a2` | t_58084f5a (+1) #260 | fix(kanban): label reviewer seats "oneshot" so session.create accepts them | `test_review_fanout.py` | ours · cherry+ · churn 0 |
 | `46147348c9` | t_3c111494 #261 | fix(kanban): balance the pr-merged GraphQL query; parse refusals classify bad_query | `test_kanban_pr_acceptance.py` | ours · cherry+ · churn 1 |
 | `a2ce0d29a7` | t_08f15124 (+2) #259 | fix(kanban): pr_hold escalation logs a refused block instead of swallowing it (t_08f15124) | untested | ours · cherry+ · churn 0 |
@@ -209,11 +211,11 @@ tally regenerates exactly.
 | `e7c9c68668` | t_15099569 #281 | fix(backup): sibling pre-update snapshots skip tombstoned profile homes (#281) | `test_backup_all_profiles.py` | ours · cherry+ · churn 36 |
 | `5339f24bf1` | t_3c31b07e (+1) #312 | fix(update): settle a guaranteed parked-branch SKIP before the heavy phases | `test_update_parked_branch_guard.py` | ours · cherry+ · churn 9 |
 | `5e29208ddd` | t_9dbdf1af (+2) #313 | fix(kanban): never gate a deployer-seat dispatch on the open PR it exists to merge | `test_deployer_seat_release.py` | ours · cherry+ · churn 5 |
-| `9922bed5ab` | t_9dbdf1af (+2) #313 | fix(kanban): auto-route books its synthesized run dispatcher-origin | `test_kanban_pr_hold.py` | ours · cherry+ · churn 18 |
+| `9922bed5ab` | t_9dbdf1af (+2) #313 | fix(kanban): auto-route books its synthesized run dispatcher-origin | `test_kanban_pr_hold.py` | ours · cherry+ · churn 19 |
 | `1e90305419` | t_bc8e2598 (+2) #316 | fix(gates): the ambient daemon reads GitHub via its gh login; unreadable reads name their cause (t_bc8e2598) | `test_deploy_pipeline_gates.py`, `test_kanban_pr_hold.py` | ours · cherry+ · churn 0 |
 | `5646ac5f99` | t_bc8e2598 (+2) #316 | fix(gates): clear the two judge findings on the gh-token fallback (t_bc8e2598) | `test_deploy_pipeline_gates.py` | ours · cherry+ · churn 0 |
 | `188b919c10` | t_d7366009 #317 | fix(kanban): hard deletes leave a durable audit row; dashboard DELETE enforces archive-first (t_d7366009) | `test_kanban_delete_audit.py`, `test_kanban_dashboard_plugin.py` | ours · cherry+ · churn 21 |
-| `66e8ff808f` | t_ef55bc22 #321 | fix(gateway): interrupt consent is real; unconfirmed profile acks exit 1 | `test_gateway_lifecycle_guards.py`, `test_gateway_multiplex_lifecycle.py`, +2 more | ours · cherry+ · churn 94 |
+| `66e8ff808f` | t_ef55bc22 #321 | fix(gateway): interrupt consent is real; unconfirmed profile acks exit 1 | `test_gateway_lifecycle_guards.py`, `test_gateway_multiplex_lifecycle.py`, +2 more | ours · cherry+ · churn 95 |
 | `89646a8e3e` | t_b32bfc4d #325 | feat(telemetry): declared long-polls record as stream aggregates, not slow requests (8959) | `test_perf_telemetry.py` | ours · cherry+ · churn 23 |
 | `9630e08d27` | t_defe0b51 (+1) #326 | profiles.list: serve rosters stale-while-revalidate; polls never wait on store walks | `test_profiles_list_cache.py`, `test_profile_roster_recompute_floor.py`, +1 more | ours · cherry+ · churn 0 |
 | `22f9606b28` | t_eb749f12 (+1) #329 | fix(sessions-search): root-walk waves must fetch the parent each walk is about to test | untested | ours · cherry+ · churn 22 |
@@ -229,10 +231,10 @@ tally regenerates exactly.
 | `145bac0f68` | t_15ff704c (+2) #355 | perf(sidebar): fold the session-list sidebar onto the shared bounded-staleness cache (t_15ff704c) | `test_profiles_sidebar_cache.py`, `test_profiles_sidebar_failed_load.py`, +1 more | ours · cherry+ · churn 15 |
 | `5734049a96` | t_38098310 (+1) #358 | perf(worker): stop the one-turn worker probing PM for an update it cannot owe (t_38098310) | `test_managed_worker_boot_timing.py`, `test_plugin_catalog.py`, +1 more | ours · cherry+ · churn 35 |
 | `e567342591` | t_6e458d8a (+1) #360 | fix(pm): a checkout that never had a dependency env now installs one on boot instead of walling | `test_early_recovery.py` | ours · cherry+ · churn 20 |
-| `59f19d1fd1` | t_50207eb5 #364 | feat(kanban): feature tag on cards, inherited on breakdown (t_50207eb5) | `test_kanban_feature_tag.py`, `test_kanban_tools.py` | ours · cherry+ · churn 34 |
+| `59f19d1fd1` | t_50207eb5 #364 | feat(kanban): feature tag on cards, inherited on breakdown (t_50207eb5) | `test_kanban_feature_tag.py`, `test_kanban_tools.py` | ours · cherry+ · churn 35 |
 | `3f3393b981` | t_d8d5889d (+1) #366 | perf(dashboard): the sidebar signs on the deltas gate, not the state.db stat (8915 v3, fourth surface) | `test_profiles_sidebar_shared_cache.py` | ours · cherry+ · churn 15 |
-| `cef5d08e5a` | t_5491f1b5 #371 | feat(kanban): file a changelog-entry card when a feature's last card closes | `test_kanban_changelog_prompt.py` | ours · cherry+ · churn 18 |
-| `4b149ca705` | t_23b58d2f (+2) #382/#411 | kanban: enforce the feature tag in link, fix slug-class wording, list by feature | `test_kanban_feature_tag.py`, `test_kanban_tools.py` | ours · cherry+ · churn 28 |
+| `cef5d08e5a` | t_5491f1b5 #371 | feat(kanban): file a changelog-entry card when a feature's last card closes | `test_kanban_changelog_prompt.py` | ours · cherry+ · churn 19 |
+| `4b149ca705` | t_23b58d2f (+2) #382/#411 | kanban: enforce the feature tag in link, fix slug-class wording, list by feature | `test_kanban_feature_tag.py`, `test_kanban_tools.py` | ours · cherry+ · churn 29 |
 | `35736bd6c9` | t_990f9134 (+1) #384 | t_990f9134: fold GET /api/profiles/projects/tree onto the shared session_list_cache | `test_profiles_projects_tree_shared_cache.py`, `test_profiles_sidebar_cache.py` | ours · cherry+ · churn 15 |
 | `b00b8e6ad7` | t_28a431d3 (+1) #386 | fix(venv_sync): the warm spare entry point is a one-turn worker too | `test_venv_sync_worker_launch.py` | ours · cherry+ · churn 15 |
 | `b9af4d6aa8` | t_2a9952c2 #390 | update: refuse a dirty checkout by default instead of autostashing (t_2a9952c2) | `test_update_refuses_dirty_checkout.py`, `test_update_target_identity.py` | ours · cherry+ · churn 29 |
@@ -273,7 +275,7 @@ tally regenerates exactly.
 | `cd80518655` | t_7c5ed02d #179 | gateway: never hold SessionStore._lock across routing persistence I/O | `test_secondary_route_fence_scope.py`, `test_session_store_lock_discipline.py` | ours · cherry+ · churn 157 |
 | `4dfc7be3ff` | t_7c5ed02d #179 | gateway: drop the +1 comment line in run_shutdown.py (FILE_LINES pin 2150) | untested | ours · cherry+ · churn 21 |
 | `f8200937e9` | t_7c5ed02d #195 | fix(gateway): bound the warm re-claim store lock with the runtime_busy deadline | `test_session_store_lock_discipline.py` | ours · cherry+ · churn 10 |
-| `842481cfba` | t_0deb97a1 (+1) #197 | feat(gateway): memory guard — measure the whole gateway cgroup, attribute per-PID, warn then contain (#197) | `test_memory_guard.py`, `test_memory_guard_e2e.py` | ours · cherry+ · churn 72 |
+| `842481cfba` | t_0deb97a1 (+1) #197 | feat(gateway): memory guard — measure the whole gateway cgroup, attribute per-PID, warn then contain (#197) | `test_memory_guard.py`, `test_memory_guard_e2e.py` | ours · cherry+ · churn 73 |
 | `95a8c80b35` | t_879893b0 (+1) #204 | fix(gateway): deliver the Stop latch to a settling managed worker handle | `test_park_stale_managed_interrupt.py` | ours · cherry+ · churn 10 |
 | `0fe70c9d87` | t_a37aa38f (+1) #205 | fix(health): two directives for pre-existing nmm debt surfaced by the gate base flip | untested | ours · cherry+ · churn 50 |
 | `8890abb5b3` | t_29986836 (+1) #229 | fix(gateway): fast-path routing publishes persist off SessionStore._lock (t_29986836) (#229) | `test_active_turn_recovery.py`, `test_session_store_lock_discipline.py` | ours · cherry+ · churn 55 |
@@ -287,7 +289,7 @@ tally regenerates exactly.
 | `8a4025e0f9` | t_ff7cda4b (+1) #289 | fix(telemetry): stamp api_server SSE frames at prepare, not after handler return | `test_perf_telemetry.py` | ours · cherry+ · churn 43 |
 | `75a20a4518` | t_ff9c6e49 #309 | feat(gateway): one-shot visible-silence floor for live-but-silent turns | `test_display_config.py`, `test_visible_silence_notice.py` | ours · cherry+ · churn 41 |
 | `92d0593fc5` | t_ff9c6e49 #309 | fix(gateway): silence floor must survive the real agent-binding order (review round 1) | `test_visible_silence_notice.py` | ours · cherry+ · churn 3 |
-| `8fc7326e65` | t_01d82e41 (+1) #304 | fix(matrix): scope the status-send drop to the lifecycle family (opt-in to deliver) (#304) | `test_matrix_non_conversational_status.py` | ours · cherry+ · churn 144 |
+| `8fc7326e65` | t_01d82e41 (+1) #304 | fix(matrix): scope the status-send drop to the lifecycle family (opt-in to deliver) (#304) | `test_matrix_non_conversational_status.py` | ours · cherry+ · churn 145 |
 | `96958e50a0` | t_8561ac10 #330 | fix(gateway): bot-relay verbs must accept the profile-routing envelope | `test_bot_relay_profile_envelope.py` | ours · cherry+ · churn 10 |
 | `202737d5a6` | t_4dfe2c3b (+2) #334 | fix(gateway): watcher re-offers the stuck-Stop park; re-drive gets a full settle grace | `test_stuck_stop_park_redrive.py` | ours · cherry+ · churn 19 |
 | `53e2d21512` | t_5d970881 #337 | api_server: carry the stored cwd on /api/sessions rows | `test_session_api.py` | ours · cherry+ · churn 22 |
@@ -296,7 +298,7 @@ tally regenerates exactly.
 | `754bc25bc7` | t_3ad993af (+2) #378 | gateway: dedupe the lock-release rationale comment in the watchdog fire path | untested | ours · cherry+ · churn 2 |
 | `bb3445f6af` | t_28a431d3 (+1) #386 | feat(workers): warm per-profile spares so a chat session starts from a ready process | `test_safe_worker_policy.py`, `test_warm_worker.py`, +1 more | ours · cherry+ · churn 50 |
 | `eb617be2d6` | t_28a431d3 (+1) #386 | fix(pool): drain a warm spare's stderr from birth; one handle per spare for life | `test_warm_worker_pool.py` | ours · cherry+ · churn 13 |
-| `0ad723d496` | t_28a431d3 (+1) #386 | feat(pool): follow the profile set between sweeps — create warms, delist drains | `test_warm_worker_pool.py` | ours · cherry+ · churn 40 |
+| `0ad723d496` | t_28a431d3 (+1) #386 | feat(pool): follow the profile set between sweeps — create warms, delist drains | `test_warm_worker_pool.py` | ours · cherry+ · churn 41 |
 | `f2b9742387` | t_28a431d3 (+1) #386 | refactor(warm): fold the prime into take; gate-compliant roots and CC target | untested | ours · cherry+ · churn 13 |
 | `28adb4feae` | t_28a431d3 (+1) #386 | feat(pool): log the take — the warm hand-off is an operator-visible event | untested | ours · cherry+ · churn 0 |
 | `3641d692d3` | t_28a431d3 (+1) #386 | feat(pool): name the silent refusals — the take gate now logs why it said no | untested | ours · cherry+ · churn 0 |
@@ -527,9 +529,9 @@ tally regenerates exactly.
 | --- | --- | --- | --- | --- |
 | `9e44fe81e4` | t_fa436d9a (+1) #238 | fix(persistence): dismiss cross-uid processes from the foreign-holder scan | `test_fts_holder_instance_scope.py`, `test_fts_runtime_rebuild.py`, +2 more | ours · cherry+ · churn 2 |
 | `1401ebbd87` | t_fa436d9a (+1) #238 | fix(persistence): judge the DAC holder-proof against the candidate's own uid | `test_fts_holder_instance_scope.py` | ours · cherry+ · churn 2 |
-| `6dbca48ee0` | t_2b57ec5f (+2) #283/#290 | perf(persistence): store each reasoning blob once — dedup the reasoning_content column at rest | `test_reasoning_dedup.py`, `test_reasoning_reclaim.py` | ours · cherry+ · churn 51 |
+| `6dbca48ee0` | t_2b57ec5f (+2) #283/#290 | perf(persistence): store each reasoning blob once — dedup the reasoning_content column at rest | `test_reasoning_dedup.py`, `test_reasoning_reclaim.py` | ours · cherry+ · churn 52 |
 | `ea25c013f0` | t_59d623e8 (+2) #285/#307 | perf(watcher): track the session projection with a trigger-maintained epoch | `maintenance.py`, `test_maintenance_contract.py`, +2 more | ours · cherry+ · churn 77 |
-| `201c60dedd` | t_2b57ec5f (+2) #283/#290 | fix(persistence): symmetrize the reasoning-encoding guards (review round 1) | `transcript_store.py`, `test_messages.py`, +2 more | ours · cherry+ · churn 26 |
+| `201c60dedd` | t_2b57ec5f (+2) #283/#290 | fix(persistence): symmetrize the reasoning-encoding guards (review round 1) | `transcript_store.py`, `test_messages.py`, +2 more | ours · cherry+ · churn 27 |
 | `1984f08a55` | t_eb749f12 (+1) #329 | fix(sessions-search): batch lineage reads and bound the call with a stated budget | `test_web_server_session_search.py`, `test_compression_chain_projection.py` | ours · cherry+ · churn 47 |
 | `432a7a534f` | t_247e4973 (+1) #332/#336 | perf(sessions): read a long lineage's newest page from its newest segments (8916) | `test_transcript_read_pool.py`, `test_lineage_latest_page_cost.py` | ours — verify: added path exists upstream (`persistence/sqlite/conversation/_store/lineage_tail.py`、`tests/hermes_cli/test_transcript_read_pool.py`、`tests/persistence_sqlite/conversation/test_lineage_latest_page_cost.py`); step walk must compare implementations · cherry+ · churn 34 |
 | `678e570cac` | t_5e5c073d (+2) #353/#359 | 8915 v3: per-profile deltas DB as stat gate (taps + holder ORDERING RULE + gateway read path) | `test_api_sessions_cache.py`, `test_profiles_sessions_list_cache.py`, +3 more | ours · cherry+ · churn 111 |
@@ -576,20 +578,20 @@ tally regenerates exactly.
 | `06d4fd164b` | t_3e32c67d (+2) #473/#80 | fix(cron): data-exempt the lifecycle guard on every block/prompt surface | `test_lifecycle_guard_data_argv.py` | ours · cherry+ · churn 12 |
 | `0b94c29709` | t_3d306600 (+2) #152 | perf(worker): defer process_registry import and recovery to first tool use | `test_process_recovery_first_use.py` | ours · cherry+ · churn 23 |
 | `271f16c2d9` | t_3d306600 (+2) #152 | refactor(process_registry): move first-use gate to the registration seam, back to line cap | `test_process_recovery_first_use.py` | ours · cherry+ · churn 14 |
-| `0f6c960639` | t_3d306600 (+2) #152 | fix(process_registry): a worker's first checkpoint write recovers before merging | `test_process_recovery_first_use.py` | ours · cherry+ · churn 3 |
+| `0f6c960639` | t_3d306600 (+2) #152 | fix(process_registry): a worker's first checkpoint write recovers before merging | `test_process_recovery_first_use.py` | ours · cherry+ · churn 4 |
 | `729c97fea1` | t_c9ddff52 (+2) #157 | gate: check script for approved pipeline-profile skill installs | `test_pipeline_skills_approved.py` | ours · cherry+ · churn 0 |
 | `8988f098f1` | t_13e098eb (+2) #162/#168 | perf(skills): bound skill-signature recompute with a cost-aware TTL cache | `test_skill_sig_cache.py`, `conftest.py`, +1 more | ours · cherry+ · churn 48 |
 | `49aa687451` | t_4bb51fc3 (+2) #176/#199 | fix(process): scope every gateway-cgroup background job and name memory-cap deaths (#176) | `resolution_allowlist.json`, `test_process_registry.py`, +1 more | ours · cherry+ · churn 23 |
 | `1f53ca99f3` | t_b670a34c (+1) #187 | fix(tools): pipeline-skills gate reads utf-8-sig (main@4bfd6f8f7f footgun red) | untested | ours · cherry+ · churn 0 |
 | `5bbbf9391e` | t_1f2a243c (+2) #190 | fix(tools): BOM-tolerant reads in check_pipeline_skills (utf-8-sig) | untested | ours · cherry+ · churn 0 |
-| `5c1bbba0d8` | t_a37aa38f (+1) #205 | chore(fork-sync): re-gate nudge for the upstream-touched body annotation | untested | ours · cherry+ · churn 0 |
+| `5c1bbba0d8` | t_a37aa38f (+1) #205 | chore(fork-sync): re-gate nudge for the upstream-touched body annotation | untested | ours · cherry+ · churn 1 |
 | `b9410a5202` | t_f96e9788 #227 | test(process-registry): make scope tests hermetic in gateway-cgroup sessions (t_f96e9788) (#227) | `test_process_registry.py` | ours · cherry+ · churn 4 |
 | `0e512f1fa8` | t_99531309 (+1) #254 | refactor(process-registry): drop the dead _stop_systemd_unit twin from the cgroup module | `tools.json` | ours · cherry+ · churn 0 |
 | `6831a1f90e` | t_8afb9945 #299 | fix(registry): serve expired tool-availability verdicts while refreshing in background | `test_check_fn_stale_serving.py`, `test_tool_defs_memo_availability.py` | ours · cherry+ · churn 7 |
 | `abb6c36a0b` | t_8afb9945 #299 | fix(registry): keep the refresh drainer alive when a probe raises BaseException | `test_check_fn_stale_serving.py`, `test_tool_defs_memo_availability.py` | ours · cherry+ · churn 7 |
 | `498f902658` | t_1da3efda (+2) #351 | fix(kanban): name the dispatcher fence instead of a false "task not found" (t_1da3efda) | `test_kanban_tools_fenced_board_arg.py` | ours · cherry+ · churn 5 |
 | `951ef3e6b5` | t_daf908d9 (+2) #354 | fix(kanban): a board-less miss names the board it actually searched (t_daf908d9) (#354) | `test_kanban_tools_board_none_miss_honest.py` | ours · cherry+ · churn 5 |
-| `910b53d9d8` | t_b0f28935 (+1) #473 | Gate fix: two sanctioned PLC0415 allowances + fork-sync verdict row (t_b0f28935 payload, t_3e32c67d) | untested | ours · cherry+ · churn 0 |
+| `910b53d9d8` | t_b0f28935 (+1) #473 | Gate fix: two sanctioned PLC0415 allowances + fork-sync verdict row (t_b0f28935 payload, t_3e32c67d) | untested | ours · cherry+ · churn 1 |
 | `53d7f778bd` | t_2c2682df #474 | fix(env): scrub TERMINAL_* launch residue by prefix, not by name list | `test_managed_worker_profile_env.py` | ours · cherry+ · churn 27 |
 
 ## agent (15 rows)
@@ -609,7 +611,7 @@ tally regenerates exactly.
 | `06dc3ead02` | t_3e32c67d (+2) #370/#473 | feat(perf): per-leg turn-build histograms (hermes_perf_turn_leg_seconds) | `test_turn_leg_wiring.py`, `test_turn_legs.py` | ours · cherry+ · churn 119 |
 | `76b1ddaa66` | t_62260c49 (+2) #374 | fix(worker): wait out a bounded 90s gateway restart before OwnerUnavailable | `test_worker_rpc_restart_patience.py` | ours · cherry+ · churn 9 |
 | `31bf6e0990` | t_596e11dc (+2) #473 | health(t_596e11dc): FILE_LINES allowance on agent/conversation_loop.py — merge advanced CI base to main@66239cfa36 (1972 lines); nmm lane had grown it to 1991, additive union 2010. Growth rides merged lanes, zero hand-written diff on this file; split takes its own card (precedent tui_gateway/methods_tools.py t_933652c3) | untested | ours · cherry+ · churn 18 |
-| `19d6b3853f` | t_48cfee67 #472 | feat(picker): report benched models in model.options via a breaker disk shadow (t_48cfee67) | `test_model_breaker.py`, `test_model_options_model_breaker.py` | ours · cherry+ · churn 129 |
+| `19d6b3853f` | t_48cfee67 #472 | feat(picker): report benched models in model.options via a breaker disk shadow (t_48cfee67) | `test_model_breaker.py`, `test_model_options_model_breaker.py` | ours · cherry+ · churn 130 |
 | `04365606c3` | t_48cfee67 #472 | fix(picker): response-path hardening + seam pin for the breaker bump (t_48cfee67) | `test_model_breaker.py` | ours · cherry+ · churn 24 |
 
 ## cron (12 rows)
@@ -670,7 +672,7 @@ tally regenerates exactly.
 | `daf75af0e1` | t_01ff1d9a #132 | feat(matrix): drop alphanumeric-free inbound in 1:1 agent rooms | `test_matrix_agent_echo_guard.py`, `test_matrix_requests_room_deafness.py` | ours · cherry+ · churn 28 |
 | `e3b74d7988` | t_0cec58f9 #213 | perf(memory): cache provider-dir verdicts on the module signature | `test_dir_verdict_cache.py` | ours · cherry+ · churn 7 |
 | `946b982013` | — | matrix: wake only on real mentions; @room is the sole broadcast | untested | ours · cherry+ · churn 22 |
-| `68730b474c` | t_2f2f190c #320 | feat(matrix): honour a human's 👍 — approval alias + opt-in reaction→message routing | `test_matrix_reaction_triggers.py` | ours · cherry+ · churn 24 |
+| `68730b474c` | t_2f2f190c #320 | feat(matrix): honour a human's 👍 — approval alias + opt-in reaction→message routing | `test_matrix_reaction_triggers.py` | ours · cherry+ · churn 25 |
 | `cf6d99ad6e` | t_5c67e78f (+1) #344 | Fix dead Matrix bare-mention resolver: call the real mautrix API | `test_bare_mention.py`, `test_matrix_client_surface.py` | ours · cherry+ · churn 22 |
 | `3e058429c7` | t_05dbe1d3 #357 | fix(matrix): hear the authority in script-rooted REQUESTS threads (t_05dbe1d3) | `test_matrix_requests_room_deafness.py` | ours · cherry+ · churn 22 |
 | `4315e82e16` | t_e50efda9 (+2) #372 | fix(matrix): stamp a warning reaction on dropped authority messages | untested | ours · cherry+ · churn 22 |
@@ -699,7 +701,7 @@ tally regenerates exactly.
 | `cb5f7cb339` | t_8afb9945 #299 | test(registry): await the drainer in the two remaining probe-count oracles | `test_tool_defs_memo_availability.py` | ours · cherry+ · churn 3 |
 | `d6d1e759ce` | t_371a504d (+2) #310 | test(process_registry): re-land the _startup_fast.project_root_str pin into the split-package conftest | `conftest.py` | ours · cherry+ · churn 0 |
 | `154c7ad5bc` | t_3e32c67d (+2) #436/#473 | test(kanban): declare the deliverable sentinel on the remaining fixture boards | `test_session_kanban.py`, `test_kanban_complete_parents_tool.py`, +6 more | ours · cherry+ · churn 6 |
-| `0f92c6f3bb` | t_3e32c67d (+2) #436/#473 | test(approval): warm the scanner before the linear-time pin | `test_approval_windows.py` | ours · cherry+ · churn 0 |
+| `0f92c6f3bb` | t_3e32c67d (+2) #436/#473 | test(approval): warm the scanner before the linear-time pin | `test_approval_windows.py` | ours · cherry+ · churn 1 |
 | `afb7817a04` | t_309a2a60 (+2) #473 | test(fork-sync t_309a2a60): complete the pr->systemd_scope seam retarget | `test_cpu_weight_scope.py` | ours · cherry+ · churn 0 |
 
 ## .upstream (7 rows)
@@ -718,13 +720,13 @@ tally regenerates exactly.
 
 | commit | card | what it changes | proof test | verdict |
 | --- | --- | --- | --- | --- |
-| `ec25880d61` | t_7370d17a (#77) | An inbound `@room` (`m.mentions.uses`) counts as a mention of this bot; `room_mention_wake` knob, default on | `test_matrix_mention.py` | ours · churn 28 |
-| `35859f1db1` | t_69607cbc (+2) #101 | docs(plugins): repoint hook-site table at the kanban_db_dispatch package (t_69607cbc) | untested | ours · cherry+ · churn 25 |
-| `294793cf23` | t_1522bc69 (+1) #156 | docs(skills): regenerate catalogs for the four review skills | untested | ours · cherry+ · churn 4 |
-| `979e35f564` | t_af0e689d (+1) #171 | feat(skills): add smoke-test-authoring optional skill with lint gate | `test_smoke_test_authoring_skill.py` | ours · cherry+ · churn 4 |
+| `ec25880d61` | t_7370d17a (#77) | An inbound `@room` (`m.mentions.uses`) counts as a mention of this bot; `room_mention_wake` knob, default on | `test_matrix_mention.py` | ours · churn 29 |
+| `35859f1db1` | t_69607cbc (+2) #101 | docs(plugins): repoint hook-site table at the kanban_db_dispatch package (t_69607cbc) | untested | ours · cherry+ · churn 26 |
+| `294793cf23` | t_1522bc69 (+1) #156 | docs(skills): regenerate catalogs for the four review skills | untested | ours · cherry+ · churn 6 |
+| `979e35f564` | t_af0e689d (+1) #171 | feat(skills): add smoke-test-authoring optional skill with lint gate | `test_smoke_test_authoring_skill.py` | ours · cherry+ · churn 6 |
 | `6890be7c58` | t_9adfb7c7 #257 | docs(skills): regenerate the four review pages and guard retired tags in the mirrors | `test_reviewer_seat_tags.py` | ours · cherry+ · churn 0 |
-| `87ac74a39c` | t_ff9c6e49 #309 | docs(gateway): document the visible-silence floor knob; wiring-pin test for the status lane | `test_visible_silence_notice.py` | ours · cherry+ · churn 48 |
-| `d65e18a47f` | t_28a431d3 (+1) #386 | test(warm): pin the warm take to the cold worker's exact frame grammar | `test_warm_worker.py` | ours · cherry+ · churn 40 |
+| `87ac74a39c` | t_ff9c6e49 #309 | docs(gateway): document the visible-silence floor knob; wiring-pin test for the status lane | `test_visible_silence_notice.py` | ours · cherry+ · churn 49 |
+| `d65e18a47f` | t_28a431d3 (+1) #386 | test(warm): pin the warm take to the cold worker's exact frame grammar | `test_warm_worker.py` | ours · cherry+ · churn 41 |
 
 ## .woodpecker (6 rows)
 
