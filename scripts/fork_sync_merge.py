@@ -63,6 +63,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -96,6 +97,14 @@ IDENTITY = ("ForkSync automation", "fork-sync@hermes.local")
 # wrapper; the default matches today's 60-minute wall.
 CI_STUCK_MINUTES_ENV = "HERMES_FORKSYNC_CI_STUCK_MINUTES"
 CI_STUCK_MINUTES_DEFAULT = 75
+
+# CI-less tips (card t_b91f4ddc): the fork left per-PR CI (t_7c616cfd). Woodpecker
+# SKIPS a commit whose tree has no `.woodpecker/`, so no build and no commit status
+# can ever post at such a tip — the no-build clock would otherwise card that silence
+# every hour. Two signals answer "CI-less": the board's `kanban.pr_hold.no_ci_repos`
+# list (read from the base-home config) and the tip tree itself. A tip that neither
+# signal marks keeps the 163-shaped-hole detection byte-for-byte.
+CI_LESS_FORK_REPO = "elight/hermes-agent"  # repo identity when fork_url is a local path
 
 
 class Exit(IntEnum):
@@ -580,6 +589,154 @@ def _gh_committer_age_minutes(sha: str) -> float | None:
     return _iso_age_minutes(date)
 
 
+def _yaml_value(value: str) -> str:
+    """Value text before a YAML line comment; these entries carry no quoting tricks."""
+    quote = ""
+    for index, char in enumerate(value):
+        if char in "'\"":
+            quote = char if quote != char else ""
+        elif char == "#" and not quote and index and value[index - 1] == " ":
+            return value[:index]
+    return value
+
+
+def _yaml_key_value(line: str) -> tuple[int, str, str] | None:
+    """``(indent, key, value)`` for a mapping line; None for blank/comment/list lines."""
+    text = line.rstrip("\r\n")
+    stripped = text.lstrip(" ")
+    if not stripped or stripped.startswith(("#", "-")):
+        return None
+    key, sep, rest = stripped.partition(":")
+    if not sep:
+        return None
+    return len(text) - len(stripped), key.strip(), _yaml_value(rest)
+
+
+def _yaml_root(lines: list[str], key: str) -> tuple[int, int, str] | None:
+    for index, line in enumerate(lines):
+        found = _yaml_key_value(line)
+        if found is None:
+            continue
+        indent, name, value = found
+        if indent == 0 and name == key:
+            return index, indent, value
+    return None
+
+
+def _yaml_child(lines: list[str], start: int, parent_indent: int,
+                key: str) -> tuple[int, int, str] | None:
+    """First ``key:`` mapping line inside the parent block; None at the block's end."""
+    for index in range(start + 1, len(lines)):
+        found = _yaml_key_value(lines[index])
+        if found is None:
+            continue
+        indent, name, value = found
+        if indent <= parent_indent:
+            return None
+        if name == key:
+            return index, indent, value
+    return None
+
+
+def _yaml_scalars(lines: list[str], index: int, key_indent: int,
+                  inline: str) -> list[str]:
+    """Items of ``key: [a, b]`` or of the ``- item`` sequence body that follows it.
+
+    Both writers render this list: PyYAML indents items under the key, while the
+    named-profile shape dedents them to the key's own indent. Accept both.
+    """
+    rest = inline.strip()
+    if rest.startswith("["):
+        body = rest[1:rest.find("]")] if "]" in rest else rest[1:]
+        return [part.strip() for part in body.split(",") if part.strip()]
+    items: list[str] = []
+    for raw in lines[index + 1:]:
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        if not stripped.startswith("-") or indent < key_indent:
+            break
+        items.append(stripped[1:].strip())
+    return items
+
+
+def _base_home_root() -> Path:
+    """The base home even when HERMES_HOME names a profile (reviewer_roles rule)."""
+    native = Path.home() / ".hermes"
+    raw = os.environ.get("HERMES_HOME", "").strip()
+    if not raw:
+        return native
+    env_path = Path(raw).expanduser()
+    try:
+        env_path.resolve().relative_to(native.resolve())
+    except (OSError, ValueError):
+        if env_path.parent.name == "profiles":
+            return env_path.parent.parent
+        return env_path
+    return native
+
+
+def _no_ci_repos_set() -> frozenset[str]:
+    """``kanban.pr_hold.no_ci_repos`` from the base-home config; empty when absent."""
+    try:
+        text = (_base_home_root() / "config.yaml").read_text(
+            encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return frozenset()
+    lines = text.splitlines()
+    root = _yaml_root(lines, "kanban")
+    if root is None:
+        return frozenset()
+    pr_hold = _yaml_child(lines, root[0], root[1], "pr_hold")
+    if pr_hold is None:
+        return frozenset()
+    repos = _yaml_child(lines, pr_hold[0], pr_hold[1], "no_ci_repos")
+    if repos is None:
+        return frozenset()
+    found = _yaml_scalars(lines, repos[0], repos[1], repos[2])
+    out: set[str] = set()
+    for item in found:
+        slug = _yaml_value(item).strip().strip("'\"")
+        if slug:
+            out.add(slug.lower())
+    return frozenset(out)
+
+
+def _repo_identity(fork_url: str) -> str:
+    """``owner/repo`` for a github.com URL; the house default for a local path."""
+    match = re.search(r"github\.com[:/]+([^/\s]+)/([^/\s]+)$",
+                      fork_url.strip().rstrip("/"))
+    if match is None:
+        return CI_LESS_FORK_REPO
+    name = match.group(2).removesuffix(".git")
+    return f"{match.group(1)}/{name}".lower()
+
+
+def _gh_tree_has_woodpecker(repo: str, sha: str) -> bool | None:
+    """True/False when GitHub answers for the exact tip tree; None when unreadable."""
+    proc = subprocess.run(
+        ["gh", "api", f"repos/{repo}/contents/.woodpecker?ref={sha}"],
+        capture_output=True, text=True, timeout=CARD_TIMEOUT_S, check=False,
+    )
+    if proc.returncode == 0:
+        return True
+    detail = f"{proc.stderr or ''}\n{proc.stdout or ''}".lower()
+    if "404" in detail or "not found" in detail:
+        return False
+    return None
+
+
+def _ci_less_reason(cfg: Config, target_sha: str) -> str | None:
+    """Which signal marks this tip CI-less (``config``/``tree``); None when neither."""
+    repo = _repo_identity(cfg.fork_url)
+    if repo in _no_ci_repos_set():
+        return "config"
+    if _gh_tree_has_woodpecker(repo, target_sha) is False:
+        return "tree"
+    return None
+
+
 def _stuck_threshold_minutes() -> int:
     """Pending-age threshold, env-tunable so it tracks the repo timeout."""
     raw = os.environ.get(CI_STUCK_MINUTES_ENV, "").strip()
@@ -642,6 +799,14 @@ def cmd_check_ci(git: Git, cfg: Config) -> Exit:
         )
         log("ci_failed", target=target_sha[:10], contexts=len(failing))
         return Exit.CI_FAILED
+    # A CI-less tip can never post a verdict (t_b91f4ddc): Woodpecker skips a
+    # commit whose tree has no .woodpecker/, so the absence is health, not the
+    # 163-shaped hole. Stay silent; real CI tips keep both escalation paths below.
+    ci_less = _ci_less_reason(cfg, target_sha)
+    if ci_less is not None:
+        log("ci_ok_or_pending", target=target_sha[:10],
+            state=str(status.get("state", "unknown")), no_ci=ci_less)
+        return Exit.OK
     # The gate did not fail — but did it decide? For a week the 60-minute
     # workflow kill left the nmm-suite context pending forever and every
     # hourly tick booked that silence as ci_ok_or_pending (t_47075c94).
