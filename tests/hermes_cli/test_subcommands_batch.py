@@ -36,13 +36,14 @@ def test_config_get_unset_subcommands_parse():
     build_config_parser(sub, cmd_config=handler)
 
     ns = parser.parse_args(["config", "get", "terminal.backend", "--json"])
-    assert ns.func is handler
+    # The func is the R3 lane wrapper around the handler (agent_lane.guarded_install_verb).
+    assert ns.func.__wrapped__ is handler
     assert ns.config_command == "get"
     assert ns.key == "terminal.backend"
     assert ns.json is True
 
     ns = parser.parse_args(["config", "unset", "terminal.backend"])
-    assert ns.func is handler
+    assert ns.func.__wrapped__ is handler
     assert ns.config_command == "unset"
     assert ns.key == "terminal.backend"
 

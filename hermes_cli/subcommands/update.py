@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Callable
 
+from hermes_cli.agent_lane import guarded_install_verb, mutates_update
+
 
 def build_update_parser(subparsers, *, cmd_update: Callable) -> None:
     """Attach the ``update`` subcommand to ``subparsers``."""
@@ -117,4 +119,4 @@ def build_update_parser(subparsers, *, cmd_update: Callable) -> None:
         help="Update code and dependencies but defer the fleet restart. Use for updates "
              "running inside a gateway cgroup, then restart gateways separately.",
     )
-    update_parser.set_defaults(func=cmd_update)
+    update_parser.set_defaults(func=guarded_install_verb("hermes update", mutates_update)(cmd_update))
