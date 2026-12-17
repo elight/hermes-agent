@@ -62,7 +62,7 @@ def captured_ticks(monkeypatch):
         mgr._hooks = saved
 
 def test_active_tick_fires_hook_with_outcome_ok(
-    kanban_home, all_assignees_spawnable, captured_ticks,
+    kanban_home, hermetic_pm_store, all_assignees_spawnable, captured_ticks,
 ):
     """A tick that spawns a worker fires the hook with outcome='ok'."""
     conn = kbc.connect()
@@ -78,7 +78,7 @@ def test_active_tick_fires_hook_with_outcome_ok(
     result = ok_events[-1]["result"]
     assert any(row[0] == tid for row in result.spawned)
 
-def test_tick_hook_fires_after_dispatch_lock_released(kanban_home):
+def test_tick_hook_fires_after_dispatch_lock_released(kanban_home, hermetic_pm_store):
     """The #56066 sweeper finding, as a contract: subscribers run OUTSIDE
     the single-writer critical section. From the callback, acquiring the
     board's dispatch lock must succeed — flock conflicts across file
@@ -104,7 +104,7 @@ def test_tick_hook_fires_after_dispatch_lock_released(kanban_home):
         mgr._hooks = saved
     assert acquired == [True]
 
-def test_misbehaving_subscriber_does_not_break_dispatcher(kanban_home):
+def test_misbehaving_subscriber_does_not_break_dispatcher(kanban_home, hermetic_pm_store):
     """A hook callback that raises must not break the dispatch tick."""
     mgr = _live_plugin_manager()
     saved = {k: list(v) for k, v in mgr._hooks.items()}

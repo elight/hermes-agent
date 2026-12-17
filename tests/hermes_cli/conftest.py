@@ -22,6 +22,35 @@ def all_assignees_spawnable(monkeypatch):
 
 
 @pytest.fixture
+def hermetic_pm_store(tmp_path, monkeypatch):
+    """Anchor the PM store root in this test's temp dir, away from the checkout.
+
+    The plugin manager lazy-discovers on the first hook delivery (``plugins
+    .has_hook`` → ``_delivery_manager`` → ``discover_and_load``). Discovery
+    resolves the PM declaration-cache store root from the CHECKOUT's own
+    location (``pm.paths.repo_root`` → ``writable_store_root``, which stats a
+    ``manifest.json`` beside each candidate root). When the checkout sits
+    inside the real ``~/.hermes`` (a kanban workspace or ``~/.hermes`` clone)
+    and the process's real ``$HOME`` is a live production home, those probes
+    trip the ``home_io_guard`` ("TEST BUG: file I/O against the REAL hermes
+    home: …/manifest.json"); ``kanban_db._kanban_observer_consumed`` swallows
+    the raise as "no subscriber", the ``on_kanban_dispatch_tick`` hook never
+    fires, and hook-observing tests go red on host state, not on the diff
+    (t_e7661b06).
+
+    ``HERMES_RUNTIME_DIR`` is PM's documented store override:
+    ``pm.environments.store_root`` returns it BEFORE any manifest/stamp
+    probe, so discovery stays real (it loads zero plugins from the isolated
+    ``HERMES_HOME``) while its on-disk cache lands in the temp dir. The test
+    moves the store root; it does not skip discovery.
+    """
+    runtime = tmp_path / "pm-runtime"
+    runtime.mkdir()
+    monkeypatch.setenv("HERMES_RUNTIME_DIR", str(runtime))
+    return runtime
+
+
+@pytest.fixture
 def dispatch_baseline_env(monkeypatch):
     """Put the ambient environment in the shape a fresh dispatcher shell has.
 
