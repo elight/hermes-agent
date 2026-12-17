@@ -17,7 +17,7 @@ import threading
 import time
 import uuid
 from abc import ABC, abstractmethod
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Callable, Iterable
 
@@ -598,6 +598,11 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         def _kill_and_join():
             self._kill_process(proc)
             drain_thread.join(timeout=2)
+            # Belt against zombie leaks: the killer reaps its own child on every
+            # path, but a poll here means any future early-return inside it
+            # cannot leave an exited child ``Z (zombie)`` under this process.
+            with suppress(OSError):
+                proc.poll()
 
         try:
             # Poll every 2 ms for the first 50 ms, then back off toward 200 ms: an exponential
