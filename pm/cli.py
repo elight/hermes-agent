@@ -915,9 +915,16 @@ def cmd_status(args) -> int:
 
 def cmd_repair(args) -> int:
     from hermes_cli._early_recovery import recover_if_needed
+    from pm.environments import install_state_dir
     from pm.paths import repo_root
 
-    if not recover_if_needed(repo_root(), explicit=True):
+    root = repo_root()
+    # Which install this command is about, said before it claims anything: a box with
+    # several checkouts has one dependency environment each, and a repaired one says
+    # nothing about the one that was actually broken.
+    print(f"repairing the dependency environment of {root} (state: {install_state_dir(root)})",
+          file=sys.stderr)
+    if not recover_if_needed(root, explicit=True):
         return 1
     print("Restart Hermes to use the repaired dependency environment.")
     return 0
