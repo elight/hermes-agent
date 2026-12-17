@@ -766,7 +766,11 @@ class AuthorityConnection:
                 await asyncio.to_thread(refresh_profile_hooks, policy)
                 if opening is not None:
                     opening.fire(policy, live.route)
-                info = await snapshot_info(self.authority, snapshot.handle.ref)
+                # ``omit_inventory``: a machine dispatcher that discards the resume reply (the
+                # Kanban handoff) never reads this inventory, so it skips the tool-registry
+                # recompute and skills scan instead of paying them on the dispatch RPC.
+                if not params.get('omit_inventory'):
+                    info = await snapshot_info(self.authority, snapshot.handle.ref)
         finally:
             if opening is not None:  # not fired (a refusal, a messaging lane, a history mount): nothing waits
                 opening.release()
