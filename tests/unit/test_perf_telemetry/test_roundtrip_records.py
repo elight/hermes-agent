@@ -1004,16 +1004,17 @@ def test_pool_lane_reply_is_not_double_recorded(capture):
 
 
 @pytest.fixture
-def perf_identity(monkeypatch):
-    """Boot the process identity from argv for one test.
+def perf_identity(monkeypatch, tmp_path):
+    """Boot the process identity from a cgroup placement for one test.
 
-    argv is the ONLY identity source (t_e6042319 decision A); GATEWAY_ARGV/SERVE_ARGV
-    (metrics section below) are pinned from live /proc cmdline reads of the two units.
-    ``reset()`` drops the memoized identity so the swapped argv re-resolves; teardown
-    resets again so the memo never leaks into the next test."""
+    The kernel's placement is the ONLY identity source (t_e6042319 decision A,
+    completed by t_3fe745ab); _GATEWAY_CGROUP/_SERVE_CGROUP are pinned from live
+    /proc/<MainPID>/cgroup reads of the two units. ``reset()`` drops the memoized
+    identity so the swapped placement re-resolves; teardown resets again so the
+    memo never leaks into the next test."""
 
-    def _boot(argv):
-        monkeypatch.setattr(perf_metrics.sys, "argv", list(argv))
+    def _boot(cgroup_line):
+        _set_cgroup(monkeypatch, tmp_path, cgroup_line)
         perf_metrics.reset()
 
     yield _boot
@@ -1022,7 +1023,7 @@ def perf_identity(monkeypatch):
 
 def test_records_land_in_their_own_file_with_logfmt_fields(tmp_path, monkeypatch,
                                                            perf_identity):
-    perf_identity(GATEWAY_ARGV)  # the gateway daemon writes perf-telemetry.gateway.log
+    perf_identity(_GATEWAY_CGROUP)  # the gateway daemon writes perf-telemetry.gateway.log
     monkeypatch.setattr(perf_telemetry, "ENABLED", True)
     monkeypatch.setattr(perf_telemetry, "_installed", False)
     root_level = logging.getLogger().level
@@ -1049,14 +1050,14 @@ def test_records_land_in_their_own_file_with_logfmt_fields(tmp_path, monkeypatch
 def test_raw_log_file_name_follows_the_daemon_identity(tmp_path, monkeypatch, perf_identity):
     """One raw file per monitored daemon, named by its identity (t_6dc30213).
 
-    The serve argv is the DASHBOARD subcommand — the naming trap (the unit is
+    The serve unit runs the DASHBOARD subcommand — the naming trap (the unit is
     hermes-serve.service, the argv says dashboard) pinned for the identity map is
     pinned again here on the file-name side."""
-    for argv, name in ((GATEWAY_ARGV, "perf-telemetry.gateway.log"),
-                       (SERVE_ARGV, "perf-telemetry.serve.log")):
+    for cgroup_line, name in ((_GATEWAY_CGROUP, "perf-telemetry.gateway.log"),
+                              (_SERVE_CGROUP, "perf-telemetry.serve.log")):
         log_dir = tmp_path / name
         monkeypatch.setattr(perf_telemetry, "_installed", False)
-        perf_identity(argv)
+        perf_identity(cgroup_line)
         assert perf_telemetry.install(log_dir=log_dir) is True
         assert sorted(p.name for p in log_dir.iterdir()) == [name]
 
@@ -1067,7 +1068,7 @@ def test_non_daemon_process_gets_no_raw_writer(tmp_path, monkeypatch, perf_ident
     writer even with it ON. This ends the per-profile perf-file growth (measured 251 MB
     across 38 files on a 97%-full root) — local sidecar/CLI-probe diaries were accepted
     losses with the ruling."""
-    perf_identity(["hermes", "kanban", "watch"])
+    perf_identity(_WORKER_CGROUP)
     monkeypatch.setattr(perf_telemetry, "ENABLED", True)
     monkeypatch.setattr(perf_telemetry, "_installed", False)
     assert perf_telemetry.install(log_dir=tmp_path) is False
@@ -1081,7 +1082,8 @@ def test_non_daemon_default_log_dir_is_never_created(tmp_path, monkeypatch, perf
     """The identity gate sits ABOVE the directory mkdir: identity None must not even
     create ``<home>/logs`` — the growth was whole per-profile logs dirs filling with
     perf files."""
-    perf_identity(["hermes", "--version"])
+    # a one-shot CLI run from a shell: session scope, no monitored unit
+    perf_identity("0::/user.slice/user-1000.slice/user@1000.service/session-1.scope")
     import hermes_logging
 
     monkeypatch.setattr(hermes_logging, "get_hermes_home", lambda: tmp_path)
@@ -1120,8 +1122,8 @@ def routed_logging(tmp_path, monkeypatch):
     monkeypatch.setattr(perf_telemetry, "ENABLED", True)
     monkeypatch.setattr(perf_telemetry, "_installed", False)
     # The multiplexer scenario is the gateway unit; the raw file name follows the
-    # identity (t_6dc30213), so boot it from the gateway argv (reset re-resolves).
-    monkeypatch.setattr(perf_metrics.sys, "argv", list(GATEWAY_ARGV))
+    # identity (t_6dc30213), so boot it from the gateway placement (reset re-resolves).
+    _set_cgroup(monkeypatch, tmp_path, _GATEWAY_CGROUP)
     perf_metrics.reset()
     hermes_logging.setup_logging(hermes_home=main_home)
     telemetry = logging.getLogger(perf_telemetry.TELEMETRY_LOGGER_NAME)
@@ -1285,26 +1287,41 @@ def test_default_install_pins_the_daemon_home_not_the_routing_override(routed_lo
 # card t_dae96861); the op cap is 500 with the tail folded into "unmatched"; the
 # textfile lands atomically in the collector dir.
 
-# Identity source of truth: the argv tails measured LIVE 2026-12-11 from
-# /proc/<MainPID>/cmdline of the two user units (argv[1:] is exactly the subcommand
-# tail after the launcher program — hermes boots as `python -I -c <bootstrap> …`).
-# Pinned by test: if a unit's ExecStart shape changes, the identity map must change
-# with it; that is what keeps the writer gate honest.
-GATEWAY_ARGV = ["hermes", "gateway", "run"]
-SERVE_ARGV = ["hermes", "dashboard", "--skip-build", "--no-open", "--host", "0.0.0.0",
-              "--port", "9119"]
+# Identity source of truth: the kernel's cgroup PLACEMENT of the process, measured
+# LIVE 2026-12-17 from /proc/<MainPID>/cgroup of the two user units.
+# The argv subcommand tail was the old source (t_e6042319) — a leaky proxy: every
+# process running `hermes dashboard` declares it, which is how the hermes-test rig
+# (hermes-test-serve.service, `dashboard --isolated`, up 1.5 days) won the serve
+# lane lock and starved the production daemon's whole registry out of Prometheus
+# (t_3fe745ab). Placement is per-unit and unforgeable; pinned by test: if a unit's
+# name changes, the _MONITORED_UNITS map in perf_metrics must change with it.
+_GATEWAY_CGROUP = ("0::/user.slice/user-1000.slice/user@1000.service/app.slice/"
+                   "hermes-gateway.service")
+_SERVE_CGROUP = ("0::/user.slice/user-1000.slice/user@1000.service/app.slice/"
+                 "hermes-serve.service")
+# The rig that starved the lane and a kanban worker scope: both must get NO identity
+# (the rig's own regression lives in test_process_identity.py, the topic file).
+_WORKER_CGROUP = ("0::/user.slice/user-1000.slice/user@1000.service/app.slice/"
+                  "hermes-worker-session-g3949064-s-05bca5a5b28b.scope")
+
+
+def _set_cgroup(monkeypatch, tmp_path, line):
+    """Point the identity read at one fixture cgroup file (seam: ``_CGROUP_PATH``)."""
+    path = tmp_path / "cgroup.txt"
+    path.write_text(line + "\n", encoding="utf-8")
+    monkeypatch.setattr(perf_metrics, "_CGROUP_PATH", str(path))
 
 # The identity the `metrics` fixture boots every test under (fixture docstring).
 _FIXTURE_PROC = "gateway"
 
 
 @pytest.fixture
-def metrics(monkeypatch):
+def metrics(monkeypatch, tmp_path):
     """Fresh registry per test, writer thread suppressed (exposition is tested through
     explicit ``write_textfile`` calls; the live thread gets its own pinned test).
-    Default identity: the gateway unit's argv, so every rendered series carries
-    proc="gateway" — tests wanting serve/none swap ``sys.argv`` themselves."""
-    monkeypatch.setattr(perf_metrics.sys, "argv", list(GATEWAY_ARGV))
+    Default identity: the gateway UNIT's placement, so every rendered series carries
+    proc="gateway" — tests wanting serve/none swap the cgroup file themselves."""
+    _set_cgroup(monkeypatch, tmp_path, _GATEWAY_CGROUP)
     perf_metrics.reset()
     monkeypatch.setattr(perf_metrics, "_writer_started", True)
     yield perf_metrics
@@ -1508,7 +1525,7 @@ def test_textfile_default_path_lands_in_the_collector_dir(metrics, tmp_path, mon
     # The collector-directory convention (node_exporter's textfile dir under $HOME), with
     # no env knob: a retarget for tests is a module-attribute patch, not a deployment
     # knob. The FILE is per identity (t_e6042319): gateway here, serve under the serve
-    # unit's argv — one daemon can never overwrite the other's export.
+    # unit's placement — one daemon can never overwrite the other's export.
     monkeypatch.setattr(perf_metrics, "_OUT_DEFAULT", str(tmp_path / "collector" / "hermes-perf.prom"))
     metrics.observe(kind="event-count", proto="stdio", surface="s", op="ev")
     assert metrics.write_textfile() is True
@@ -1516,9 +1533,9 @@ def test_textfile_default_path_lands_in_the_collector_dir(metrics, tmp_path, mon
             f'proc="{_FIXTURE_PROC}"}} 1') in \
         (tmp_path / "collector" / "hermes-perf-gateway.prom").read_text(encoding="utf-8")
     # fresh process booting as SERVE: reset drops the memoized identity, the serve
-    # unit's argv re-resolves it — the filename follows the identity.
+    # unit's placement re-resolves it — the filename follows the identity.
     metrics.reset()
-    monkeypatch.setattr(perf_metrics.sys, "argv", list(SERVE_ARGV))
+    _set_cgroup(monkeypatch, tmp_path, _SERVE_CGROUP)
     assert metrics.out_path().name == "hermes-perf-serve.prom"
 
 
@@ -1601,24 +1618,10 @@ def test_metrics_module_carries_no_knob_read():
 # exclusive flock. On every daemon restart the flock winner decided which process's
 # ENTIRE registry Prometheus saw; the loser kept serving real traffic that stayed
 # invisible for hours (three blackout windows, 194+137+75 minutes in one day). The
-# three tests below are the acceptance set from the card's RCA: (1) both registries
-# export under ANY lock interleaving, (2) the client_golang pair-uniqueness invariant
-# across the two files, (3) non-daemon identities never write + boot-sweep semantics.
-
-def test_process_identity_is_the_argv_subcommand_token():
-    # PE decision A constraint (1): identity derived ONLY from the argv subcommand
-    # token, pinned against BOTH real units' ExecStart (GATEWAY_ARGV/SERVE_ARGV above,
-    # measured from /proc). Fail-closed: every other shape -> None -> never a writer.
-    assert perf_metrics.process_identity(GATEWAY_ARGV) == "gateway"
-    assert perf_metrics.process_identity(SERVE_ARGV) == "serve"  # dashboard subcommand!
-    for argv in (["hermes"],                                        # bare REPL/unknown
-                 ["hermes", "-p", "code-monkey", "ask", "go"],      # kanban worker
-                 ["hermes", "worker", "--run-id", "7"],             # dispatched worker
-                 ["hermes", "doctor"], ["hermes", "update"],        # one-shot CLIs
-                 ["hermes", "restart", "gateway"],                  # NAMES gateway, isn't it
-                 ["hermes", "gateway", "status"],                   # not `gateway run`
-                 ["hermes", "serve"]):                              # unit runs `dashboard`!
-        assert perf_metrics.process_identity(argv) is None, argv
+# acceptance set below: (1) both registries export under ANY lock interleaving,
+# (2) the client_golang pair-uniqueness invariant across the two files, (3)
+# non-daemon identities never write + boot-sweep semantics. The identity source
+# itself (cgroup placement, t_3fe745ab) lives in test_process_identity.py.
 
 
 @pytest.mark.skipif(perf_metrics.fcntl is None, reason="POSIX flock semantics")
@@ -1630,12 +1633,12 @@ def test_both_registries_export_under_any_lock_interleaving(metrics, tmp_path, m
     collector = tmp_path / "collector"
     monkeypatch.setattr(perf_metrics, "_OUT_DEFAULT", str(collector / "hermes-perf.prom"))
 
-    # (a) export phase: gateway generation renders (fixture argv = gateway)...
+    # (a) export phase: gateway generation renders (fixture placement = gateway)...
     metrics.observe(kind="request", proto="http", surface="dashboard",
                     op="/api/plugins/kanban/next", ms=5.0, status="ok")
     assert metrics.write_textfile() is True
     # ...then a SERVE generation (fresh process => fresh registry) renders the SAME op.
-    monkeypatch.setattr(perf_metrics.sys, "argv", list(SERVE_ARGV))
+    _set_cgroup(monkeypatch, tmp_path, _SERVE_CGROUP)
     metrics.reset()
     metrics.observe(kind="request", proto="http", surface="dashboard",
                     op="/api/plugins/kanban/next", ms=5.0, status="ok")
@@ -1651,14 +1654,14 @@ def test_both_registries_export_under_any_lock_interleaving(metrics, tmp_path, m
     # made exactly this impossible, and that was the blackout. A second gateway or
     # serve process still cannot take over a live file (one writer per file stays).
     metrics.reset()
-    monkeypatch.setattr(perf_metrics.sys, "argv", list(GATEWAY_ARGV))
+    _set_cgroup(monkeypatch, tmp_path, _GATEWAY_CGROUP)
     assert metrics._acquire_writer_lock() is True
     gw_fd = metrics._lock_handle         # gateway's lock fd: kept open below, alive
     assert hasattr(gw_fd, "close")       # real handle (this test is POSIX-only above)
     metrics._lock_handle = None          # (each fresh daemon starts these clean:)
     metrics._PROC = None
     metrics._proc_resolved = False
-    monkeypatch.setattr(perf_metrics.sys, "argv", list(SERVE_ARGV))
+    _set_cgroup(monkeypatch, tmp_path, _SERVE_CGROUP)
     assert metrics._acquire_writer_lock() is True   # serve's OWN lock, holder alive
     second_serve_fd = metrics._lock_handle
     metrics._lock_handle = None
@@ -1676,8 +1679,8 @@ def test_no_metric_labels_pair_repeats_across_the_two_files(metrics, tmp_path, m
     # every pair unique across files — enforced by this test, not by the retired flock.
     collector = tmp_path / "collector"
     monkeypatch.setattr(perf_metrics, "_OUT_DEFAULT", str(collector / "hermes-perf.prom"))
-    for argv in (GATEWAY_ARGV, SERVE_ARGV):
-        monkeypatch.setattr(perf_metrics.sys, "argv", list(argv))
+    for line in (_GATEWAY_CGROUP, _SERVE_CGROUP):
+        _set_cgroup(monkeypatch, tmp_path, line)
         metrics.reset()
         metrics.observe(kind="request", proto="http", surface="dashboard",
                         op="/api/plugins/kanban/next", ms=5.0, status="ok")
@@ -1699,9 +1702,9 @@ def test_no_metric_labels_pair_repeats_across_the_two_files(metrics, tmp_path, m
 @pytest.mark.skipif(perf_metrics.fcntl is None, reason="POSIX flock semantics")
 def test_non_daemon_never_writes_and_boot_sweep_respects_flock(metrics, tmp_path, monkeypatch):
     # (a) PE constraint A(2): a process with identity None (here: a kanban worker's
-    # argv) never starts the writer thread — closes the latent hijack where any
+    # placement) never starts the writer thread — closes the latent hijack where any
     # short-lived Hermes process could win the OLD global lock and export nothing.
-    monkeypatch.setattr(perf_metrics.sys, "argv", ["hermes", "-p", "code-monkey", "ask", "go"])
+    _set_cgroup(monkeypatch, tmp_path, _WORKER_CGROUP)
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)  # harness suppresses anyway
     metrics.reset()
     assert perf_metrics.start_writer() is False
@@ -1725,7 +1728,7 @@ def test_non_daemon_never_writes_and_boot_sweep_respects_flock(metrics, tmp_path
         perf_metrics.fcntl.flock(live_lock.fileno(),
                                  perf_metrics.fcntl.LOCK_EX | perf_metrics.fcntl.LOCK_NB)
         monkeypatch.setattr(perf_metrics, "_OUT_DEFAULT", str(collector / "hermes-perf.prom"))
-        monkeypatch.setattr(perf_metrics.sys, "argv", list(GATEWAY_ARGV))
+        _set_cgroup(monkeypatch, tmp_path, _GATEWAY_CGROUP)
         assert metrics._sweep_stale_files() == 2  # legacy + crashed residue
         assert not legacy.exists()
         assert not residue.exists()               # own dead generation's file too
