@@ -506,7 +506,18 @@ def _launcher_script(name: str, repo_root: Path, dependencies: Path | None) -> s
         "if sys.argv[1:2] == ['--print-runtime-command']:\n"
         "    sys.dont_write_bytecode = True\n"
         "    from pathlib import Path\n"
+        # Same gate as the ``import hermes_bootstrap`` below, per import: a name this checkout cannot
+        # answer must not be answered by the interpreter's own tree (a store interpreter with hermes
+        # as an editable install carries a meta-path finder that does exactly that). Each checkout
+        # import is gated on the file it resolves to under the pinned root; a missing file raises the
+        # ImportError the repair below turns into a restore, a relaunch, or the checkout's damage.
+        "    def _hermes_own_file(*parts):\n"
+        f"        return os.path.isfile(os.path.join({root!r}, *parts))\n"
         "    try:\n"
+        "        if not (_hermes_own_file('hermes_cli', '__init__.py')\n"
+        "                and _hermes_own_file('hermes_cli', '_early_recovery.py')):\n"
+        "            raise ImportError('hermes_cli/_early_recovery.py is missing from the checkout',\n"
+        "                            name='hermes_cli._early_recovery')\n"
         "        from hermes_cli import _early_recovery\n"
         "    except Exception as exc:\n"
         "        if _hermes_closure_repair() or not isinstance(exc, ImportError):\n"
@@ -514,8 +525,12 @@ def _launcher_script(name: str, repo_root: Path, dependencies: Path | None) -> s
         "        _early_recovery = None  # a tree without the repair: the imports below report real damage\n"
         f"    if _early_recovery is not None and _early_recovery.restore_interrupted_pull(Path({root!r})):\n"
         "        _early_recovery.relaunch_after_restore()\n"
+        "    if not _hermes_own_file('hermes_constants.py'):\n"
+        "        raise ImportError('hermes_constants.py is missing from the checkout', name='hermes_constants')\n"
         "    from hermes_constants import get_default_hermes_root\n"
         "    os.environ['HERMES_HOME'] = os.environ.get('HERMES_HOME') or str(get_default_hermes_root())\n"
+        "    if not _hermes_own_file('hermes_cli', '_launchers.py'):\n"
+        "        raise ImportError('hermes_cli/_launchers.py is missing from the checkout', name='hermes_cli._launchers')\n"
         "    from hermes_cli._launchers import print_runtime_command\n"
         f"    print_runtime_command(Path({root!r}), sys.argv[2:])\n"
         "    sys.exit(0)\n"
