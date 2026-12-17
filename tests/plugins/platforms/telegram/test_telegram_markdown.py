@@ -5,6 +5,8 @@ import time
 
 import pytest
 
+pytest.importorskip("aiohttp")  # the Bot API stand-in below speaks HTTP through aiohttp.web
+
 from gateway.config import PlatformConfig
 from plugins.platforms.telegram import telegram_markdown
 from plugins.platforms.telegram.adapter import TelegramAdapter
