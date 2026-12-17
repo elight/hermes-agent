@@ -20,7 +20,9 @@ from hermes_cli import anon_auth, guest_handoff
 from hermes_cli.web_server import _SESSION_TOKEN, app
 # Re-exported so its pytest fixture serves the perf-contract tests below (the capture handler,
 # the ENABLED knob and the logger wiring all live with the module that owns the contract).
-from tests.unit.test_perf_telemetry import capture  # fixture reuse
+# 1f62d018090 split the flat perf-telemetry suite into a package; the capture harness lives in
+# test_roundtrip_records.py, the module that kept the ADR-293 exchange/stream contract.
+from tests.unit.test_perf_telemetry.test_roundtrip_records import capture  # fixture reuse
 
 from tests.hermes_cli.test_anon_upgrade import EMAIL, free_account, portal
 
@@ -228,5 +230,9 @@ def test_two_sign_ins_book_into_one_bounded_poll_op_series(portal, capture):
     assert poll_ops == {"/api/providers/oauth/nous/poll/*"}, lines
     assert session_ops == {"/api/providers/oauth/sessions/*"}, lines
     poll_lines = [ln for ln in lines if _POLL_OP in ln]
-    assert len(poll_lines) == 2, lines
-    assert any("kind=stream" in ln for ln in poll_lines) and any("kind=request" in ln for ln in poll_lines), lines
+    # rid pair (card t_9b6e840a): every exchange books an entry line AND a completion line,
+    # so 2 polls are 4 raw lines. The cardinality contract is on the op LABEL (one folded
+    # series, asserted above); the raw log carrying enter+result is by design, not drift.
+    assert len(poll_lines) == 4, lines
+    kinds = sorted(m.group(1) for ln in poll_lines if (m := re.search(r"\bkind=(\S+)", ln)))
+    assert kinds == ["enter", "enter", "request", "stream"], poll_lines

@@ -111,6 +111,36 @@ def note_cpu_weight_rejection(stderr: bytes) -> bool:
     return True
 
 
+# 1Password CLI daemon guard (t_7ecb3de3). A worker that runs ``op`` with session
+# caching (the default on UNIX) can spawn ``op daemon`` -- the cache RPC daemon --
+# INSIDE its transient scope. The daemon detaches and outlives the worker, keeping
+# the scope unit alive (``--collect`` cannot clean a scope with members): one such
+# scope sat 4.9 days holding a dead cron execution's cgroup. ``OP_CACHE=false`` is
+# the documented switch (op --help: ``--cache`` ... "set via the OP_CACHE
+# environment variable") that keeps an ``op`` call off the cache entirely, so it
+# never connects to or spawns the daemon. Off by default because it also removes
+# cached-session reuse for ``op`` calls made inside workers -- flipping it is an
+# operator decision made per host, never a spawn-time surprise.
+def op_daemon_guard_env(env: Optional[dict]) -> Optional[dict]:
+    """Add the ``op`` daemon guard to a worker's env when
+    ``process.op_daemon_guard`` is true; byte-identical env when not.
+
+    ``None`` means the child inherits the process env (single-profile session
+    workers); guarding that shape copies the environ so inheritance survives.
+    """
+    try:
+        from hermes_cli.config import cfg_get, read_raw_config
+
+        if not cfg_get(read_raw_config(), "process", "op_daemon_guard"):
+            return env
+    except Exception:  # health: allow BLE001 -- config reads raise arbitrarily on broken files; every registry path must fall back, never crash (same doctrine as _config_memory_max_mb)
+        return env
+    if env is None:
+        env = dict(os.environ)
+    env["OP_CACHE"] = "false"
+    return env
+
+
 def _worker_memory_max_bytes() -> int:
     """Finite per-job cgroup limit that can never widen host risk.
 
@@ -174,6 +204,19 @@ def _cgroup_of(pid: Optional[int] = None) -> str:
     except OSError:
         pass
     return ""
+
+
+def scope_unit_name(unit_suffix: str) -> str:
+    """The transient unit name a scoped spawn will get for *unit_suffix*.
+
+    The unit is minted by ``tools.process_registry._build_systemd_scope_argv`` as
+    ``hermes-worker-<suffix>`` (the wrapper is created before ``Popen``, so owners
+    cannot read the name off the child); this is the mirror owners (warm pool,
+    session cold path) and ``gateway.worker_scope_reaper`` match against.
+    ``tests/tools/test_process_registry_scope_mirror.py`` pins the mirror: if the
+    mint ever drifts, that test fails before a scope can escape the reaper.
+    """
+    return f"hermes-worker-{unit_suffix}"
 
 
 def runs_under_supervised_gateway() -> bool:
