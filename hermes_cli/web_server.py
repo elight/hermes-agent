@@ -22,6 +22,8 @@ import threading
 import time
 import urllib.parse
 
+import perf_telemetry
+
 from hermes_cli.install_identity import get_install_id as _shared_get_install_id
 from hermes_cli.process_identity import is_desktop_owned_backend
 from hermes_cli.pty_session import run_reaper
@@ -211,6 +213,15 @@ def _get_pty_active_session_files(app: FastAPI) -> dict[str, Path]:
 
 
 app = FastAPI(title="Hermes Agent", version=get_version_info().base_version, lifespan=app_lifespan)
+
+# Bounded fan-out lane (t_c93037b5): capped admission for the fleet-scan GETs, so a
+# saturated fan-out can never convoy the shared anyio 40-thread worker lane again
+# (RCA t_12bfd89c: 95 minutes of full stall, zero journal lines). Added FIRST =
+# innermost: the auth gates run first (unauthenticated floods cannot occupy queue
+# seats), the lane gate runs last before route dispatch.
+from hermes_cli.fanout_lane import FanoutLaneMiddleware, LANE_WAIT_SCOPE_KEY
+
+app.add_middleware(FanoutLaneMiddleware)
 
 from hermes_cli.dashboard_auth.body_limit import AuthBodyLimitMiddleware
 
@@ -572,6 +583,58 @@ async def _dashboard_health_middleware(request: Request, call_next):
     return response
 
 
+@app.middleware("http")
+async def _perf_telemetry_middleware(request: Request, call_next):
+    """ADR-293: one round-trip record per HTTP exchange, outermost non-CORS so the ms covers
+    auth + routing + handler. ``@app.middleware("http")`` never sees WS scopes (see the note by
+    PluginApiWebSocketGate) — websocket messages are timed at the tui_gateway RPC seam instead.
+    Overlap is deliberate, not hidden: the dashboard proxies some HTTP into internal gateway
+    RPC (hermes_cli/gateway_connection.py), so that work also appears as a ws/stdio RPC record;
+    the two records measure different legs. SSE push lanes count as ``kind=event-count`` —
+    their header time says nothing about the stream's duration.
+    """
+    t0 = perf_telemetry.now()
+    conn = request.client.host if request.client else "unknown"
+    path = request.url.path
+    route = getattr(request.scope.get("route"), "path", None)
+    # rid (card t_9b6e840a): minted at method entry, bound for the whole dispatch (the
+    # entry op is the normalized PATH — routing has not run yet; the completion record
+    # carries the matched route when there is one; both lines share the rid). Starlette
+    # runs call_next's downstream in this context, so handlers and the late finish_http
+    # below answer to the same id; the finally keeps a keep-alive task clean.
+    rid_token = perf_telemetry.begin_request(proto="http", surface="dashboard",
+                                             op=perf_telemetry.normalize_op(path), conn=conn)
+    # Dispatch stamps (card t_e93030ef): the holder rides the SAME context copy the
+    # worker thread gets, so a route that calls perf_telemetry.note_handler_start()
+    # hands back its handler-start; finish_http splits the leg into wait vs run and
+    # adds the lane-admission slice the fan-out gate leaves on the scope. Routes
+    # that do not stamp produce nothing.
+    dispatch_token = perf_telemetry.bind_dispatch(t0)
+    try:
+        try:
+            response = await call_next(request)
+        except Exception:
+            perf_telemetry.finish_http(t0, surface="dashboard", path=path, route=route,
+                                       conn=conn, status="error",
+                                       lane_wait_ms=request.scope.get(LANE_WAIT_SCOPE_KEY))
+            raise
+        # call_next hands back Starlette's _StreamingResponse wrapper whose media_type attribute is
+        # None — the content-type header is the only truth about an SSE lane through BaseHTTPMiddleware.
+        # A handler may also DECLARE its wait: X-Hermes-Perf-Kind: long-poll moves the exchange to
+        # the stream-aggregate family (perf_telemetry's contract block; card 8959).
+        long_poll = (response.headers.get(perf_telemetry.PERF_KIND_HEADER, "")
+                     .strip().lower() == perf_telemetry.PERF_KIND_LONG_POLL)
+        perf_telemetry.finish_http(t0, surface="dashboard", path=path, route=route, conn=conn,
+                                   status=response.status_code,
+                                   streaming=response.headers.get("content-type", "").startswith("text/event-stream"),
+                                   long_poll=long_poll,
+                                   lane_wait_ms=request.scope.get(LANE_WAIT_SCOPE_KEY))
+        return response
+    finally:
+        perf_telemetry.end_request(rid_token)
+        perf_telemetry.reset_dispatch(dispatch_token)
+
+
 def _is_trusted_local_origin(origin: str) -> bool:
     """The dashboard app's :func:`hermes_cli.web_server_boundary.is_trusted_local_origin`."""
     from hermes_cli.web_server_boundary import is_trusted_local_origin
@@ -819,6 +882,7 @@ from hermes_cli.web_routers import (
     gateway_connections_reach as _gateway_connections_reach_routes,
     webapp_relay_proxy as _webapp_relay_proxy_routes,
     peer as _peer_routes,
+    provider_locks as _provider_locks_routes,
 )
 
 import hermes_cli.web_routers.desktop_plugins as _desktop_plugin_routes
@@ -852,6 +916,8 @@ app.include_router(_status_routes.logs_router)
 app.include_router(_cron_routes.router)
 app.include_router(_mcp_routes.router)
 app.include_router(_ops_routes.router)
+# Locked provider paths: what is closed, and the dashboard's reopen.
+app.include_router(_provider_locks_routes.router)
 app.include_router(_transfer_routes.router)
 app.include_router(_skills_routes.hub_router)
 app.include_router(_profiles_routes.router)
@@ -1105,7 +1171,14 @@ def _build_uvicorn_server(host: str, port: int, *, ssh_isolated: bool = False):
         # leaves room for lifespan shutdown + cron_stop before the kill.
         timeout_graceful_shutdown=3,
     )
-    return config, uvicorn.Server(config)
+    server = uvicorn.Server(config)
+    # Kernel half-open reaper (dashboard.tcp_user_timeout_s): a peer that vanishes mid-transfer had
+    # its leg held ESTABLISHED for minutes, retransmitting to nobody (t_c026612c). Linux-only, no-op
+    # when 0; see hermes_cli/tcp_user_timeout.py.
+    from hermes_cli.tcp_user_timeout import install as _install_tcp_user_timeout
+
+    _install_tcp_user_timeout(config, server, _dash_cfg)
+    return config, server
 
 
 def _best_effort(what: str, fn) -> None:

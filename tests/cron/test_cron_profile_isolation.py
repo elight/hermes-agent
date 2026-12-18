@@ -49,7 +49,12 @@ def test_cron_storage_anchors_at_profile_home(tmp_path, monkeypatch):
     # cron/jobs.py computes HERMES_DIR from get_hermes_home() at import, so a
     # fresh import under this env anchors the store at <profile>/cron.
     from cron import jobs
+    from tests._fixtures.module_state import snapshot_for_restore
 
+    # Restoring the pre-test bindings in place restores the path anchors
+    # without splitting class identity for later tests (see
+    # tests/_fixtures/module_state).
+    restore_jobs = snapshot_for_restore(jobs)
     importlib.reload(jobs)
     try:
         assert jobs.HERMES_DIR.resolve() == profile_home.resolve()
@@ -64,6 +69,6 @@ def test_cron_storage_anchors_at_profile_home(tmp_path, monkeypatch):
         )
     finally:
         monkeypatch.undo()
-        importlib.reload(jobs)
+        restore_jobs()
 
 

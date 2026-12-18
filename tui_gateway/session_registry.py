@@ -142,6 +142,9 @@ def _start_session_services(sid: str, key: str, current: dict) -> None:
             # completion queue (and close can only signal the newest event) — #138806.
             if (old_stop := rec.get("_notif_stop")) is not None:
                 old_stop.set()
+            # This fresh poller owns the session: a later attach must not start a second one through
+            # the quiesce park marker (t_ff797608).
+            rec.pop("_notif_poller_parked", None)
             rec["_notif_stop"] = _start_notification_poller(sid, rec)
     _notify_session_boundary("on_session_reset", key, _session_source(current))
 
@@ -608,6 +611,11 @@ def _schedule_resume_hydration(sid: str, stored_id: str, db, *, close_db: bool =
                 return
             with session["history_lock"]:
                 session.update(history=history, display_history_prefix=prefix, resume_hydrating=False)
+                # Hydration installs the transcript: bump history_version so a wire-message build cached
+                # before this lands is invalidated. A fast-path resume can build against the
+                # pre-hydration (empty) history while this worker runs; without the bump it would serve
+                # that stale build after hydration (t_7c11d475 lever A).
+                session["history_version"] = int(session.get("history_version", 0)) + 1
                 if not model_history_only:
                     session["resume_message_count"] = len(display_history)
             # Deferred resumes answered before the transcript existed; cache the derived todo snapshot now.
@@ -792,6 +800,33 @@ def _live_visible_history(session: dict, db, in_memory_fallback: list[dict]) -> 
     return in_memory_fallback
 
 
+#: Live-session key holding the cached wire-message build (t_7c11d475 lever A). Bounded: one entry per
+#: ``inline_images`` variant per session, replaced whenever the transcript fingerprint moves.
+_RESUME_MSG_CACHE_KEY = "_resume_msg_cache"
+
+
+def _live_transcript_revision(session: dict, store_key) -> tuple | None:
+    """The DB fingerprint of ``store_key``'s resume lineage, or None when the store is unavailable.
+
+    ``(lineage_ids, active_count, max_active_id, summed transcript_revision)`` — any append, rewind,
+    compaction or in-place rewrite moves it, INCLUDING the agent's own mid-turn flush (which writes
+    rows without bumping ``history_version``). A cached wire payload is reusable only while it holds
+    (t_7c11d475 lever A); a failed probe just forgoes the cache, never the resume."""
+    if not store_key:
+        return None
+    try:
+        with _session_db(session) as db:
+            if db is None:
+                return None
+            with _persistence_for(db) as persistence:
+                if persistence is None:
+                    return None
+                return persistence.messages.conversation_revision(store_key, include_lineage=True).as_tuple()
+    except Exception:  # health: allow BLE001 -- a failed probe forgoes the cache; the resume still reads
+        logger.debug("conversation_revision probe failed", exc_info=True)
+        return None
+
+
 def _live_session_payload(
     sid: str, session: dict, *, cols: int | None = None, touch: bool = False,
     transport: Transport | None = None, omit_messages: bool = False, inline_images: bool = True) -> dict:
@@ -805,21 +840,45 @@ def _live_session_payload(
             # self-duplicate after settle.
             session["last_active"] = time.time()
         in_memory_history = list(session.get("display_history_prefix") or []) + list(session.get("history") or [])
+        history_version = int(session.get("history_version", 0))
+        prefix_ref = session.get("display_history_prefix")
         inflight, queued = _inflight_snapshot(session), _queued_prompt_snapshot(session)
         running, turn_started_at = bool(session.get("running")), _turn_started_at(session)
     # Persisted display lineage via the session's profile-aware DB (not the launch ``_get_db()``), read
     # outside the history lock (the DB has its own). ``omit_messages`` skips the read (fast path).
+    #
+    # t_7c11d475 lever A: the built wire messages are cached on the live session keyed by
+    # (history_version, display_history_prefix identity, inline_images) AND the DB transcript
+    # fingerprint, so a reattach burst reuses one build instead of re-reading and re-converting the
+    # full transcript on every resume. The fingerprint also closes the window the agent's own mid-turn
+    # flush opens — it writes rows without bumping history_version, so version alone would serve stale.
     if omit_messages:
-        history = in_memory_history
+        messages: list[dict] = []
+        message_count = len(in_memory_history)
     else:
-        with _session_db(session) as db:
-            history = _live_visible_history(session, db, in_memory_history)
-    # message_count follows _resume_response: the stored size when messages are omitted, else the wire count
-    # (a hidden seed row is in ``history`` but never on the wire).
-    messages = ([] if omit_messages else
-                _history_to_messages(history, profile_home=session.get("profile_home"), image_urls=inline_images))
+        store_key = session.get("session_key")
+        revision = _live_transcript_revision(session, store_key)
+        cache = session.get(_RESUME_MSG_CACHE_KEY) if store_key else None
+        entry = cache.get(inline_images) if isinstance(cache, dict) else None
+        if (entry is not None and revision is not None
+                and entry["version"] == history_version
+                and entry["prefix_ref"] is prefix_ref
+                and entry["revision"] == revision):
+            messages = entry["messages"]
+        else:
+            with _session_db(session) as db:
+                history = _live_visible_history(session, db, in_memory_history)
+            messages = _history_to_messages(history, profile_home=session.get("profile_home"),
+                                             image_urls=inline_images)
+            if store_key and revision is not None:
+                session.setdefault(_RESUME_MSG_CACHE_KEY, {})[inline_images] = {
+                    "version": history_version, "prefix_ref": prefix_ref,
+                    "revision": revision, "messages": messages}
+        # message_count follows _resume_response: the stored size when messages are omitted, else the
+        # wire count (a hidden seed row is in ``history`` but never on the wire).
+        message_count = len(messages)
     payload = {
-        "info": _fallback_session_info(session), "message_count": len(history) if omit_messages else len(messages),
+        "info": _fallback_session_info(session), "message_count": message_count,
         "messages": messages,
         "messages_omitted": omit_messages, "running": running, "turn_started_at": turn_started_at,
         "session_id": sid, "session_key": _session_lookup_key(session, fallback=sid),

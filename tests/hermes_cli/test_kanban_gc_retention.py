@@ -221,3 +221,123 @@ def test_cleanup_workspace_keeps_scratch_when_other_boards_cannot_be_listed(boar
         kbw._cleanup_workspace(conn, archived)
         assert _deferred_reasons(conn, archived) == ["shared", "shared", "unknown"]
     assert (shared / "note.txt").read_text(encoding="utf-8") == "still needed"
+
+
+# ---------------------------------------------------------------------------
+# Harmless board DB stubs must not poison the shared-workspace scan
+# (t_efa01e15). A 0-byte or schema-less kanban.db holds no live tasks: the
+# scan skips it. Only a genuinely unreadable file may defer as "unknown".
+# ---------------------------------------------------------------------------
+
+def _stub_board_db(slug: str, *, kind: str = "empty", raw: bytes = b"") -> Path:
+    """Plant ``boards/<slug>/kanban.db`` WITHOUT create_board/init_db, exactly
+    like the stray stubs found on fleet machines (some path opened the board
+    DB write-mode and never wrote a byte)."""
+    db = kb.board_dir(slug) / "kanban.db"
+    db.parent.mkdir(parents=True, exist_ok=True)
+    if kind == "empty":
+        db.touch()
+    elif kind == "schemaless":
+        import sqlite3
+        con = sqlite3.connect(db)
+        con.execute("CREATE TABLE unrelated (x)")
+        con.commit()
+        con.close()
+    else:
+        db.write_bytes(raw)
+    return db
+
+
+def _archived_scratch_task(conn, ws: Path) -> str:
+    tid = kb.create_task(conn, title="archived sharer")
+    with kb.write_txn(conn):
+        conn.execute(
+            "UPDATE tasks SET status='archived', workspace_kind='scratch', "
+            "workspace_path=? WHERE id=?",
+            (str(ws), tid),
+        )
+    ws.mkdir(parents=True, exist_ok=True)
+    (ws / "scratch.txt").write_text("doomed", encoding="utf-8")
+    return tid
+
+
+@pytest.mark.parametrize("kind", ["empty", "schemaless"])
+def test_cmd_gc_reclaims_scratch_despite_harmless_sibling_db(board, kind):
+    """Acceptance: a 0-byte (or unrelated-schema) kanban.db planted in a
+    sibling board dir must NOT keep the archived card's scratch workspace."""
+    _stub_board_db("ghost", kind=kind)
+    with kbc.connect_closing() as conn:
+        ws = kb.workspaces_root() / "recycle-me"
+        _archived_scratch_task(conn, ws)
+    assert kanban_ops._cmd_gc(_args()) == 0
+    assert not ws.exists(), "harmless sibling db must not defer workspace recycling"
+
+
+def test_workspace_scan_still_defers_on_unreadable_sibling_db(board):
+    """Fail-closed is preserved: a non-empty file that is not readable as a
+    database (bogus header) is still 'cannot tell' and keeps the workspace."""
+    from hermes_cli import kanban_db_workspace as kbw
+    _stub_board_db("bogus", kind="raw", raw=b"not a sqlite file at all " * 8)
+    with kbc.connect_closing() as conn:
+        ws = kb.workspaces_root() / "keep-me"
+        tid = _archived_scratch_task(conn, ws)
+        assert kbw._workspace_in_use_by_other(conn, tid, ws) == "unknown"
+    assert kanban_ops._cmd_gc(_args()) == 0
+    assert (ws / "scratch.txt").exists(), "unreadable sibling db must still defer"
+
+
+def test_board_db_hygiene_report_surfaces_stubs_and_unknown_defers(board):
+    """The silent-forever deferral becomes visible: stubs are named, the
+    unknown-reason deferral count is attributed per board."""
+    from hermes_cli import kanban_db_workspace as kbw
+    stub_empty = _stub_board_db("ghost")
+    stub_bogus = _stub_board_db("bogus", kind="raw", raw=b"not a sqlite file at all " * 8)
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="archived")
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status='archived' WHERE id=?", (tid,))
+        kb._append_event(conn, tid, "workspace_cleanup_deferred_shared",
+                         {"path": "/tmp/ws", "reason": "unknown"})
+        kb._append_event(conn, tid, "workspace_cleanup_deferred_shared",
+                         {"path": "/tmp/ws", "reason": "shared"})
+    report = kbw.board_db_hygiene_report()
+    assert report["healthy"] is False
+    stub_paths = {s["path"]: s["why"] for s in report["stub_board_dbs"]}
+    assert stub_paths[str(stub_empty)] == "empty file"
+    assert stub_paths[str(stub_bogus)].startswith("unreadable")
+    assert report["deferred_unknown"]["count"] == 1
+    assert report["deferred_unknown"]["by_board"] == {"default": 1}
+    lines = kbw.render_hygiene_lines(report)
+    assert any("unknown" in ln for ln in lines)
+    assert any(str(stub_empty) in ln for ln in lines)
+
+
+def test_board_db_hygiene_report_clean_board_is_silent(board):
+    from hermes_cli import kanban_db_workspace as kbw
+    with kbc.connect_closing():
+        pass  # materialize the default board db
+    report = kbw.board_db_hygiene_report()
+    assert report["healthy"] is True
+    assert kbw.render_hygiene_lines(report) == []
+
+
+def test_diagnostics_cli_surfaces_workspace_recycling(board, capsys):
+    """``hermes kanban diagnostics`` — human lines and the home-scope JSON
+    row — carry the deferral signal; a healthy board says nothing extra."""
+    from hermes_cli import kanban as kanban_cli
+    stub = _stub_board_db("ghost")
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="archived")
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status='archived' WHERE id=?", (tid,))
+        kb._append_event(conn, tid, "workspace_cleanup_deferred_shared",
+                         {"path": "/tmp/ws", "reason": "unknown"})
+    assert kanban_cli._cmd_diagnostics(
+        argparse.Namespace(task=None, severity=None, json=True)) == 0
+    payload = json.loads(capsys.readouterr().out)
+    wr = payload[-1]["workspace_recycling"]
+    assert str(stub) in json.dumps(wr)
+    assert wr["deferred_unknown"]["count"] == 1
+    assert kanban_cli._cmd_diagnostics(
+        argparse.Namespace(task=None, severity=None, json=False)) == 0
+    assert "workspace recycling" in capsys.readouterr().out

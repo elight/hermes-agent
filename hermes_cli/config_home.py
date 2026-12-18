@@ -2,7 +2,7 @@
 
 import os
 from pathlib import Path
-from hermes_constants import mkdir_under_hermes_home
+from hermes_constants import is_profiles_root_container, mkdir_under_hermes_home, profiles_root_refusal
 
 
 class HomeInitializationError(RuntimeError):
@@ -56,6 +56,12 @@ def _ensure_directory(path: Path, *, create: bool, secure: bool, home: Path) -> 
 
 
 def initialize_home(home: Path, subdirs: tuple[str, ...], ensured: set[str]) -> None:
+    if is_profiles_root_container(home):
+        # The profiles container is a *collection* of homes and never one itself: a skeleton
+        # here turns into accidental served profiles and a clobbered profiles/SOUL.md
+        # (kanban t_f8003eef). Refuse before materializing anything, and before the
+        # SOUL.md seed can overwrite the container.
+        raise HomeInitializationError(profiles_root_refusal(home))
     from hermes_cli.config import _ensure_default_soul_md, is_managed
 
     managed = is_managed()

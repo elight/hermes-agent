@@ -19,6 +19,7 @@ from typing import NoReturn
 
 # Old updaters load _no_prompt_git_kwargs from here after the checkout swap (frozen surface).
 from hermes_cli._subprocess_compat import no_prompt_git_kwargs as _no_prompt_git_kwargs
+from hermes_cli.backup_staging import BackupStagingUnavailable
 from hermes_cli.config import get_hermes_home
 from hermes_cli import update_handoff as _update_handoff
 from hermes_cli.update_cmd_common import _best_effort, _record_stop
@@ -55,7 +56,8 @@ from hermes_cli.update_cmd_windows import (
 from hermes_cli.update_cmd_fleet import (
     _FLEET_RESTART_PENDING_NAME, _FRESH_RESTART_SUPERVISORS, _GatewayRestartOutcome,
     _clear_fleet_restart_pending_marker,
-    _current_checkout_sha, _drain_or_signal_gateway_for_update, _fleet_probe_expected_runtimes,
+    _announce_fleet_restart_suppressed, _current_checkout_sha, _drain_or_signal_gateway_for_update,
+    _fleet_probe_expected_runtimes, _fleet_restart_catchup_blocked,
     _fleet_restart_pending_marker_path, _fleet_restart_skip_reason, _for_each_systemd_gateway_unit,
     _gateway_recovery_partition, _gateway_service_matches_profile, _pending_fleet_restart_needed,
     _receipt_looks_unfinished, _receipt_reports_stale_runtime, _resolve_manage_cmd,
@@ -80,7 +82,7 @@ from hermes_cli.update_cmd_stash import (
     _discard_stashed_changes,
     _git_untracked_paths, _park_stashed_changes, _print_stash_cleanup_guidance,
     _reject_unsafe_stash_restore, _resolve_stash_selector, _restore_stashed_changes,
-    _restored_python_paths, _stash_apply_failed_only_on_existing_untracked,
+    _restored_python_paths, _RefuseLocalChanges, _stash_apply_failed_only_on_existing_untracked,
     _stash_local_changes_if_needed, _target_would_move_head, _unrestored_autostash_notice,
     _warn_orphaned_update_autostashes)
 from hermes_cli.update_cmd_config import (
@@ -1346,7 +1348,7 @@ def _apply_parked_branch_guard(
 
 def _prepare_checkout_for_update(
     git_cmd, branch, current_branch, *, is_fork, assume_yes, gateway_mode, gw_input_fn,
-    switch_branch, target_ref=None, _windows_gateway_resume):
+    switch_branch, target_ref=None, refuse_local_changes=False, _windows_gateway_resume):
     """Parked-branch guard, land on the target, stash, count new commits. Exits when the
     checkout is unsafe to move or the target is missing. ``commit_count`` is 0 when up to
     date, -1 when tips differ but the shallow count is unrecoverable."""
@@ -1373,9 +1375,15 @@ def _prepare_checkout_for_update(
     ask_first = prompt_for_restore and not gateway_mode and (
         (not release_tag and not in_place_update and current_branch != branch)
         or _target_would_move_head(git_cmd, _m().PROJECT_ROOT, target_ref))
-    auto_stash_ref = _m()._stash_local_changes_if_needed(
-        git_cmd, _m().PROJECT_ROOT, checkout_move=_moves_for(_windows_gateway_resume), ask_first=ask_first,
-        untracked_targets=() if is_fork else (target_ref, f"origin/{branch}", f"refs/heads/{branch}"))
+    try:
+        auto_stash_ref = _m()._stash_local_changes_if_needed(
+            git_cmd, _m().PROJECT_ROOT, checkout_move=_moves_for(_windows_gateway_resume), ask_first=ask_first,
+            refuse=refuse_local_changes,
+            untracked_targets=() if is_fork else (target_ref, f"origin/{branch}", f"refs/heads/{branch}"))
+    except _RefuseLocalChanges as refused:
+        refused.report(git_cmd, _m().PROJECT_ROOT)
+        _record_stop("dirty_checkout_refused")
+        sys.exit(1)
     moved_from_sha = None
     rollback_branch = None
     if not release_tag and not in_place_update and current_branch != branch:
@@ -1480,6 +1488,7 @@ class _UpdateOptions:
     discard_local_changes: bool
     no_gateway_restart: bool = False
     force: bool = False
+    refuse_local_changes: bool = False
 
 
 def _resolve_update_options(args, gateway_mode: bool) -> _UpdateOptions:
@@ -1503,18 +1512,28 @@ def _resolve_update_options(args, gateway_mode: bool) -> _UpdateOptions:
     no_gateway_restart = bool(getattr(args, "no_gateway_restart", False))
 
     # Interactive terminals always stash-and-ask; only non-interactive updates consult
-    # updates.non_interactive_local_changes (auto-restore vs discard).
+    # updates.non_interactive_local_changes (refuse | stash | discard). The default REFUSES: a
+    # dirty install checkout is a hot-patch that belongs in the clone that is the source of
+    # truth for the repo, and the old autostash hid it by ferrying it onto the new build. An
+    # explicit --keep-stash is consent to the stash path and outranks the policy.
     discard_local_changes = False
+    refuse_local_changes = False
     if gateway_mode or assume_yes or not (sys.stdin.isatty() and sys.stdout.isatty()):
-        # A config read failure must never change the safe default.
+        # A config read failure must never change the safe default: refuse stands unless
+        # the config explicitly chose stash or discard.
+        _mode = "refuse"
         with _best_effort("Could not read updates.non_interactive_local_changes: %s"):
-            _mode = str(_updates_config().get("non_interactive_local_changes", "stash")).lower()
-            discard_local_changes = _mode == "discard"
+            _mode = str(_updates_config().get("non_interactive_local_changes", "refuse")).lower()
+        if keep_stash:
+            _mode = "stash"
+        discard_local_changes = _mode == "discard"
+        refuse_local_changes = _mode not in {"stash", "discard"}
     return _UpdateOptions(
         pre_update_version=pre_update_version,
         gw_input_fn=gw_input_fn, assume_yes=assume_yes, keep_stash=keep_stash,
         switch_branch=switch_branch, discard_local_changes=discard_local_changes,
-        no_gateway_restart=no_gateway_restart, force=bool(getattr(args, "force", False)))
+        no_gateway_restart=no_gateway_restart, force=bool(getattr(args, "force", False)),
+        refuse_local_changes=refuse_local_changes)
 
 
 def _begin_update_receipt_and_plan(args):
@@ -1763,6 +1782,18 @@ def _pause_gateways_for_update(opts):
         raise
 
 
+def _pre_update_backup_or_abort(args):
+    """Pre-update backup step. An unusable configured updates.backup_staging_dir aborts the
+    update (exit 1): this step runs before any git/file mutation, so there is nothing to
+    roll back, and running without the promised recovery point is not an option."""
+    try:
+        return _m()._run_pre_update_backup(args)
+    except BackupStagingUnavailable:
+        # _run_full_backup already printed the reason and the remedy.
+        _record_stop("backup_staging_unavailable")
+        sys.exit(1)
+
+
 def _update_run_channel(args) -> str:
     """``_source_update_channel`` for this run, naming the exit when the configured channel is invalid."""
     try:
@@ -1812,10 +1843,16 @@ def _cmd_update_impl(args, gateway_mode: bool):
 
     _pre_update_plan = _begin_update_receipt_and_plan(args)
 
+    # A run that can only SKIP the code update (parked + dirty/unverifiable, branch-tip
+    # target) is decided here, before the snapshot/fetch phases would hold the fleet-wide
+    # checkout fence paying for work that cannot happen (t_3c31b07e: 4m15s and 41m fenced
+    # on 2026-12-10, every kanban and cron spawn inside those minutes refused).
+    _check.early_parked_branch_skip(args)
+
     # Backup before any git/file mutation; the snapshot id (None if disabled/failed) feeds
     # the post-update cron-jobs safety net. A deliberate opt-out is recorded as a skip with its
     # reason, not as a failed step (see _record_pre_update_backup_outcome).
-    pre_update_snapshot_id = _m()._run_pre_update_backup(args)
+    pre_update_snapshot_id = _pre_update_backup_or_abort(args)
     _record_pre_update_backup_outcome(args, pre_update_snapshot_id)
     _record_snapshot_stage(args, pre_update_snapshot_id)
     from hermes_cli.update_stage import publish_stage
@@ -1917,7 +1954,8 @@ def _cmd_update_impl(args, gateway_mode: bool):
         _plan = _prepare_checkout_for_update(
             git_cmd, branch, current_branch, is_fork=is_fork, assume_yes=assume_yes,
             gateway_mode=gateway_mode, gw_input_fn=gw_input_fn, switch_branch=opts.switch_branch,
-            target_ref=target_ref, _windows_gateway_resume=_windows_gateway_resume)
+            target_ref=target_ref, refuse_local_changes=opts.refuse_local_changes,
+            _windows_gateway_resume=_windows_gateway_resume)
         commit_count = _plan.commit_count
 
         if commit_count == 0:

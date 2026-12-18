@@ -53,7 +53,10 @@ def test_firer_booked_exit_is_not_replayed_by_receipt_recovery(tmp_path, monkeyp
         journal.write_text(json.dumps({'params': {'job_id': job['id'], 'request_id': fire, 'extra_prompt': None},
                                        'receipt': {'session_id': 's', 'admission_id': 'a'}}))
         firer_exit(dict(jobs.get_job(job['id'])), fire, journal)
-        assert executions.get_execution(fire)['status'] == 'failed'
+        # A shutdown-interrupted settlement books cancelled (t_3bfb7f6a); the other firer
+        # exits are genuine losses and stay failed. Either way the row is terminal.
+        expected = 'cancelled' if firer_exit is _shutdown_interrupted else 'failed'
+        assert executions.get_execution(fire)['status'] == expected
         booked = jobs.get_job(job['id'])
         scheduler_authority.reconcile_pending()
         after = jobs.get_job(job['id'])
@@ -61,5 +64,5 @@ def test_firer_booked_exit_is_not_replayed_by_receipt_recovery(tmp_path, monkeyp
         assert not list(jobs._job_output_dir(job['id']).glob('*.md'))
         assert (after['last_run_at'], after['last_status'], after['repeat']) == (
             booked['last_run_at'], booked['last_status'], booked['repeat'])
-        assert executions.get_execution(fire)['status'] == 'failed'
+        assert executions.get_execution(fire)['status'] == expected
         assert not journal.exists()

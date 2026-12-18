@@ -23,11 +23,20 @@ def _dispatch_boards(args: argparse.Namespace) -> int:
 
 
 def _board_task_counts(slug: str) -> dict[str, int]:
-    """``{status: count}`` for a board. Safe to call on an empty DB."""
+    """``{status: count}`` for a board. Safe to call on an empty DB.
+
+    Opens the registry's canonical path (``db_path=``) rather than
+    ``connect(board=slug)``: a fenced shell (dispatcher worker, delegated
+    child) pins ``HERMES_KANBAN_DB`` and would otherwise count the pinned
+    board's rows for EVERY slug (t_c83bbe1e). The board row names a board on
+    disk; the count must describe that file. Never create: a list command
+    must not touch DB files.
+    """
     try:
-        if not kb.kanban_db_path(board=slug).exists():
+        path = kb.canonical_kanban_db_path(board=slug)
+        if not path.exists():
             return {}
-        with kbc.connect_closing(board=slug) as conn:
+        with kbc.connect_closing(db_path=path) as conn:
             rows = conn.execute("SELECT status, COUNT(*) AS n FROM tasks GROUP BY status").fetchall()
         return {r["status"]: int(r["n"]) for r in rows}
     except Exception:

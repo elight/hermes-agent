@@ -1,0 +1,70 @@
+# house: t_25a0538e — seat tags in this mapping must equal live reviewer profile names
+# Reviewer role mapping — canonical content (wiring card t_25a0538e; schema v2 on card t_80a878f7).
+#
+# Maps the review-fan-out seats to Hermes profiles and, from schema v2 on, to the
+# fixed prompt FILES (docs/pipeline-prompts/) instead of inline prompt text. Prompt
+# text in files is git-versioned and machine-checkable; the launcher logs
+# `review_launch ... prompt=<file>@<git sha>` so every verdict traces to the exact
+# prompt revision that produced it (seam: hermes_cli/review_launch_log.py).
+#
+# Durable-state warning (t_1f2a243c): the fan-out writes review_fanout.log next
+# to each board DB. It IS the retry ladder's state (strikes, backoff schedule,
+# verdicts, escalations) — do NOT rotate, truncate, or logrotate it: wiping it
+# silently restarts every 3/9/27-minute ladder and the 3-strikes counter from
+# zero. It stays small (fixed one-line records per seat event).
+#
+# Schema v2 rules (card t_80a878f7; vocabulary re-set by rework card t_c8119c41):
+#   - no `prompt:` key may appear anywhere in this file; prompts live in files;
+#   - every `prompt_file` path must exist and carry frontmatter `name`/`version`;
+#   - decider and deployer rows carry profile + prompt_file only (no role skill);
+#   - comment severity ladder: must-fix / should-fix / nit (spec v1.0). The
+#     product manager's spec-check blocking verdict lives on the PM's own scale and
+#     is never a reviewer finding word (Evan ruling, re-confirmed on t_c8119c41).
+#
+# Prompt wording mirrors the prompt-map table inside the architect skills
+# (t_6f772896 artifacts). Reviewer-seat profiles are the LIVE profile names
+# (Evan ruling 2026-12-04, shipped on card t_dd916d85): architect-a, architect-b,
+# correctness, test-viewer. Levi's principal-engineer is the decider, never a
+# reviewer seat. A report whose signed tag differs from the authoring profile
+# dies E_AUTHOR at the auditor, so a profile rename must retag that seat's
+# prompt file too (guard: tests/skills/test_reviewer_seat_tags.py). The method
+# in the skills and prompt files never changes with a rename.
+#
+# Deployment: the live copy of this table goes under `kanban.reviewer_roles` in
+# config.yaml. The review fan-out / auditor (card t_1f2a243c) consumes and may
+# extend the schema; production config edits are the principal engineer's action.
+# Comment grammar: docs/reviewer-comment-format.md (spec v1.0); machine proof:
+# hermes_cli/review_format_check.py. A review comment that is missing or fails the
+# checker counts as a dead review and is retried (auditor owns the retry knob).
+version: 2
+roles:
+  architect1:
+    # Live profile `architect-a` (Evan ruling 2026-12-04; profiles provisioned
+    # and skills installed by card t_c9ddff52). The role skill keeps its shipped
+    # directory name; skill bodies carry pre-rename tags until the retag
+    # follow-up lands. The signed tag follows the profile, never the skill name.
+    profile: architect-a
+    skills: [architect1-review]
+    prompt_file: docs/pipeline-prompts/reviewer-architect-a.md
+  architect2:
+    # Live profile `architect-b`; same notes as architect1.
+    profile: architect-b
+    skills: [architect2-review]
+    prompt_file: docs/pipeline-prompts/reviewer-architect-b.md
+  correctness:
+    profile: correctness
+    skills: [correctness-review]
+    prompt_file: docs/pipeline-prompts/reviewer-correctness.md
+  test:
+    # Evan's ruling 2026-12-04: `test` is a reserved Hermes profile name
+    # (hermes_cli/profiles.py), so the seat profile is `test-viewer`; the
+    # signed tag follows the profile name.
+    profile: test-viewer
+    skills: [test-review]
+    prompt_file: docs/pipeline-prompts/reviewer-test.md
+  decider:
+    profile: principal-engineer
+    prompt_file: docs/pipeline-prompts/decider.md
+  deployer:
+    profile: ops
+    prompt_file: docs/pipeline-prompts/deployer.md

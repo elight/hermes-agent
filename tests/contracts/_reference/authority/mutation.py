@@ -11,6 +11,7 @@ from typing import Any
 from persistence.authority.admissions import GateRefusal
 from persistence.authority.runtime import (
     _GENERATION_REQUIRED,
+    METADATA_OPERATIONS,
     ClaimHistory,
     HistoryWrite,
     ImportControl,
@@ -100,7 +101,10 @@ class MutationMixin:
         if session is None and parsed.operation != "import":
             raise AuthorityRefusal("not_found")
         runtime = authority["sessions"].get(session_id, {})
-        if (runtime.get("revision", 0) if session is not None else 0) != expected_revision:
+        if ((runtime.get("revision", 0) if session is not None else 0) != expected_revision
+                and parsed.operation not in METADATA_OPERATIONS):
+            # Mirror of the SQLite fence: metadata edits skip only the revision fence (card
+            # t_4b7c3a01); the epoch, replay, not_found and generation fences stay for them.
             raise rows.revision_conflict(session_id)
         if expected_generation is not None and (session is None or runtime.get("generation", 0) != expected_generation):
             raise rows.stale("session", session_id)
