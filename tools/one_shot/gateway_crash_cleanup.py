@@ -235,14 +235,14 @@ def already_handled(last_record: dict | None, key: str) -> bool:
 
 def load_last_record(state_dir: Path) -> dict | None:
     try:
-        return json.loads((state_dir / "gateway-crash-cleanup.last.json").read_text())
+        return json.loads((state_dir / "gateway-crash-cleanup.last.json").read_text())  # windows-footgun: ok — Linux-only one-shot (journalctl/systemd); this state file is ASCII JSON written by this tool at :245
     except (OSError, ValueError):
         return None
 
 
 def save_last_record(state_dir: Path, record: dict) -> None:
     state_dir.mkdir(parents=True, exist_ok=True)
-    (state_dir / "gateway-crash-cleanup.last.json").write_text(json.dumps(record, indent=1) + "\n")
+    (state_dir / "gateway-crash-cleanup.last.json").write_text(json.dumps(record, indent=1) + "\n")  # windows-footgun: ok — Linux-only one-shot; UTF-8 JSON written and read back by this tool on the same host
 
 
 # ------------------------------------------------------------------------ C5
@@ -293,7 +293,7 @@ def yaml_parses_or_none(text: str) -> bool | None:
     try:
         load(text)
         return True
-    except Exception:
+    except Exception:  # health: allow BLE001 -- any consumer failure means the config does not parse; that IS the C5 defect class (reviewed round 1: hermes_yaml is the oracle, no weaker-parser fallback)
         return False
 
 
@@ -309,7 +309,7 @@ def pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
     try:
-        os.kill(pid, 0)
+        os.kill(pid, 0)  # windows-footgun: ok — Linux-only liveness probe of a systemd-managed gateway PID (psutil-free by reviewed design)
     except ProcessLookupError:
         return False
     except PermissionError:
@@ -448,7 +448,7 @@ def _zoneinfo_or_utc(tzname: str):
     """
     try:
         return ZoneInfo(tzname)
-    except Exception:
+    except Exception:  # health: allow BLE001 -- reviewed contract (round 2): unknown zone -> assessed as UTC, never dropped
         return ZoneInfo("UTC")
 
 
@@ -466,15 +466,15 @@ def configured_timezone_name(config_path: Path) -> str:
         from hermes_cli.config_backend import config_exists, read_config_doc
         if config_exists(config_path):
             doc = read_config_doc(config_path)
-    except Exception:
+    except Exception:  # health: allow BLE001 -- reviewed contract (rounds 2-3): no answer -> "" -> server-local, never a weaker parser
         doc = None
     if doc is None:
         load = consumer_yaml_load()
         if load is None or not config_path.is_file():  # config-reader: ok — consumer fallback when the config backend is unimportable; recovery one-shot, never a weaker parser
             return ""
         try:
-            doc = load(config_path.read_text(encoding="utf-8"))  # config-reader: ok — hermes_yaml (the ruamel-backed consumer), same fallback as above
-        except Exception:
+            doc = load(config_path.read_text(encoding="utf-8"))  # config-reader: ok — hermes_yaml (the ruamel-backed consumer), same fallback as above  # windows-footgun: ok — BOM-stripping (utf-8-sig) would change the raw bytes fed to the reviewed consumer oracle; Hermes writers do not BOM config.yaml on Linux hosts
+        except Exception:  # health: allow BLE001 -- unreadable config -> "" -> server-local, same as a missing timezone key (reviewed round 2)
             return ""
     if isinstance(doc, dict):
         tz = doc.get("timezone", "")
@@ -502,7 +502,7 @@ def _env_timezone_may_speak(profile_config: Path | None) -> bool:
     try:
         from hermes_constants import get_hermes_home as _ghh, hermes_home_key
         return hermes_home_key(payload_home) == hermes_home_key(_ghh())
-    except Exception:
+    except Exception:  # health: allow BLE001 -- reviewed fallback (round 3/A2): hermes_constants not importable -> pure-Python HERMES_HOME comparison
         # hermes_constants unreachable: compare against the process home
         # directly (never via a name the failed import may not have bound).
         return payload_home == Path(os.environ.get("HERMES_HOME", "") or (Path.home() / ".hermes")).expanduser()
@@ -651,7 +651,7 @@ def terminate_then_kill(pids: list[int], alive: Callable[[int], bool], grace_s: 
     for pid in pids:
         if alive(pid):
             try:
-                os.kill(pid, signal.SIGKILL)
+                os.kill(pid, signal.SIGKILL)  # windows-footgun: ok — SIGKILL is the exact reviewed death class; the gateway is a systemd unit on Linux hosts only
             except ProcessLookupError:
                 pass
     return sum(1 for pid in pids if not alive(pid))
@@ -737,7 +737,7 @@ def check_c5_profile_configs(ctx: Context) -> CheckResult:
 
     def ok(path: Path) -> bool:
         # RAW byte scan by design; markers below are per-call escapes accepted by the guard.
-        verdict = ctx.yaml_parses(path.read_text(encoding="utf-8"))  # config-reader: ok — defect is unparseable YAML, invisible to a parsing backend; recovery one-shot
+        verdict = ctx.yaml_parses(path.read_text(encoding="utf-8"))  # config-reader: ok — defect is unparseable YAML, invisible to a parsing backend; recovery one-shot  # windows-footgun: ok — raw-byte verdict (reviewed C5 oracle contract): utf-8-sig would strip a BOM before the consumer sees it
         return bool(verdict) if verdict is not None else True
 
     broken: list[str] = []
@@ -745,12 +745,12 @@ def check_c5_profile_configs(ctx: Context) -> CheckResult:
     for path in config_paths:
         if not path.is_file() or ok(path):  # config-reader: ok — raw recovery scan, see note above
             continue
-        candidate = repair_curly_prefix(path.read_text(encoding="utf-8"),  # config-reader: ok — same raw scan
+        candidate = repair_curly_prefix(path.read_text(encoding="utf-8"),  # config-reader: ok — same raw scan  # windows-footgun: ok — raw-byte repair scan (reviewed): the candidate must carry every reviewed byte except the {} prefix
                                         lambda body: ctx.yaml_parses(body) is True)
         if candidate is None:
             broken.append(str(path))
         elif ctx.mutates("C5", gated=False):
-            path.write_text(candidate)
+            path.write_text(candidate)  # windows-footgun: ok — writes back exactly the bytes read, minus the {} prefix (reviewed C5 repair contract); Linux hosts only
             repaired.append(str(path))
         else:
             broken.append(f"{path} (dry-run: '{{}}'-prefix repair applies)")
@@ -857,7 +857,7 @@ def check_c8_db_integrity(ctx: Context) -> CheckResult:
 def check_c9_webhook_health(ctx: Context) -> CheckResult:
     try:
         payload = ctx.health_fetch(WEBHOOK_HEALTH_URL)
-    except Exception as exc:
+    except Exception as exc:  # health: allow BLE001 -- a failed webhook probe becomes a REPORT finding naming the error; the sweep must not die on one probe
         return CheckResult("C9", "REPORT", f"webhook listener down/unreachable: {exc} (card t_49f28426)")
     if payload.get("status") == "ok":
         return CheckResult("C9", "PASS", "webhook listener ok")
@@ -877,7 +877,7 @@ def check_c10_missed_cron(ctx: Context) -> CheckResult:
     missed: list[str] = []
     for path, owner, profile_cfg in payloads:
         try:
-            ids = missed_cron_jobs(json.loads(path.read_text()), ctx.death_ts,
+            ids = missed_cron_jobs(json.loads(path.read_text()), ctx.death_ts,  # windows-footgun: ok — jobs.json is UTF-8 JSON written by Hermes on Linux hosts
                                    ctx.gateway["start_ts"], profile_config=profile_cfg)
         except (OSError, ValueError):
             continue
@@ -955,7 +955,7 @@ def run_checks(ctx: Context) -> list[CheckResult]:
     for check_id, _name, fn in CHECKS:
         try:
             results.append(fn(ctx))
-        except Exception as exc:  # a failed probe is a report, not a crash of the sweep
+        except Exception as exc:  # health: allow BLE001 -- a failed probe is a report, not a crash of the sweep (per-check isolation, reviewed)
             results.append(CheckResult(check_id, "REPORT", f"check errored: {type(exc).__name__}: {exc}"))
     return results
 
@@ -965,7 +965,7 @@ def emit(results: list[CheckResult], report_path: Path | None, state_dir: Path, 
         print(f"[{result.check_id}] {result.status}: {result.detail}")
     if report_path is not None:
         report_path.parent.mkdir(parents=True, exist_ok=True)
-        report_path.write_text(json.dumps(payload, indent=1, default=str) + "\n")
+        report_path.write_text(json.dumps(payload, indent=1, default=str) + "\n")  # windows-footgun: ok — UTF-8 JSON report written by this Linux-only tool
     state_dir.mkdir(parents=True, exist_ok=True)
     with (state_dir / "gateway-crash-cleanup.log.jsonl").open("a") as log_handle:
         log_handle.write(json.dumps(payload, default=str) + "\n")
