@@ -1,15 +1,25 @@
 # house: t_c5701324 — pre-merge deploy gate: no go verdict / no green CI at head = no merge
+# house: t_7c616cfd — no-CI repos satisfy the CI leg only by reviewer attestation at head, never by silence
 """Pre-merge gate for the deployer seat (card t_c5701324, docs/ops/deploy-runbook.md).
 
 The board hand-off (reviewer posts ``[<profile>] VERDICT: go`` then reassigns the card to
 ``ops``) makes the ops worker the merge authority. Before it touches the merge button it runs
 this command, which refuses — in writing, with evidence — unless all four hold:
 
-1. the card's latest verdict line, authored by the reviewer profile, is ``go``;
+1. the card's latest verdict, authored by the reviewer profile, is ``go``. BOTH sanctioned
+   transports are read: ``[<profile>] VERDICT: go`` comments, and the decider seat's
+   ``kanban_complete`` summary — the card's ``result`` field or the latest CLOSED run row
+   whose ``profile`` is the reviewer profile (card t_23b58d2f stalled when the GO lived
+   only in the completion summary). The evidence line names which lane carried the
+   verdict; two lanes that disagree refuse, citing both (card t_fd733cdd);
 2. CI is green at the PR's CURRENT head commit — both GitHub CI sources are read
    and the worse wins: commit statuses (Woodpecker) AND Actions check-runs
    (Evan's standing rule: green CI on the PR's final head; a stale green does not
-   survive a pushed fix; silence in both sources is never green);
+   survive a pushed fix; silence in both sources is never green). For a repo on
+   ``kanban.pr_hold.no_ci_repos`` (t_7c616cfd — ``elight/hermes-agent`` left
+   per-PR CI) this leg is the reviewer attestation at head instead: review
+   activity plus an attestation body naming the CURRENT head sha; absence and
+   silence refuse exactly like a missing green check;
 3. the PR body carries a ``## Rollback`` section with concrete steps — or, for an irreversible
    data migration, the ``IRREVERSIBLE DATA MIGRATION`` marker plus the four labelled fields
    (data store, backup command, backup lands, restore command);
@@ -69,6 +79,42 @@ class Report:
     undecided: bool
     reasons: list[str] = field(default_factory=list)
     evidence: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class TaskVerdictSources:
+    """The task-row facts the completion-summary verdict lane parses (card t_fd733cdd).
+
+    ``result`` is ``tasks.result``; ``runs`` are the card's CLOSED runs in start order
+    (``kanban_db.list_runs(include_active=False)``) — an open run's summary is not a
+    hand-off yet. Built by ``_board_task_verdicts``; tests pass a stand-in.
+    """
+
+    result: str | None = None
+    runs: tuple[Any, ...] = ()
+
+
+@dataclass(frozen=True)
+class VerdictSource:
+    """One verdict record found on the card: the value plus where it lives.
+
+    ``lane`` labels the evidence line (``comment 6137`` / ``completion summary``);
+    ``location`` is the finer place named in a conflict refusal (``the card's
+    `result` field`` / ``run 42 summary``); ``line`` is the source's first line,
+    quoted verbatim in the refusal so the decider sees exactly what was parsed.
+    """
+
+    verdict: str
+    lane: str
+    location: str
+    line: str
+
+
+# Legacy refusal wording, kept byte-identical (operators and card comments quote it).
+_NO_VERDICT_REASON = ("no `[...] VERDICT: go` line authored by `{profile}` on card "
+                      "{task_id}: the reviewer hand-off has not happened, so there is "
+                      "nothing to deploy")
+_NOT_GO_REASON = "the card's latest verdict is {verdict!r}, not go: the reviewer said stop"
 
 
 @dataclass(frozen=True)
@@ -196,6 +242,97 @@ class MainDriftProbe:
         return proc
 
 
+def _first_line(text: Any) -> str:
+    lines = (text or "").strip().splitlines()
+    return lines[0] if lines else ""
+
+
+def _comment_verdict(comments: Iterable[Any], profile: str) -> VerdictSource | None:
+    """The latest matching comment as a verdict source, or ``None`` when absent.
+
+    Parsing delegates to ``pr_pipeline.verdict_from_comments`` one comment at a time
+    so the tag==author contract keeps exactly one implementation; the LAST match wins,
+    mirroring the full-list scan where a later verdict line overwrites earlier ones.
+    """
+    latest: tuple[str, Any] | None = None
+    for comment in comments:
+        verdict = pr_pipeline.verdict_from_comments((comment,), profile)
+        if verdict is not None:
+            latest = (verdict, comment)
+    if latest is None:
+        return None
+    verdict, comment = latest
+    where = f"comment {getattr(comment, 'id', '?')}"
+    return VerdictSource(verdict=verdict, lane=where, location=where,
+                         line=_first_line(getattr(comment, "body", "")))
+
+
+def _summary_verdicts(task_sources: Any, profile: str) -> list[VerdictSource]:
+    """Verdict lines on the task row — the decider seat's sanctioned transport.
+
+    Two places (card t_fd733cdd): the card's ``result`` field, and the LATEST closed
+    run whose ``profile`` equals the verdict profile — profile attribution on the run
+    row is the author test, mirroring the comment-author check. Only the latest
+    matching run is parsed: a reviewer's newer hand-off replaces their older one.
+    """
+    found: list[VerdictSource] = []
+    result = getattr(task_sources, "result", None)
+    verdict = pr_pipeline.verdict_from_first_line(result, profile)
+    if verdict is not None:
+        found.append(VerdictSource(verdict=verdict, lane="completion summary",
+                                   location="the card's `result` field",
+                                   line=_first_line(result)))
+    latest: Any = None
+    for run in getattr(task_sources, "runs", None) or ():
+        if getattr(run, "profile", None) == profile:
+            latest = run
+    if latest is None:
+        return found
+    summary = getattr(latest, "summary", None)
+    verdict = pr_pipeline.verdict_from_first_line(summary, profile)
+    if verdict is not None:
+        found.append(VerdictSource(verdict=verdict, lane="completion summary",
+                                   location=f"run {getattr(latest, 'id', '?')} summary",
+                                   line=_first_line(summary)))
+    return found
+
+
+def _conflict_reason(task_id: str, sources: list[VerdictSource]) -> str:
+    detail = " but ".join(f"{s.location} says {s.verdict!r} (first line {s.line!r})"
+                          for s in sources)
+    return (f"verdict conflict on card {task_id}: {detail} — the verdict records "
+            f"disagree: ops does not merge until the decider reconciles them so every "
+            f"lane carries the same call")
+
+
+def _verdict_lane(task_id: str, profile: str, comments: Iterable[Any],
+                  task_sources: Any) -> tuple[list[str], list[str]]:
+    """Evidence lines + 0-or-1 refusal reason for rule 1 (the verdict lane).
+
+    A ``go`` from either lane is a go; two records that DISAGREE refuse (card
+    t_fd733cdd). With no verdict anywhere the legacy evidence line and refusal print
+    byte-identically — the no-verdict message is quoted in ops runbooks.
+    """
+    comment_src = _comment_verdict(comments, profile)
+    found = ([comment_src] if comment_src else []) + _summary_verdicts(task_sources, profile)
+    if not found:
+        return ([f"card {task_id}: latest {profile} verdict = None"],
+                [_NO_VERDICT_REASON.format(task_id=task_id, profile=profile)])
+    evidence: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    for src in found:
+        if (src.lane, src.verdict) not in seen:
+            seen.add((src.lane, src.verdict))
+            evidence.append(f"card {task_id}: latest {profile} verdict = {src.verdict} "
+                            f"(source: {src.lane})")
+    values = {src.verdict for src in found}
+    if len(values) > 1:
+        return evidence, [_conflict_reason(task_id, found)]
+    if "go" not in values:
+        return evidence, [_NOT_GO_REASON.format(verdict=found[0].verdict)]
+    return evidence, []
+
+
 def evaluate(
     *,
     repo: str,
@@ -204,25 +341,25 @@ def evaluate(
     profile: str,
     gh: Any,
     comments: Iterable[Any],
+    task_sources: Any = None,
     drift: Any,
+    no_ci: bool = False,
 ) -> Report:
     """Pure gate logic; ``gh`` is a ``pr_pipeline.GitHub`` (or test stand-in),
     ``comments`` the card's comments in ascending time order
-    (``kanban_db.list_comments``), and ``drift`` a ``MainDriftProbe`` (or test stand-in)
-    answering the merge-time main-drift rule — there is no default for ``drift`` on
-    purpose: a gate that silently skips the drift probe would be the hole this closed."""
+    (``kanban_db.list_comments``), ``task_sources`` a ``TaskVerdictSources`` carrying
+    the task-row hand-off facts (``None`` = not read: comment lane only), and
+    ``drift`` a ``MainDriftProbe`` (or test stand-in) answering the merge-time
+    main-drift rule — there is no default for ``drift`` on purpose: a gate that
+    silently skips the drift probe would be the hole this closed. ``no_ci``
+    marks the repo as listed in ``kanban.pr_hold.no_ci_repos`` (t_7c616cfd):
+    the CI leg is then satisfied ONLY by a reviewer attestation at head, never
+    by the silence that replaced CI."""
     report = Report(ok=False, undecided=False)
-    verdict = pr_pipeline.verdict_from_comments(comments, profile)
-    report.evidence.append(f"card {task_id}: latest {profile} verdict = {verdict!r}")
-    if verdict is None:
-        report.reasons.append(
-            f"no `[...] VERDICT: go` line authored by `{profile}` on card {task_id}: the "
-            f"reviewer hand-off has not happened, so there is nothing to deploy"
-        )
-    elif verdict != "go":
-        report.reasons.append(
-            f"the card's latest verdict is {verdict!r}, not go: the reviewer said stop"
-        )
+    verdict_evidence, verdict_reasons = _verdict_lane(
+        task_id, profile, comments, task_sources)
+    report.evidence.extend(verdict_evidence)
+    report.reasons.extend(verdict_reasons)
 
     try:
         pr = gh.pull_request(repo, pr_number)
@@ -242,23 +379,47 @@ def evaluate(
         report.reasons.append(f"PR #{pr_number} carries no head sha: cannot verify CI or merge")
         return _finalize(report)
 
-    try:
-        ci_state, non_green, ci_sources = gh.ci_state_at_head(repo, head)
-    except pr_pipeline.PipelineError as exc:
-        report.undecided = True
-        report.reasons.append(f"cannot read CI status at {head[:10]}: {exc}")
-        return report
-    report.evidence.append(
-        f"CI at {head}: {ci_state}"
-        + (f" [{'; '.join(ci_sources)}]" if ci_sources else "")
-        + (f" (non-green: {', '.join(non_green)})" if non_green else "")
-    )
-    if ci_state != "success":
-        report.reasons.append(
-            f"CI is not green at the PR's final head {head[:10]} (state={ci_state}"
-            + (f", non-green: {', '.join(non_green)})" if non_green else ")")
-            + " — Evan's standing rule: never merge without green CI on the final head"
+    if no_ci:
+        # t_7c616cfd: the repo left per-PR CI. The CI leg is the reviewer
+        # attestation at head — silence NEVER satisfies it. The fail-closed
+        # posture is unchanged; only the fact being read changes.
+        report.evidence.append(
+            f"repo {repo} is on kanban.pr_hold.no_ci_repos: no per-PR CI — the "
+            f"CI leg is the reviewer attestation at head {head[:10]}"
         )
+        try:
+            attested, att_evidence = gh.attestation_at_head(repo, pr_number, head)
+        except pr_pipeline.PipelineError as exc:
+            report.undecided = True
+            report.reasons.append(f"cannot read reviewer attestation at {head[:10]}: {exc}")
+            return report
+        report.evidence.extend(f"attestation: {line}" for line in att_evidence)
+        if not attested:
+            report.reasons.append(
+                f"no reviewer attestation at the PR's final head {head[:10]}: this repo "
+                "has no per-PR CI, and silence never substitutes for the gate — the "
+                "reviewer must post the attestation (tests-built statement + reviewer-run "
+                "targeted checks naming the head sha, software-lifecycle hermes-agent "
+                "rule) AT THIS HEAD, then rerun the gate"
+            )
+    else:
+        try:
+            ci_state, non_green, ci_sources = gh.ci_state_at_head(repo, head)
+        except pr_pipeline.PipelineError as exc:
+            report.undecided = True
+            report.reasons.append(f"cannot read CI status at {head[:10]}: {exc}")
+            return report
+        report.evidence.append(
+            f"CI at {head}: {ci_state}"
+            + (f" [{'; '.join(ci_sources)}]" if ci_sources else "")
+            + (f" (non-green: {', '.join(non_green)})" if non_green else "")
+        )
+        if ci_state != "success":
+            report.reasons.append(
+                f"CI is not green at the PR's final head {head[:10]} (state={ci_state}"
+                + (f", non-green: {', '.join(non_green)})" if non_green else ")")
+                + " — Evan's standing rule: never merge without green CI on the final head"
+            )
 
     _check_main_drift(report, pr=pr, repo=repo, pr_number=pr_number, probe=drift)
     if report.undecided:
@@ -316,14 +477,29 @@ def _board_comments(board: str | None, task_id: str) -> list[Any]:
         return list(kanban_db.list_comments(conn, task_id))
 
 
+def _board_task_verdicts(board: str | None, task_id: str) -> TaskVerdictSources:
+    """The card's ``result`` field and its CLOSED runs via the board's own DB seam —
+    the same ``connect_closing`` + ``kanban_db`` read path as :func:`_board_comments`
+    (one more read through the same door, no new I/O path; card t_fd733cdd)."""
+    from hermes_cli import kanban_db, kanban_db_connect  # late: keeps --help/tests DB-free
+
+    with kanban_db_connect.connect_closing(board=board) as conn:
+        task = kanban_db.get_task(conn, task_id)
+        runs = tuple(kanban_db.list_runs(conn, task_id, include_active=False))
+    return TaskVerdictSources(result=task.result if task is not None else None, runs=runs)
+
+
 def main(argv: list[str] | None = None, *, gh: Any = None,
          comments_fn: Callable[[str | None, str], Iterable[Any]] | None = None,
+         task_fn: Callable[[str | None, str], Any] | None = None,
          drift_probe: Any = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m hermes_cli.deploy_gate",
-        description="Refuse a merge unless the card says go, CI is green at the PR head, the "
-                    "PR body carries a concrete ## Rollback plan, and origin's base branch "
-                    "is still an ancestor of the PR head (no unreviewed merge product).",
+        description="Refuse a merge unless the card says go, CI is green at the PR head "
+                    "(or, for a repo on kanban.pr_hold.no_ci_repos, the reviewer "
+                    "attestation at head), the PR body carries a concrete ## Rollback "
+                    "plan, and origin's base branch is still an ancestor of the PR head "
+                    "(no unreviewed merge product).",
     )
     parser.add_argument("--repo", help="owner/name (default: resolve from CI env or origin)")
     parser.add_argument("--pr", type=int, required=True, help="pull request number to merge")
@@ -344,16 +520,20 @@ def main(argv: list[str] | None = None, *, gh: Any = None,
 
     github = gh if gh is not None else pr_pipeline.GitHub()
     read_comments = comments_fn if comments_fn is not None else _board_comments
+    read_task = task_fn if task_fn is not None else _board_task_verdicts
     probe = drift_probe if drift_probe is not None else MainDriftProbe(repo_dir=args.repo_dir)
     try:
         comments = list(read_comments(args.board, args.task))
+        task_sources = read_task(args.board, args.task)
     except Exception as exc:  # health: allow BLE001 -- fail-closed seam: ANY board read failure must land on UNDECIDED (exit 3), never a traceback that an operator might read as "just rerun it"
-        print(f"[gate] UNDECIDED: cannot read card {args.task} comments: {exc}")
+        print(f"[gate] UNDECIDED: cannot read card {args.task} verdict sources: {exc}")
         return EXIT_UNDECIDED
 
     report = evaluate(
         repo=repo, pr_number=args.pr, task_id=args.task,
-        profile=args.reviewer_profile, gh=github, comments=comments, drift=probe,
+        profile=args.reviewer_profile, gh=github, comments=comments,
+        task_sources=task_sources, drift=probe,
+        no_ci=pr_pipeline.is_no_ci_repo(repo),
     )
     for line in report.evidence:
         print(f"[gate] {line}")

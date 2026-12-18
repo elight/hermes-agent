@@ -11,18 +11,14 @@ so a test's ``monkeypatch.setattr(<owning module>, "_helper", ...)`` keeps worki
 
 import asyncio
 import contextlib
-import copy
-import functools
 from hermes_cli.web_read_coalescing import coalesced_read
-import inspect
+import functools
 import json
 import logging
 import re
 import subprocess
 import sys
-import threading
 import time
-from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -30,6 +26,7 @@ from fastapi import APIRouter, HTTPException, Query
 
 from hermes_cli.session_listing import subagent_listing_scope
 from hermes_cli import profile_scan_pool
+from tui_gateway._env import env_float
 from hermes_cli.web_deps import late
 from hermes_cli.config import get_process_hermes_home
 from hermes_cli.isolated_scope import scope_to_launch_profile
@@ -243,89 +240,27 @@ def _corrupt_profile_stores(targets) -> dict[str, str]:
             if storage_health(profile_scope(home=Path(home))).storage_state() is StorageState.CORRUPT}
 
 
-# Sidebar route-local kill switch (t_15ff704c). The caching itself moved onto the
-# shared bounded-staleness cache (tui_gateway.session_list_cache: store signatures,
-# stale-while-revalidate, per-key single flight, bust epoch, and the fleet-wide
-# HERMES_SESSION_LIST_CACHE_TTL_S kill switch). Setting this constant to 0 bypasses
-# BOTH sidebar layers for this process — the seam the immediacy suites (browse schema
-# drift, isolated-scope listing, persistence seam) monkeypatch when a test genuinely
-# IS about read-after-write immediacy. TTL semantics: session_list_cache module.
+# Route-local kill switch shared by the two polled fan-outs that used to run their
+# own caching (the sidebar of t_15ff704c and the projects/tree fan-out of
+# t_990f9134). The caching itself now rides the shared bounded-staleness cache
+# (tui_gateway.session_list_cache: store signatures, stale-while-revalidate, per-key
+# single flight, bust epoch, and the fleet-wide HERMES_SESSION_LIST_CACHE_TTL_S kill
+# switch). Setting this constant to 0 bypasses every layer for BOTH routes in this
+# process — the seam the immediacy suites (browse schema drift, isolated-scope
+# listing, persistence seam) monkeypatch when a test genuinely IS about
+# read-after-write immediacy. TTL semantics: session_list_cache module.
 _SIDEBAR_CACHE_TTL_SECONDS = 5.0
-#: Entry bound for :func:`_polled_fanout_cache` below (the retired sidebar decorator,
-#: kept only for its one remaining consumer).
-_POLLED_FANOUT_CACHE_MAX_ENTRIES = 32
 
-
-def _polled_fanout_cache(func):
-    """Coalesce concurrent polled fan-out scans and briefly reuse their response.
-
-    This is the sidebar's retired single-flight decorator (t_15ff704c moved the
-    sidebar onto the shared bounded-staleness cache in ``tui_gateway.session_list_cache``
-    — signatures, stale-while-revalidate, normalized keys, bust coverage). It remains
-    ONLY for ``GET /api/profiles/projects/tree``, whose fold belongs to the sibling
-    projects.tree cache lane, not here. Do not add new users: polled session-list
-    surfaces go to ``session_list_cache``.
-
-    Every uncached refresh opens every profile database; desktop poll bursts overlap
-    identical scans in AnyIO worker threads, starving the uvicorn loop for the GIL.
-    The TTL bounds UI staleness; the single-flight lock guarantees one expensive scan
-    at a time. Cached values are copied on store and hit so serialization or a caller
-    cannot mutate shared state.
-    """
-    signature = inspect.signature(func)
-    cache = OrderedDict()
-    cache_lock = threading.Lock()
-    refresh_lock = threading.Lock()
-    miss = object()
-
-    def _lookup(key):
-        now = time.monotonic()
-        with cache_lock:
-            item = cache.get(key)
-            if item is None or now >= item[0]:
-                cache.pop(key, None)
-                return miss
-            cache.move_to_end(key)
-            return copy.deepcopy(item[1])
-
-    @functools.wraps(func)
-    def wrapped(*args, **kwargs):
-        ttl = _SIDEBAR_CACHE_TTL_SECONDS
-        if ttl <= 0:
-            return func(*args, **kwargs)
-
-        bound = signature.bind(*args, **kwargs)
-        bound.apply_defaults()
-        key = tuple(bound.arguments.items())
-        cached = _lookup(key)
-        if cached is not miss:
-            return cached
-
-        # A plain Lock is intentional: FastAPI executes this sync handler in the AnyIO
-        # worker pool, so contenders sleep without holding the GIL.
-        with refresh_lock:
-            cached = _lookup(key)
-            if cached is not miss:
-                return cached
-            result = func(*args, **kwargs)
-            # A 200 carrying errors[] is a FAILED profile scan, not a successful empty page.
-            # Caching it would hold the empty recents in front of a store that has already
-            # recovered, for the whole TTL.
-            if isinstance(result, dict) and result.get("errors"):
-                return result
-            try:
-                snapshot = copy.deepcopy(result)
-            except Exception:  # health: allow BLE001 -- deepcopy fails only on exotic payloads; the uncached response must still return unscathed and the next poll retries
-                _log.exception("polled fan-out response could not be cached")
-                return result
-            with cache_lock:
-                cache[key] = (time.monotonic() + ttl, snapshot)
-                cache.move_to_end(key)
-                while len(cache) > _POLLED_FANOUT_CACHE_MAX_ENTRIES:
-                    cache.popitem(last=False)
-            return result
-
-    return wrapped
+# t_e93030ef: wall budget for ONE sidebar poll. A settled gate move (proven
+# write) no longer makes the request thread run the fan-out inline: while the
+# staleness cap holds, the previous answer rides marked ``degraded:"stale"`` and
+# ONE background leg lands the fresh copy. Cold pays a bounded scan instead of
+# an unbounded hang: a scan past the deadline answers with what it gathered,
+# marked ``degraded:"partial"`` (and a full-refresh leg warm-converges the
+# cache). Measured 2026-12-14 on deployed bytes: the inline churn leg ran
+# p95 19.2 s / max 43.3 s under gateway interpreter contention — Vory's whole
+# client budget is 30 s. 0 restores the synchronous contract byte-for-byte.
+_SIDEBAR_BUDGET_S = env_float("HERMES_SIDEBAR_BUDGET_S", 2.0)
 
 
 def _profile_state_db(home) -> Optional[Path]:
@@ -578,11 +513,40 @@ def _profile_session_slice(name, home, errors, *, filters, per_profile, order, f
         cacheable=lambda slice_: slice_ is not None)
 
 
+def _deadline_slice(name, home, errors, stale):
+    """Pool collect-deadline policy (t_c93037b5): stale-within-cap or a partial
+    payload — NEVER a synchronous fleet re-read.
+
+    A deadline says the scan pool is SATURATED; stacking a full store re-read on
+    top of it is what turned slow into a 95-minute convoy on 2026-12-12 (RCA
+    t_12bfd89c). ``stale`` is the entry captured at dispatch time (a fresh
+    ``peek`` drops an expired-but-within-cap entry as its contract says, so the
+    probe happens BEFORE the pool runs, while the copy is still there). With no
+    stale copy, this profile contributes an ``errors[]`` line and the payload
+    stays partial. An absent store stays silent, matching the ``missing_file``
+    rule of the healthy path — nothing to read is not a failure to report."""
+    from tui_gateway import session_list_cache
+    if stale is not session_list_cache.MISS:
+        return stale
+    db_path = _profile_state_db(home)
+    if db_path is not None and db_path.exists():
+        exc = RuntimeError("scan deadline exceeded (no cached slice)")
+        _warn_profile_read_error(name, exc)
+        if errors is not None:
+            errors.append({"profile": name, "error": str(exc)})
+    return None
+
+
 def _fan_out_slices(targets, errors, *, filters, per_profile, order, full):
     """One slice per target, in target order: warm slices from the cache, misses read
     on the PROCESS pool (8909 — threading is GIL-capped at ~2.5 cores; see
     :mod:`hermes_cli.profile_scan_pool`), and any profile the pool could not serve
-    re-read through the synchronous single-flight path.
+    handled per outcome:
+
+    * ``None`` (kill switch / broken pool — one-shot states): re-read through the
+      synchronous single-flight path, counted as a sync fallback for the gauges;
+    * ``DEADLINE`` (saturated pool): :func:`_deadline_slice` — stale-within-cap or
+      partial payload, never a sync re-read (t_c93037b5).
 
     Dispatch is deliberately batched: every miss is submitted before any outcome is
     awaited, so ONE cold fan-out is parallel inside itself. Batch dispatch cannot
@@ -592,22 +556,29 @@ def _fan_out_slices(targets, errors, *, filters, per_profile, order, full):
     slice parked in front of a recovered store reads as data loss for the window)."""
     from tui_gateway import session_list_cache
     results: list = [None] * len(targets)
-    misses: list = []  # (index, name, home, key, sig, request)
+    misses: list = []  # (index, name, home, key, sig, request, stale_copy_or_MISS)
     for index, (name, home) in enumerate(targets):
         key, scoped, count_query = _slice_plan(name, home, filters, per_profile, order, full)
         sig = (_profile_gate_sig(home),)
-        hit = session_list_cache.PROFILES_SESSION_ROWS.peek(key, sig)
+        hit, stale = session_list_cache.PROFILES_SESSION_ROWS.peek_with_stale(key, sig)
         if hit is not session_list_cache.MISS:
             results[index] = hit
             continue
+        # ``stale`` was captured AT DISPATCH (one probe, no second lock): a pool
+        # DEADLINE later serves it if still possible (deadline policy,
+        # t_c93037b5 — never a sync fleet re-read on a saturated pool).
         misses.append((index, name, home, key, sig, {
             "profile_name": name, "home": str(home), "scoped": scoped,
             "count_query": count_query, "per_profile": per_profile,
-            "order": order, "full": full}))
+            "order": order, "full": full}, stale))
     if misses:
         outcomes = profile_scan_pool.scan_slices([miss[5] for miss in misses])
-        for (index, name, home, key, sig, _request), outcome in zip(misses, outcomes):
+        for (index, name, home, key, sig, _request, stale), outcome in zip(misses, outcomes):
+            if outcome is profile_scan_pool.DEADLINE:
+                results[index] = _deadline_slice(name, home, errors, stale)
+                continue
             if outcome is None:
+                profile_scan_pool.note_sync_fallback()
                 results[index] = _profile_session_slice(
                     name, home, errors, filters=filters, per_profile=per_profile,
                     order=order, full=full)
@@ -638,8 +609,13 @@ def get_profiles_sessions_sidebar(
     entry copies; a TTL crossing with nothing PROVEN changed serves the previous
     answer while ONE background leg per key lands the recompute (this replaced the
     hand-rolled decorator whose blocking refresh measured mean 19.9 s / p95 >= 30 s);
-    a settled write is visible on the very next poll; ``bust_profile_tree`` covers
-    both sidebar layers; failed scans (errors[]) are never cached. The key is the
+    a settled write lands through ``_SIDEBAR_BUDGET_S``: the poll answers from the
+    previous entry marked ``degraded:"stale"`` while ONE background leg recomputes
+    (t_e93030ef — the inline proven-change leg measured p95 19.2 s under gateway
+    interpreter contention, crossing Vory's 30 s budget; with budget 0 the old
+    "visible on the very next poll, synchronously" contract returns);
+    ``bust_profile_tree`` covers both sidebar layers; failed scans (errors[]) and
+    degraded answers are never cached. The key is the
     NORMALIZED request — sorted/deduped excludes, clamped caps, ``""``/``"all"``
     collapsed, store identities attached — so poll variants asking the same question
     share one entry instead of each paying its own cold scan.
@@ -658,6 +634,9 @@ def get_profiles_sessions_sidebar(
         return _sidebar_scan(scope, caps, recents_ex, messaging_ex, scanned)
 
     from tui_gateway import session_list_cache
+    import perf_telemetry
+    perf_telemetry.note_handler_start()  # dispatch-wait split (t_e93030ef): the
+    # middleware stamped receipt here; the delta is lane + thread-pool wait.
     # The store IDENTITIES ride in the key beside the signatures (8919 trap #1: a
     # params-only key answers across different homes). A profile appearing or going
     # moves the signature tuple's length, which the cache reads as a proven change
@@ -667,10 +646,23 @@ def get_profiles_sessions_sidebar(
     key = (scope, caps, recents_ex, messaging_ex,
            tuple((name, str(home)) for name, home in scanned))
     signature = tuple((name, _profile_gate_sig(home)) for name, home in scanned)
-    response = session_list_cache.SIDEBAR.get_or_compute(
-        key, signature,
-        lambda: _sidebar_scan(scope, caps, recents_ex, messaging_ex, scanned),
-        cacheable=lambda response: not response.get("errors"))
+
+    def _compute(deadline=None):
+        return _sidebar_scan(scope, caps, recents_ex, messaging_ex, scanned,
+                             deadline=deadline)
+
+    # A degraded answer (stale or partial) is as uncachable as a failed scan:
+    # parking it would serve yesterday's degrade after the stores settled.
+    cacheable = lambda response: (not response.get("errors")
+                                  and not response.get("degraded"))
+    if _SIDEBAR_BUDGET_S > 0:
+        response = session_list_cache.SIDEBAR.get_or_compute_bounded(
+            key, signature, _compute, budget_s=_SIDEBAR_BUDGET_S,
+            cacheable=cacheable)
+    else:
+        # Kill switch: the pre-t_e93030ef synchronous contract, byte for byte.
+        response = session_list_cache.SIDEBAR.get_or_compute(
+            key, signature, lambda: _compute(), cacheable=cacheable)
     # The gate settles LAST_ACTIVITY behind the backstop too (reviewer DECISION:
     # accepted), so the 300 s ``is_active`` dot is re-derived from the cached row
     # fields plus wall clock at response-assembly time — the ``_restamp_active``
@@ -690,14 +682,23 @@ def _normalized_exclude_list(value: Optional[str]) -> tuple[str, ...]:
     return tuple(sorted({s.strip() for s in (value or "").split(",") if s.strip()}))
 
 
-def _sidebar_scan(scope, caps, recents_ex, messaging_ex, scanned):
+def _sidebar_scan(scope, caps, recents_ex, messaging_ex, scanned, deadline=None):
     """The uncached sidebar fan-out behind the shared cache: one per-profile slice
     (recents / usage / cron / messaging) per profile, merged, sorted and windowed.
 
     Inputs are already normalized (sorted/deduped excludes, clamped caps, scope
     filtered). Each profile's slice rides ``SIDEBAR_SLICES`` keyed by the profile
     HOME first — so ``bust_profile_tree`` reaches it and one churning store costs
-    one profile re-read, the ``PROFILES_SESSION_ROWS`` granularity."""
+    one profile re-read, the ``PROFILES_SESSION_ROWS`` granularity.
+
+    ``deadline`` (t_e93030ef, a ``time.monotonic()`` value) bounds the
+    request-path leg: checked before every profile, and a scan that runs out of
+    budget answers with what it gathered marked ``degraded:"partial"`` — a fast
+    degraded answer, never a 28 s hang (the contract family of the #407 lane and
+    the pool DEADLINE policy). ``None`` (background legs, budget off) scans
+    whole. The slice layer's own per-profile re-reads stay inside the loop, so
+    the same check bounds them; the process-pool 30 s collect park belongs to
+    other routes and cannot stall this one."""
     from tui_gateway import session_list_cache
     cap = {"recents": caps[0], "cron": caps[1], "messaging": caps[2]}
     # (source, exclude) per slice; ``source=cron`` is the implicit cron taxonomy.
@@ -730,7 +731,13 @@ def _sidebar_scan(scope, caps, recents_ex, messaging_ex, scanned):
                 "cron": _slice(store, "cron"), "messaging": _slice(store, "messaging")}
 
     contributed: set = set()
+    partial = False  # deadline spent mid-scan: the answer is what we gathered
     for name, home in scanned:
+        if deadline is not None and time.monotonic() >= deadline:
+            # Wall budget spent BEFORE the next profile: answering with the
+            # profiles already read beats answering after the full sweep.
+            partial = True
+            break
         db_path = _profile_state_db(home)
         if db_path is None:
             _no_store_file(name, errors)
@@ -807,6 +814,11 @@ def _sidebar_scan(scope, caps, recents_ex, messaging_ex, scanned):
         "cron": {"sessions": _window("cron")},
         "messaging": {"sessions": _window("messaging"), "total": len(rows["messaging"])},
         "errors": errors, "storage": storage}
+    if partial:
+        # t_e93030ef: the wall budget was spent mid-scan — the lists show what
+        # was gathered. The caller never caches a degraded body and kicks a
+        # full-refresh leg, so the next-after-leg poll answers whole.
+        body["degraded"] = "partial"
     # A sibling profile still listed does not make the failed profile's absence
     # a successful empty slice. Stamp that profile as a failed load with Retry.
     failed = _profiles_failed(retryable)
@@ -881,8 +893,63 @@ def _merge_profile_tree(
         existing["previewSessions"] = previews[:preview_limit]
 
 
+def _profile_tree_slice(name: str, home, preview_limit: int, session_limit: int,
+                        errors: list[dict[str, str]]) -> Optional[dict[str, Any]]:
+    """One profile's tree slice (``projects`` + ``scoped_session_ids``) on the shared
+    ``PROJECTS_TREE`` cache, or None (no store / failed read — the reason is already
+    in ``errors``). This is the t_990f9134 fold: the route used to ride the retired
+    ``_polled_fanout_cache``, whose process-wide refresh lock made every caller pay
+    the full fan-out while any profile errored (an ``errors[]`` payload is never
+    cached), with no store signatures and no stale-while-revalidate.
+
+    Per-profile bounded staleness under the module rules, exactly like the JSON-RPC
+    twin (t_2e52e27b): the signature is the profile's DELTAS GATE plus its
+    ``projects.db`` file signature — a membership/identity commit moves the gate and
+    re-reads THIS slice synchronously; a message storm moves neither and costs one
+    ``stat()`` each; project writes move the sidecar file. A failed read (None) is
+    never cached (sidebar doctrine), so a broken profile pays its own re-read each
+    poll while the warm siblings keep serving. SWR legs inherit the module rules,
+    and ``bust_profile_tree``'s per-home prefix reaches these entries because the
+    key starts with the home string. The twin's keys carry a repo-discovery policy
+    tail (4-tuple); this fan-out runs discovery OFF, so its 3-tuple entries never
+    collide with the twin's. The route-local kill (``_SIDEBAR_CACHE_TTL_SECONDS``,
+    the immediacy suites' seam) bypasses the layer entirely;
+    ``HERMES_SESSION_LIST_CACHE_TTL_S`` obeys the module.
+    """
+    from tui_gateway import server as gateway_server
+    from tui_gateway import session_list_cache
+
+    def _build() -> Optional[dict[str, Any]]:
+        def _read(store):
+            # projects.db, config and the junk filters all resolve through the home
+            # override (HX016): an SWR leg runs without the request's scope.
+            with _hermes_home_scope(home):
+                tree, _active_id = gateway_server._build_project_tree(
+                    None, preview_limit=preview_limit, hydrate=False,
+                    session_limit=session_limit, include_discovered=False, persistence=store)
+                return {"projects": tree["projects"],
+                        "scoped_session_ids": tree["scoped_session_ids"]}
+
+        return _read_profile_db(name, home, errors, _read)
+
+    if _SIDEBAR_CACHE_TTL_SECONDS <= 0:
+        return _build()
+
+    def _signature():
+        # projects.db resolves under THIS profile's home. One request loops every
+        # profile, so (unlike the twin, which serves one launch-scoped home) the
+        # scope is entered per observation, not captured once per request.
+        from hermes_cli import projects_db as pdb
+        with _hermes_home_scope(home):
+            projects_sig = session_list_cache.file_signature(pdb.projects_db_path())
+        return (_profile_gate_sig(home), projects_sig)
+
+    return session_list_cache.PROJECTS_TREE.get_or_compute(
+        (str(home), preview_limit, session_limit), _signature(), _build,
+        cacheable=lambda slice_: slice_ is not None, signature_fn=_signature)
+
+
 @sessions_router.get("/api/profiles/projects/tree")
-@_polled_fanout_cache
 def get_profiles_projects_tree(preview_limit: int = 3, session_limit: int = 2000, profile: Optional[str] = None):
     """Project tree for every profile at once, for the all-profiles sidebar.
 
@@ -895,21 +962,24 @@ def get_profiles_projects_tree(preview_limit: int = 3, session_limit: int = 2000
 
     ``profile`` limits the scan to that one profile: a native grant may read only its own, so
     the Desktop merges one such read per profile by each project's ``mergeKey``.
+
+    Bounded-staleness cache (t_990f9134, the lane's last fold — "Do not add new users:
+    polled session-list surfaces go to ``session_list_cache``"): each profile's slice
+    rides ``PROJECTS_TREE`` beside the RPC twin; the merged answer is reassembled
+    (merge + sort, no store open for warm profiles) per request, so one profile's
+    churn or error never forces a synchronous rebuild of another. Freshness contract:
+    :func:`_profile_tree_slice`.
     """
-    from tui_gateway import server as gateway_server
     merged: dict[str, dict[str, Any]] = {}
     scoped_session_ids: list[str] = []
     errors: list[dict[str, str]] = []
 
     for name, home in _scoped_profile_targets("GET /api/profiles/projects/tree", profile):
-        def _read(store, name=name, home=home):
-            with _hermes_home_scope(home):
-                tree, _active_id = gateway_server._build_project_tree(
-                    None, preview_limit=preview_limit, hydrate=False, session_limit=session_limit,
-                    include_discovered=False, persistence=store)
-                _merge_profile_tree(merged, tree["projects"], name, preview_limit)
-                scoped_session_ids.extend(tree["scoped_session_ids"])
-        _read_profile_db(name, home, errors, _read)
+        slice_ = _profile_tree_slice(name, home, preview_limit, session_limit, errors)
+        if slice_ is None:
+            continue
+        _merge_profile_tree(merged, slice_["projects"], name, preview_limit)
+        scoped_session_ids.extend(slice_["scoped_session_ids"])
 
     # active_id is None: ownership is per profile, so no project is "the active one" here.
     projects = sorted(merged.values(), key=lambda p: p.get("lastActive") or 0, reverse=True)

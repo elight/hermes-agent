@@ -41,6 +41,31 @@ from gateway.run import GatewayRunner, _collect_auto_append_media_tags, _collect
 from gateway.session import SessionSource, build_session_key
 
 
+def _threading_shim(**swaps):
+    """The ``threading`` namespace with only the named attributes swapped; every
+    other attribute stays the real thing.
+
+    Install this on the consumer module that spawns inside the window
+    (t_b38f0229 recipe, class-method leg by t_98b913c8) — never write ``start``
+    on the SHARED ``threading.Thread`` class: the fake raises for every thread,
+    so any unrelated spawn process-wide (telemetry's QueueListener, a poller,
+    another fixture's worker) would fail-open through production's own
+    start-failure handler and blur which refusal the test measures.
+    """
+    return SimpleNamespace(**{**vars(threading), **swaps})
+
+
+@pytest.fixture(autouse=True)
+def _telemetry_off(monkeypatch):
+    """Hermetic telemetry knob: the deployed gateway env exports
+    HERMES_PERF_TELEMETRY=1 and every kanban worker shell inherits it, so
+    "offline" must be a fixture guarantee, not runner luck (t_b38f0229 pin).
+    """
+    import perf_telemetry
+
+    monkeypatch.setattr(perf_telemetry, "ENABLED", False)
+
+
 class _DummyAdapter(BasePlatformAdapter):
     """Minimal BasePlatformAdapter for non-streaming dispatch tests."""
 
@@ -423,10 +448,15 @@ async def test_history_lookup_worker_start_failure_fails_open_and_releases_slot(
     )
     adapter = _DummyAdapter()
 
-    def _exhausted_start(self):
-        raise RuntimeError("can't start new thread")
+    from gateway.platforms import base as platform_base
 
-    monkeypatch.setattr(threading.Thread, "start", _exhausted_start)
+    class _ExhaustedStart(threading.Thread):
+        def start(self):
+            raise RuntimeError("can't start new thread")
+
+    # gateway/platforms/base.py builds the lookup worker through its own threading
+    # reference (base.py:2576), so the shim reaches exactly the spawn under test.
+    monkeypatch.setattr(platform_base, "threading", _threading_shim(Thread=_ExhaustedStart))
 
     with caplog.at_level(logging.WARNING):
         first = await adapter._bounded_history_media_paths_for_session("one")

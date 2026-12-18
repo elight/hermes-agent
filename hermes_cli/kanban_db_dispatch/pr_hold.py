@@ -1,4 +1,5 @@
 # house: t_08f15124 — a card held by active_pr must never sit in ready silently
+# house: t_7c616cfd — no-CI repos route on the reviewer attestation at head; unattested still holds
 """PR-hold resolution: the dispatcher-side companion of the ``active_pr`` respawn guard.
 
 The guard (``kanban_db_respawn_guard.check_respawn_guard`` step 4) is a pure DB
@@ -22,11 +23,24 @@ D — Escalate when routing cannot happen. Hold older than ``escalate_after_s``
     with B's preconditions unmet (PR unreadable, CI red or pending):
     ``block_task(kind="needs_input")`` naming the PR, plus one ``heal_pr_hold``
     WARNING line on the healer digest logger.
+E — No-CI repos (t_7c616cfd). ``elight/hermes-agent`` left per-PR CI on Evan's
+    2026-12-14 ruling: a repo listed in ``kanban.pr_hold.no_ci_repos`` has no
+    green CI status to wait for, and B could never fire — the hold would be
+    permanent (the measured t_28a431d3 1,862 s preview becomes the forever
+    case). There the green-equivalent is the software-lifecycle reviewer
+    attestation at head: review activity on the PR plus an attestation body
+    naming the CURRENT head sha (``pr_pipeline.attestation_at_head``).
+    Attested: B routes. Unattested or unreadable: the hold stays — fail closed
+    survives the exception; only the reading changes, never the posture. D's
+    reason then names the attestation form, because telling a human to wait for
+    CI green on a no-CI repo sends them chasing a ghost. Every unlisted repo
+    (llmbox above all) keeps demanding a real green CI.
 
 Config ``kanban.pr_hold`` — default-ON (the reviewer ruling: a dark flag leaves
 the ready-forever trap armed for every card that does not opt in; ``enabled:
 false`` is the kill switch): ``route_after_s`` (default 1800), ``escalate_after_s``
-(default 1800), ``reviewer`` (default ``principal-engineer``). The hold clock is
+(default 1800), ``reviewer`` (default ``principal-engineer``), and the no-CI
+list ``no_ci_repos`` (default empty; case-insensitive ``owner/repo`` strings). The hold clock is
 the oldest persisted ``respawn_guarded{reason:"active_pr"}`` event at/after the
 newest PR comment — the dispatcher already writes one per held tick, so no new
 state table is needed. PR/CI reads are TTL-cached per PR and fail closed; a
@@ -155,6 +169,25 @@ def read_ci_state(repo: str, sha: str) -> tuple[str, list]:
     return _client().ci_state_at_head(repo, sha)
 
 
+def read_attestation_state(repo: str, number: int,
+                           head: str) -> tuple[bool, list]:
+    """Reviewer attestation at the PR's current head (t_7c616cfd):
+    ``(attested, evidence_lines)`` — the no-CI repos' green-CI equivalent.
+
+    Raises :class:`hermes_cli.pr_pipeline.PipelineError` when the fact cannot
+    be established; the caller holds. Silence (no attestation) reads False,
+    never "absent evidence is consent".
+    """
+    return _client().attestation_at_head(repo, number, head)
+
+
+def pr_repos_in_text(text: str) -> list:
+    """``owner/repo`` slugs of every GitHub PR URL in ``text`` (public seam —
+    the worker-context builder identifies a card's repo through it so wording
+    and gating never disagree about which repos are on the no-CI list)."""
+    return [f"{m.group(1)}/{m.group(2)}" for m in _PR_REF_RE.finditer(text or "")]
+
+
 def _cached(kind: str, key: tuple, fetch: Callable[[], Any]) -> Any:
     """TTL cache over one GitHub fact; ``None`` = UNREADABLE (fail closed)."""
     now = int(time.time())
@@ -188,6 +221,12 @@ def _ci_for(repo: str, head: str) -> Optional[tuple]:
     """``(state, non_green)`` or None when unreadable."""
     return _cached("ci", (repo, head),
                    lambda: read_ci_state(repo, head))
+
+
+def _att_for(repo: str, number: int, head: str) -> Optional[tuple]:
+    """``(attested, evidence)`` for a no-CI repo, or None when unreadable."""
+    return _cached("att", (repo, number, head),
+                   lambda: read_attestation_state(repo, number, head))
 
 
 # --- board-side reads ---------------------------------------------------------
@@ -268,18 +307,34 @@ def _hold_age_s(conn, task_id: str, since: int) -> int:
 def _route_to_review(conn, task_id, age, settings: _Settings, board) -> bool:
     """B: first open PR with CI green at head routes the card to review.
 
+    For a repo on the ``kanban.pr_hold.no_ci_repos`` list (t_7c616cfd) the
+    green-equivalent is the reviewer attestation at head — the attested route
+    carries the attestation evidence instead of a CI state, and nothing else
+    about the transition changes.
+
     Returns True only when the transition actually happened. A refused
     hand-off (kernel gate, race) keeps the hold and says why on the digest
     logger — D catches it on a later tick."""
     from hermes_cli import kanban_db as _kb
 
     for repo, number, url, state in _open_with_head(conn, task_id):
-        ci = _ci_for(repo, state["head"])
-        if ci is None or ci[0] != "success":
-            continue
         head = state["head"]
+        if _pp.is_no_ci_repo(repo):
+            att = _att_for(repo, number, head)
+            if att is None or not att[0]:
+                continue
+            green_note = "attestation=attested"
+            green_evidence = ("- Reviewer attestation at head: ATTESTED "
+                              f"({'; '.join(att[1])})")
+        else:
+            ci = _ci_for(repo, head)
+            if ci is None or ci[0] != "success":
+                continue
+            green_note = f"ci={ci[0]}"
+            tail = f" (non-green: {', '.join(ci[1])})" if ci[1] else ""
+            green_evidence = f"- CI at head: {ci[0]}{tail}"
         summary = (f"auto-routed: implementer never requested review. PR {url} "
-                   f"state=open head={head} ci={ci[0]}.")
+                   f"state=open head={head} {green_note}.")
         try:
             # house: t_9dbdf1af — this route is the dispatcher's act — book the
             # synthesized run dispatcher-origin, never under the assignee's
@@ -297,16 +352,15 @@ def _route_to_review(conn, task_id, age, settings: _Settings, board) -> bool:
                 "heal_pr_hold board=%s task=%s action=route_refused pr=%s reason=%s",
                 board or "default", task_id, f"{repo}#{number}", reason or "?")
             return False
-        tail = f" (non-green: {', '.join(ci[1])})" if ci[1] else ""
         _kb.add_comment(conn, task_id, "dispatcher", (
             "auto-routed: implementer never requested review. The dispatcher "
             f"moved this card to review because the active_pr guard held it "
             f"~{age}s with a finished, green PR. The hand-off is synthesized "
             "— work from the PR itself; the implementer left no summary.\n\n"
-            f"- PR: {url}\n- Head: {head}\n- CI at head: {ci[0]}{tail}\n"))
+            f"- PR: {url}\n- Head: {head}\n{green_evidence}\n"))
         _DIGEST.warning(
-            "heal_pr_hold board=%s task=%s action=routed pr=%s head=%s ci=%s age_s=%d",
-            board or "default", task_id, f"{repo}#{number}", head, ci[0], age)
+            "heal_pr_hold board=%s task=%s action=routed pr=%s head=%s %s age_s=%d",
+            board or "default", task_id, f"{repo}#{number}", head, green_note, age)
         return True
     return False
 
@@ -322,8 +376,9 @@ def _escalate(conn, task_id, age, board) -> None:
     reason = (
         f"respawn guard (active_pr) held this card for ~{age}s without routing: "
         f"{'; '.join(parts)}; auto-route preconditions not met (needs an open "
-        f"PR with CI green at head). Merge or close the PR, or reassign the "
-        f"card to continue the branch.")
+        f"PR with CI green at head — for a repo on kanban.pr_hold.no_ci_repos, "
+        f"a reviewer attestation naming the head sha). Merge or close the PR, "
+        f"or reassign the card to continue the branch.")
     try:
         _kb.block_task(conn, task_id, reason=reason, kind="needs_input")
     except Exception:  # health: allow BLE001 — a refused block still leaves the digest line
@@ -350,7 +405,11 @@ def _open_with_head(conn, task_id):
 
 
 def _describe_held(conn, task_id) -> list:
-    """One honest clause per PR the hold rides: ``owner/repo#N state=S ci=C``."""
+    """One honest clause per PR the hold rides: ``owner/repo#N state=S ci=C``.
+
+    A no-CI repo (t_7c616cfd) reports ``attestation=present|absent|unknown``
+    in place of ``ci=`` — it has no CI to name, and an escalation reader must
+    see which fact is missing."""
     refs = _newest_pr_refs(conn, task_id)
     if refs is None:
         return ["<unreadable>"]
@@ -359,6 +418,14 @@ def _describe_held(conn, task_id) -> list:
         state = _pr_state(repo, number)
         if state is None:
             parts.append(f"{repo}#{number} state=unreadable ci=unknown")
+            continue
+        if _pp.is_no_ci_repo(repo):
+            att = (_att_for(repo, number, state["head"])
+                   if state.get("head") else None)
+            att_state = ("unknown" if att is None
+                         else ("present" if att[0] else "absent"))
+            parts.append(f"{repo}#{number} state={state['status']} "
+                         f"attestation={att_state}")
             continue
         ci = "unknown"
         if state.get("head"):

@@ -11,7 +11,8 @@ accounting (the ADR's named cost baseline; escalate above it, never silently re-
 The two artefacts stay two products ON PURPOSE: the raw log carries ``conn`` (per-caller
 attribution); the metrics deliberately have NO conn/session label. Cardinality is the
 contract — labels are exactly ``proto``/``surface``/``op``/``status_class``/``proc``,
-buckets are fixed at 1 ms..30 s (never deployment-configurable), and above ``_OP_CAP``
+buckets are fixed at 1 ms..300 s (never deployment-configurable; ceiling raised from
+30 s by the 2026-12-13 ADR-293 amendment), and above ``_OP_CAP``
 distinct ops the tail folds into ``op="unmatched"`` (top ops kept by count) with ONE
 WARN. Sustained "unmatched" traffic means op normalization failed — fix normalization,
 never the cap. ``proc`` has 2 values and doubles the worst-case series count (see
@@ -20,8 +21,10 @@ never the cap. ``proc`` has 2 values and doubles the worst-case series count (se
 Transport: the existing textfile pipeline (the one already carrying ``hermes_gateway_cgroup_*``
 from the Hermes VM to Prometheus via node_exporter's ``--collector.textfile.directory``,
 llmbox ``services/hermes-vm/``). Only the two monitored daemons write: ``process_identity``
-maps the argv subcommand (``gateway run`` -> ``gateway``, ``dashboard`` -> ``serve``) and
-EVERY other process — kanban worker, TUI, one-shot CLI — never writes a collector file.
+reads the kernel's cgroup placement for the two monitored units (the unit manager's own
+record — the argv subcommand tail it replaces was a leaky proxy, t_3fe745ab) and EVERY
+other process — kanban worker, TUI, one-shot CLI, test-rig unit — never writes a
+collector file.
 Each daemon's writer thread rewrites its OWN file ``hermes-perf-<proc>.prom`` every
 ``_INTERVAL_S`` (15-30 s band), atomically (tmp + ``os.replace``). Counters are cumulative;
 a reset at process start is contract-acceptable. ``host``/``instance`` come from the node
@@ -51,7 +54,6 @@ from __future__ import annotations
 import bisect
 import logging
 import os
-import sys
 import threading
 import time
 from pathlib import Path
@@ -63,8 +65,10 @@ except ImportError:  # pragma: no cover - non-POSIX
 
 logger = logging.getLogger("perf_metrics")
 
-# Fixed buckets 1 ms..30 s (ADR-293 Decision 7 verbatim). NOT deployment-configurable.
-BUCKETS_S = (0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30)
+# Fixed buckets 1 ms..300 s (ADR-293 Decision 7, ceiling 30 s -> 300 s by the
+# 2026-12-13 amendment, card t_dae96861). NOT deployment-configurable.
+BUCKETS_S = (0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30,
+             60, 120, 300)
 # Frames are a COUNT, so the seconds ladder would be nonsense; same geometric shape,
 # counted. ``_sum`` of this family is the total frames delivered — the batch-size signal.
 BUCKETS_FRAMES = (1, 2, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000)
@@ -76,6 +80,20 @@ BUCKETS_FRAMES = (1, 2, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000)
 # documented per the t_e6042319 label-contract amendment, cap stays 500.
 _OP_CAP = 500
 UNMATCHED = "unmatched"
+
+# Turn-build legs (t_e4c49984) need their OWN ladder: the card's alert is "p95 of any leg > 10 s"
+# and the legs it was written about run 30-40 s (cold worker boot 30.5 s, a 39 s compression
+# attempt in the same window). On BUCKETS_S those measurements all land in +Inf and the spike
+# the page exists to catch is invisible. Same shape as the request ladder, extended to 300 s.
+# ``BUCKETS_S`` itself is ADR-293's fixed contract and is NOT touched.
+BUCKETS_TURN_LEG_S = (0.02, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 20, 30, 60, 120, 300)
+
+# Cap on distinct (profile, model, surface) combinations in the leg family. The leg NAME is a
+# closed set (turn_legs.LEGS), so combinations are the only growth axis: 64 combos x 10 legs x
+# ~14 buckets is already ~9x10^3 lines worst case. A profile-model-surface triple is a real
+# deployment dimension (unlike an op), so the fold is the emergency brake, not a schedule.
+_LEG_COMBO_CAP = 64
+LEG_COMBO_OTHER = "other"
 
 # Rewrite cadence inside the ADR's 15-30 s band. Deliberately not an env knob: the card
 # fixes the band; a knob is how a "15-30 s" contract drifts to "whenever".
@@ -90,34 +108,65 @@ _OUT_DEFAULT = "~/.hermes/metrics/hermes-perf.prom"
 # ── process identity (which textfile belongs to this process) ────────────────
 
 # The monitored host runs exactly two long-lived Hermes daemons, each a systemd user
-# unit; both ExecStarts carry the subcommand as the FIRST argv token after the program
-# (measured live 2026-12-11 from /proc/<MainPID>/cmdline of both units — the hermes
-# launcher runs ``python -I -c <bootstrap> <subcommand> ...``, so argv[1] IS the
-# subcommand):
-#   hermes-gateway.service:  ... gateway run
-#   hermes-serve.service:    ... dashboard --skip-build --no-open --host 0.0.0.0 --port 9119
-# The serve unit runs the DASHBOARD subcommand; its proc value stays ``serve`` because
-# monitoring names the unit, not the subcommand (the naming trap is pinned by test).
-def process_identity(argv: list[str] | None = None) -> str | None:
+# unit:
+#   hermes-gateway.service  -> proc "gateway"
+#   hermes-serve.service    -> proc "serve"   (it runs the DASHBOARD subcommand;
+#   monitoring names the unit, not the subcommand — the naming trap stays pinned)
+# The unit name is the identity source because the kernel — not the process — places
+# it: every unit process lands in its unit's cgroup and nothing else can forge that.
+# The argv subcommand token (t_e6042319 decision A's source) is what EVERY process
+# running the same command declares — the hermes-test rig's long-lived ``dashboard
+# --isolated`` process resolved "serve", won the lane lock at its first observe and
+# starved the production daemon's whole registry out of Prometheus for 1.5 days
+# (t_3fe745ab). Decision A's premise — "the unit manager's ExecStart already declares
+# the identity" — is completed here: the placement IS the declaration, never an env
+# knob (HX002) or config.
+_MONITORED_UNITS = {"hermes-serve.service": "serve",
+                    "hermes-gateway.service": "gateway"}
+_CGROUP_PATH = "/proc/self/cgroup"
+
+
+def _cgroup_unit_names() -> set[str]:
+    """Monitored-unit names in the kernel's cgroup placement of THIS process.
+
+    cgroup v2 lines read ``0::<path>``; v1 keeps ``<hierarchy>:<controllers>:<path>``.
+    Path COMPONENTS are compared exactly — a ``hermes-test-serve.service`` placement
+    must NOT match ``hermes-serve.service``. Empty set when /proc is absent
+    (Windows, containerized surfaces with a namespaced view): no identity, no writer
+    — the same fail-closed shape as every non-daemon process.
+    """
+    try:
+        raw = Path(_CGROUP_PATH).read_text(encoding="utf-8")
+    except OSError:
+        return set()
+    found: set[str] = set()
+    for line in raw.splitlines():
+        path = line.split(":", 2)[-1] if ":" in line else line
+        found.update(name for name in path.split("/") if name in _MONITORED_UNITS)
+    return found
+
+
+def process_identity() -> str | None:
     """Writer identity for this process: ``gateway`` | ``serve`` | ``None`` (never write).
 
-    Derived ONLY from the argv subcommand token (t_e6042319 PE decision A) — never from
-    an env knob (HX002) or config: the unit manager's ExecStart already declares the
-    identity. A process that is not one of the two monitored daemons (kanban worker,
-    TUI, one-shot CLI) gets ``None`` and NEVER touches the collector directory; that
-    also closes the latent hijack where any short-lived Hermes process could win the
-    old global directory lock and export an empty registry. ``gateway`` requires its
-    ``run`` token — ``hermes restart gateway`` NAMES the gateway without BEING it.
+    Which MONITORED systemd unit owns this process, read from the kernel's cgroup
+    placement — the unit manager's own record, kernel-written and unforgeable
+    (t_e6042319 decision A, completed by t_3fe745ab). Fail-closed: no monitored unit
+    in the placement -> ``None`` -> NEVER touches the collector directory; that also
+    closes the latent hijack where any short-lived Hermes process could win a lane
+    lock and export an empty registry. Kanban workers, the TUI, one-shot CLIs,
+    test-rig units, Desktop-spawned backends and containerized surfaces all get
+    ``None`` — the argv shape is irrelevant (the rig's ``dashboard`` argv is exactly
+    the production serve's; only the placement tells them apart).
     """
-    args = list(sys.argv if argv is None else argv)[1:]
-    if args and args[0] == "dashboard":  # the hermes-serve unit's subcommand
-        return "serve"
-    if args[:2] == ["gateway", "run"]:
-        return "gateway"
+    units = _cgroup_unit_names()
+    for unit, proc in _MONITORED_UNITS.items():
+        if unit in units:
+            return proc
     return None
 
 
-_PROC: str | None = None      # cached identity (argv is frozen for the process lifetime)
+_PROC: str | None = None      # cached identity (the placement is fixed for the process lifetime)
 _proc_resolved = False
 
 
@@ -135,6 +184,14 @@ _START_LOCK = threading.Lock()
 # Each series row is [count, sum, b0, b1, ...] with per-bucket (NON-cumulative) counts;
 # render() emits the cumulative form the Prometheus text format requires.
 _REQUEST: dict[tuple, list] = {}
+# Pre-dispatch wait per exchange (card t_e93030ef): middleware receipt → route
+# handler body entry, the lane/auth/thread-handoff leg the duration histogram
+# cannot separate from the run. Same label set, same bucket ladder (a wait that
+# blows the request budget must read on the same ruler); bumps only for routes
+# that stamp (see perf_telemetry.note_handler_start) — since card t_10431cf3
+# that includes every ws RPC frame (the ws read loop's receive stamp is bound
+# as the receipt at dispatch entry; pool replies close from the same holder).
+_DISPATCH_WAIT: dict[tuple, list] = {}
 _STREAM_TTFB: dict[tuple, list] = {}
 _STREAM_TOTAL: dict[tuple, list] = {}
 _STREAM_FRAMES: dict[tuple, list] = {}
@@ -142,11 +199,18 @@ _EVENTS: dict[tuple, int] = {}
 # op -> total observations across every family (excludes UNMATCHED); the eviction
 # ranking for the fold. Kept alongside the families under the one lock.
 _OP_TOTALS: dict[str, int] = {}
+# Turn-build legs (t_e4c49984): key is ``(leg, profile, model, surface)``. The leg NAME is a
+# closed vocabulary (turn_legs.LEGS folds anything else), so the cap below ranks and folds
+# (profile, model, surface) COMBINATIONS — the only axis that can grow at runtime.
+_TURN_LEG: dict[tuple, list] = {}
+_LEG_COMBO_TOTALS: dict[tuple, int] = {}
 
 _FAILED = 0        # observe() calls that hit the safety net
 _FOLDED_OPS = 0    # ops evicted into UNMATCHED (the "fix normalization" signal)
+_FOLDED_LEG_COMBOS = 0  # label combinations evicted into the leg fold
 _WRITE_FAILED = 0  # textfile write attempts that failed (series then age — visible via last_write)
 _fold_warned = False
+_leg_fold_warned = False
 _writer_started = False
 # Retirement latch for the writer loop. reset() raises it so a thread started under a
 # test cannot outlive its teardown (it would loop at production cadence against the real
@@ -187,11 +251,22 @@ def observe(*, kind: str, proto: str, surface: str, op: str, ms=None, status=Non
     global _FAILED
     try:
         sc = status_class(status)
-        if kind in ("request", "error"):
+        # The kind vocabulary is CLOSED (request|error, dispatch-wait, stream,
+        # event-count; unknown kinds are silently ignored by contract).
+        if kind in ("request", "error"):  # health: allow HX011 -- every arm is a distinct lock pattern over distinct kwargs; a name->handler table would relocate the lock discipline that IS this function's ADR-293 contract behind an indirection hot-path callers pay
             if ms is not None:
                 with _LOCK:
                     _bump_locked(_REQUEST, (proto, surface, op, sc), BUCKETS_S, op,
                                  max(0.0, float(ms) / 1000.0))
+        elif kind == "dispatch-wait":
+            # t_e93030ef: the wait leg of one timed exchange (receipt -> handler
+            # start), sibling of the duration histogram under identical labels.
+            # It counts toward op totals like every other family (stream counts
+            # three); fold ranking already lives with that law.
+            if ms is not None:
+                with _LOCK:
+                    _bump_locked(_DISPATCH_WAIT, (proto, surface, op, sc), BUCKETS_S,
+                                 op, max(0.0, float(ms) / 1000.0))
         elif kind == "stream":
             with _LOCK:
                 key = (proto, surface, op, sc)
@@ -216,6 +291,79 @@ def observe(*, kind: str, proto: str, surface: str, op: str, ms=None, status=Non
             start_writer()
     except Exception:  # health: allow BLE001 -- last-resort boundary (rpc_metrics doctrine): accounting must never fail the reply it measures
         _FAILED += 1
+
+
+def note_failure() -> None:
+    """Count a measurement a caller could not make (a leg with a non-number in it).
+
+    Public because ``turn_legs`` rejects junk before it reaches a family: the rejection IS the
+    failure, and the doctrine is that a swallowed measurement is counted, never silent.
+    """
+    global _FAILED
+    with _LOCK:
+        _FAILED += 1
+
+
+def observe_turn_leg(*, leg: str, seconds: float, profile: str, model: str, surface: str) -> bool:
+    """One completed turn-build leg (t_e4c49984). Returns whether it was recorded.
+
+    The leg name arrives folded (``turn_legs`` owns the vocabulary); what is enforced HERE is
+    that the value is a duration and that the (profile, model, surface) combination fits under
+    ``_LEG_COMBO_CAP``. Never raises.
+    """
+    global _FAILED, _writer_started  # mirrors observe(): the writer starts once, here
+    try:
+        value = float(seconds)
+        if value != value or value < 0.0:  # NaN / negative: a broken clock, not a measurement
+            note_failure()
+            return False
+        combo = (profile, model, surface)
+        with _LOCK:
+            _admit_leg_combo_locked(combo)  # makes room by folding the lowest-count tail
+            row = _TURN_LEG.get((leg,) + combo)
+            if row is None:
+                row = _TURN_LEG[(leg,) + combo] = [0, 0.0] + [0] * len(BUCKETS_TURN_LEG_S)
+            row[0] += 1
+            row[1] += value
+            idx = bisect.bisect_left(BUCKETS_TURN_LEG_S, value)
+            if idx < len(BUCKETS_TURN_LEG_S):
+                row[2 + idx] += 1
+            fold = (LEG_COMBO_OTHER, LEG_COMBO_OTHER, LEG_COMBO_OTHER)
+            if combo != fold:  # the fold never occupies a cap slot (UNMATCHED precedent)
+                _LEG_COMBO_TOTALS[combo] = _LEG_COMBO_TOTALS.get(combo, 0) + 1
+        if not _writer_started:
+            start_writer()
+        return True
+    except Exception:  # health: allow BLE001 -- last-resort boundary (rpc_metrics doctrine)
+        _FAILED += 1
+        return False
+
+
+def _admit_leg_combo_locked(combo: tuple) -> None:
+    """LOCK HELD. Above ``_LEG_COMBO_CAP`` combinations, evict the lowest-count one into the
+    ``other`` fold to make room, mirroring ``_admit_op_locked`` for a different axis."""
+    global _leg_fold_warned, _FOLDED_LEG_COMBOS
+    if combo in _LEG_COMBO_TOTALS or len(_LEG_COMBO_TOTALS) < _LEG_COMBO_CAP:
+        return
+    if not _leg_fold_warned:
+        _leg_fold_warned = True
+        logger.warning("perf metrics: %d distinct (profile, model, surface) combinations "
+                       "(cap %d) — folding the lowest-count tail into %s=%r; a sustained rise "
+                       "means a label is varying per turn, fix the label, never the cap",
+                       len(_LEG_COMBO_TOTALS), _LEG_COMBO_CAP, "profile", LEG_COMBO_OTHER)
+    while len(_LEG_COMBO_TOTALS) >= _LEG_COMBO_CAP:
+        victim = min(_LEG_COMBO_TOTALS, key=lambda combo: _LEG_COMBO_TOTALS[combo])
+        _LEG_COMBO_TOTALS.pop(victim, None)
+        _FOLDED_LEG_COMBOS += 1
+        fold = (LEG_COMBO_OTHER, LEG_COMBO_OTHER, LEG_COMBO_OTHER)
+        for key in [k for k in _TURN_LEG if k[1:] == victim]:
+            src = _TURN_LEG.pop(key)
+            dst = _TURN_LEG.get((key[0],) + fold)
+            if dst is None:
+                _TURN_LEG[(key[0],) + fold] = src
+            else:
+                for i in range(len(dst)):
+                    dst[i] += src[i]
 
 
 def _bump_locked(table: dict, key: tuple, buckets: tuple, op: str, value: float) -> None:
@@ -293,14 +441,13 @@ def _fmt(value) -> str:
 
 
 def _hist_lines(out: list, family: str, help_text: str, table: dict, buckets: tuple,
-                proc: str) -> None:
+                proc: str, labels: tuple = ("proto", "surface", "op", "status_class", "proc")) -> None:
     out.append(f"# HELP {family} {help_text}")
     out.append(f"# TYPE {family} histogram")
     for key in sorted(table):
         row = table[key]
-        labels = dict(zip(("proto", "surface", "op", "status_class", "proc"),
-                          key + (proc,)))
-        base = ",".join(f'{name}="{_esc(value)}"' for name, value in labels.items())
+        named = dict(zip(labels, key + (proc,)))
+        base = ",".join(f'{name}="{_esc(value)}"' for name, value in named.items())
         cumulative = 0
         for i, bound in enumerate(buckets):
             cumulative += row[2 + i]
@@ -330,6 +477,11 @@ def render() -> str:
                     "ADR-293 round-trip latency per exchange (kind=request/error). Labels are "
                     "the complete cardinality budget: NO conn/session label — per-caller "
                     "attribution lives in the raw perf log only.", _REQUEST, BUCKETS_S, proc)
+        _hist_lines(out, "hermes_perf_dispatch_wait_seconds",
+                    "Pre-dispatch wait per timed exchange (middleware receipt -> route handler "
+                    "body entry): auth plumbing + #407 lane admission + thread handoff "
+                    "(card t_e93030ef). Bumped only by routes that stamp; the run leg is the "
+                    "request-duration family minus this wait.", _DISPATCH_WAIT, BUCKETS_S, proc)
         _hist_lines(out, "hermes_perf_stream_ttfb_seconds",
                     "ADR-293 time-to-first-byte per stream aggregate (one observation per "
                     "stream, never per frame).", _STREAM_TTFB, BUCKETS_S, proc)
@@ -340,6 +492,17 @@ def render() -> str:
                     "ADR-293 frames per stream aggregate; _sum is the total frames delivered "
                     "(the batch-size signal). Bucket ladder is a frame COUNT, not seconds.",
                     _STREAM_FRAMES, BUCKETS_FRAMES, proc)
+        _hist_lines(out, "hermes_perf_turn_leg_seconds",
+                    "Seconds of one turn-build leg (t_e4c49984), one observation per leg per "
+                    "turn: worker_spawn, imports, plugin_load, tool_registry, mcp_discovery, "
+                    "context_build, memory_recall, provider_select, first_token_wait (anything "
+                    "else folds to other). first_token_wait is the WHOLE wait -- turn start "
+                    "(spawn on the managed path) to first token; other legs are sub-measures "
+                    "inside it -- never sum them. Labels are the complete cardinality budget: "
+                    "NO session label, and (profile, model, surface) combinations are capped. "
+                    "Ladder runs to 300 s because a cold build has been measured past 30.",
+                    _TURN_LEG, BUCKETS_TURN_LEG_S, proc,
+                    labels=("leg", "profile", "model", "surface", "proc"))
         out.append("# HELP hermes_perf_events_total ADR-293 event-count-kind exchanges "
                    "(notifications, SSE push lanes): counted, never timed.")
         out.append("# TYPE hermes_perf_events_total counter")
@@ -360,6 +523,12 @@ def render() -> str:
                    "normalization failed; fix normalization, never the cap.")
         out.append("# TYPE hermes_perf_metrics_op_folds_total counter")
         out.append(f"hermes_perf_metrics_op_folds_total{proc_label} {_FOLDED_OPS}")
+        out.append("# HELP hermes_perf_metrics_leg_combo_folds_total (profile, model, surface) "
+                   "combinations folded out of hermes_perf_turn_leg_seconds by the cardinality "
+                   "cap. A rise means one of those labels is varying per turn (a leak, not a "
+                   "deployment) — fix the label, never the cap.")
+        out.append("# TYPE hermes_perf_metrics_leg_combo_folds_total counter")
+        out.append(f"hermes_perf_metrics_leg_combo_folds_total{proc_label} {_FOLDED_LEG_COMBOS}")
         out.append("# HELP hermes_perf_metrics_failures_total observe()/write attempts "
                    "swallowed by the last-resort boundary (counted, never silent).")
         out.append("# TYPE hermes_perf_metrics_failures_total counter")
@@ -509,10 +678,11 @@ def start_writer() -> bool:
     """Start the daemon writer thread on the first observation (idempotent).
 
     Refuses when this process is NOT one of the two monitored daemons
-    (``process_identity()`` -> None, t_e6042319): kanban workers, the TUI and
-    one-shot CLIs keep counting in memory but never touch the collector
-    directory — under the old global lock any of them could win it and export an
-    empty registry. Also refuses under the pytest harness (``PYTEST_CURRENT_TEST``):
+    (``process_identity()`` -> None, t_e6042319): kanban workers, the TUI,
+    one-shot CLIs and test-rig units keep counting in memory but never touch the
+    collector directory — under the old global lock any of them could win it and
+    export an empty registry. Also refuses under the pytest harness
+    (``PYTEST_CURRENT_TEST``):
     a suite that drives real transports (handle_ws, aiohttp TestServer) must not
     spawn a live writer that writes under the guarded home between assertions.
     The thread itself is pinned explicitly by
@@ -546,17 +716,20 @@ def reset() -> None:
     """
     global _FAILED, _FOLDED_OPS, _WRITE_FAILED, _fold_warned, _writer_started
     global _writer_stopped, _lock_handle, _PROC, _proc_resolved
+    global _FOLDED_LEG_COMBOS, _leg_fold_warned
     with _LOCK:
-        for table in (_REQUEST, _STREAM_TTFB, _STREAM_TOTAL, _STREAM_FRAMES):
+        for table in (_REQUEST, _DISPATCH_WAIT, _STREAM_TTFB, _STREAM_TOTAL,
+                      _STREAM_FRAMES, _TURN_LEG):
             table.clear()
         _EVENTS.clear()
         _OP_TOTALS.clear()
-        _FAILED = _FOLDED_OPS = _WRITE_FAILED = 0
-        _fold_warned = False
+        _LEG_COMBO_TOTALS.clear()
+        _FAILED = _FOLDED_OPS = _WRITE_FAILED = _FOLDED_LEG_COMBOS = 0
+        _fold_warned = _leg_fold_warned = False
         _writer_started = False
         _writer_stopped = True
         _PROC = None
-        _proc_resolved = False  # a test that swaps sys.argv must re-resolve identity
+        _proc_resolved = False  # a test that swaps the cgroup placement must re-resolve identity
         if _lock_handle not in (None, "noop"):
             _lock_handle.close()
         _lock_handle = None

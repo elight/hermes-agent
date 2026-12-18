@@ -14,9 +14,21 @@ module so the read code has ONE source of truth (``profiles._slice_read_uncached
 only plain picklable values cross the boundary.
 
 The pool must never turn a readable store into an error. Kill switch, executor
-construction failure, a broken pool, a per-entry timeout and a submit failure all
-degrade to ``None`` outcomes — the caller's synchronous path re-reads exactly those
-profiles as today. A broken executor is dropped and rebuilt for the NEXT call.
+construction failure, a broken pool and a submit failure all degrade to ``None``
+outcomes — the caller's synchronous path re-reads exactly those profiles as
+today. A broken executor is dropped and rebuilt for the NEXT call.
+
+A per-entry COLLECT DEADLINE is different: it says the pool is SATURATED, and a
+synchronous fleet re-read stacked on a saturated pool is convoy fuel, not
+resilience (RCA t_12bfd89c: 30 s deadline + full re-read per request was what
+turned a slow lane into a 95-minute stall for every dashboard route). Timed-out
+entries therefore get the distinct :data:`DEADLINE` sentinel — the fan-out owner
+serves stale-within-cap or degrades to a partial payload for those (t_c93037b5
+deadline policy) and never re-reads them on its own thread.
+
+Counters (:func:`stats`) feed the lane gauges. The 2026-12-12 convoy logged
+NOTHING for 95 minutes; deadline hits and sync fallbacks are counted so the next
+one self-reports.
 """
 from __future__ import annotations
 
@@ -52,6 +64,51 @@ _TIMEOUT_S = env_float("HERMES_PROFILE_SCAN_TIMEOUT_S", 30.0)
 
 _lock = threading.Lock()
 _executor: ProcessPoolExecutor | None = None
+
+
+class _Deadline:
+    """Sentinel: this entry's collect deadline passed while the pool was alive.
+
+    Deliberately a distinct type, not ``None``: ``None`` means "re-read
+    synchronously", and a saturated pool must NOT trigger that (t_c93037b5)."""
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "<profile-scan deadline>"
+
+
+#: Per-entry outcome for a collect deadline (see the module docstring taxonomy).
+DEADLINE = _Deadline()
+
+_stats_lock = threading.Lock()
+_stats = {"deadline_hits": 0, "sync_fallbacks": 0}
+
+
+def stats() -> dict:
+    """Process-wide counters for the fan-out lane gauges: collect deadlines and
+    per-profile reads that re-ran on the calling (synchronous) path."""
+    with _stats_lock:
+        return dict(_stats)
+
+
+def reset_stats() -> None:
+    """Test seam only — production never zeroes counters mid-process."""
+    with _stats_lock:
+        for key in _stats:
+            _stats[key] = 0
+
+
+def note_sync_fallback() -> None:
+    """Called by the fan-out owner each time a ``None`` outcome re-reads a store
+    on the current thread, so lane saturation is visible in the gauges."""
+    with _stats_lock:
+        _stats["sync_fallbacks"] += 1
+
+
+def _count(name: str) -> None:
+    with _stats_lock:
+        _stats[name] += 1
 
 
 def enabled() -> bool:
@@ -122,9 +179,9 @@ def scan_slices(requests: list[dict]) -> list:
     Dispatch is BATCHED: every submit happens before the first ``result()`` is
     awaited, so one cold fan-out is parallel inside itself (the N=16 sweep collapses
     to a single scan via the response cache — a serial dispatch would still pay
-    15x latency). A running pool task cannot be cancelled; a timed-out entry is
-    simply not waited on and re-read synchronously (a second concurrent read of the
-    same store is harmless — both are read-only).
+    15x latency). A running pool task cannot be cancelled; a timed-out entry gets
+    :data:`DEADLINE` — the owner must NOT stack a synchronous re-read onto a
+    saturated pool (that shape stalled the whole dashboard on 2026-12-12).
     """
     if not requests:
         return []
@@ -142,7 +199,8 @@ def scan_slices(requests: list[dict]) -> list:
         try:
             outcomes.append(future.result(timeout=max(0.0, deadline - time.monotonic())))
         except TimeoutError:
-            outcomes.append(None)
+            _count("deadline_hits")
+            outcomes.append(DEADLINE)
         except BrokenProcessPool:
             _discard_executor()
             outcomes.extend([None] * (len(futures) - index))

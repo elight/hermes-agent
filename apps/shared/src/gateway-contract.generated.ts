@@ -863,6 +863,7 @@ export interface ModelOptionProvider {
   plan_usage?: PlanUsage | null
   usage_levels?: Record<string, string> | null
   limit?: ProviderLimit | null
+  breaker?: ModelBreaker | null
   usage?: ProviderUsage | null
   [key: string]: unknown
 }
@@ -889,6 +890,15 @@ export interface ProviderLimit {
   scope: 'account' | 'models'
   resets_at?: string | null
   models?: Record<string, string> | null
+}
+/** ``hermes_cli/inventory.py::_apply_breakers`` — the row's models that are benched right now, keyed by model id (the ``models``-scope shape of :class:`ProviderLimit`). */
+export interface ModelBreaker {
+  models: Record<string, ModelBreakerEntry>
+}
+/** ``hermes_cli/inventory.py::_apply_breakers`` — one model the cross-turn stale-call circuit breaker has opened for (``agent/model_breaker.py``): sessions aborted their calls after consecutive stale kills. The row stays selectable; clients render their own wording (e.g. a "rate limited" suffix) from ``backoff_until`` and may hide such models behind a user setting. State, never a pre-rendered string. */
+export interface ModelBreakerEntry {
+  opened_at: string
+  backoff_until: string
 }
 /** ``hermes_cli/inventory.py::_apply_usage`` — the provider's subscription usage, from cache. Multi-entry credential pools carry ``accounts`` (one row per account; the legacy ``windows`` stays EMPTY there — a provider-wide percentage across different logins would be fabricated). Single-account providers keep the legacy ``windows`` gauge. */
 export interface ProviderUsage {
@@ -6419,6 +6429,11 @@ export interface GroupsChangedPayload {
   broadcast_id?: string | null
   [key: string]: unknown
 }
+/** One session's list-visible facts changed. ``revision`` is the tombstone revision from the profile's deltas DB: monotonic per profile, so a client can fence a late snapshot that predates the event. */
+export interface SessionChangedPayload {
+  session_id: string
+  revision: number
+}
 export type ConnectorErrorReason = 'INVALID_PARAMS' | 'NOT_OWNER' | 'UNSUPPORTED_RUNTIME' | 'CONNECTOR_REQUEST_FAILED' | 'INVALID_CONNECTOR_RESPONSE' | 'UNKNOWN_TARGET' | 'LINK_STILL_VALID' | 'REISSUE_REFUSED' | 'UNKNOWN_OPERATION' | 'INVALID_ANSWER' | 'NEEDS_NOUS_AUTH' | 'CONNECTOR_NOT_FOUND' | 'TOOLS_UNAVAILABLE' | 'CONNECTORS_UNAVAILABLE' | 'CATALOG_UNAVAILABLE' | 'ACCOUNTS_UNAVAILABLE' | 'CONNECTION_NOT_FOUND' | 'POLICY_UNAVAILABLE' | 'POLICY_CONFLICT' | 'FORBIDDEN_SCOPE' | 'ORG_REQUIRED' | 'ORG_ACCESS_DENIED' | 'INVALID_POLICY' | 'ALIAS_TAKEN'
 
 // ── Client→server methods ──
@@ -7535,6 +7550,8 @@ export interface BackendGatewayEventMap {
   'request.cancel': RequestCancelPayload
   /** Background review of the last turn finished. */
   'review.summary': ReviewSummaryPayload
+  /** One session's list-visible facts changed (per-session tombstone fan-out): refresh that session's partial ONLY — a deleted session's partial resolves to nothing, dropping the row is the whole update; never reload the whole list on this signal. */
+  'session.changed': SessionChangedPayload
   /** Persisted goal / loop / heartbeat state changed. */
   'session.control.update': SessionControlUpdatePayload
   /** Live session settings snapshot (``server._session_info``); also the ``info`` of create/resume/activate. */
@@ -7649,6 +7666,7 @@ export const GATEWAY_EVENT_TYPES = [
   'reasoning.delta',
   'request.cancel',
   'review.summary',
+  'session.changed',
   'session.control.update',
   'session.info',
   'session.reclaimed',

@@ -11,10 +11,13 @@ carrying the ``IRREVERSIBLE DATA MIGRATION`` marker must instead name all four f
 ``Data store:``, ``Backup command:``, ``Backup lands:``, ``Restore command:`` — because a
 backup counts as a rollback only once a restore from it has worked.
 
-Wired as the ``rollback-plan`` step of ``.woodpecker/gate.yaml``, and deliberately NOT part
+Wired as the ``rollback-plan`` step of the retired ``.woodpecker/gate.yaml``
+(2026-12-15, t_7c616cfd), and deliberately NOT part
 of ``scripts/check``'s guard list: a PR body does not exist at pre-commit time, so the git
-hook cannot judge it and only CI can. The parsing lives in ``hermes_cli/pr_pipeline.py`` so
-the pre-merge deployer gate (``python -m hermes_cli.deploy_gate``) cannot drift from it.
+hook cannot judge it. The pre-merge deployer gate (``python -m hermes_cli.deploy_gate``)
+is the mechanical enforcement point, and the reviewer reads the plan during review for
+repos that left per-PR CI. The parsing lives in ``hermes_cli/pr_pipeline.py`` so
+the two cannot drift from each other.
 
 Event handling: the house gate has no webhook (the llmbox poller triggers builds as ``manual``
 events, where ``CI_PULL_REQUEST`` is empty), so the commit under build is mapped back to its

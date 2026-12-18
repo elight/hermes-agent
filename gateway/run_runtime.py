@@ -343,6 +343,16 @@ def managed_turn_count(runner):
     return uncounted_runtime_work(runner)
 
 
+def active_async_delegation_count() -> int:
+    """Process-local async delegations that a graceful restart must not amputate. A module
+    function, not a mixin method: every stop-path double gets it without a stub."""
+    try:
+        from tools.async_delegation import active_count
+        return active_count()
+    except Exception:  # health: allow BLE001 -- a count probe on the stop path must never raise
+        return 0
+
+
 def stop_authority_turns(authority, *, in_process=False, reason=None):
     """Cooperative Stop for every turn *authority* is executing: the control a user's Stop sends to a
     managed worker (acknowledged, or terminated within STOP_ACK_SECONDS, and the admission settles
@@ -408,6 +418,11 @@ def _stop_spawning_managed(authority, workers, reason):
 
 def stop_managed_turns(runner, reason=None):
     """``stop_authority_turns`` across every served authority (whole-runtime shutdown)."""
+    # The gateway stop / `hermes update` seam: warm spares drain on warm-quit (exit 0) before
+    # anything else settles — a spare must never die by signal here (the archived exit-130
+    # class). Idempotent; no-op when the pool is not configured.
+    from gateway.session_worker_pool import stop_warm_pool
+    stop_warm_pool()
     return sum(stop_authority_turns(authority, reason=reason) for authority in _authorities(runner))
 
 
@@ -442,6 +457,7 @@ async def _retire_profile_authority(authority, timeout=None):
     history, so the caller must keep the profile's reservation and store handles."""
     from gateway.session_cron import unbind_owner
     from gateway.session_runtime_workers import join_authority_work, stop_authority_work
+    from gateway.session_worker_pool import close_warm_spares
     timeout = TURN_SETTLE_SECONDS if timeout is None else timeout
     authority.retiring = True
     if getattr(authority.runner, 'session_ticket_store', None) is not None:
@@ -450,6 +466,8 @@ async def _retire_profile_authority(authority, timeout=None):
     # (t_3bfb7f6a) — a drained run must report "Gateway …", never "ownership was lost".
     stop_reason = _profile_stop_reason(authority.runner)
     stop_authority_work(authority, reason=stop_reason)
+    close_warm_spares(authority.profile_id)  # a leaving profile takes its idle spares with it
+    # (unserve, profile delete via rescan, restart): they hold no session and owe no settlement.
     from gateway.session_llm_oneshot import stop as stop_oneshots
     stop_oneshots(authority)
     service = getattr(authority, 'hosted_room_service', None)

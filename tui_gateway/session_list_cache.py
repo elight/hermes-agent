@@ -127,6 +127,25 @@ _MAX_PROFILE_ROWS_ENTRIES = 128
 # for why None payloads still recomputes, exactly as in ``get_or_compute``).
 MISS = object()
 
+# SWR background-refresh gauge (t_c93037b5 observability). Legs run on their own
+# threads and their cost lands on the SAME process that serves the dashboard, so
+# the lane gauges must see them: ``kicked`` counts legs spawned, ``in_flight``
+# counts legs currently running, ``failed`` counts legs that raised. Plain ints
+# under one small lock: this is a gauge, not bookkeeping.
+_refresh_stats_lock = threading.Lock()
+_refresh_stats = {"in_flight": 0, "kicked": 0, "failed": 0}
+
+
+def refresh_stats() -> dict:
+    """Process-wide SWR refresh counters for the fan-out lane gauges."""
+    with _refresh_stats_lock:
+        return dict(_refresh_stats)
+
+
+def _refresh_bump(field: str, delta: int = 1) -> None:
+    with _refresh_stats_lock:
+        _refresh_stats[field] += delta
+
 
 # ── the deltas gate (8915 v3) ───────────────────────────────────────────────
 # Process-wide per-profile gate observation. ONE consumer per event: the first
@@ -411,6 +430,8 @@ class ResponseCache:
         slot = self._refresh_lock(key)
         if not slot.acquire(blocking=False):
             return
+        _refresh_bump("kicked")
+        _refresh_bump("in_flight")
         with self._lock:
             epoch = self._bust_epoch
 
@@ -424,8 +445,10 @@ class ResponseCache:
                     return
                 self._store_if_current(key, current, copy.deepcopy(payload), epoch)
             except Exception:  # health: allow BLE001 -- deliberate background boundary: the stale entry keeps serving and the next poll retries; the full traceback is logged below
+                _refresh_bump("failed")
                 _log.exception("session-list cache background refresh failed for %r", key)
             finally:
+                _refresh_bump("in_flight", -1)
                 slot.release()
 
         _spawn_refresh(_refresh)
@@ -465,6 +488,32 @@ class ResponseCache:
         with self._lock:
             hit = self._fresh_copy(key, signature)
         return MISS if hit is None else hit
+
+    def peek_with_stale(self, key, signature: Optional[tuple]):
+        """``(fresh, stale)`` in ONE probe — the pair the pool-dispatch fan-out
+        needs (t_c93037b5 deadline policy).
+
+        ``fresh`` is exactly :meth:`peek`'s answer INCLUDING its expired-entry
+        drop: an entry between TTL and the cap is captured as ``stale`` AND
+        removed, so a downstream synchronous recompute behaves exactly as the
+        pre-deadline code did — the backstop that catches audit drift (a write
+        that declared nothing) within TTL plus one leg, and never silently
+        doubles into stale-on-stale-on-stale. The captured copy is ONLY ever
+        served when the pool answers a collect DEADLINE: with no pool, stale
+        material must never answer a poll on its own. Settled signature change,
+        age past the cap, TTL<=0 and ``signature=None`` all pair two MISSes,
+        exactly as :meth:`peek` misses. At most one deepcopy per probe."""
+        if signature is None or _CACHE_TTL_SECONDS <= 0:
+            return MISS, MISS
+        with self._lock:
+            verdict, payload = self._read_locked(key, signature)
+            if verdict == "stale":
+                self._entries.pop(key, None)  # peek's drop contract, kept
+        if verdict == "hit":
+            return payload, MISS
+        if verdict == "stale":
+            return MISS, payload
+        return MISS, MISS
 
     def store(self, key, signature: Optional[tuple], payload) -> None:
         """Insert ``payload`` under ``signature``, deep-copied exactly like
@@ -514,6 +563,89 @@ class ResponseCache:
             self._store_if_current(key, signature, snapshot, epoch)
             return payload
 
+    def get_or_compute_bounded(self, key, signature: Optional[tuple],
+                               compute: Callable[[Optional[float]], Any], *,
+                               budget_s: float,
+                               cacheable: Optional[Callable[[Any], bool]] = None,
+                               signature_fn: Optional[Callable[[], Optional[tuple]]] = None) -> Any:
+        """Wall-budgeted ``get_or_compute`` for polled surfaces (card t_e93030ef).
+
+        ``compute`` takes ONE positional argument: a ``time.monotonic()`` deadline
+        the leg may honour by answering partial (and marking its payload
+        ``degraded``), or ``None`` when the leg runs unbounded (background refresh,
+        TTL<=0 bypass, ``signature=None``). Fresh hit, settled-equal TTL crossing
+        (serve-previous + ONE kicked leg) and the past-cap drop are byte-for-byte
+        the ``get_or_compute`` rules — this method changes exactly ONE behaviour:
+
+        the proven-change (gate-churn) miss no longer recomputes on the request
+        thread. Measured (2026-12-14, deployed #407 bytes): under gateway
+        interpreter contention that synchronous leg measured p95 19.2 s / max
+        43.3 s, crossing Vory's 30 s client budget — the "inconsistently timing
+        out" sidebar. Instead:
+
+        * previous entry for this key exists within the staleness cap -> serve it
+          marked ``degraded:"stale"`` and kick the one background leg; the
+          degraded copy is never cached (the caller's ``cacheable`` must exclude
+          degraded payloads, and this method never stores one);
+        * no prior material -> ``compute(deadline)`` so the scan can answer
+          ``degraded:"partial"`` inside the budget. A full answer caches as
+          usual; a degraded one does NOT, and a full-refresh leg is kicked so
+          the cache WARM-CONVERGES instead of answering partial forever.
+
+        The freshness bound is unchanged: stale material only ever rides within
+        ``_STALE_SERVE_CAP_FACTOR`` x TTL, so the degrade is "one leg behind",
+        never unbounded. Exceptions propagate exactly as in ``get_or_compute``
+        (only the background leg swallows them).
+        """
+        if signature is None or _CACHE_TTL_SECONDS <= 0:
+            return compute(None)
+        with self._lock:
+            verdict, served = self._read_locked(key, signature)
+        if verdict in ("hit", "stale"):
+            if verdict == "stale":
+                self._kick_refresh(key, lambda: compute(None), cacheable,
+                                   signature_fn, signature)
+            return served
+        with self._flight_lock(key):
+            with self._lock:
+                verdict, served = self._read_locked(key, signature)
+                epoch = self._bust_epoch
+                previous = None if verdict in ("hit", "stale") else \
+                    self._previous_within_cap_locked(key)
+            if verdict in ("hit", "stale"):
+                return served
+            if previous is not None:
+                self._kick_refresh(key, lambda: compute(None), cacheable,
+                                   signature_fn, signature)
+                previous["degraded"] = "stale"
+                return previous
+            payload = compute(time.monotonic() + budget_s)
+            if cacheable is not None and not cacheable(payload):
+                if isinstance(payload, dict) and payload.get("degraded"):
+                    # Warm-convergence leg: a partial answer must not be the last
+                    # word — one unbounded leg per degraded poll at most.
+                    self._kick_refresh(key, lambda: compute(None), cacheable,
+                                       signature_fn, signature)
+                return payload
+            snapshot = copy.deepcopy(payload)
+            self._store_if_current(key, signature, snapshot, epoch)
+            return payload
+
+    def _previous_within_cap_locked(self, key):
+        """The stored payload for *key* regardless of signature, while the
+        staleness CAP holds — the material a budgeted miss degrades onto. Past
+        the cap the entry drops (the same backstop ``_read_locked`` applies), so
+        bounded staleness stays absolute. LOCK HELD."""
+        entry = self._entries.get(key)
+        if entry is None:
+            return None
+        _was, payload, at = entry
+        age = time.monotonic() - at
+        if age <= _STALE_SERVE_CAP_FACTOR * _CACHE_TTL_SECONDS:
+            return copy.deepcopy(payload)
+        self._entries.pop(key, None)
+        return None
+
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
@@ -523,7 +655,13 @@ class ResponseCache:
 
 
 # One instance per surfaced shape; tests and the (rare) operator reset use reset().
-PROJECTS_TREE = ResponseCache()
+# PROJECTS_TREE holds PER-PROFILE slices from both tree surfaces: the JSON-RPC twin
+# (t_2e52e27b: 4-tuple keys with the repo-discovery policy tail, one profile per
+# backend) and the HTTP fan-out fold (t_990f9134: 3-tuple
+# ``(home, preview_limit, session_limit)`` keys, discovery off, every profile in the
+# process). Up to two entries per profile means it needs the per-profile slice bound
+# (like SIDEBAR_SLICES), not the 32-entry assembled-response bound.
+PROJECTS_TREE = ResponseCache(max_entries=_MAX_PROFILE_ROWS_ENTRIES)
 PROFILES_SESSIONS = ResponseCache()
 PROFILES_SESSION_ROWS = ResponseCache(max_entries=_MAX_PROFILE_ROWS_ENTRIES)
 API_SESSIONS = ResponseCache()
@@ -535,9 +673,21 @@ API_SESSIONS = ResponseCache()
 # scan lands on one background leg per key.
 SIDEBAR = ResponseCache()
 SIDEBAR_SLICES = ResponseCache(max_entries=_MAX_PROFILE_ROWS_ENTRIES)
+# GET /api/cron/jobs (t_e6386ba6, card 8989): per-profile RAW job records — the
+# assembled all-profiles answer is merged per request from these slices. Freshness
+# gate is the profile's ``cron/jobs.json`` file signature: unlike state.db it is a
+# small store rewritten only when a job changes, so a settled matching signature
+# really is proof nothing moved (the deliberate exception to the "never gate on a
+# file signature" rule above). A SETTLED out-of-band write is visible the next poll
+# (the stat proves the move); a racy-window write and audit drift are bounded by
+# TTL. In-process cron mutations bust the owning home (:func:`bust_profile_cron_jobs`)
+# and are visible on the next poll. The ticker-heartbeat age is deliberately NOT part
+# of the payload — the route re-reads that marker every poll, so a cached age can
+# never fake ticker liveness.
+CRON_JOBS = ResponseCache(max_entries=_MAX_PROFILE_ROWS_ENTRIES)
 
 _ALL = (PROJECTS_TREE, PROFILES_SESSIONS, PROFILES_SESSION_ROWS, API_SESSIONS,
-        SIDEBAR, SIDEBAR_SLICES)
+        SIDEBAR, SIDEBAR_SLICES, CRON_JOBS)
 
 
 def reset() -> None:
@@ -550,6 +700,9 @@ def reset() -> None:
         cache.clear()
     _GATE_SEEN.clear()
     _GATE_TRUNCATED.clear()
+    with _refresh_stats_lock:
+        for field in _refresh_stats:
+            _refresh_stats[field] = 0
 
 
 def bust_profile_tree(profile_home) -> None:
@@ -572,3 +725,18 @@ def bust_profile_tree(profile_home) -> None:
         PROJECTS_TREE.bust(spelling)
         SIDEBAR_SLICES.bust(spelling)
     SIDEBAR.clear()
+
+
+def bust_profile_cron_jobs(profile_home) -> None:
+    """Write-side invalidation for the cron job list (t_e6386ba6) after a cron
+    mutation THIS process committed through ``web_server_cron._call_cron_for_profile``
+    (create/update/pause/resume/remove/cancel/fire-failure): the dashboard's own
+    write must show on the NEXT poll, read-after-write, exactly as
+    :func:`bust_profile_tree` promises for pins.
+
+    Per-profile keys only — the ``?profile=all`` answer is merged per request from
+    these slices, so no assembled entry exists to clear. Both home spellings busted
+    for the same one-``resolve()`` reason as :func:`bust_profile_tree`."""
+    path = Path(profile_home)
+    for spelling in dict.fromkeys((str(path), str(path.resolve()))):
+        CRON_JOBS.bust(spelling)
