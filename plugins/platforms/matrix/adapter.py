@@ -8,12 +8,28 @@ Env vars (config.yaml ``matrix:`` keys alias several — env wins):
   MATRIX_RECOVERY_KEY_OUTPUT_FILE (one-time 0600 write of a bootstrapped key), MATRIX_PROXY;
   MATRIX_ALLOWED_USERS, MATRIX_ALLOWED_ROOMS (whitelist; DMs exempt), MATRIX_IGNORE_USER_PATTERNS
   (regexes for bridge ghosts), MATRIX_HOME_ROOM (cron delivery), MATRIX_REACTIONS (default true);
-  MATRIX_REQUIRE_MENTION (default true), MATRIX_THREAD_REQUIRE_MENTION, MATRIX_FREE_RESPONSE_ROOMS,
+  MATRIX_REACTION_TRIGGERS (CSV emoji allowlist, true/all = every emoji on the bot's own messages
+  only; DEFAULT off — reactions are logged and dropped), MATRIX_REACTION_TRIGGER_TARGET
+  (optional <room_id>[|<thread-root-event>] handoff for reaction-triggered turns);
+  MATRIX_REQUIRE_MENTION (default true), MATRIX_THREAD_REQUIRE_MENTION (inside a thread the
+  bot participates in everyone but the owner/authority still needs a mention; the authority is
+  heard unmentioned there — same identity as the requests-room gate below), MATRIX_FREE_RESPONSE_ROOMS,
   MATRIX_PROCESS_NOTICES, MATRIX_ALLOW_ROOM_MENTIONS, MATRIX_ALLOW_PUBLIC_ROOMS (all default false);
   MATRIX_AUTO_THREAD (default true), MATRIX_DM_AUTO_THREAD, MATRIX_DM_MENTION_THREADS,
   MATRIX_SESSION_SCOPE auto|room|thread; MATRIX_MAX_MESSAGE_LENGTH (UTF-8 bytes, default/max 15000),
+  MATRIX_REQUESTS_ROOM_ID / requests_room_id — REQUESTS room override; else the contract at
+  <hermes home>/state/requests-room.json; in that room the adapter hears ONLY its authority
+  (REQUESTS_EVAN_MXID / authority_user_id / @evan entries in MATRIX_ALLOWED_USERS), and only in
+  threads it participates in or via explicit m.mentions — every other sender is dropped
+  (requests-room contract; MATRIX_REQUESTS_ROOM_DEAFNESS=false disables the strict gate),
   MATRIX_MAX_MEDIA_BYTES, MATRIX_ROOM_IDENTITY_TTL_SECONDS; MATRIX_APPROVAL_REQUIRE_SENDER (default
-  true), MATRIX_APPROVAL_TIMEOUT_SECONDS (default 300).
+  true), MATRIX_APPROVAL_TIMEOUT_SECONDS (default 300), MATRIX_APPROVAL_MENTION_HANDLES /
+  approval_mention_handles (comma-separated handles an approval prompt names when the turn
+  itself has no requester; default empty); MATRIX_DELIVER_NON_CONVERSATIONAL (default false —
+  gateway lifecycle status ("💾" review summaries, "✅/❌" update results, "♻️" restart/online
+  bumps) is dropped at send time; true delivers it as ordinary chat. The "⏳ Working" heartbeat,
+  tool-progress bubbles, interim assistant text, and watcher completions are never dropped here —
+  their display.* knobs keep governing them).
 
 Note: any room with <=2 joined members is auto-classified as a DM (see
 ``_resolve_room_identity``), regardless of ``m.direct`` account data or an explicit room name —
@@ -49,7 +65,8 @@ from typing import Any, Dict, Optional, Set
 from agent.i18n import t
 from agent.secret_scope import get_secret
 from gateway.platforms._shared import (
-    apply_yaml_bridge as _apply_yaml_bridge, extra_or_secret as _extra_or_secret,
+    apply_yaml_bridge as _apply_yaml_bridge, csv_set as _csv_set,
+    extra_csv_set as _extra_csv_set, extra_or_secret as _extra_or_secret,
     get_scoped_secret as _get_scoped_secret, send_error
 )
 
@@ -82,6 +99,7 @@ from plugins.platforms.matrix.media_download import MatrixMediaTooLarge, downloa
 from plugins.platforms.matrix.adapter_html import _latex_to_tokens, _pre_sanitize_matrix_markdown, _sanitize_matrix_html
 from plugins.platforms.matrix.session_proxy import matrix_redaction_proxy
 from plugins.platforms.matrix.voice_mention import ParkedVoices, VoiceGate, has_voice_marker, is_voice_event
+from plugins.platforms.matrix import ask_ledger as _ask_ledger, drop_marker as _drop_marker, echo_guard as _echo_guard, mautrix_compat as _mc
 
 logger = logging.getLogger(__name__)
 
@@ -347,7 +365,7 @@ def _resolve_max_message_length(config) -> int:
 # the multiplex gateway imports this once and a module constant would collide every profile's Olm
 # identity in one crypto.db.
 # Store directory for E2EE keys and sync state. Mirrors the pairing-store fix (a6397c379). See #89168.
-from hermes_constants import get_hermes_dir as _get_hermes_dir, mkdir_under_hermes_home, named_profile_home
+from hermes_constants import get_hermes_dir as _get_hermes_dir, get_hermes_home, mkdir_under_hermes_home, named_profile_home
 
 _STARTUP_GRACE_SECONDS = 5  # ignore messages older than this many seconds before startup
 
@@ -361,6 +379,49 @@ _OUTBOUND_MENTION_RE = re.compile(r"(?<![\w/])(@[0-9A-Za-z._=/-]+:[0-9A-Za-z.-]+
 _BARE_OUTBOUND_MENTION_RE = re.compile(r"(?<![\w/:#])@([0-9A-Za-z._=-]+?)(?![\w/-]|[:.][\w.-])")
 _BARE_MENTION_MEMBERS_TTL_SECONDS = 300.0
 
+# Non-conversational status family: gateway lifecycle bumps ("💾 Self-improvement review: …",
+# update results, restart/online notices), not conversation. Matrix drops these at send time by
+# default because shared rooms were receiving machine chatter no display.* knob could
+# silence (t_01d82e41); platforms.matrix.extra.deliver_non_conversational opts back in.
+# The carrier is the FAMILY key that gateway.run._non_conversational_metadata sets only for
+# lifecycle sends. A bare ``non_conversational`` tag is deliberately NOT a drop trigger: the
+# gateway composes it around knob-governed lanes too (⏳ "Working" heartbeat, tool-progress
+# bubbles, interim assistant text, "[Background process …]" completions), whose display.* knobs
+# must keep governing delivery. The regexes are an upgrade-bridge for family-shaped traffic
+# predating the family key. New emitters must set the family, not add regexes.
+_MATRIX_NONCONVERSATIONAL_DROP_FAMILIES = frozenset({"lifecycle"})
+_MATRIX_NONCONVERSATIONAL_MESSAGE_PATTERNS = (
+    re.compile(r"^\s*💾\s*Self-improvement review:\s+\S[\s\S]*$", re.IGNORECASE),
+    # Shorter legacy form still used by background-review test doubles.
+    re.compile(
+        r"^\s*💾\s+Skill\s+['\"].+?['\"]\s+(?:created|updated|improved|patched)\.?\s*$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^\s*(?:✅|❌)\s+Hermes update\s+"
+        r"(?:finished|failed|timed out)[\s\S]*$",
+        re.IGNORECASE,
+    ),
+    re.compile(r"^\s*♻️?\s+Gateway\s+(?:restarted successfully|online\b)[\s\S]*$", re.IGNORECASE),
+)
+
+
+def _metadata_marks_dropped_status_family(metadata: Optional[dict[str, Any]]) -> bool:
+    """True when the gateway marked this send as a status family Matrix drops (``lifecycle``).
+
+    Keyed on the family, never on a bare ``non_conversational`` flag: knob-governed lanes
+    carry that flag too on other platforms, and they must stay under their knobs' control."""
+    if not isinstance(metadata, dict):
+        return False
+    family = metadata.get("non_conversational_family")
+    return isinstance(family, str) and family in _MATRIX_NONCONVERSATIONAL_DROP_FAMILIES
+
+
+def _looks_like_nonconversational_status(content: str) -> bool:
+    """Shape fallback for status bumps sent without the metadata flag (upgrade bridge)."""
+    text = content or ""
+    return any(pattern.match(text) for pattern in _MATRIX_NONCONVERSATIONAL_MESSAGE_PATTERNS)
+
 _E2EE_INSTALL_HINT = "Install with: pip install 'mautrix[encryption]' asyncpg aiosqlite  (requires libolm C library)"
 
 _MATRIX_IMAGE_FILENAME_EXTS = frozenset({
@@ -370,6 +431,11 @@ _MATRIX_MEDIA_FILENAME_EXTS = frozenset({
 # Keycap 1-9, 🔟; choice pickers (/reasoning, /fast) can need 12 slots, so they add 🅰️ 🅱️.
 _MATRIX_MODEL_PICKER_REACTIONS = tuple(f"{d}\ufe0f\u20e3" for d in "123456789") + ("\U0001f51f",)
 _MATRIX_CHOICE_PICKER_REACTIONS = _MATRIX_MODEL_PICKER_REACTIONS + ("\U0001f170\ufe0f", "\U0001f171\ufe0f")
+# Agent lifecycle/request markers the bot seeds across the fleet (👀 processing, ✅/❌ completion
+# on processed messages, ❓ open-ask write-back on REQUESTS roots). They are agent→room signals:
+# feeding one back as user input makes bots talk to each other, so they never trigger the
+# reaction-input path — not even when an operator names them in matrix.reaction_triggers.
+_MATRIX_REACTION_LIFECYCLE_EMOJIS = frozenset(("\U0001f440", "\u2705", "\u274c", "\u2753"))
 
 def _looks_like_matrix_image_filename(text: str) -> bool:
     """True when an m.image body is just the uploaded filename (no caption) — not user text."""
@@ -485,21 +551,15 @@ def _env_number(name: str, default, cast):
         return default
 
 
-def _csv_set(raw: Any) -> set[str]:
-    """Normalize a comma-separated string or list into a set of stripped tokens."""
-    if isinstance(raw, list):
-        return {str(r).strip() for r in raw if str(r).strip()}
-    return {r.strip() for r in str(raw).split(",") if r.strip()}
-
-
 def _thread_root(relates_to: dict) -> Optional[str]:
     """The m.thread root event_id an event belongs to, else None."""
     return relates_to.get("event_id") if relates_to.get("rel_type") == "m.thread" else None
 
 
-def _extra_csv_set(config, key: str, env_name: str) -> set[str]:
-    """Resolve a room/user list: scoped env var → config.extra[key] → empty."""
-    return _csv_set(_extra_or_secret(config.extra, key, env_name, "", blank_is_unset=False))
+def _csv_ordered(raw: Any) -> tuple[str, ...]:
+    """Same normalization as ``_csv_set`` but insertion-ordered and deduped (mention order matters)."""
+    parts = raw if isinstance(raw, list) else str(raw or "").split(",")
+    return tuple(dict.fromkeys(p.strip() for p in (str(x) for x in parts) if p.strip()))
 
 
 def _recovery_key_output_path() -> Optional[Path]:
@@ -670,6 +730,10 @@ class MatrixAdapter(BasePlatformAdapter):
     supports_code_blocks = True  # Matrix renders fenced code blocks (HTML/markdown)
     splits_long_messages = True  # send() chunks via truncate_message(max_message_length)
     typed_command_prefix = "!"  # clients reserve typed "/" for local commands; "!command" always reaches Hermes
+    # Mentions here are real notifications (MSC3952 m.mentions + pills), so approval prompts
+    # open with a line-1 mention of the human who must answer (audit 2026-11-28: 173/185 gate
+    # events carried no mention and never pinged anyone).
+    approval_attention_mentions = True
     # Class-level defaults keep object.__new__-built test instances working.
     max_message_length = DEFAULT_MAX_MESSAGE_LENGTH
     _SPLIT_THRESHOLD = DEFAULT_MAX_MESSAGE_LENGTH - 100
@@ -731,15 +795,38 @@ class MatrixAdapter(BasePlatformAdapter):
         self._parked_voices = ParkedVoices()  # unmentioned voice awaiting a bare @mention
         self._require_mention: bool = self._parse_require_mention(config)
         self._thread_require_mention: bool = self._parse_thread_require_mention(config)
+        # requests-room deafness (t_ead14519): the REQUESTS approval room hears ONLY the
+        # authority — in threads this adapter participates in, or via explicit m.mentions.
+        # Agent↔agent posts (bridge echoes, adapter cross-mentions) die here before turns
+        # are created, so no seat can re-arm another seat (requests-room Rule 7 wake-loop).
+        self._requests_room_id: str = str(
+            _extra_or_secret(config.extra, "requests_room_id", "MATRIX_REQUESTS_ROOM_ID", "",
+                             blank_is_unset=False) or "").strip() or _echo_guard.requests_room_id_from_state()
+        self._requests_authority_ids: frozenset[str] = _echo_guard.resolve_requests_authorities(config)
+        # Echo-loop guard roster (t_01ff1d9a): peer agents whose alphanumeric-free 1:1 DM
+        # text is loop residue, not a turn. Empty roster = guard off (opt-in).
+        self._agent_echo_roster: frozenset[str] = _echo_guard.parse_agent_roster(config, self._user_id)
+        self._requests_deaf: bool = self._extra_truthy(
+            config, "requests_room_deafness", "MATRIX_REQUESTS_ROOM_DEAFNESS", "true")
         self._free_rooms: set[str] = _extra_csv_set(config, "free_response_rooms", "MATRIX_FREE_RESPONSE_ROOMS")
         # If non-empty, bot ONLY responds in these rooms (whitelist); DMs exempt.
         self._allowed_rooms: set[str] = _extra_csv_set(config, "allowed_rooms", "MATRIX_ALLOWED_ROOMS")
         self._allow_room_mentions: bool = _env_truthy("MATRIX_ALLOW_ROOM_MENTIONS", "false")
+        # Attention-line handles for approval prompts that name no requester (cron/wake turns):
+        # "approval_mention_handles" extra or MATRIX_APPROVAL_MENTION_HANDLES, comma-separated.
+        # Bare "@handle" values resolve against the target room's members at send time; full MXIDs
+        # always resolve. Empty (default) = mention only when the turn itself names a human.
+        self._approval_attention_handles: tuple = _csv_ordered(_extra_or_secret(
+            config.extra, "approval_mention_handles", "MATRIX_APPROVAL_MENTION_HANDLES", ""))
         # Inbound complement: a room-wide @room (MSC3952 m.mentions.room) counts as a mention of
         # this bot. Default on — that is standard @room semantics — but a multi-bot room can turn
         # every room-wide ping into N simultaneous answers, so it is switchable per profile.
         self._room_mention_wake: bool = self._extra_truthy(
             config, "room_mention_wake", "MATRIX_ROOM_MENTION_WAKE", "true")
+        # Opt-in to receive gateway lifecycle status chatter ("💾 review summaries", update
+        # results, restart bumps) as real chat; default false = the send-path gate drops it.
+        self._deliver_non_conversational: bool = self._extra_truthy(
+            config, "deliver_non_conversational", "MATRIX_DELIVER_NON_CONVERSATIONAL", "false")
         # Bare-handle mention resolution: per-room member cache (MSC3952 mentions need full MXIDs).
         self._bare_mention_members: dict[str, dict[str, float | dict[str, list[str]]]] = {}
         self._bare_mention_members_ttl_seconds = _env_number(
@@ -754,6 +841,9 @@ class MatrixAdapter(BasePlatformAdapter):
         self._process_notices: bool = self._extra_truthy(config, "process_notices", "MATRIX_PROCESS_NOTICES", "false")
         self._reactions_enabled: bool = str(_extra_or_secret(config.extra, "reactions", "MATRIX_REACTIONS", "true")).lower() not in {"false", "0", "no"}
         self._pending_reactions: dict[tuple[str, str], str] = {}
+        # Reaction-input routing (t_2f2f190c): reacted-to event -> (sender, thread_root),
+        # bounded best-effort; only consulted when matrix.reaction_triggers is armed.
+        self._reaction_origin_cache: dict[str, tuple] = {}
         # Let the final message land before redacting reactions ("missing event" in some
         # clients). 5s is empirically safe; if it must be tunable, use config.yaml not env.
         self._reaction_redaction_delay_seconds = 5.0
@@ -767,8 +857,14 @@ class MatrixAdapter(BasePlatformAdapter):
         self._text_batch_split_delay_seconds = float(os.getenv("HERMES_MATRIX_TEXT_BATCH_SPLIT_DELAY_SECONDS", "2.0"))
         self._approval_reaction_map = {
             "✅": "once", "🌀": "session", "♾️": "always", "♾": "always", "\u267e\ufe0f": "always",
-            "\u267e": "always", "❌": "deny", "❎": "deny"}
+            "\u267e": "always", "❌": "deny", "❎": "deny",
+            # 👍/👎 aliases (t_2f2f190c): Evan's standing convention is that a thumbs-up approves
+            # everywhere. Additive to the card — the bot still seeds only _EA_REACTIONS, and every
+            # guard (expiry, requester binding, approvals.approvers, offered-tier) applies as-is.
+            "\U0001f44d": "once", "\U0001f44e": "deny"}
         self._approval_prompts_by_event: dict[str, _MatrixApprovalPrompt] = {}
+        # Live delivery probes (②): strong refs so the event loop cannot GC a pending read-back.
+        self._approval_delivery_probes: set[asyncio.Task] = set()
         self._approval_prompt_by_session: dict[str, str] = {}
         self._approval_require_sender: bool = _env_truthy("MATRIX_APPROVAL_REQUIRE_SENDER", "true")
         self._approval_timeout_seconds = _env_number("MATRIX_APPROVAL_TIMEOUT_SECONDS", 300, int)
@@ -1263,10 +1359,28 @@ class MatrixAdapter(BasePlatformAdapter):
             self._client = None
         logger.info("Matrix: disconnected")
 
+    def _drops_non_conversational_send(self, content: str, metadata: Optional[dict[str, Any]]) -> bool:
+        """True when this outbound send is gateway lifecycle status and the profile did not opt in.
+
+        A turn-final send (``metadata["notify"]``) is never dropped: the answer always
+        outranks the shape heuristic, even when its text mimics the family. Lifecycle-family
+        sends drop by the family key; untagged family texts drop only through the
+        upgrade-bridge regexes; knob-governed lanes are never dropped here."""
+        if self._deliver_non_conversational:
+            return False
+        if metadata and metadata.get("notify"):
+            return False
+        return _metadata_marks_dropped_status_family(metadata) or _looks_like_nonconversational_status(content)
+
     async def send(
         self, chat_id: str, content: str, reply_to: Optional[str] = None,
         metadata: Optional[dict[str, Any]] = None) -> SendResult:
         if not content:
+            return SendResult(success=True)
+        if self._drops_non_conversational_send(content, metadata):
+            logger.info("Matrix: suppressed non-conversational status send to %s: %s (%d chars)",
+                        chat_id, hash_for_log(content), len(content))
+            logger.debug("Matrix: suppressed send content: %.160s", content)
             return SendResult(success=True)
         last_event_id = None
         for chunk in self.truncate_message(
@@ -1541,12 +1655,20 @@ class MatrixAdapter(BasePlatformAdapter):
         return result
 
     _EA_REACTIONS = {"once": "✅", "session": "🌀", "always": "♾️", "deny": "❌"}
+    # How long after the receipt to read an approval card back (② delivery probe). One read,
+    # no polling: it exists to catch the accepted-then-vanished failure, not to babysit rooms.
+    _APPROVAL_DELIVERY_PROBE_DELAY_S = 30.0
     _EA_LEGEND_KEYS = {"once": "platform.matrix.approval.legend_once", "session": "platform.matrix.approval.legend_session",
                        "always": "platform.matrix.approval.legend_always", "deny": "platform.matrix.approval.legend_deny"}
     # Whole sentences per offered tier (the highest tier wins) so translations never splice fragments.
     _EA_TYPED_HINT_KEYS = {"once": "platform.matrix.approval.typed_hint_once",
                            "session": "platform.matrix.approval.typed_hint_session",
                            "always": "platform.matrix.approval.typed_hint_always"}
+
+    @property
+    def approval_attention_handles(self) -> tuple:
+        """Pinned attention handles for approval prompts (config; empty when unset)."""
+        return getattr(self, "_approval_attention_handles", ())
 
     async def _send_exec_approval_prompt(self, prompt: ExecApprovalPrompt) -> SendResult:
         """Reaction-driven approval: the bot seeds one reaction per offered choice."""
@@ -1561,6 +1683,13 @@ class MatrixAdapter(BasePlatformAdapter):
         text = (
             f"{prompt.text}\n\n{hint}"
             f"{t('platform.matrix.approval.legend_intro')}\n" + "\n".join(t(self._EA_LEGEND_KEYS[c]) for c in choices))
+        # Attention line on line 1 (audit 2026-11-28: cards opening with ⚠ never pinged the
+        # human who had to answer). Turn identity first; else the adapter's pinned handles;
+        # else nothing — an unmentioned card posts exactly as before. The send path resolves
+        # these tokens into m.mentions + pills like any other outbound mention.
+        _tokens = tuple(getattr(prompt, "attention", ()) or ()) or self._approval_attention_handles
+        if _tokens:
+            text = " ".join(_tokens) + "\n\n" + text
         reactions = tuple(self._EA_REACTIONS[c] for c in choices)
         session_key, chat_id = prompt.session_key, prompt.chat_id
 
@@ -1572,8 +1701,63 @@ class MatrixAdapter(BasePlatformAdapter):
             return _MatrixApprovalPrompt(
                 session_key=session_key, chat_id=chat_id, message_id=message_id, requester_user_id=requester,
                 expires_at=expires_at, request_id=prompt.request_id, offered=tuple(choices))
-        return await self._send_reaction_prompt(
+        result = await self._send_reaction_prompt(
             chat_id, text, prompt.metadata, _make, self._approval_prompts_by_event, reactions, "approval")
+        if result.success and result.message_id:
+            # 200 is a receipt, not delivered-for-good: read the card back once. If it vanished
+            # (redacted, room gone), the gate must still be visible — see _approval_delivery_probe.
+            try:
+                self._schedule_approval_delivery_probe(chat_id, result.message_id, prompt.request_id)
+            except Exception:
+                logger.warning("Exec approval %s: delivery probe could not be armed",
+                               prompt.request_id, exc_info=True)
+        return result
+
+    async def _approval_delivery_probe(self, chat_id: str, event_id: str, request_id: str) -> None:
+        """Read the receipted approval card back exactly once. Matrix's HTTP 200 is not
+        delivered-for-good: the fleet post-mortem found cards accepted at 16:00 and never
+        seen again, with the humans staring at a live card for 100 minutes. If the event is
+        decisively unreadable (404/403), say so LOUDLY and post a plain-text, mention-bearing
+        fallback. Anything short of decisive (5xx, network) warns but never re-sends: a
+        duplicate card on a flaky homeserver is worse than a warning.
+
+        Classification follows this file's own doctrine (see _is_permanent_matrix_auth_error):
+        mautrix's ``get_event`` returns the deserialized ``Event`` itself on success and raises
+        ``MatrixRequestError`` carrying ``errcode``/``http_status`` for every non-2xx — so the
+        exception carries the verdict. There is no ``response.status_code`` on this client;
+        reading one here would have classified every healthy card as inconclusive and every
+        real 404 as a shrug.
+        """
+        prompt = None
+        try:
+            await asyncio.sleep(self._APPROVAL_DELIVERY_PROBE_DELAY_S)
+            prompt = self._approval_prompts_by_event.get(event_id)
+            if prompt is None:
+                return  # answered or expired: the card stopping to matter is expected, not a death
+            await self._client.get_event(chat_id, event_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # never break the gateway over a probe; classify what we can
+            status = getattr(exc, "http_status", None)
+            if status in (403, 404):
+                logger.warning("Exec approval %s card vanished from %s (event %s -> HTTP %s) — posting plain-text fallback",
+                               request_id, chat_id, event_id, status, exc_info=True)
+                requester = str(getattr(prompt, "requester_user_id", "") or "")
+                tokens = [requester] if requester.startswith("@") else list(self._approval_attention_handles or ())
+                body = t("platform.matrix.approval.vanished_notice", request_id=request_id)
+                try:
+                    await self.send(chat_id, (" ".join(tokens) + "\n\n" + body) if tokens else body)
+                except Exception:
+                    logger.warning("Exec approval %s vanished-notice fallback failed",
+                                   request_id, exc_info=True)
+            else:
+                logger.warning("Exec approval %s delivery probe inconclusive for %s (event %s): %s",
+                               request_id, chat_id, event_id, exc, exc_info=True)
+
+    def _schedule_approval_delivery_probe(self, chat_id: str, event_id: str, request_id: str) -> None:
+        task = asyncio.create_task(self._approval_delivery_probe(chat_id, event_id, request_id))
+        self._approval_delivery_probes.add(task)
+        task.add_done_callback(self._approval_delivery_probes.discard)
 
     async def send_model_picker(
         self, chat_id: str, providers: list, current_model: str, current_provider: str, session_key: str,
@@ -1897,12 +2081,11 @@ class MatrixAdapter(BasePlatformAdapter):
         logger.debug(
             "Matrix: callback fired — event %s from %s in %s", getattr(event, "event_id", "?"), sender, room_id)
         if self._is_self_sender(sender):
+            await _ask_ledger.learn_own_ask_root(self, event, room_id)  # t_05dbe1d3: out-of-band ask roots ride the echo
             return
-        # Bridge/system identities must never reach the pairing flow (echo loop once paired).
-        # Ignore own messages (case-insensitive; also drops when our own user_id hasn't been resolved yet —
-        # see _is_self_sender docstring and issue #15763).
-        # Once a bridge user is paired, every outbound message it relays would loop back as an authorized
-        # user message (the "hall of mirrors" in #15763).
+        # Own messages are ignored (case-insensitive; also drops while our user_id is unresolved —
+        # see _is_self_sender and #15763). Bridge/system identities must never reach the pairing flow
+        # either: once paired, every relayed outbound loops back as authorized (the #15763 mirrors).
         if self._is_system_or_bridge_sender(sender):
             logger.debug("Matrix: ignoring system/bridge sender %s in %s", sender, room_id)
             return
@@ -1952,7 +2135,21 @@ class MatrixAdapter(BasePlatformAdapter):
         chat_type = "dm" if is_dm else "group"
         thread_id = _thread_root(relates_to)
         is_mentioned = mention_claimed or self._content_mentions_bot(body, source_content)
-        if not is_dm:
+        # requests-room deafness (t_ead14519): in the REQUESTS room only the authority is
+        # audible, and only in a thread this adapter participates in or via an explicit
+        # m.mentions. The strict rule REPLACES the legacy mention/thread bypasses (free-room
+        # flags, bot-thread membership, whitelist order must not re-open the echo hole);
+        # agent→agent posts die here, logged, before any turn exists (H3 dies with them).
+        strict_requests_room = (
+            self._requests_deaf and bool(self._requests_room_id) and room_id == self._requests_room_id)
+        if strict_requests_room and not is_dm:
+            if not self._requests_room_may_hear(sender, thread_id, source_content):
+                # Drop log (t_ead14519) + never-silent floor for authority drops (t_e50efda9).
+                _drop_marker.note_drop(self, room_id, sender, event_id, thread_id, source_content)
+                if voice_gate is not None:  # a parked/armed voice can never be heard here
+                    self._parked_voices.release(room_id, sender, voice_gate)
+                return None
+        if not is_dm and not strict_requests_room:
             # Whitelist first: non-listed rooms are dropped even when @mentioned (DMs exempt).
             if self._allowed_rooms and room_id not in self._allowed_rooms:
                 logger.debug(
@@ -1969,8 +2166,13 @@ class MatrixAdapter(BasePlatformAdapter):
                         "(set MATRIX_REQUIRE_MENTION=false to disable)", event_id, room_id)
                     return None
             # thread_require_mention: even inside a bot thread require @mention — prevents
-            # infinite reply loops when several bots share one thread.
-            elif self._thread_require_mention and in_bot_thread and not is_free_room and not is_mentioned:
+            # infinite reply loops when several bots share one thread. Owner exception
+            # (t_ed217eb1): the configured authority — the same identity the requests-room
+            # gate trusts — is always heard in a thread this adapter participates in, no
+            # mention needed. Everyone else (peer bots AND non-owner humans) still shouts,
+            # so bot↔bot loop protection stands.
+            elif (self._thread_require_mention and in_bot_thread and not is_free_room
+                    and not is_mentioned and not self._is_requests_authority(sender)):
                 logger.debug(
                     "Matrix: ignoring message %s in thread %s — no @mention (thread_require_mention=true)",
                     event_id, thread_id)
@@ -2031,13 +2233,17 @@ class MatrixAdapter(BasePlatformAdapter):
 
     async def _build_inbound_event(
         self, room_id: str, sender: str, event_id: str, body: str, source_content: dict, relates_to: dict,
-        ctx: Optional[tuple] = None, **extra) -> Optional[MessageEvent]:
+        ctx: Optional[tuple] = None, mention_claimed: bool = False, **extra) -> Optional[MessageEvent]:
         """Gate + normalise an inbound event into a MessageEvent (None => drop). Text body may
         still change (reply-fallback strip); ``extra`` carries media fields / message_type.
         ``ctx`` is a pre-resolved ``_resolve_message_context`` result (media path gates before
-        downloading); resolving it twice would double the read receipt / thread mark."""
+        downloading); resolving it twice would double the read receipt / thread mark.
+        ``mention_claimed`` marks an event the sender addressed to the bot without a typed
+        mention (voice follow-up claim, reaction-trigger synthetic message)."""
         if ctx is None:
-            ctx = await self._resolve_message_context(room_id, sender, event_id, body, source_content, relates_to)
+            ctx = await self._resolve_message_context(
+                room_id, sender, event_id, body, source_content, relates_to,
+                mention_claimed=mention_claimed)
         if ctx is None:
             return None
         body, _is_dm, _chat_type, _thread_id, display_name, source = ctx
@@ -2062,6 +2268,11 @@ class MatrixAdapter(BasePlatformAdapter):
         relates_to: dict) -> None:
         body = source_content.get("body", "") or ""
         if not body:
+            return
+        # Alphanumeric-free residue from a rostered peer agent in a 1:1 agent DM is
+        # echo-loop fuel (t_01ff1d9a): it dies here, before voice-claim or turn
+        # machinery. Human DMs and any text-bearing message are untouched.
+        if await _echo_guard.maybe_drop_agent_glyph_echo(self, room_id, sender, event_id, body):
             return
         # Dict lookup first: the mention regexes only run when a voice is parked or being gated
         # (both only happen under require_mention).
@@ -2394,6 +2605,8 @@ class MatrixAdapter(BasePlatformAdapter):
                         self._handle_choice_picker_reaction):
             if await handler(room_id, reacts_to, key, sender):
                 return
+        await self._route_reaction_as_input(
+            event_id, room_id, reacts_to, key, sender, _matrix_event_timestamp_seconds(event))
 
     async def _claim_reaction_prompt(
         self, registry: dict, room_id: str, reacts_to: str, key: str, sender: str, label: str, invalid_text: str,
@@ -2550,6 +2763,130 @@ class MatrixAdapter(BasePlatformAdapter):
             except Exception as exc:
                 logger.debug("Matrix: failed to redact model picker reaction %s: %s", emoji, exc)
 
+    def _reaction_triggers(self) -> Optional[set]:
+        """Reaction-input routing opt-in (mirrors ``slack.reaction_triggers``): None = disabled
+        (default; the reaction stays logged-and-dropped), empty set = all emoji but only ON the
+        bot's own messages, non-empty = these emoji on any message. From ``matrix.reaction_triggers``
+        or ``MATRIX_REACTION_TRIGGERS`` (CSV; ``true``/``all``/``*`` = all emoji)."""
+        extra = getattr(getattr(self, "config", None), "extra", None) or {}
+        raw = extra.get("reaction_triggers")
+        if raw is None:
+            raw = _get_scoped_secret("MATRIX_REACTION_TRIGGERS") or None
+        if raw is None:
+            return None
+        if isinstance(raw, bool):
+            return set() if raw else None
+        if isinstance(raw, (list, tuple, set)):
+            return {str(p).strip().strip(":") for p in raw if str(p).strip().strip(":")}
+        text = str(raw or "").strip()
+        if not text or text.lower() in {"false", "0", "no", "off"}:
+            return None
+        if text.lower() in {"true", "1", "yes", "on", "all", "*"}:
+            return set()
+        return {p.strip().strip(":") for p in re.split(r"[,\s]+", text) if p.strip().strip(":")}
+
+    def _reaction_trigger_target(self) -> tuple[str, str]:
+        """Optional (room, thread-root) handoff for a reaction-triggered turn: ``!room:server``
+        or ``!room:server|$threadRootEvent``. Empty (default) routes into the reacted-to
+        message's thread. Separator is ``|`` because Matrix room/event IDs contain colons."""
+        extra = getattr(getattr(self, "config", None), "extra", None) or {}
+        raw = extra.get("reaction_trigger_target")
+        if raw is None:
+            raw = _get_scoped_secret("MATRIX_REACTION_TRIGGER_TARGET", "")
+        room, _, thread = str(raw or "").strip().partition("|")
+        return room.strip(), thread.strip()
+
+    async def _reaction_origin(self, room_id: str, event_id: str) -> tuple[Optional[str], Optional[str]]:
+        """``(sender, thread_root)`` of a reacted-to event via one homeserver read. Same
+        ``get_event`` contract as the approval delivery probe: deserialized Event on success,
+        ``MatrixRequestError`` (errcode/http_status) otherwise — the exception carries the verdict.
+        A failed or unwired lookup yields ``(None, None)`` and the caller decides (Slack parity:
+        unknown author keeps the reacted-to message as parent). Bounded best-effort cache."""
+        cache = self._reaction_origin_cache
+        if event_id in cache:
+            return cache[event_id]
+        origin: tuple[Optional[str], Optional[str]] = (None, None)
+        if self._client is not None:
+            try:
+                event = await asyncio.wait_for(self._client.get_event(room_id, event_id), timeout=10)
+                content = getattr(event, "content", None)
+                relates = (content.get("m.relates_to", {}) if isinstance(content, dict)
+                           else getattr(content, "relates_to", {}) or {})
+                root = relates.get("event_id") if isinstance(relates, dict) else None
+                origin = (str(getattr(event, "sender", "") or "") or None, root or None)
+            except Exception as exc:  # health: allow BLE001 -- best-effort read; any mautrix/aiohttp error means "unknown", handled fail-safe by the caller
+                logger.debug("Matrix: reacted-to lookup failed for %s: %s", event_id, exc)
+        if len(cache) >= 512:
+            cache.pop(next(iter(cache)), None)
+        cache[event_id] = origin
+        return origin
+
+    async def _route_reaction_as_input(
+        self, reaction_id: str, room_id: str, reacts_to: str, key: str, sender: str,
+        event_ts: float = 0.0) -> None:
+        """Port of Slack's ``_handle_slack_reaction`` shape (t_2f2f190c): after the prompt handlers
+        decline, an opted-in human reaction becomes a synthetic ``reaction:added:<emoji>`` message
+        on the reacted-to root's thread and rides the normal inbound path: the same entry gates
+        ``_on_room_message`` runs (startup grace against initial-sync backfill, bridge/system
+        senders, ignore patterns, room allowlist) plus ``_build_inbound_event``'s gates (mention
+        policy, REQUESTS authority), so the gateway's downstream user authorization sees exactly
+        what a typed reply would. The event is built in-process — nothing is posted to the room,
+        so no other bot's seat is woken and the fleet's ``room_mention_wake`` /
+        ``thread_require_mention`` contracts keep holding for every *real* message.
+        ``mention_claimed`` reflects the opt-in itself: casting a trigger reaction is the human
+        addressing this bot.
+
+        Own reactions never reach this method (``_on_reaction`` drops self-senders); lifecycle
+        markers (👀/✅/❌/❓) are excluded even when allowlisted, or bots would echo each other."""
+        triggers = self._reaction_triggers()
+        if triggers is None or not reacts_to or not key:
+            return
+        if key in _MATRIX_REACTION_LIFECYCLE_EMOJIS:
+            return
+        if triggers and key not in triggers:
+            return
+        if event_ts and event_ts < self._startup_ts - _STARTUP_GRACE_SECONDS:
+            return  # initial-sync backfill of an old reaction: same grace as real messages
+        if self._is_system_or_bridge_sender(sender):
+            return
+        if any(pattern.search(sender or "") for pattern in self._ignored_user_patterns):
+            return
+        target_room, target_thread = self._reaction_trigger_target()
+        room = target_room or room_id
+        if not await self._is_allowed_matrix_room_event(room):
+            logger.debug("Matrix: reaction trigger room %s not allowlisted", hash_for_log(room))
+            return
+        same_room = room == room_id
+        origin_sender, origin_root = await self._reaction_origin(room_id, reacts_to)
+        if not triggers and origin_sender and not self._is_self_sender(origin_sender):
+            return  # implicit "all emoji" mode routes only reactions on the bot's own messages
+        thread_root = target_thread or ((origin_root or reacts_to) if same_room else None)
+        synthetic_id = f"reaction-added:{reaction_id or f'{reacts_to}:{key}:{sender}'}"
+        if self._is_duplicate_event(synthetic_id):
+            return
+        body = f"reaction:added:{key}"
+        content: dict = {"msgtype": "m.text", "body": body}
+        relates_to: dict = {}
+        if thread_root:
+            # The adapter's own threading contract (see _apply_relation_metadata): thread relation
+            # + falling-back in-reply pill. A cross-room handoff carries no reply linkage — an
+            # m.in_reply_to into another room is not valid Matrix.
+            relates_to = {"rel_type": "m.thread", "event_id": thread_root, "is_falling_back": True}
+            if same_room:
+                relates_to["m.in_reply_to"] = {"event_id": reacts_to}
+            content["m.relates_to"] = relates_to
+        if origin_sender and self._user_id and self._is_self_sender(origin_sender):
+            # The reaction answers THIS bot's message: MSC3952-address it to us so the strict
+            # REQUESTS hearing rule (authority + addressed/participated) can hear an ask verdict
+            # without a typed mention. Unknown author = no stamp = REQUESTS stays deaf.
+            content["m.mentions"] = {"user_ids": [self._user_id]}
+        logger.info("Matrix: routing reaction %s from %s on %s as input (%s)",
+                    key, sender, reacts_to, hash_for_log(room))
+        msg_event = await self._build_inbound_event(
+            room, sender, synthetic_id, body, content, relates_to, mention_claimed=True)
+        if msg_event is not None:
+            await self.handle_message(msg_event)
+
     def _background_read_receipt(self, room_id: str, event_id: str) -> None:
 
         async def _send() -> None:
@@ -2650,19 +2987,19 @@ class MatrixAdapter(BasePlatformAdapter):
         return None
 
     async def _get_room_member_count(self, room_id: str) -> Optional[int]:
-        """state_store first (cached), then a direct joined_members API query."""
+        """state_store first (cached), then a direct get_joined_members API query."""
         state_store = getattr(self._client, "state_store", None) if self._client else None
         if state_store:
             with suppress(Exception):
                 members = await state_store.get_members(room_id)
                 if members is not None:
                     return len(members)
-        client = getattr(self, "_client", None)  # object.__new__-built test doubles may lack it
-        if client is not None and hasattr(client, "joined_members"):
+        method = _mc.joined_members_method(getattr(self, "_client", None))  # object.__new__-built doubles may lack it
+        if method is not None:
             with suppress(Exception):
-                resp = await client.joined_members(room_id)
-                if getattr(resp, "members", None) is not None:
-                    return len(resp.members)
+                ids = _mc.joined_member_ids(await method(room_id))
+                if ids is not None:
+                    return len(ids)
         return None
 
     async def _get_room_state_value(self, room_id: str, event_type: str, key: str) -> Optional[str]:
@@ -2822,15 +3159,15 @@ class MatrixAdapter(BasePlatformAdapter):
             return cached_map
         by_localpart: dict[str, list[str]] = {}
         fetched = False
-        client = getattr(self, "_client", None)
-        if client is not None and hasattr(client, "joined_members"):
+        method = _mc.joined_members_method(client := getattr(self, "_client", None))
+        if method is not None:
             try:
-                resp = await client.joined_members(room_id)
+                resp = await method(room_id)
                 fetched = True
             except Exception:
-                logger.exception("matrix: joined_members failed for %s; keeping cached members", room_id)
+                logger.exception("matrix: joined members lookup failed for %s; keeping cached members", room_id)
                 resp = None
-            for mxid in (getattr(resp, "members", None) or {}) if fetched else ():
+            for mxid in (_mc.joined_member_ids(resp) or ()) if fetched else ():
                 localpart, sep, _domain = str(mxid)[1:].partition(":")
                 if sep and mxid != self._user_id and mxid != getattr(client, "mxid", None):
                     by_localpart.setdefault(localpart.lower(), []).append(str(mxid))
@@ -2923,15 +3260,54 @@ class MatrixAdapter(BasePlatformAdapter):
             return False
         if self._user_id and self._user_id in body:
             return True
-        localpart = self._user_localpart()
-        if localpart and re.search(r"\b" + re.escape(localpart) + r"\b", body, re.IGNORECASE):
-            return True
+        # Fleet contract (Evan, 2026-12-09, ALL-room storm): the only addresses that wake a
+        # seat are the full MXID in the body, an MSC3952 m.mentions.user_ids entry, a
+        # matrix.to pill (below), and @room (room_mention_wake, the sole broadcast).
+        # Bare localpart words ("pm", "ops") and bare @name tokens are not addresses.
         return bool(formatted_body and self._user_id and f"matrix.to/#/{self._user_id}" in formatted_body)
+
+    def _is_requests_authority(self, sender: str) -> bool:
+        """True when the sender is the configured owner/authority identity. Used by the
+        requests-room deafness gate and by the thread_require_mention owner bypass (t_ed217eb1).
+        Case-insensitive authority check. A full MXID entry matches exactly; a bare localpart
+        entry (the ``@evan`` fallback) matches that localpart family — evan, evan-alt, evan_2 —
+        on any homeserver."""
+        s = (sender or "").strip().lower()
+        if not s.startswith("@") or ":" not in s:
+            return False
+        local = s[1:].split(":", 1)[0]
+        for authority in self._requests_authority_ids:
+            if ":" in authority:
+                if s == authority:
+                    return True
+            else:
+                base = authority.lstrip("@")
+                if local == base or (local.startswith(base) and not local[len(base)].isalnum()):
+                    return True
+        return False
+
+    def _requests_room_may_hear(self, sender: str, thread_id: Optional[str], source_content: dict) -> bool:
+        """Hearing rule for a REQUESTS-class room: the authority counts when it speaks in a
+        thread this adapter participates in (unmentioned verdicts on our approval asks) or
+        explicitly mentions this bot via MSC3952 m.mentions.user_ids. Everyone else — every
+        other agent, even mentioning us — is deaf. Approval reactions ride a different path
+        (m.reaction handling) and stay available."""
+        if not self._is_requests_authority(sender):
+            return False
+        if thread_id and thread_id in self._threads:
+            return True
+        mentions = source_content.get("m.mentions")
+        user_ids = mentions.get("user_ids") if isinstance(mentions, dict) else None
+        return bool(
+            self._user_id and isinstance(user_ids, list)
+            and self._user_id.lower() in {str(u).lower() for u in user_ids})
 
     def _voice_may_park(self, room_id: str, body: str, content: dict, relates_to: dict,
                         mention_claimed: bool) -> bool:
         """Synchronous pre-check of the ``_resolve_message_context`` park branch (only DM-ness
         needs an await; a DM voice's mark is released as soon as that is known)."""
+        if self._requests_deaf and room_id == self._requests_room_id:
+            return False  # requests-room: a follow-up bare mention could never be heard anyway
         if mention_claimed or not self._require_mention or not is_voice_event(content):
             return False
         if room_id in self._free_rooms or (self._allowed_rooms and room_id not in self._allowed_rooms):
@@ -3215,11 +3591,14 @@ def interactive_setup() -> None:
 _YAML_BRIDGE = (  # (yaml key, env var, kind) for apply_yaml_bridge
     ("require_mention", "MATRIX_REQUIRE_MENTION", "lower"), ("process_notices", "MATRIX_PROCESS_NOTICES", "lower"),
     ("room_mention_wake", "MATRIX_ROOM_MENTION_WAKE", "lower"),
+    ("deliver_non_conversational", "MATRIX_DELIVER_NON_CONVERSATIONAL", "lower"),
     ("session_scope", "MATRIX_SESSION_SCOPE", "lower"), ("auto_thread", "MATRIX_AUTO_THREAD", "lower"),
     ("dm_mention_threads", "MATRIX_DM_MENTION_THREADS", "lower"),
     ("allowed_users", "MATRIX_ALLOWED_USERS", "csv"), ("free_response_rooms", "MATRIX_FREE_RESPONSE_ROOMS", "csv"),
     ("allowed_rooms", "MATRIX_ALLOWED_ROOMS", "csv"), ("ignore_user_patterns", "MATRIX_IGNORE_USER_PATTERNS", "csv"),
     ("max_message_length", "MATRIX_MAX_MESSAGE_LENGTH", "str"),
+    ("reaction_triggers", "MATRIX_REACTION_TRIGGERS", "csv"),
+    ("reaction_trigger_target", "MATRIX_REACTION_TRIGGER_TARGET", "str"),
 )
 
 

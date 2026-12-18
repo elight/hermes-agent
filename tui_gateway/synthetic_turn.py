@@ -60,7 +60,10 @@ class SyntheticHeavyAgent:
     def clear_interrupt(self) -> None:
         self._interrupt.clear()
 
-    def interrupt(self) -> None:
+    def interrupt(self, message=None, *, tool_reason=None) -> None:
+        # AIAgent's interrupt contract, arity included: request_hard_interrupt delivers the message
+        # positionally (and tool_reason by keyword when the callable accepts it), so a bare
+        # interrupt(self) would TypeError the moment a session Stop carries text.
         self._interrupt.set()
 
     close = interrupt

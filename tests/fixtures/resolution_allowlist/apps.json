@@ -1,0 +1,7 @@
+[
+  {
+    "path": "apps/desktop/electron/fixtures/source-backend.py",
+    "symbol": "main",
+    "kind": "bare_which"
+  }
+]

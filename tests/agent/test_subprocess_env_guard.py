@@ -57,7 +57,9 @@ ALLOWED_RAW_SPAWN_ENV_FILES = {
     # gateway command, and the skills sync that seeds a new profile.
     "hermes_cli/gateway_restart_watcher.py",
     "hermes_cli/stderr_timestamp.py",
-    "hermes_cli/profiles.py",
+    # hermes_cli/profiles.py moved to a package (profiles/__init__.py); same
+    # legacy spawn-env lineage, allowlisted before and after the move (t_8723b1b9).
+    "hermes_cli/profiles/__init__.py",
     # The compute host runs agent turns for the dashboard: Home Assistant tools, Modal/Daytona
     # backends and platform sends read keys that exist only in the process env (#65895).
     "tui_gateway/host_supervisor.py",

@@ -1,0 +1,279 @@
+# house: t_04714e3c — the divergence ledger itself: guard both the rows and this format
+# Divergence ledger — where the house is deliberately better than upstream.
+#
+# WHY THIS FILE EXISTS (card t_04714e3c, Evan's ruling 2026-12-06): `hermes update`
+# merges upstream (NousResearch/hermes-agent) main into elight main, and agents only
+# look when git reports a TEXT conflict. A clean merge over one of these paths is the
+# silent failure: upstream rewrites what we improved, nothing conflicts, the house
+# intent dies unreviewed. Every entry carries WHY the house differs (intent) and which
+# card made it (card); the code carries a matching `house: <card>` marker comment at
+# the divergence point. scripts/check's `divergence-drift` leg runs
+# scripts/check_upstream_divergence.py --drift and fails on drift in either direction
+# (the `--ci` PR-label mode serves repos that still run it as a CI step), and hermes update
+# may only auto-merge upstream when the merge diff touches ZERO paths listed here.
+#
+# FORMAT (parsed by hermes_cli/upstream_divergence.parse_ledger — flat subset only):
+#   path   file, or a directory ending in "/" covering everything under it
+#   card   the kanban card that made the divergence (t_xxxxxxxx)
+#   intent one line: WHY this differs from upstream. The gate prints it to reviewers.
+#   area   grouping label for humans
+#   date   YYYY-MM-DD of the anchoring commit
+# Seeded by diffing merge-base(upstream/main, main) = e169b184f8 against main and
+# curating the house commits (git log --grep 't_[0-9a-f]{8}' pass + hand review).
+
+version: 1
+
+entries:
+  # ── upstream guard itself (t_04714e3c) — guard the guard: upstream must not be able
+  #    to delete these quietly, or the protection disappears in a clean merge.
+  - path: .upstream/divergence.yaml
+    card: t_04714e3c
+    intent: the ledger is the promise; upstream deleting rows silently disarms the guard
+    area: upstream-guard
+    date: 2026-12-07
+  - path: hermes_cli/upstream_divergence.py
+    card: t_04714e3c
+    intent: ledger parsing/verdict shared by CI and updater so the two answers cannot drift
+    area: upstream-guard
+    date: 2026-12-07
+  - path: scripts/check_upstream_divergence.py
+    card: t_04714e3c
+    intent: the CI step failing unannotated PRs over ledger paths (with intent printout)
+    area: upstream-guard
+    date: 2026-12-07
+  - path: hermes_cli/update_upstream_gate.py
+    card: t_04714e3c
+    intent: narrowed auto-merge — zero-ledger-path merges only, else upstream-sync PR
+    area: upstream-guard
+    date: 2026-12-07
+  - path: hermes_cli/update_cmd_git.py
+    card: t_04714e3c
+    intent: the gate call in the upstream fast-forward; upstream edits here could drop it
+    area: upstream-guard
+    date: 2026-12-07
+  - path: tests/scripts/test_upstream_divergence.py
+    card: t_04714e3c
+    intent: tests that gate the gate (ledger, drift, blast radius, blocked-sync path); keep them
+    area: upstream-guard
+    date: 2026-12-07
+
+  # ── ship gates (t_c5701324) — Evan: a prompt-only rollback rule is skipped ~1/3 of
+  #    the time by cheaper models, so the rule is mechanical and lives in the repo.
+  #    (The three `.woodpecker/gate.yaml` rows that lived here — t_c5701324,
+  #    t_04714e3c, t_d1ee6fe9 — were replaced 2026-12-15 (t_7c616cfd) by the
+  #    house-deleted rows below when Evan ruled the repo out of per-PR CI.)
+  - path: hermes_cli/deploy_gate.py
+    card: t_c5701324
+    intent: pre-merge deploy gate refuses merges without a go verdict + green CI at head
+    area: deploy-gates
+    date: 2026-12-05
+  - path: hermes_cli/deploy_gate.py
+    card: t_a4978d29
+    intent: merge-time main-drift probe - origin base tip must be an ancestor of the PR head, never merge an unreviewed re-merge product
+    area: deploy-gates
+    date: 2026-12-11
+  - path: hermes_cli/pr_pipeline.py
+    card: t_c5701324
+    intent: shared PR-pipeline mechanics so the CI gate and the deploy gate cannot drift
+    area: deploy-gates
+    date: 2026-12-05
+  - path: scripts/check_pr_rollback.py
+    card: t_c5701324
+    intent: every PR body must carry a concrete ## Rollback section (Evan ruling 2026-12-04)
+    area: deploy-gates
+    date: 2026-12-05
+
+  # ── reviewer seats (t_80a878f7, t_25a0538e, t_dd916d85) — fixed, git-managed prompt
+  #    files with a shared severity ladder; seat tags must match live profile names.
+  - path: docs/pipeline-prompts/
+    card: t_80a878f7
+    intent: fixed git-managed pipeline prompts + shared severity ladder (must-fix/should-fix/nit)
+    area: reviewer-seats
+    date: 2026-12-05
+  - path: docs/reviewer-roles.yaml
+    card: t_25a0538e
+    intent: reviewer role->profile mapping; seat tags must equal live profile names (t_dd916d85 retag)
+    area: reviewer-seats
+    date: 2026-12-04
+  - path: hermes_cli/review_format_check.py
+    card: t_80a878f7
+    intent: mechanical gate on the canonical reviewer comment format (verdict tag = author)
+    area: reviewer-seats
+    date: 2026-12-05
+
+  # ── kanban dispatch (t_fce58510, t_69607cbc, t_7dcb7881) — worker-death accounting
+  #    and spawn gating the fleet depends on.
+  - path: hermes_cli/kanban_db_dispatch/
+    card: t_69607cbc
+    intent: spawnability/parked-profile gates live behind one dispatch choke point
+    area: kanban-dispatch
+    date: 2026-12-06
+  - path: hermes_cli/kanban_db_dispatch/suppression.py
+    card: t_7dcb7881
+    intent: spawns deferred while the assignee profile is parked (no doomed worker burns)
+    area: kanban-dispatch
+    date: 2026-12-06
+  - path: hermes_cli/kanban_db_dispatch/pr_hold.py
+    card: t_08f15124
+    intent: active_pr hold lifts on merged/closed PRs; a green orphaned PR is auto-routed to review, a stuck one escalates visibly
+    area: kanban-dispatch
+    date: 2026-12-09
+  - path: tests/hermes_cli/test_kanban_pr_hold.py
+    card: t_08f15124
+    intent: regression suite for the PR-hold release/route/escalate policy (the t_c5701324 ready-forever family)
+    area: kanban-dispatch
+    date: 2026-12-09
+  - path: hermes_cli/kanban_db_respawn_guard.py
+    card: t_9dbdf1af
+    intent: a card in the deployer seat is not held by the implementer-seat duplicate-work guards — its open PR is the seat's work item
+    area: kanban-dispatch
+    date: 2026-12-10
+  - path: hermes_cli/kanban_db/deployer_seat.py
+    card: t_9dbdf1af
+    intent: dispatcher-synthesized ship-chain runs book dispatcher-origin with a synthetic flag, never under a profile that never executed
+    area: kanban-dispatch
+    date: 2026-12-10
+  - path: hermes_cli/kanban_db_dispatch/pr_hold.py
+    card: t_9dbdf1af
+    intent: the auto-route names itself dispatcher-origin when it synthesizes the review hand-off
+    area: kanban-dispatch
+    date: 2026-12-10
+  - path: hermes_cli/kanban_db_respawn_guard.py
+    card: t_fce58510
+    intent: an owner-wire loss is infrastructure, not a worker failure — respawn, do not block
+    area: kanban-dispatch
+    date: 2026-12-05
+  - path: hermes_cli/kanban_db_respawn_guard.py
+    card: t_3ed53b2b
+    intent: repeated owner-attach deaths on one card are spaced by one short per-card backoff window
+    area: kanban-dispatch
+    date: 2026-12-08
+  - path: hermes_cli/kanban_worker_client.py
+    card: t_fce58510
+    intent: worker exits 79 on owner-wire loss so kanban books it as infrastructure (t_fce58510)
+    area: kanban-dispatch
+    date: 2026-12-05
+  - path: agent/managed_worker.py
+    card: t_fce58510
+    intent: managed worker reports owner-wire loss as exit 79 instead of a silent death
+    area: kanban-dispatch
+    date: 2026-12-05
+  - path: hermes_cli/kanban_db_dispatch/worker_argv.py
+    card: t_5fb601f5
+    intent: worker spawn argv built once, cwd kept off the child's sys.path (-P)
+    area: kanban-dispatch
+    date: 2026-12-11
+
+  # ── healer (t_6e91f690) — crash-loop recognition with an evidence-gated owner-fault
+  #    verdict; incidents route to ops and auto-release on clear.
+  - path: hermes_cli/kanban_db_healer.py
+    card: t_6e91f690
+    intent: owner-fault crash-loop recognition, route incidents to ops, auto-release on clear
+    area: healer
+    date: 2026-12-06
+  - path: hermes_cli/kanban_owner_fault.py
+    card: t_6e91f690
+    intent: evidence-gated owner-fault verdict persisted at incident open (healer's judge)
+    area: healer
+    date: 2026-12-06
+
+  # ── update-pause guard (t_45e76d45, t_fc47ec59, t_de6b1691) — update custody over
+  #    paused gateways: debts must stay dischargeable, never resurrect dead checkouts.
+  - path: hermes_cli/update_pause_record.py
+    card: t_45e76d45
+    intent: paused-gateway custody whose recorded checkout was deleted is dropped, not resurrected
+    area: update-pause-guard
+    date: 2026-12-06
+  - path: hermes_cli/update_cmd_posix_pause.py
+    card: t_fc47ec59
+    intent: fleet update custody SHA proof + supersession probe hardening (host-guard verdicts)
+    area: update-pause-guard
+    date: 2026-12-05
+  - path: hermes_cli/update_cmd_fleet_owed_expiry.py
+    card: t_de6b1691
+    intent: void owed restart rows whose profile can never run again (undischargeable debts)
+    area: update-pause-guard
+    date: 2026-12-05
+
+  # ── ops wiring (t_08d4ac5f) — the three-branch upstream flow (main/upstream-main/nmm)
+  #    and its house Woodpecker suite.
+  - path: scripts/fork_sync_merge.py
+    card: t_08d4ac5f
+    intent: three-branch fork-sync merge mechanics (nmm branch, honest logs, one card per break)
+    area: ops-wiring
+    date: 2026-12-05
+  - path: deploy/fork-sync/
+    card: t_08d4ac5f
+    intent: fork-sync shell legs (sync-upstream, merge-main, check-ci) on the llmbox host
+    area: ops-wiring
+    date: 2026-12-05
+  - path: persistence/sqlite/_holder.py
+    card: t_61a77c18
+    intent: read-only attach confirms the WAL header and escalates to the bounded read pool under contention, so the serve browse pool's one shared holder per store never serializes concurrent reads
+    area: state-db-read-path
+    date: 2026-12-11
+
+  # ── house-deleted class (t_f19ab9cf) — paths the fork deleted on purpose. No marker
+  #    (a deleted path holds none); the guard fails any tree that tracks them again.
+  - path: .github/workflows/
+    card: t_f19ab9cf
+    intent: fork runs Woodpecker; Actions files are a zombie-run factory upstream must never resurrect
+    area: ci-platform
+    date: 2026-12-11
+    status: house-deleted
+  - path: .github/actions/
+    card: t_f19ab9cf
+    intent: composite actions exist only to serve the deleted workflows; same zombie class
+    area: ci-platform
+    date: 2026-12-11
+    status: house-deleted
+  - path: .woodpecker/gate.yaml
+    card: t_7c616cfd
+    intent: per-PR CI ended by Evan's ruling 2026-12-14; re-adding the gate config without a new ruling is drift
+    area: ci-platform
+    date: 2026-12-15
+    status: house-deleted
+  - path: .woodpecker/nmm-suite.yaml
+    card: t_7c616cfd
+    intent: nmm full-suite CI lane ended by the same ruling; catchers are the daily changed-tests digest (direwolf) and weekly full suite (gozer)
+    area: ci-platform
+    date: 2026-12-15
+    status: house-deleted
+
+  # ── no-CI repos / reviewer attestation (t_7c616cfd) — elight/hermes-agent left per-PR
+  #    CI on Evan's ruling 2026-12-14; wherever a gate demanded CI green, the reviewer
+  #    attestation at head is the green for listed repos. Fail-closed posture unchanged.
+  - path: hermes_cli/pr_pipeline.py
+    card: t_7c616cfd
+    intent: reviewer-attestation reader + kanban.pr_hold.no_ci_repos shared by all three CI consumers
+    area: deploy-gates
+    date: 2026-12-15
+  - path: tests/hermes_cli/test_pr_pipeline_attestation.py
+    card: t_7c616cfd
+    intent: attestation-form contract tests; upstream carries no no-CI machinery to test against
+    area: deploy-gates
+    date: 2026-12-15
+  - path: hermes_cli/deploy_gate.py
+    card: t_7c616cfd
+    intent: no-CI repos satisfy the CI leg only by attestation at head, never by silence
+    area: deploy-gates
+    date: 2026-12-15
+  - path: hermes_cli/kanban_db_dispatch/pr_hold.py
+    card: t_7c616cfd
+    intent: auto-route/escalation accept the attestation form for no-CI repos (without CI the hold could never lift)
+    area: kanban-dispatch
+    date: 2026-12-15
+  - path: hermes_cli/kanban_db_context.py
+    card: t_7c616cfd
+    intent: deployer-seat wording swaps to the attestation form for no-CI repos; CI-repo wording byte-identical
+    area: kanban-dispatch
+    date: 2026-12-15
+
+  # ── drift-leg re-home (t_8234ba65) — the Woodpecker divergence-guard step died with the
+  #    per-PR CI exit (PR #439). scripts/check now runs the offline drift check on every
+  #    gated tree, so the markers-vs-ledger and house-deleted pins stay mechanical.
+  - path: scripts/check
+    card: t_8234ba65
+    intent: divergence-drift leg (markers vs ledger + house-deleted pins); upstream's check has no ledger
+    area: upstream-guard
+    date: 2026-12-15

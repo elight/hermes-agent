@@ -3,24 +3,29 @@
 Scope: the **test** Hermes instance on this VM and the `deploy/` tooling that
 rebuilds it. Production is not described here on purpose; see "Never touch"
 below. The test env exists so the ship rule has a real step 3: branch -> review
--> **deploy the branch here** -> QA -> merge main -> deploy production.
+-> **deploy the branch here** -> QA -> merge main -> deploy production. The
+process behind those last arrows — rolling the fork's `main` forward onto a new
+upstream release and deploying the result — is owned by
+[`docs/upstream-roll-forward.md`](../docs/upstream-roll-forward.md). This
+document stays on test-env mechanics; it does not duplicate that process.
 
 ## The pieces
 
 | Thing | Where |
 |---|---|
-| Canonical clone | `/home/claude/work/hermes-agent` (shared; never a deploy target) |
+| Canonical clone | `/home/claude/repos/elight/hermes-agent` (shared; never a deploy target; measured 2026-12-03 UTC: `origin` = the elight fork, `upstream` = NousResearch) |
 | Test checkout | `/home/claude/work/hermes-agent-test` — a git **worktree** of the canonical clone, detached at the deployed ref |
 | Systemd user unit | `hermes-test-serve.service`, versioned at `deploy/systemd/hermes-test-serve.service`; `deploy-test.sh` installs it |
 | Listener | `127.0.0.1:10119` — loopback only |
 | Front door | `https://llmbox.tail291e4.ts.net:10119` (llmbox `tailscale serve` → ssh tunnel → this VM's loopback) |
 | Profile | `hermes-test` (`~/.hermes/profiles/hermes-test/`: `config.yaml` + `.env`) |
-| Deploy script | `deploy/deploy-test.sh` (in the checkout; self-heals a copy to `~/.hermes/tools/test-deploy/deploy-test.sh`) |
+| Deploy script | `deploy/deploy-test.sh` (in the checkout; self-heals a copy to `~/.hermes/bin/deploy-test.sh`) |
 | Soak probe | `deploy/soak-probe.sh` (self-heals a copy next to the deploy script; cron runs that copy) |
 | Soak pin | `SOAK.json` + `SOAK.log` at the test-checkout root (untracked; written by the deploy, read by the probe) |
 | QA machine | `deploy/qa_gateway.py` (in the checkout) |
 | Dashboard SPA | `hermes_cli/web_dist/` (build output, gitignored) |
 | Webapp bundle | `apps/desktop/dist-webapp/` (build output, gitignored) |
+| Model-list daemon | `hermes-modeld.service` — see "hermes-modeld" below; host-local, outside the deploy loop |
 
 The test checkout is a worktree, not a clone, on purpose: a clone of this repo
 costs 2–5 GB and this VM's disk runs at 99%. A worktree shares the canonical
@@ -32,9 +37,9 @@ clone's object store and costs only its working files.
 - `hermes-webui.service` (:9120).
 - `/home/claude/.hermes/config.yaml` and `~/.hermes/.env` — the default profile's config/secrets.
 - `/home/claude/.hermes/hermes-agent` — production's checkout. `deploy-test.sh` refuses it explicitly.
-- `/home/claude/work/hermes-agent` — the canonical clone's own checkout, shared by every
-  worktree on the box. `deploy-test.sh` refuses it too; it only ever runs
-  `git worktree add` there.
+- `/home/claude/repos/elight/hermes-agent` — the canonical clone's own checkout,
+  shared by every worktree on the box. `deploy-test.sh` refuses it too; it only
+  ever runs `git worktree add` there.
 
 ## Deploy loop
 
@@ -50,7 +55,7 @@ Before this tooling lands on `main`, bootstrap from the self-healed copy (it
 survives the reset because it is untracked):
 
 ```bash
-/home/claude/.hermes/tools/test-deploy/deploy-test.sh BRANCH=some/branch
+/home/claude/.hermes/bin/deploy-test.sh BRANCH=some/branch
 ```
 
 What it does, every run:
@@ -146,7 +151,7 @@ production. The mechanics:
 - **Schedule.** hermes cron job `hermes-test-soak-probe` on the
   **principal-engineer** profile, daily ~06:00 `America/New_York`, `--no-agent`
   (the script IS the job — zero LLM cost), `--deliver local`. It runs the
-  self-installed copy at `~/.hermes/tools/test-deploy/soak-probe.sh`, which
+  self-installed copy at `~/.hermes/bin/soak-probe.sh`, which
   every deploy refreshes. 3 consecutive PASS days pin the release candidate;
   the verdict itself is a human/principal call reading `SOAK.log`, not a
   property of this file.
@@ -201,7 +206,7 @@ scripts/run-in-hermes-env python deploy/qa_gateway.py \
 systemctl --user status hermes-test-serve --no-pager     # active (running)
 curl -sw '%{http_code}\n' -o /dev/null http://127.0.0.1:10119/api/health   # 200
 curl -sk -o /dev/null -w '%{http_code}\n' https://llmbox.tail291e4.ts.net:10119/api/health  # 200
-git -C /home/claude/work/hermes-agent worktree list      # /home/claude/work/hermes-agent-test appears
+git -C /home/claude/repos/elight/hermes-agent worktree list  # /home/claude/work/hermes-agent-test appears
 deploy/deploy-test.sh && deploy/deploy-test.sh           # 0 twice, sha printed each time
 ```
 
@@ -241,6 +246,49 @@ under `/api/` redirects to the login without a session cookie.
 - **Disk pressure.** This VM has run at 99%; that is why the test checkout is a
   worktree (shared object store) instead of a clone, and why nothing in this
   program makes a second clone.
+- **Canonical-clone move (2026-11-29) and the test-slot drift it exposed
+  (measured 2026-12-03 ~23:05 UTC).** The canonical clone lives at
+  `/home/claude/repos/elight/hermes-agent`; the pre-move path
+  `/home/claude/work/hermes-agent` no longer exists, and every copy of it in
+  `deploy/` was corrected 2026-12-03 (card t_704fb54c). Two hazards from that
+  period, both since closed (kept here as history): the test checkout's HEAD
+  sat on an orphaned branch `ship3-main` that has **no commits**, so
+  `git -C /home/claude/work/hermes-agent-test rev-parse HEAD` echoed the
+  literal string `HEAD` instead of a sha and the probe's head check failed as
+  `head=HEAD != pinned …` (see `SOAK.log`, 2026-12-03T11:00:52Z) — cleared by
+  a later `deploy-test.sh` run, which detaches HEAD at the deployed ref; and
+  `~/.hermes/tools/test-deploy/` was swept — `hermes pm gc` rmtree's every dir
+  under the pm store that `facts.json` does not record, and these untracked
+  copies never are (cards t_b0414488, t_e921904e). The resident script copies
+  therefore live flat in `~/.hermes/bin/`, which is not a pm store root: gc
+  can never touch them again. The current SHA of the test env is still read
+  from `SOAK.json` (the `commit` field) or the `deploy-test: deployed sha:`
+  line a deploy prints — never from `rev-parse HEAD` while a branch is
+  orphaned.
+
+## hermes-modeld — the warm model-list daemon (:8788)
+
+`hermes-modeld` (package `modeld/`, stdlib-only) is host-local infrastructure,
+not part of the test slot: it keeps a warm in-RAM copy of each configured
+upstream's model list and serves it with ETag/304 semantics, so model-list
+readers (leg-3 clients) never pay upstream cold-start latency.
+
+| Thing | Where |
+|---|---|
+| Unit | `deploy/systemd/hermes-modeld.service` — a systemd **user** unit; installing/managing it is ops work |
+| Listener | `127.0.0.1:8788` — loopback only, no auth surface |
+| Endpoints | `GET /health`; `GET /providers/<slug>/models` (verbatim upstream bytes + `ETag` + `X-Model-List-Last-Updated` + `Cache-Control: no-cache`; matching `If-None-Match` → bodyless 304; unknown slug 404; known-but-cold 503 — never an empty 200) |
+| Config | `HERMES_MODELD_UPSTREAMS=slug=base_url,...`, `HERMES_MODELD_URL`, `HERMES_MODELD_POLL_S` (default 2), on the unit's `Environment=` lines only |
+| Upstream etiquette | conditional GET per upstream per `HERMES_MODELD_POLL_S`; on outage exponential backoff capped at `max_backoff` while the last good list keeps serving (stale beats empty) |
+
+Smoke it (a daemon run, one poll per upstream, no listener):
+
+```bash
+/home/claude/repos/elight/hermes-agent/.venv/bin/python -m modeld \
+    --upstream gpud=http://192.168.1.97:8080/v1 --once
+```
+
+The ETag/304 contract, cadence, and backoff are pinned by `tests/modeld/`.
 
 ## Recovery
 

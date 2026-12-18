@@ -1,0 +1,164 @@
+{
+  "version": 1,
+  "approved_by": "Evan 2026-12-05 ('Approved. Go.', recorded on kanban card t_942eee44); encoded per principal-engineer card t_c9ddff52",
+  "source": "section 10 of research/role-skill-mapping-2026-12-05.md in the principal-engineer wiki",
+  "source_pins": {
+    "fork_main_sha": "15ae7cc0e97144b9c05fa978e4cf0053bf089c79",
+    "superpowers_sha": "22f0b463e7a5e579904dd6211a520321035526f7",
+    "anthropics_skills_sha": "c82f95bc9d46711013adb11f692bcd915f559ce0"
+  },
+  "groups": {
+    "reviewer_removed_43": [
+      "apple/apple-notes",
+      "apple/apple-reminders",
+      "apple/findmy",
+      "apple/imessage",
+      "autonomous-ai-agents/claude-code",
+      "autonomous-ai-agents/codex",
+      "autonomous-ai-agents/computer-use",
+      "creative/architecture-diagram",
+      "creative/ascii-video",
+      "creative/baoyu-infographic",
+      "creative/claude-design",
+      "creative/humanizer",
+      "creative/manim-video",
+      "creative/p5js",
+      "creative/popular-web-designs",
+      "creative/songwriting-and-ai-music",
+      "devops/sdlc-review",
+      "email/email-inbox-triage",
+      "email/himalaya",
+      "media/youtube-content",
+      "note-taking/obsidian",
+      "productivity/document-to-action-items",
+      "productivity/google-workspace",
+      "productivity/maps",
+      "productivity/meeting-action-items",
+      "productivity/microsoft-office",
+      "productivity/pdf",
+      "productivity/product-price-monitor",
+      "productivity/teams-meeting-pipeline",
+      "productivity/weekly-review-planning",
+      "research/arxiv",
+      "research/competitor-news-monitor",
+      "research/grounded-citations",
+      "research/llm-wiki",
+      "social-media/xurl",
+      "software-development/dogfood",
+      "software-development/requesting-code-review",
+      "software-development/simplify-code",
+      "software-development/spike",
+      "software-development/systematic-debugging",
+      "software-development/test-driven-development",
+      "web/blocked-page-recovery",
+      "wiki-maintenance"
+    ],
+    "implementer_removed_6": [
+      "software-development/dogfood",
+      "software-development/requesting-code-review",
+      "software-development/simplify-code",
+      "software-development/spike",
+      "software-development/systematic-debugging",
+      "software-development/test-driven-development"
+    ],
+    "pm_extra_removed": ["devops/sdlc-review"]
+  },
+  "profiles": {
+    "architect-a": {
+      "role": "Reviewer: entry direction from the callers upward",
+      "mode": "exact",
+      "expected": [
+        "architect1-review",
+        "autonomous-ai-agents/hermes-agent",
+        "software-development/codebase-inspection",
+        "software-development/github"
+      ],
+      "removed_groups": ["reviewer_removed_43"],
+      "removed_extra": ["fleet-model-pins"],
+      "notes": "fleet-model-pins was self-authored into this seat 2026-12-06 by a profile run; never approved. exact mode would flag it anyway; listing it makes the failure message name the cause."
+    },
+    "architect-b": {
+      "role": "Reviewer: precedent-first entry direction",
+      "mode": "exact",
+      "expected": [
+        "architect2-review",
+        "autonomous-ai-agents/hermes-agent",
+        "software-development/codebase-inspection",
+        "software-development/github"
+      ],
+      "removed_groups": ["reviewer_removed_43"],
+      "removed_extra": []
+    },
+    "correctness": {
+      "role": "Reviewer: reads the diff as a series of state changes",
+      "mode": "exact",
+      "expected": [
+        "autonomous-ai-agents/hermes-agent",
+        "correctness-review",
+        "software-development/codebase-inspection",
+        "software-development/github",
+        "verification-before-completion"
+      ],
+      "removed_groups": ["reviewer_removed_43"],
+      "removed_extra": []
+    },
+    "test-viewer": {
+      "role": "Reviewer: reads tests as behavioral specs",
+      "mode": "exact",
+      "expected": [
+        "adversarial-ux-test",
+        "autonomous-ai-agents/hermes-agent",
+        "software-development/codebase-inspection",
+        "software-development/github",
+        "test-review",
+        "webapp-testing"
+      ],
+      "removed_groups": ["reviewer_removed_43"],
+      "removed_extra": []
+    },
+    "principal-engineer": {
+      "role": "Reviews, decomposes, makes the technical call; must not implement",
+      "mode": "subset",
+      "expected": ["writing-plans"],
+      "removed_groups": ["implementer_removed_6"],
+      "removed_extra": [],
+      "required_files": {
+        "writing-plans": ["references/builder-check-prompt.md"]
+      }
+    },
+    "pm": {
+      "role": "Author of behaviour specs; must not drive an implementation",
+      "mode": "subset",
+      "expected": [
+        "adversarial-ux-test",
+        "brainstorming",
+        "decision-questionnaire",
+        "webapp-testing"
+      ],
+      "removed_groups": ["implementer_removed_6", "pm_extra_removed"],
+      "removed_extra": [],
+      "notes": "single-file correction (critique B D5): builder-check-prompt.md was copied into principal-engineer's writing-plans/references/ instead, because in superpowers 22f0b463 that file lives in skills/brainstorming/, not skills/writing-plans/."
+    },
+    "code-monkey": {
+      "role": "Implements; the three customized skills are its working knowledge and must never be overwritten by the fleet default",
+      "mode": "subset",
+      "expected": [
+        "receiving-code-review",
+        "software-development/requesting-code-review",
+        "software-development/systematic-debugging",
+        "software-development/test-driven-development",
+        "subagent-driven-development"
+      ],
+      "removed_groups": [],
+      "removed_extra": [],
+      "notes": "software-development/{requesting-code-review,systematic-debugging,test-driven-development} are the customized copies (N-lens section); expected here pins that later syncs keep them present. subagent-driven-development lives at the skills root; software-development/subagent-driven-development does not exist and is not expected."
+    },
+    "ops": {
+      "role": "Deploy, monitor, keep it running; unchanged by the mapping",
+      "mode": "subset",
+      "expected": [],
+      "removed_groups": [],
+      "removed_extra": []
+    }
+  }
+}

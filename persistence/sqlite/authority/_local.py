@@ -110,16 +110,31 @@ def release_handed_off_receipts(holder, *, epoch, lanes):
         _epoch(conn, epoch)
         moved = {owner: (target, source) for owner, (target, source) in moved_receipts(conn).items()
                  if source in lanes}
-        return hand_off_conversations(conn, moved)
+        return hand_off_conversations(holder, conn, moved)
     return holder._execute_write(write)
 
 
 def local_receipt(holder, session_id):
     from ..conversation._store.local import POLICY_PREFIX
+    from ..conversation._store.retirement import retired_in
     with holder._read_ctx() as conn:
         row = conn.execute('SELECT value FROM state_meta WHERE key=?', (POLICY_PREFIX + session_id,)).fetchone()
-    if row is None:
-        raise AuthorityRefusal('storage_unavailable')
+        if row is None:
+            # A missing receipt answers with what the WHOLE store proves, because the reason decides
+            # whether producers retry: 'storage_unavailable' means "maybe later" and one dead sid with
+            # a provably-absent receipt was asked for 2,897 times a day across restarts (t_6fd3748f).
+            # SAFETY INVARIANT (finality, not in-flight-ness): commit_local_session inserts the
+            # sessions row, the gateway_routing row and this receipt in ONE _execute_write, and
+            # retirement writes the retired fence in the same transaction as the deletes — so a
+            # committed reader can never observe a legitimate "no receipt, no fence, no row"
+            # intermediate. All three absent is provably never-existed or fully-deleted: final.
+            if retired_in(conn, session_id):
+                # The same fence commit_local_session answers 'not_found' on: a tombstoned id is
+                # never restored, even beside a row recreated next to it.
+                raise AuthorityRefusal('not_found', field='retired', detail='receipt retired with the transcript')
+            if conn.execute('SELECT 1 FROM sessions WHERE id=?', (session_id,)).fetchone():
+                raise AuthorityRefusal('storage_unavailable')  # half-delete: a repairable state, transient
+            raise AuthorityRefusal('not_found', field='receipt', detail='no receipt, no retired fence, no sessions row')
     try:
         value = json.loads(row[0])
         if not isinstance(value, dict):
@@ -367,6 +382,10 @@ def reset_local_target(holder, *, epoch, parent_session_id, entry):
             cwd=policy['cwd'], profile_name=parent['profile_name'])
         conn.execute("UPDATE sessions SET ended_at=?,end_reason='session_reset' WHERE id=?",
                      (time.time(), parent_session_id))
+        # 8915 v3 membership tap: local /new's reset boundary re-groups listed segments
+        # (same rule as promote_to_session_reset; the child ROW is declared inside
+        # _publish_child_session_row).
+        holder.note_list_mutation(parent_session_id)
         _bump_conversation_generation(holder, conn, parent_session_id, 'session_reset')
         advance_local_target(conn, parent_session_id, entry['session_id'], entry=entry)
         conn.execute('UPDATE sessions SET runtime_generation=runtime_generation+1 WHERE id=?', (logical_id,))

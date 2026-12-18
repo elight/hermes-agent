@@ -1,8 +1,11 @@
-"""A browse read opens ``state.db`` once.
+"""Browse reads open ``state.db`` once, not once per read.
 
-The Desktop's session reads each take a disposable read-only handle through ``_open_session_db_at_path``.
-The declared-schema probe that decides whether the store needs its one browse catch-up runs on that
-handle's own connection, so a read pays one SQLite open, as the read-only SessionDB browse did.
+The Desktop's session reads borrow a read-only handle through ``_open_session_db_at_path``; since
+the serve browse pool landed, consecutive reads of a fresh-enough store (same inode, same
+``PRAGMA schema_version``) share one pooled connection instead of opening their own. The
+declared-schema probe that decides whether the store needs its one browse catch-up runs on the
+pool handle's own connection when it opens — so a cold read pays one SQLite open and the probe,
+and every warm read after it pays neither.
 """
 from __future__ import annotations
 
@@ -16,6 +19,7 @@ from fastapi import HTTPException
 from hermes_cli.web_server_sessions import _open_session_db_at_path
 from persistence.conversation.messages import TranscriptRead
 from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_schema import drop_sessions_column
 from tests.fixtures.storage_seed import seed_messages, seed_session
 
 
@@ -58,8 +62,7 @@ def test_browse_read_opens_the_store_once(tmp_path, monkeypatch):
 def _lagging(home: Path) -> Path:
     path = _seeded(home)
     with closing(sqlite3.connect(path)) as conn:
-        conn.execute("DROP INDEX IF EXISTS idx_sessions_effective_activity")
-        conn.execute("ALTER TABLE sessions DROP COLUMN last_read_at")
+        drop_sessions_column(conn, "last_read_at")
         conn.commit()
     return path
 
@@ -120,9 +123,9 @@ def test_desktop_session_reads_open_the_store_once(route, monkeypatch, _isolate_
     path = _seeded(get_hermes_home())
     client = TestClient(app)
     client.headers[_SESSION_HEADER_NAME] = _SESSION_TOKEN
-    assert client.get(route).status_code == 200  # first request: app startup work out of the count
 
     opens = _count_opens(monkeypatch, path)
+    assert client.get(route).status_code == 200  # cold: the pool opens the store
     response = client.get(route)
-    assert response.status_code == 200, response.text
+    assert response.status_code == 200, response.text  # warm: borrowed, not reopened
     assert len(opens) == 1, opens

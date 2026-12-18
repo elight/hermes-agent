@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- t_1975c114 recipe conversion (server-namespace threading shim, per-window turn seams, telemetry pin) adds ~110 test-only lines to this 22k-line file; the folder-split remedy for a 605-test file is a dedicated refactor card — a whole-file move must not ride a hermeticity PR that has to stay scope-clean and bisectable.
 import contextlib
 import json
 import logging
@@ -28,6 +29,75 @@ from tests.fixtures.storage_seed import seed_messages, seed_session
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 from tools import async_delegation as ad
 from tui_gateway import server
+
+
+def _threading_shim(thread_factory):
+    """The ``threading`` namespace with ONLY ``Thread`` swapped for ``thread_factory``;
+    every other attribute stays the real thing.
+
+    Install this on the ``tui_gateway.server`` module — never on the SHARED
+    ``threading`` module (t_b38f0229 recipe, carried to the siblings by
+    t_1975c114): the first ``perf_telemetry.emit`` inside a global hijack
+    window boots ``QueueListener.start()``, and an inline fake Thread runs the
+    listener's forever dequeue loop on the test's main thread (the knob-on
+    rc=124 hang pinned by faulthandler on this file in the t_1975c114 census —
+    main thread stuck in ``QueueListener._monitor`` via this file's
+    ``_ImmediateThread.start``). Gateway-owned raw spawns resolve ``threading``
+    through ``server``'s globals (``method_ctx.bind_module`` rebinds the RPC
+    bodies), so the shim inlines exactly the spawns the old hijack covered.
+    """
+    return types.SimpleNamespace(**{**vars(threading), "Thread": thread_factory})
+
+
+def _threading_timer_shim(timer_factory):
+    """The ``threading`` namespace with ONLY ``Timer`` swapped for ``timer_factory``;
+    every other attribute stays the real thing.
+
+    Install this on the ``tui_gateway.server`` module — never on the SHARED
+    ``threading`` module (t_b38f0229 recipe, t_121ee3f4 leg for the Timer
+    family): ``setattr(server.threading, "Timer", fake)`` wrote the shared
+    module, so any unrelated Timer created elsewhere while the window was
+    open got the fake too. The grace-reap/agent-build spawns resolve
+    ``threading`` through ``server``'s globals (``method_ctx.bind_module``
+    rebinds the RPC bodies), so the namespace shim covers exactly the spawns
+    the old hijack did — and Timer is latent-class here (census 2026-12-14:
+    no knob-on hang; the telemetry listener boots via Thread, not Timer), so
+    this is hermeticity, not a hang fix.
+    """
+    return types.SimpleNamespace(**{**vars(threading), "Timer": timer_factory})
+
+
+def _inline_spawn_context_thread(target, *, name, daemon=True, args=(), kwargs=None):
+    """Stand-in for ``agent.memory_provider.spawn_context_thread`` returning a
+    thread that runs the body inline on the calling thread.
+
+    ``session_lifecycle._start_session_work`` late-imports the real function,
+    so patching the MODULE ATTRIBUTE takes effect (never the dotted-string
+    form — the compat Finder makes it a silent no-op in a fresh process). The
+    shared ``threading`` hijack inlined that spawn too; leaving it real under a
+    per-test shim makes turn-completion assertions race a live thread (the
+    second ``prompt.submit`` even answers ``queued`` — measured on t_1975c114).
+    The inline body runs on the calling thread, so the real ``ctx_bound``
+    contextvars transfer is a no-op we skip.
+    """
+    return types.SimpleNamespace(
+        name=name,
+        daemon=daemon,
+        start=lambda: target(*args, **(kwargs or {})),
+        is_alive=lambda: False,
+        join=lambda timeout=None: None,
+    )
+
+
+@pytest.fixture(autouse=True)
+def _telemetry_off(monkeypatch):
+    """Hermetic telemetry knob: the deployed gateway env exports
+    HERMES_PERF_TELEMETRY=1 and every kanban worker shell inherits it, so
+    "offline" must be a fixture guarantee, not runner luck (t_b38f0229 pin).
+    """
+    import perf_telemetry
+
+    monkeypatch.setattr(perf_telemetry, "ENABLED", False)
 from tui_gateway.transport import bind_transport, reset_transport
 
 
@@ -118,8 +188,8 @@ class _ResumeStore(_HandleRepositories):
 def _dispatch_sync(req: dict, transport=None) -> dict | None:
     """Run one RPC to completion synchronously, regardless of pool routing.
 
-    Voice RPCs (voice.toggle/record/tts) are in ``_LONG_HANDLERS`` so they run
-    on the RPC pool and ``server.dispatch`` returns None — the pool worker
+    Pool-routed RPCs (voice.*, config.set — everything in ``_LONG_HANDLERS``)
+    run on the RPC pool and ``server.dispatch`` returns None — the pool worker
     writes the response via the bound transport. These tests exercise the
     handler's business logic, not the routing, so they drive the handler
     inline while preserving the transport-binding semantics ``dispatch``
@@ -494,7 +564,9 @@ def test_prompt_submit_fails_open_inline_when_compute_host_dispatch_breaks(monke
         "_run_prompt_submit",
         lambda rid, sid, _session, text, **_kwargs: inline_calls.append((rid, sid, text)),
     )
-    monkeypatch.setattr(server.threading, "Thread", _ImmediateThread)
+    monkeypatch.setattr(server, "threading", _threading_shim(_ImmediateThread))
+    import agent.memory_provider as _memory_provider  # t_b38f0229 seam
+    monkeypatch.setattr(_memory_provider, "spawn_context_thread", _inline_spawn_context_thread)
 
     try:
         resp = server.handle_request(
@@ -765,7 +837,9 @@ def test_prompt_submit_golden_transcript_matches_flag_off_and_on(monkeypatch):
 
     fixed_info = {"model": "gold-model", "provider": "gold-provider", "usage": {"total": 15}}
     usage = server._get_usage(_Agent())
-    monkeypatch.setattr(server.threading, "Thread", _ImmediateThread)
+    monkeypatch.setattr(server, "threading", _threading_shim(_ImmediateThread))
+    import agent.memory_provider as _memory_provider  # t_b38f0229 seam
+    monkeypatch.setattr(_memory_provider, "spawn_context_thread", _inline_spawn_context_thread)
     monkeypatch.setattr(server, "_ensure_session_db_row", lambda _session: None)
     monkeypatch.setattr(server, "_persist_branch_seed", lambda _session: None)
     monkeypatch.setattr(server, "_session_info", lambda _agent, _session=None: dict(fixed_info))
@@ -1513,7 +1587,9 @@ def test_run_prompt_submit_never_ticks_after_message_complete(monkeypatch):
         "_start_usage_ticker",
         lambda sid, agent, interval=1.0: real_ticker(sid, agent, interval=0.01),
     )
-    monkeypatch.setattr(server.threading, "Thread", _ImmediateThread)
+    monkeypatch.setattr(server, "threading", _threading_shim(_ImmediateThread))
+    import agent.memory_provider as _memory_provider  # t_b38f0229 seam
+    monkeypatch.setattr(_memory_provider, "spawn_context_thread", _inline_spawn_context_thread)
     monkeypatch.setattr(server, "make_stream_renderer", lambda cols: None)
     monkeypatch.setattr(server, "render_message", lambda raw, cols: None)
     monkeypatch.setattr(server, "_get_db", lambda: None)
@@ -1779,7 +1855,7 @@ def test_config_set_battery_toggles_and_persists(monkeypatch):
         server, "_write_config_key", lambda k, v: writes.__setitem__(k, v)
     )
 
-    resp = server.dispatch(
+    resp = _dispatch_sync(
         {"id": "c1", "method": "config.set", "params": {"key": "battery", "value": ""}}
     )
 
@@ -1794,7 +1870,7 @@ def test_config_set_battery_explicit_off(monkeypatch):
         server, "_write_config_key", lambda k, v: writes.__setitem__(k, v)
     )
 
-    resp = server.dispatch(
+    resp = _dispatch_sync(
         {
             "id": "c2",
             "method": "config.set",
@@ -4964,7 +5040,7 @@ def test_ws_orphan_reap_interrupts_isolated_turn_then_reaps(monkeypatch):
     )
     server._sessions["isolated-sid"] = session
     monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 0.01)
-    monkeypatch.setattr(server.threading, "Timer", _Timer)
+    monkeypatch.setattr(server, "threading", _threading_timer_shim(_Timer))
     monkeypatch.setattr(
         server, "_load_cfg", lambda: {"dashboard": {"turn_isolation": True}}
     )
@@ -5031,7 +5107,7 @@ def test_ws_orphan_reap_spares_turn_reattached_within_grace(monkeypatch):
     )
     server._sessions["reattached-sid"] = session
     monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 0.01)
-    monkeypatch.setattr(server.threading, "Timer", _Timer)
+    monkeypatch.setattr(server, "threading", _threading_timer_shim(_Timer))
     monkeypatch.setattr(server, "_load_cfg", dict)
 
     try:
@@ -5110,7 +5186,7 @@ def test_ws_orphan_reap_defers_running_turn_for_active_delegation(monkeypatch):
     )
     server._sessions["delegating-turn"] = session
     monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 0.01)
-    monkeypatch.setattr(server.threading, "Timer", _Timer)
+    monkeypatch.setattr(server, "threading", _threading_timer_shim(_Timer))
     monkeypatch.setattr(server, "_load_cfg", dict)
     monkeypatch.setattr(
         server,
@@ -5164,7 +5240,7 @@ def test_ws_orphan_reap_interrupts_in_process_turn(monkeypatch):
     )
     server._sessions["inline-sid"] = session
     monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 0.01)
-    monkeypatch.setattr(server.threading, "Timer", _Timer)
+    monkeypatch.setattr(server, "threading", _threading_timer_shim(_Timer))
     monkeypatch.setattr(server, "_load_cfg", dict)
 
     try:
@@ -5225,7 +5301,7 @@ def test_ws_orphan_reap_releases_resume_lock_before_slow_teardown(monkeypatch):
         assert release_teardown.wait(timeout=10.0)
 
     monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 0.01)
-    monkeypatch.setattr(server.threading, "Timer", _Timer)
+    monkeypatch.setattr(server, "threading", _threading_timer_shim(_Timer))
     monkeypatch.setattr(server, "_teardown_session", _slow_teardown)
     # The reap's delegation check reads the session row from the launch store; open that handle
     # before the timer fires so the wait below measures lock release, not a cold state.db open.
@@ -5268,7 +5344,7 @@ def test_ws_orphan_reap_reschedules_while_mid_turn_then_reaps(monkeypatch):
             return None
 
     monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 0.01)
-    monkeypatch.setattr(server.threading, "Timer", _Timer)
+    monkeypatch.setattr(server, "threading", _threading_timer_shim(_Timer))
     monkeypatch.setattr(
         server,
         "_teardown_session",
@@ -5316,7 +5392,7 @@ def test_ws_orphan_reap_waits_for_active_delegation_then_reaps(monkeypatch):
             return None
 
     monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 0.01)
-    monkeypatch.setattr(server.threading, "Timer", _Timer)
+    monkeypatch.setattr(server, "threading", _threading_timer_shim(_Timer))
     monkeypatch.setattr(
         server,
         "_teardown_session",
@@ -5373,7 +5449,7 @@ def test_ws_orphan_reap_retries_when_delegation_lookup_fails(monkeypatch):
         raise RuntimeError("delegation registry unavailable")
 
     monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 0.01)
-    monkeypatch.setattr(server.threading, "Timer", _Timer)
+    monkeypatch.setattr(server, "threading", _threading_timer_shim(_Timer))
     monkeypatch.setattr(
         async_delegation, "has_live_for_session", _raise_lookup_error
     )
@@ -5610,7 +5686,7 @@ def test_resume_rebind_cancels_pending_ws_orphan_reap(monkeypatch):
             return True
 
     monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 0.01)
-    monkeypatch.setattr(server.threading, "Timer", _Timer)
+    monkeypatch.setattr(server, "threading", _threading_timer_shim(_Timer))
     session = _session(transport=server._detached_ws_transport, running=False)
     server._sessions["cancel-sid"] = session
 
@@ -5642,7 +5718,7 @@ def test_claim_or_reuse_live_winner_cancels_pending_reap(monkeypatch):
             cancelled.append(self)
 
     monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 0.01)
-    monkeypatch.setattr(server.threading, "Timer", _Timer)
+    monkeypatch.setattr(server, "threading", _threading_timer_shim(_Timer))
     agent = types.SimpleNamespace(session_id="stored-claim")
     winner = _session(
         agent=agent,
@@ -5700,7 +5776,7 @@ def test_superseded_runtime_finalized_without_reclaimed_broadcast(monkeypatch):
             cancelled.append(self)
 
     monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 0.01)
-    monkeypatch.setattr(server.threading, "Timer", _Timer)
+    monkeypatch.setattr(server, "threading", _threading_timer_shim(_Timer))
     monkeypatch.setattr(
         server,
         "_broadcast_global_event",
@@ -5778,7 +5854,7 @@ def test_lazy_unpersisted_resume_rebinds_transport_and_cancels_reap(monkeypatch)
 
     live_transport = _LiveTransport()
     monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 0.01)
-    monkeypatch.setattr(server.threading, "Timer", _Timer)
+    monkeypatch.setattr(server, "threading", _threading_timer_shim(_Timer))
     monkeypatch.setattr(server, "current_transport", lambda: live_transport)
     # sessions.get/get_by_title miss -> forces the unpersisted branch
     monkeypatch.setattr(server, "_get_db", lambda: _ResumeStore())
@@ -5831,7 +5907,7 @@ def test_ws_orphan_reap_still_fires_when_never_resumed(monkeypatch):
             return None
 
     monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 0.01)
-    monkeypatch.setattr(server.threading, "Timer", _Timer)
+    monkeypatch.setattr(server, "threading", _threading_timer_shim(_Timer))
     monkeypatch.setattr(
         server,
         "_teardown_popped_session",
@@ -5877,7 +5953,7 @@ def test_ws_orphan_reap_spares_detached_session_with_running_async_delegation(mo
             return {"id": "sess_bg", "source": "desktop"}
 
     monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 0.01)
-    monkeypatch.setattr(server.threading, "Timer", _Timer)
+    monkeypatch.setattr(server, "threading", _threading_timer_shim(_Timer))
     monkeypatch.setattr(server, "_get_db", lambda: _DB())
     monkeypatch.setattr(
         server,
@@ -5945,7 +6021,7 @@ def test_ws_orphan_reap_disabled_when_grace_zero(monkeypatch):
             pass
 
     monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 0.0)
-    monkeypatch.setattr(server.threading, "Timer", _Timer)
+    monkeypatch.setattr(server, "threading", _threading_timer_shim(_Timer))
     server._schedule_ws_orphan_reap("any-sid")
     assert fired["timer"] is False
 
@@ -5988,7 +6064,7 @@ def test_ws_orphan_reap_defers_running_turn_with_fresh_activity(monkeypatch):
     server._sessions["fresh-sid"] = session
     monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 0.01)
     monkeypatch.setattr(server, "_WS_ORPHAN_ACTIVITY_STALE_S", 300.0)
-    monkeypatch.setattr(server.threading, "Timer", _Timer)
+    monkeypatch.setattr(server, "threading", _threading_timer_shim(_Timer))
     monkeypatch.setattr(server, "_load_cfg", dict)
     monkeypatch.setattr(
         server,
@@ -6054,7 +6130,7 @@ def test_ws_orphan_activity_gate_zero_restores_interrupt_at_grace(monkeypatch):
     server._sessions["optout-sid"] = session
     monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 0.01)
     monkeypatch.setattr(server, "_WS_ORPHAN_ACTIVITY_STALE_S", 0.0)
-    monkeypatch.setattr(server.threading, "Timer", _Timer)
+    monkeypatch.setattr(server, "threading", _threading_timer_shim(_Timer))
     monkeypatch.setattr(server, "_load_cfg", dict)
 
     try:
@@ -7662,7 +7738,9 @@ def _configure_immediate_prompt_run(
             return False
 
     if immediate_threads:
-        monkeypatch.setattr(server.threading, "Thread", _ImmediateThread)
+        monkeypatch.setattr(server, "threading", _threading_shim(_ImmediateThread))
+        import agent.memory_provider as _memory_provider  # t_b38f0229 seam
+        monkeypatch.setattr(_memory_provider, "spawn_context_thread", _inline_spawn_context_thread)
     monkeypatch.setattr(server, "_emit", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(server, "make_stream_renderer", lambda _cols: None)
     monkeypatch.setattr(server, "render_message", lambda _raw, _cols: None)
@@ -7911,7 +7989,17 @@ def test_run_prompt_submit_requeues_all_unstarted_notifications_with_real_thread
                     raise TimeoutError("notification turn was not released")
             return {"final_response": "", "messages": []}
 
-    monkeypatch.setattr(server.threading, "Thread", _recording_thread)
+    monkeypatch.setattr(server, "threading", _threading_shim(_recording_thread))
+    # The nested notification turn body goes through the spawn_context_thread
+    # seam; the old global hijack routed that spawn through _recording_thread
+    # too, so threads[0] is exactly that nested-turn thread — keep the ledger
+    # whole (t_b38f0229 seam, t_1975c114).
+    import agent.memory_provider as _memory_provider
+
+    def _recording_spawn_context_thread(target, *, name, daemon=True, args=(), kwargs=None):
+        return _recording_thread(target=target, args=args, kwargs=kwargs or {}, name=name, daemon=daemon)
+
+    monkeypatch.setattr(_memory_provider, "spawn_context_thread", _recording_spawn_context_thread)
     session = _session(
         session_key="session-a",
         agent=_BlockingNotificationAgent(turns),
@@ -8095,9 +8183,11 @@ def test_run_prompt_submit_prefers_origin_ui_session_id(monkeypatch, tmp_path):
     monkeypatch.setattr(server, "_get_db", lambda: _FakeDB())
     monkeypatch.setattr(server, "_start_agent_build", lambda *a, **k: None)
     monkeypatch.setattr(
-        server.threading,
-        "Timer",
-        lambda *a, **k: types.SimpleNamespace(daemon=False, start=lambda: None),
+        server,
+        "threading",
+        _threading_timer_shim(
+            lambda *a, **k: types.SimpleNamespace(daemon=False, start=lambda: None)
+        ),
     )
 
     resp = server.handle_request(
@@ -8552,7 +8642,9 @@ def test_session_create_drops_pending_title_on_valueerror(monkeypatch):
     monkeypatch.setattr(
         server, "_sync_session_key_after_compress", lambda *a, **kw: None
     )
-    monkeypatch.setattr(server.threading, "Thread", _ImmediateThread)
+    monkeypatch.setattr(server, "threading", _threading_shim(_ImmediateThread))
+    import agent.memory_provider as _memory_provider  # t_b38f0229 seam
+    monkeypatch.setattr(_memory_provider, "spawn_context_thread", _inline_spawn_context_thread)
 
     try:
         server.handle_request(
@@ -11454,7 +11546,9 @@ def test_prompt_submit_sets_approval_session_key(monkeypatch):
             self._target()
 
     server._sessions["sid"] = _session(agent=_Agent())
-    monkeypatch.setattr(server.threading, "Thread", _ImmediateThread)
+    monkeypatch.setattr(server, "threading", _threading_shim(_ImmediateThread))
+    import agent.memory_provider as _memory_provider  # t_b38f0229 seam
+    monkeypatch.setattr(_memory_provider, "spawn_context_thread", _inline_spawn_context_thread)
     monkeypatch.setattr(server, "_emit", lambda *args, **kwargs: None)
     monkeypatch.setattr(server, "make_stream_renderer", lambda cols: None)
     monkeypatch.setattr(server, "render_message", lambda raw, cols: None)
@@ -11507,7 +11601,9 @@ def test_prompt_submit_expands_context_refs(monkeypatch):
     fake_meta.get_model_context_length = lambda *args, **kwargs: 100000
 
     server._sessions["sid"] = _session(agent=_Agent())
-    monkeypatch.setattr(server.threading, "Thread", _ImmediateThread)
+    monkeypatch.setattr(server, "threading", _threading_shim(_ImmediateThread))
+    import agent.memory_provider as _memory_provider  # t_b38f0229 seam
+    monkeypatch.setattr(_memory_provider, "spawn_context_thread", _inline_spawn_context_thread)
     monkeypatch.setattr(server, "_emit", lambda *args, **kwargs: None)
     monkeypatch.setattr(server, "make_stream_renderer", lambda cols: None)
     monkeypatch.setattr(server, "render_message", lambda raw, cols: None)
@@ -13079,7 +13175,9 @@ def test_prompt_submit_history_version_mismatch_surfaces_warning(monkeypatch):
     session_ref["s"] = server._sessions["sid"]
     emits: list[tuple] = []
     try:
-        monkeypatch.setattr(server.threading, "Thread", _ImmediateThread)
+        monkeypatch.setattr(server, "threading", _threading_shim(_ImmediateThread))
+        import agent.memory_provider as _memory_provider  # t_b38f0229 seam
+        monkeypatch.setattr(_memory_provider, "spawn_context_thread", _inline_spawn_context_thread)
         monkeypatch.setattr(server, "_get_usage", lambda _a: {})
         monkeypatch.setattr(server, "render_message", lambda _t, _c: "")
         monkeypatch.setattr(server, "_emit", lambda *a: emits.append(a))
@@ -13184,7 +13282,9 @@ def test_prompt_submit_merges_on_model_switch_marker(monkeypatch):
         session_ref["s"] = server._sessions["sid"]
         emits: list[tuple] = []
         try:
-            monkeypatch.setattr(server.threading, "Thread", _ImmediateThread)
+            monkeypatch.setattr(server, "threading", _threading_shim(_ImmediateThread))
+            import agent.memory_provider as _memory_provider  # t_b38f0229 seam
+            monkeypatch.setattr(_memory_provider, "spawn_context_thread", _inline_spawn_context_thread)
             monkeypatch.setattr(server, "_get_usage", lambda _a: {})
             monkeypatch.setattr(server, "render_message", lambda _t, _c: "")
             monkeypatch.setattr(server, "_emit", lambda *a: emits.append(a))
@@ -13274,7 +13374,9 @@ def test_prompt_submit_merges_on_personality_pivot_marker(monkeypatch):
     session_ref["s"] = server._sessions["sid"]
     emits: list[tuple] = []
     try:
-        monkeypatch.setattr(server.threading, "Thread", _ImmediateThread)
+        monkeypatch.setattr(server, "threading", _threading_shim(_ImmediateThread))
+        import agent.memory_provider as _memory_provider  # t_b38f0229 seam
+        monkeypatch.setattr(_memory_provider, "spawn_context_thread", _inline_spawn_context_thread)
         monkeypatch.setattr(server, "_get_usage", lambda _a: {})
         monkeypatch.setattr(server, "render_message", lambda _t, _c: "")
         monkeypatch.setattr(server, "_session_info", lambda *a, **k: {})
@@ -13340,7 +13442,9 @@ def test_prompt_submit_sanitizes_bracketed_paste_before_agent(monkeypatch):
     corrupted = "hello[" + "~[[e" * 8
     server._sessions["sid"] = _session(agent=_Agent())
     try:
-        monkeypatch.setattr(server.threading, "Thread", _ImmediateThread)
+        monkeypatch.setattr(server, "threading", _threading_shim(_ImmediateThread))
+        import agent.memory_provider as _memory_provider  # t_b38f0229 seam
+        monkeypatch.setattr(_memory_provider, "spawn_context_thread", _inline_spawn_context_thread)
         monkeypatch.setattr(server, "_get_usage", lambda _a: {})
         monkeypatch.setattr(server, "render_message", lambda _t, _c: "")
         monkeypatch.setattr(server, "_emit", lambda *a: None)
@@ -13381,7 +13485,9 @@ def test_prompt_submit_history_version_match_persists_normally(monkeypatch):
     server._sessions["sid"] = _session(agent=_Agent())
     emits: list[tuple] = []
     try:
-        monkeypatch.setattr(server.threading, "Thread", _ImmediateThread)
+        monkeypatch.setattr(server, "threading", _threading_shim(_ImmediateThread))
+        import agent.memory_provider as _memory_provider  # t_b38f0229 seam
+        monkeypatch.setattr(_memory_provider, "spawn_context_thread", _inline_spawn_context_thread)
         monkeypatch.setattr(server, "_get_usage", lambda _a: {})
         monkeypatch.setattr(server, "render_message", lambda _t, _c: "")
         monkeypatch.setattr(server, "_emit", lambda *a: emits.append(a))
@@ -13442,7 +13548,9 @@ def test_prompt_submit_snapshots_history_after_pending_model_switch(monkeypatch)
     server._sessions["sid"]["pending_model_switch"] = {"raw": "new-model"}
     emits = []
     try:
-        monkeypatch.setattr(server.threading, "Thread", _ImmediateThread)
+        monkeypatch.setattr(server, "threading", _threading_shim(_ImmediateThread))
+        import agent.memory_provider as _memory_provider  # t_b38f0229 seam
+        monkeypatch.setattr(_memory_provider, "spawn_context_thread", _inline_spawn_context_thread)
         monkeypatch.setattr(server, "_apply_pending_model_switch", _apply_pending)
         monkeypatch.setattr(server, "_sync_agent_model_with_config", lambda *_a: None)
         monkeypatch.setattr(server, "_get_usage", lambda _a: {})
@@ -13510,7 +13618,9 @@ def test_prompt_submit_can_truncate_before_user_ordinal(monkeypatch):
     stub_db = _StubDb()
 
     try:
-        monkeypatch.setattr(server.threading, "Thread", _ImmediateThread)
+        monkeypatch.setattr(server, "threading", _threading_shim(_ImmediateThread))
+        import agent.memory_provider as _memory_provider  # t_b38f0229 seam
+        monkeypatch.setattr(_memory_provider, "spawn_context_thread", _inline_spawn_context_thread)
         monkeypatch.setattr(server, "_get_usage", lambda _a: {})
         monkeypatch.setattr(server, "render_message", lambda _t, _c: "")
         monkeypatch.setattr(server, "_emit", lambda *a: None)
@@ -13725,7 +13835,9 @@ def test_prompt_submit_truncate_ordinal_skips_display_kind_rows(monkeypatch):
     stub_db = _StubDb()
 
     try:
-        monkeypatch.setattr(server.threading, "Thread", _ImmediateThread)
+        monkeypatch.setattr(server, "threading", _threading_shim(_ImmediateThread))
+        import agent.memory_provider as _memory_provider  # t_b38f0229 seam
+        monkeypatch.setattr(_memory_provider, "spawn_context_thread", _inline_spawn_context_thread)
         monkeypatch.setattr(server, "_get_usage", lambda _a: {})
         monkeypatch.setattr(server, "render_message", lambda _t, _c: "")
         monkeypatch.setattr(server, "_emit", lambda *a: None)
@@ -13831,7 +13943,9 @@ def test_prompt_submit_truncate_translates_display_prefix_ordinal(monkeypatch):
     stub_db = _StubDb()
 
     try:
-        monkeypatch.setattr(server.threading, "Thread", _ImmediateThread)
+        monkeypatch.setattr(server, "threading", _threading_shim(_ImmediateThread))
+        import agent.memory_provider as _memory_provider  # t_b38f0229 seam
+        monkeypatch.setattr(_memory_provider, "spawn_context_thread", _inline_spawn_context_thread)
         monkeypatch.setattr(server, "_get_usage", lambda _a: {})
         monkeypatch.setattr(server, "render_message", lambda _t, _c: "")
         monkeypatch.setattr(server, "_emit", lambda *a: None)
@@ -14232,7 +14346,7 @@ def test_run_prompt_submit_registers_turn_thread_for_interrupt(monkeypatch):
     server._sessions["sid"] = session
 
     try:
-        monkeypatch.setattr(server.threading, "Thread", _FakeThread)
+        monkeypatch.setattr(server, "threading", _threading_shim(_FakeThread))
         monkeypatch.setattr(server, "_emit", lambda *args, **kwargs: None)
 
         server._run_prompt_submit("1", "sid", session, "hello")
@@ -14301,7 +14415,7 @@ def test_interrupt_before_agent_ready_prevents_late_turn_start(monkeypatch):
     server._sessions["sid"] = session
 
     try:
-        monkeypatch.setattr(server.threading, "Thread", _FakeThread)
+        monkeypatch.setattr(server, "threading", _threading_shim(_FakeThread))
         monkeypatch.setattr(server, "_emit", lambda *args, **kwargs: None)
         monkeypatch.setattr(server, "_ensure_session_db_row", lambda session: None)
         monkeypatch.setattr(server, "_persist_branch_seed", lambda session: None)
@@ -14371,7 +14485,7 @@ def test_cancelled_turn_before_agent_ready_emits_error_event(monkeypatch):
     server._sessions["sid"] = session
 
     try:
-        monkeypatch.setattr(server.threading, "Thread", _FakeThread)
+        monkeypatch.setattr(server, "threading", _threading_shim(_FakeThread))
         monkeypatch.setattr(server, "_emit", lambda *args, **kwargs: emitted.append(args))
         monkeypatch.setattr(server, "_ensure_session_db_row", lambda session: None)
         monkeypatch.setattr(server, "_persist_branch_seed", lambda session: None)
@@ -14443,7 +14557,7 @@ def test_session_not_running_before_agent_ready_emits_error_event(monkeypatch):
     server._sessions["sid"] = session
 
     try:
-        monkeypatch.setattr(server.threading, "Thread", _FakeThread)
+        monkeypatch.setattr(server, "threading", _threading_shim(_FakeThread))
         monkeypatch.setattr(server, "_emit", lambda *args, **kwargs: emitted.append(args))
         monkeypatch.setattr(server, "_ensure_session_db_row", lambda session: None)
         monkeypatch.setattr(server, "_persist_branch_seed", lambda session: None)
@@ -14529,7 +14643,7 @@ def test_slow_agent_build_delivers_prompt_instead_of_timing_out(monkeypatch):
     session["agent_ready"] = _SlowReady()
 
     try:
-        monkeypatch.setattr(server.threading, "Thread", _FakeThread)
+        monkeypatch.setattr(server, "threading", _threading_shim(_FakeThread))
         monkeypatch.setattr(server, "_emit", lambda *args, **kwargs: emitted.append(args))
         monkeypatch.setattr(server, "_ensure_session_db_row", lambda session: None)
         monkeypatch.setattr(server, "_persist_branch_seed", lambda session: None)
@@ -14602,7 +14716,7 @@ def test_slow_agent_build_emits_keyed_progress_notice(monkeypatch):
     session["agent_ready"] = _SlowReady()
 
     try:
-        monkeypatch.setattr(server.threading, "Thread", _FakeThread)
+        monkeypatch.setattr(server, "threading", _threading_shim(_FakeThread))
         # Every wait slice lands past the slow threshold.
         monkeypatch.setattr(server, "_AGENT_BUILD_SLOW_NOTICE_AFTER", 0.0)
         monkeypatch.setattr(server, "_emit", lambda *args, **kwargs: emitted.append(args))
@@ -14676,7 +14790,7 @@ def test_agent_build_failure_surfaces_error_and_drops_turn(monkeypatch):
         session["agent_ready"].set()
 
     try:
-        monkeypatch.setattr(server.threading, "Thread", _FakeThread)
+        monkeypatch.setattr(server, "threading", _threading_shim(_FakeThread))
         monkeypatch.setattr(server, "_emit", lambda *args, **kwargs: emitted.append(args))
         monkeypatch.setattr(server, "_ensure_session_db_row", lambda session: None)
         monkeypatch.setattr(server, "_persist_branch_seed", lambda session: None)
@@ -17120,7 +17234,9 @@ def test_prompt_submit_releases_old_history_before_heap_trim(monkeypatch, tmp_pa
     del old
     server._sessions["sid_trim"] = session
     try:
-        monkeypatch.setattr(server.threading, "Thread", _ImmediateThread)
+        monkeypatch.setattr(server, "threading", _threading_shim(_ImmediateThread))
+        import agent.memory_provider as _memory_provider  # t_b38f0229 seam
+        monkeypatch.setattr(_memory_provider, "spawn_context_thread", _inline_spawn_context_thread)
         monkeypatch.setattr(server, "_get_usage", lambda _a: {})
         monkeypatch.setattr(server, "render_message", lambda _t, _c: "")
         monkeypatch.setattr(server, "_emit", lambda *a: None)
@@ -17176,7 +17292,9 @@ def test_prompt_submit_wires_live_title_rename_callback(monkeypatch):
     agent = _Agent()
     server._sessions["sid"] = _session(agent=agent)
     emitted = []
-    monkeypatch.setattr(server.threading, "Thread", _ImmediateThread)
+    monkeypatch.setattr(server, "threading", _threading_shim(_ImmediateThread))
+    import agent.memory_provider as _memory_provider  # t_b38f0229 seam
+    monkeypatch.setattr(_memory_provider, "spawn_context_thread", _inline_spawn_context_thread)
     monkeypatch.setattr(
         server, "_emit", lambda kind, sid, payload=None, **kw: emitted.append((kind, payload))
     )
@@ -17226,7 +17344,9 @@ def test_prompt_submit_surfaces_backend_error_as_visible_text(monkeypatch):
             }
 
     server._sessions["sid"] = _session(agent=_Agent())
-    monkeypatch.setattr(server.threading, "Thread", _ImmediateThread)
+    monkeypatch.setattr(server, "threading", _threading_shim(_ImmediateThread))
+    import agent.memory_provider as _memory_provider  # t_b38f0229 seam
+    monkeypatch.setattr(_memory_provider, "spawn_context_thread", _inline_spawn_context_thread)
 
     emitted: list[tuple[str, str, dict]] = []
     monkeypatch.setattr(
@@ -17270,7 +17390,9 @@ def test_prompt_submit_preserves_empty_response_without_error(monkeypatch):
             }
 
     server._sessions["sid"] = _session(agent=_Agent())
-    monkeypatch.setattr(server.threading, "Thread", _ImmediateThread)
+    monkeypatch.setattr(server, "threading", _threading_shim(_ImmediateThread))
+    import agent.memory_provider as _memory_provider  # t_b38f0229 seam
+    monkeypatch.setattr(_memory_provider, "spawn_context_thread", _inline_spawn_context_thread)
 
     emitted: list[tuple[str, str, dict]] = []
     monkeypatch.setattr(
@@ -18024,7 +18146,9 @@ def test_notification_poller_delivers_completion(monkeypatch):
 
     sess = _session(agent=_Agent())
     server._sessions["sid_poll"] = sess
-    monkeypatch.setattr(server.threading, "Thread", _ImmediateThread)
+    monkeypatch.setattr(server, "threading", _threading_shim(_ImmediateThread))
+    import agent.memory_provider as _memory_provider  # t_b38f0229 seam: the delivered turn body runs inline, as the old global hijack ran it
+    monkeypatch.setattr(_memory_provider, "spawn_context_thread", _inline_spawn_context_thread)
     monkeypatch.setattr(server, "_emit", lambda *a, **kw: emitted.append(a))
     monkeypatch.setattr(server, "make_stream_renderer", lambda cols: None)
     monkeypatch.setattr(server, "render_message", lambda raw, cols: None)
@@ -18092,7 +18216,7 @@ def test_notification_poller_skips_consumed(monkeypatch):
 
     sess = _session(agent=_Agent())
     server._sessions["sid_skip"] = sess
-    monkeypatch.setattr(server.threading, "Thread", _ImmediateThread)
+    monkeypatch.setattr(server, "threading", _threading_shim(_ImmediateThread))
     monkeypatch.setattr(server, "_emit", lambda *a, **kw: None)
     monkeypatch.setattr(server, "make_stream_renderer", lambda cols: None)
     monkeypatch.setattr(server, "render_message", lambda raw, cols: None)
@@ -20546,7 +20670,9 @@ def test_prompt_submit_passes_persist_user_message_to_agent(monkeypatch):
 
     server._sessions["sid"] = _session(agent=_Agent())
     try:
-        monkeypatch.setattr(server.threading, "Thread", _ImmediateThread)
+        monkeypatch.setattr(server, "threading", _threading_shim(_ImmediateThread))
+        import agent.memory_provider as _memory_provider  # t_b38f0229 seam
+        monkeypatch.setattr(_memory_provider, "spawn_context_thread", _inline_spawn_context_thread)
         monkeypatch.setattr(server, "_get_usage", lambda _a: {})
         monkeypatch.setattr(server, "render_message", lambda _t, _c: "")
         monkeypatch.setattr(server, "_emit", lambda *a: None)
@@ -20933,7 +21059,9 @@ def test_personality_marker_does_not_shift_truncate_ordinal(monkeypatch):
         history_before = list(session["history"])
         third_index = history_before.index({"role": "user", "content": "third"})
 
-        monkeypatch.setattr(server.threading, "Thread", _ImmediateThread)
+        monkeypatch.setattr(server, "threading", _threading_shim(_ImmediateThread))
+        import agent.memory_provider as _memory_provider  # t_b38f0229 seam
+        monkeypatch.setattr(_memory_provider, "spawn_context_thread", _inline_spawn_context_thread)
         monkeypatch.setattr(server, "_get_usage", lambda _a: {})
         monkeypatch.setattr(server, "render_message", lambda _t, _c: "")
         monkeypatch.setattr(server, "_get_db", lambda: stub_db)
@@ -21023,7 +21151,9 @@ def test_prompt_submit_truncation_archives_instead_of_deleting(monkeypatch):
     )
 
     try:
-        monkeypatch.setattr(server.threading, "Thread", _ImmediateThread)
+        monkeypatch.setattr(server, "threading", _threading_shim(_ImmediateThread))
+        import agent.memory_provider as _memory_provider  # t_b38f0229 seam
+        monkeypatch.setattr(_memory_provider, "spawn_context_thread", _inline_spawn_context_thread)
         monkeypatch.setattr(server, "_session_info", lambda *a, **k: {})
         monkeypatch.setattr(server, "_emit", lambda *a: None)
         monkeypatch.setattr(server, "_get_usage", lambda _a: {})

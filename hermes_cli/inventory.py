@@ -225,14 +225,20 @@ def build_model_options_payload(
     as ``/model`` and the aux pickers, #66584 / #66624). Visibility only: ``fast_custom_probe=False``
     keeps the live probe of the current custom endpoint on its full 5s discovery budget."""
     refresh = bool(refresh)
-    payload = build_models_payload(
-        ctx, explicit_only=bool(explicit_only), include_unconfigured=bool(include_unconfigured),
-        picker_hints=True, canonical_order=True, pricing=True, pricing_cache_only=not refresh,
-        capabilities=True, featured=True, for_picker=True, fast_custom_probe=False,
-        refresh=refresh, probe_custom_providers=refresh, probe_current_custom_provider=not refresh,
-        non_blocking_catalogs=not refresh,
-    )
+    # Explicit refresh busts the modeld client's <=2s reuse window too (card
+    # t_b1f635f3): the daemon is re-read without a stored validator. Background
+    # warmers spawned for a normal open keep the reuse window.
+    from modeld.client import force_refresh
+    with force_refresh(refresh):
+        payload = build_models_payload(
+            ctx, explicit_only=bool(explicit_only), include_unconfigured=bool(include_unconfigured),
+            picker_hints=True, canonical_order=True, pricing=True, pricing_cache_only=not refresh,
+            capabilities=True, featured=True, for_picker=True, fast_custom_probe=False,
+            refresh=refresh, probe_custom_providers=refresh, probe_current_custom_provider=not refresh,
+            non_blocking_catalogs=not refresh,
+        )
     _apply_limits(payload["providers"])
+    _apply_breakers(payload["providers"])
     _apply_usage(payload["providers"])
     if not refresh:
         _prewarm_pricing_async(payload["providers"], current_provider=ctx.current_provider,
@@ -271,6 +277,49 @@ def _apply_limits(rows: list[dict]) -> None:
             row["limit"] = {"scope": "account", "resets_at": iso(state["resets_at"])}
         else:
             row["limit"] = {"scope": "models", "models": {m: iso(at) for m, at in state["models"].items()}}
+
+
+def _apply_breakers(rows: list[dict]) -> None:
+    """Attach ``breaker`` to rows carrying a model the stale-call circuit breaker has opened
+    for, so a picker can label a benched model (client-side "rate limited" wording) instead
+    of presenting it as healthy.
+
+    Read-only disk shadow (``agent.model_breaker``) written by session processes — never a
+    probe, so the cached picker path stays cached. Identity matches like the GUI row
+    matcher: the stored provider equals the row slug or one of its aliases. Benches whose
+    model is not on the row are dropped rather than inventing rows. Visibility only: the
+    bench never removes the row or its model.
+    """
+    import logging
+    from datetime import datetime, timezone
+
+    try:
+        from agent.model_breaker import read_live
+        benches = read_live()
+    except Exception:  # health: allow BLE001 -- a bench shadow must not fail the whole catalog
+        logging.getLogger(__name__).debug("Model breaker read failed", exc_info=True)
+        return
+    if not benches:
+        return
+
+    def iso(epoch: float) -> str:
+        return datetime.fromtimestamp(epoch, UTC).isoformat()
+
+    for row in rows:
+        identities = {str(row.get("slug") or "").lower()}
+        identities.update(str(a).lower() for a in (row.get("aliases") or []))
+        listed = {m.lower(): m for m in (row.get("models") or [])}
+        tagged = {}
+        for bench in benches:
+            if str(bench.get("provider", "")).lower() not in identities:
+                continue
+            display = listed.get(str(bench.get("model", "")).lower())
+            if display is None:
+                continue
+            tagged[display] = {"opened_at": iso(bench["opened_at"]),
+                               "backoff_until": iso(bench["backoff_until"])}
+        if tagged:
+            row["breaker"] = {"models": tagged}
 
 
 def _apply_usage(rows: list[dict]) -> None:

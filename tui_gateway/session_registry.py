@@ -142,6 +142,9 @@ def _start_session_services(sid: str, key: str, current: dict) -> None:
             # completion queue (and close can only signal the newest event) — #138806.
             if (old_stop := rec.get("_notif_stop")) is not None:
                 old_stop.set()
+            # This fresh poller owns the session: a later attach must not start a second one through
+            # the quiesce park marker (t_ff797608).
+            rec.pop("_notif_poller_parked", None)
             rec["_notif_stop"] = _start_notification_poller(sid, rec)
     _notify_session_boundary("on_session_reset", key, _session_source(current))
 

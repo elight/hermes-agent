@@ -649,6 +649,7 @@ gateway:
     smart_deny_heading: "⚠️ **Okos ELUTASÍTÁS — tulajdonosi felülbírálás egy műveletre:**"
     timed_out_notice: "⌛ A jóváhagyás {window} után lejárt — a parancs NEM futott le. Ha még mindig kell, kérd újra, vagy emeld meg az approvals.timeout értékét a config.yaml-ben."
     timed_out_card_body: "{notice}\n```\n{command}\n```"
+    restart_cancelled_notice: "⚠️ Az előző futás `{request_id}` azonosítójú jóváhagyási kérése MEGSZŰNT: a Hermes újraindult várakozás közben, és a parancs NEM futott le. Nincs függőben semmi — kérdezd újra, ha még mindig kell."
     action_once: "Engedélyezés egyszer"
     action_session: "Engedélyezés a munkamenetre"
     action_always: "Engedélyezés mindig"
@@ -1413,6 +1414,7 @@ platform:
       legend_session: "🌀 = jóváhagyás erre a munkamenetre"
       legend_always: "♾️ = jóváhagyás mindig"
       legend_deny: "❎ = elutasítás"
+      vanished_notice: "⚠️ A(z) `{request_id}` azonosítójú jóváhagyási kártya nem élte túl ebben a szobában (elfogadták, majd olvashatatlanná vált). Semmi nem futott le. Még mindig válaszolhatsz `!approve` (futtatás egyszer) vagy `!deny` segítségével; egyébként ez a jóváhagyás magától lejár."
       invalid_reaction: "Ez a reakció nem érvényes ennél a jóváhagyási kérdésnél."
       expired: "Ez a jóváhagyási kérdés lejárt. Futtasd újra a parancsot, ha még mindig jóvá akarod hagyni."
     picker:
@@ -3618,6 +3620,7 @@ explainer:
     corrupt: "a kör leállt, mert az állapot-adatbázis szerkezeti sérülést jelzett (az átirat újraindításkor elveszett volna). A lemezhely felszabadítása nem segít. Helyreállítási lehetőségek:\n1. Futtasd a `hermes {profile_arg}doctor --fix` parancsot\n2. Állítsd le az átjárót, majd állítsd helyre így:\n   hermes {profile_arg}sessions recover --source {db_path} --inspect-only\n   (ha helyreállíthatónak jelzi) hermes {profile_arg}sessions recover --source {db_path} --output recovered-state.db\n   — a helyreállítás először pillanatképet készít a sérült fájlról; NE futtass `sqlite3 ... \".recover\"` parancsot az élő state.db fájlon, egy sebezhető sqlite3 CLI tovább ronthatja\n3. Állítsd vissza egy biztonsági mentésből innen: {backups_dir}/\nEzután küldd el újra az üzenetedet."
     fts_index: "a kör leállt, mert a munkamenet-keresési index (FTS5) sérült, és nem lehetett leválasztani, így ez az üzenet nem lett mentve. Az üzenettároló maga nem sérült: ne futtass helyreállító eszközöket, és ne állíts vissza biztonsági mentést. Futtasd a `hermes {profile_arg}doctor --fix` parancsot (vagy indítsd újra a Hermest, ami megnyitáskor megjavítja az indexet), majd küldd el újra az üzenetedet."
     disk: "A Hermes nem tudta lemezre menteni ezt a beszélgetést, ezért inkább leállt, mint hogy elvesszenek az üzeneteid. A lemez valószínűleg megtelt: szabadíts fel helyet (vagy javítsd a {home}/state.db jogosultságait), majd küldd el újra az üzenetedet."
+    owner_unavailable: "A Hermes leállította ezt a kört, mert a beszélgetés tulajdonosát képező gateway újraindult vagy összeomlott, és eltűnt, mielőtt a válasz mentve lett volna. A tárolás maga ép — nincs javítanivaló. A Kanban-futásokat a dispatcher automatikusan újra sorba állítja és újrapróbálja; chat-munkamenetben küldje újra az üzenetet, amint a gateway visszaér."
     default: "A Hermes nem tudta menteni ezt a beszélgetést, ezért inkább leállt, mint hogy elvesszenek az üzeneteid. Lehetséges okok: megtelt a meghajtó, vagy egy másik Hermes-folyamat tartja fogva az adatbázist. Zárd be a többi Hermes-ablakot, futtasd a `hermes {profile_arg}doctor` parancsot a tároló ellenőrzéséhez, majd küldd el újra az üzenetedet."
   file_mutation:
     header: "⚠️ Fájlmódosítás-ellenőrző: {count} fájlszerkesztés SIKERTELEN volt ebben a körben, bármit is sugall a fenti szöveg. Futtasd a `git status` vagy a `read_file` parancsot, hogy lásd, mi került be valójában."

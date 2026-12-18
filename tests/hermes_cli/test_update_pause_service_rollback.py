@@ -21,7 +21,8 @@ from hermes_cli.update_cmd_windows import ServicePauseFailed, _pause_windows_gat
 
 
 @pytest.mark.parametrize("restore_fails", [False, True])
-def test_the_pause_record_survives_exactly_when_the_service_rollback_failed(monkeypatch, restore_fails):
+def test_the_pause_record_survives_exactly_when_the_service_rollback_failed(
+        monkeypatch, restore_fails, indeterminate_updater_checkout):
     from hermes_cli import main
     pid = os.getpid()  # a live identity for the service's gateway; never signalled
     service = SimpleNamespace(name="hermes-gw", profile="default", gateway_pid=pid, gateway_create_time=1.0,

@@ -1,0 +1,7 @@
+[
+  {
+    "path": "cron/scheduler_script.py",
+    "symbol": "_script_argv",
+    "kind": "bare_which"
+  }
+]

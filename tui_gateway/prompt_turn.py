@@ -1185,6 +1185,7 @@ def _run_prompt_submit(
     # The turn's wire identity: _emit stamps its message.* frames from it (stream_segments.py), so the
     # frames are the same here and in a compute-host child; dropped in run_body's finally.
     from tui_gateway.stream_segments import SESSION_KEY, TurnSegments  # bound functions run in server's globals
+    import perf_telemetry
     session[SESSION_KEY] = segments = TurnSegments()
     if not muted:
         _emit("message.start", sid)
@@ -1245,6 +1246,10 @@ def _run_prompt_submit(
                     _release_hosted_room_turn_slot(session)
                     if session.get(SESSION_KEY) is segments:
                         session.pop(SESSION_KEY)
+                        # ADR-293: the turn's ONE stream aggregate (ttfb + total ms + frames),
+                        # emitted at close — never a record per coalesced token frame.
+                        perf_telemetry.note_turn_stream_closed(
+                            segments, sid, session, error_retained=st.error_retained)
                 # Closing bookend of "tui prompt accepted" — exactly one per accepted prompt.
                 # agent.session_id is re-read because compression may have rotated it (an
                 # accepted/finished pair whose id changed IS a rotation trace).
@@ -1268,6 +1273,11 @@ def _run_prompt_submit(
                 session.pop("_auto_continue_scheduled", None)
                 _emit_settled_session_info(sid, session, st.agent)
             finally:
+                # The turn flushed rows/messages/title into its bound store: drop that profile's
+                # roster-preview entry so the next profiles.list poll reflects this turn instead of
+                # waiting out the recompute floor (never raises; see profile_roster_cache).
+                from tui_gateway.profile_roster_cache import invalidate_after_store_write
+                invalidate_after_store_write(session.get("profile_home") or _launch_home())
                 _post_turn_housekeeping(sid, session, st)
         return st.result, goal_followup
     def run():
