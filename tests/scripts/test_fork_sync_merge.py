@@ -685,19 +685,59 @@ def test_check_ci_configless_old_tip_stays_quiet(tmp_path):
     "kanban:\n  pr_hold:\n    no_ci_repos: [elight/Hermes-Agent]\n",
 ])
 def test_check_ci_no_ci_repo_config_stays_quiet_in_base_home(tmp_path, config_text):
-    # The cron runs in the base home; kanban.pr_hold.no_ci_repos marks the repo
-    # even when the tip tree still carries the retired config. All three writers'
-    # shapes count: indented, dedented, and inline.
+    # The config signal is the fallback when GitHub cannot answer for the tip
+    # tree at all (woodpecker_fail): the cron runs in the base home, where
+    # kanban.pr_hold.no_ci_repos marks the repo. All three writers' shapes
+    # count: indented, dedented, and inline.
     rig = build_rig(tmp_path)
     _base_home_config(tmp_path, config_text)
     assert rig.run("merge-main").returncode == 0
-    _fake_gh_paths(rig, {"state": "pending", "statuses": []}, commit_minutes_ago=240)
+    _fake_gh_paths(rig, {"state": "pending", "statuses": []},
+                   commit_minutes_ago=240, woodpecker_fail=True)
 
     proc = rig.run("check-ci")
     assert proc.returncode == 0, proc.stdout
     assert "event=ci_ok_or_pending" in proc.stdout
     assert "no_ci=config" in proc.stdout
     assert rig.cards(proc) == []
+
+
+def test_check_ci_config_signal_resolves_base_home_under_profile(tmp_path):
+    # HERMES_HOME may name a profile dir (t_738a242f); the reader must still
+    # find the BASE-home config, the one the cron writes and reads.
+    rig = build_rig(tmp_path)
+    _base_home_config(tmp_path, "kanban:\n  pr_hold:\n"
+                                "    no_ci_repos:\n      - elight/hermes-agent\n")
+    assert rig.run("merge-main").returncode == 0
+    _fake_gh_paths(rig, {"state": "pending", "statuses": []},
+                   commit_minutes_ago=240, woodpecker_fail=True)
+
+    proc = rig.run("check-ci", extra_env={"HERMES_HOME": str(
+        tmp_path / "fakehome" / ".hermes" / "profiles" / "tester")})
+    assert proc.returncode == 0, proc.stdout
+    assert "no_ci=config" in proc.stdout
+    assert rig.cards(proc) == []
+
+
+def test_check_ci_no_ci_repos_does_not_silence_ci_carrying_tip(tmp_path):
+    # Specific evidence outranks a coarse exemption: the repo is listed in
+    # no_ci_repos, but THIS tip's tree carries .woodpecker/ and no status ever
+    # posted — the 163-shaped hole must still card (card item 2). Silence here
+    # would reopen the exact failure this feature exists to close.
+    rig = build_rig(tmp_path)
+    _base_home_config(tmp_path, "kanban:\n  pr_hold:\n"
+                                "    no_ci_repos:\n      - elight/hermes-agent\n")
+    assert rig.run("merge-main").returncode == 0
+    target = rig.remote_sha("nmm")
+    _fake_gh_paths(rig, {"state": "pending", "statuses": []}, commit_minutes_ago=240)
+
+    proc = rig.run("check-ci")
+    assert proc.returncode == 14, proc.stdout
+    assert "reason=no-build" in proc.stdout
+    cards = rig.cards(proc)
+    assert len(cards) == 1
+    assert cards[0]["kind"] == "ci-stuck"
+    assert cards[0]["key"] == f"fork-sync:ci-stuck:{target}"
 
 
 def test_check_ci_unreadable_tree_keeps_old_no_build_detection(tmp_path):

@@ -678,9 +678,17 @@ def _base_home_root() -> Path:
 
 
 def _no_ci_repos_set() -> frozenset[str]:
-    """``kanban.pr_hold.no_ci_repos`` from the base-home config; empty when absent."""
+    """``kanban.pr_hold.no_ci_repos`` from the base-home config; empty when absent.
+
+    Stdlib line parsing, not ``hermes_cli.config_backend``: the cron wrapper
+    execs bare ``python3``, where the backend dies on its missing ``ruamel``.
+    A multi-line flow list (``no_ci_repos: [`` with items on later lines)
+    parses empty; neither config writer emits that shape, and the tip-tree
+    signal still covers hermes-agent.
+    """
+    cfg_path = _base_home_root() / "config.yaml"
     try:
-        text = (_base_home_root() / "config.yaml").read_text(
+        text = cfg_path.read_text(  # config-reader: ok — bare cron python3 lacks ruamel
             encoding="utf-8-sig", errors="replace")
     except OSError:
         return frozenset()
@@ -728,12 +736,21 @@ def _gh_tree_has_woodpecker(repo: str, sha: str) -> bool | None:
 
 
 def _ci_less_reason(cfg: Config, target_sha: str) -> str | None:
-    """Which signal marks this tip CI-less (``config``/``tree``); None when neither."""
+    """Which signal marks this tip CI-less (``config``/``tree``); None when neither.
+
+    The tip's own tree is specific evidence and outranks the coarse repo-level
+    exemption: a tip that carries ``.woodpecker/`` has CI whatever
+    ``kanban.pr_hold.no_ci_repos`` says, so the no-build clock must still card
+    it (reviewer finding: a repo-level grant must not silence the detector
+    when the tip-level check contradicts it). The repo list is consulted only
+    when GitHub cannot answer for the tree at all.
+    """
     repo = _repo_identity(cfg.fork_url)
-    if repo in _no_ci_repos_set():
-        return "config"
-    if _gh_tree_has_woodpecker(repo, target_sha) is False:
+    has_woodpecker = _gh_tree_has_woodpecker(repo, target_sha)
+    if has_woodpecker is False:
         return "tree"
+    if has_woodpecker is None and repo in _no_ci_repos_set():
+        return "config"
     return None
 
 
