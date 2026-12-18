@@ -12,14 +12,18 @@ from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_seed import seed_messages, seed_session
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
-# Fork debt (t_501f4937): the bots roster's canonical-session discovery drifted from this
-# file's a358e rewrite inside the persistence-interface campaign (cfe09695dec..f1cd9b07038).
-# Deterministic red on CI 647, direwolf and the hermes box — the card carries the repro.
-# strict=True: an XPASS (a fix landing, or further drift) must flag the nightly.
-_DEBT_ROSTER = "fork debt t_501f4937: roster canonical-session drifted in the persistence-interface campaign"
+# These tests write the profile's store directly (no gateway RPC, so the mutation-time roster
+# invalidation seam never fires) and read the roster right away. The roster cache's recompute
+# floor (t_6b58ad7b) serves the previous session fields for up to
+# HERMES_ROSTER_MIN_RECOMPUTE_SECONDS whenever the store keeps moving — the bounded-staleness
+# contract for out-of-process writes, pinned separately in
+# tests/tui_gateway/test_profile_roster_recompute_floor.py. Zero the floor for the
+# immediate-freshness contract, the same fixture tests/gateway/test_session_group_controls.py uses.
+@pytest.fixture(autouse=True)
+def _no_roster_floor(monkeypatch):
+    monkeypatch.setattr('tui_gateway.profile_roster_cache._MIN_RECOMPUTE_SECONDS', 0.0)
 
 
-@pytest.mark.xfail(strict=True, reason=_DEBT_ROSTER)
 def test_adopted_hidden_bot_chat_is_canonical_but_not_recent(tmp_path, monkeypatch):
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     sid = '20261006_105832_fixture'
@@ -61,7 +65,6 @@ def test_adopted_hidden_bot_chat_is_canonical_but_not_recent(tmp_path, monkeypat
         assert archived['last_session'] is None
 
 
-@pytest.mark.xfail(strict=True, reason=_DEBT_ROSTER)
 def test_unbound_native_chat_is_not_a_local_bot_chat(tmp_path, monkeypatch):
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     actor = SessionActor('owner', str(tmp_path), frozenset({'session:read', 'session:operator'}), 'fixture')
