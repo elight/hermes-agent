@@ -86,11 +86,13 @@ def _events(conn, tid: str, kind: str):
             for r in rows]
 
 
-def _bodies(conn, tid: str) -> str:
-    return "\n".join(
-        r["body"] for r in conn.execute(
-            "SELECT body FROM task_comments WHERE task_id = ? ORDER BY id",
-            (tid,)))
+def _bodies(conn, tid: str, author: str | None = None) -> str:
+    sql = "SELECT body FROM task_comments WHERE task_id = ?"
+    args: tuple = (tid,)
+    if author is not None:
+        sql += " AND author = ?"
+        args = (tid, author)
+    return "\n".join(r["body"] for r in conn.execute(sql + " ORDER BY id", args))
 
 
 # ---------------------------------------------------------------------------
@@ -232,10 +234,19 @@ def test_self_blocked_card_with_green_pr_routes_to_review(
         payload = requested[-1][1]
         assert payload["reviewer"] == "principal-engineer"
         assert "auto-routed" in (payload["summary"] or "")
-        # The hand-off comment names the PR URL and the head sha it rode.
-        bodies = _bodies(conn, tid)
-        assert "https://github.com/acme/seq/pull/11" in bodies
+        # The hand-off comment names the PR it rode and the head sha — as
+        # ``owner/repo#N``, NEVER a ``github.com/.../pull/`` URL: a bare URL
+        # would re-arm the active_pr hold this very routing releases (D3; the
+        # self-re-arm the incident measured: comment 18:56:04Z -> 20 held
+        # ticks from 20:10:32Z). The implementer's own URL comment above
+        # stays untouched; only dispatcher prose must stay URL-free.
+        bodies = _bodies(conn, tid, author="dispatcher")
+        assert "acme/seq#11" in bodies
         assert head in bodies
+        assert "github.com/acme/seq/pull/11" not in bodies
+        route_summary = (requested[-1][1] or {}).get("summary") or ""
+        assert "acme/seq#11" in route_summary
+        assert "github.com/acme/seq/pull/11" not in route_summary
 
 
 def test_hold_clock_counts_guard_events_and_routes_after_the_window(
@@ -287,6 +298,207 @@ def test_ci_red_does_not_route(kanban_home, monkeypatch) -> None:
         assert dict(res.respawn_guarded).get(tid) == "active_pr"
         assert _status(conn, tid) == "ready"
         assert _events(conn, tid, "review_requested") == []
+
+
+# ---------------------------------------------------------------------------
+# B is lane-aware (t_624b33f2 / D2): deployer SEAT + go verdict lifts; else route
+# ---------------------------------------------------------------------------
+
+_SEAT_YAML = """\
+kanban:
+  reviewer_roles:
+    version: 2
+    roles:
+      decider:
+        profile: principal-engineer
+        prompt_file: docs/pipeline-prompts/decider.md
+      deployer:
+        profile: ops
+        prompt_file: docs/pipeline-prompts/deployer.md
+"""
+
+
+def test_deployer_go_verdict_lifts_the_hold_and_never_routes(
+    kanban_home, monkeypatch, tmp_path, caplog,
+) -> None:
+    """The incident, end to end. The reviewer's ``VERDICT: go`` completion
+    hands the card to ops (kernel ``deployer_handoff`` event + PR-quoting
+    verdict comment, same second); PR open + CI green is the state THE
+    DEPLOYER IS SUPPOSED TO MERGE — not an orphaned implementer. B must not
+    synthesize a review handoff at it (that burned two 0 s reviewer runs at
+    an unchanged head); ``resolve_pr_hold`` lifts on the board's own lane
+    record, and once the hand-off's completed-run stamp ages out of the
+    guard's success window the next tick spawns the deployer seat."""
+    _config(monkeypatch, route_after_s=0, escalate_after_s=10 ** 9)
+    head = "9" * 40
+    _stub_prs(monkeypatch, {("elight/hermes-agent", 308): {"status": "open", "head": head}})
+    _stub_ci(monkeypatch, "success")
+    _fake_spawn(monkeypatch)
+    import hermes_cli.reviewer_roles as rr
+
+    seat = tmp_path / "seat-config.yaml"
+    seat.write_text(_SEAT_YAML, encoding="utf-8")
+    monkeypatch.setattr(rr, "base_home_config_path", lambda: seat)
+    with caplog.at_level(logging.WARNING, logger="hermes.kanban.healer"):
+        with kbc.connect() as conn:
+            tid = kb.create_task(conn, title="ship the gate", assignee="dev")
+            kb.add_comment(conn, tid, "dev", "deliverable: none")
+            claim = kb.claim_task(conn, tid)
+            assert claim is not None
+            kb.add_comment(conn, tid, "dev",
+                           "Opened https://github.com/elight/hermes-agent/pull/308")
+            assert kb.request_review(
+                conn, tid, summary="PR up", reviewer="principal-engineer",
+                expected_run_id=claim.current_run_id)
+            review = kb.claim_review_task(conn, tid)
+            assert review is not None
+            assert kb.complete_task(
+                conn, tid,
+                summary="[principal-engineer] VERDICT: go\nMerge "
+                        "https://github.com/elight/hermes-agent/pull/308.",
+                expected_run_id=review.current_run_id) is True
+            task = kb.get_task(conn, tid)
+            assert task is not None
+            assert (task.status, task.assignee) == ("ready", "ops")
+
+            # D2 direct: the handler itself lifts — and writes no review.
+            assert pr_hold.resolve_pr_hold(conn, tid, dry_run=False) is None
+            assert not [e for e in _events(conn, tid, "review_requested")
+                        if "auto-routed" in (e[1] or {}).get("summary", "")]
+            assert _events(conn, tid, "blocked") == []
+
+            # End to end: after the 1 h success-window ages out (the real
+            # incident gap was hours), the tick spawns OPS, the deployer seat
+            # — now released by PR #313's guard-side seat state, not by any
+            # guard edit from this card (PE round-2 instruction 4).
+            with kb.write_txn(conn):
+                conn.execute(
+                    "UPDATE task_runs SET ended_at = ended_at - 3700 WHERE task_id = ?",
+                    (tid,))
+            res = kbd.dispatch_once(conn, dry_run=False)
+            assert tid in [s[0] for s in res.spawned]
+            assert dict(res.respawn_guarded).get(tid) is None
+            assert _status(conn, tid) == "running"
+    lifted = [r.getMessage() for r in caplog.records
+              if "action=lifted" in r.getMessage() and "reason=deployer_handoff" in r.getMessage()]
+    assert lifted, "the D2 lift must land on the healer digest"
+
+
+def test_deployer_handoff_without_go_verdict_still_routes(
+    kanban_home, monkeypatch,
+) -> None:
+    """D2 fails closed toward the hold. This poison ``deployer_handoff`` row
+    (no kernel path writes one today — the refusal lands as
+    ``deployer_handoff_refused`` — so it is hand-inserted) names ``ops`` while
+    the card sits with ``worker``: PR #313's seat state is inactive (the
+    hand-off does not name the current assignee), so t_08f15124's
+    orphaned-implementer protection stays armed and B routes as before."""
+    _config(monkeypatch, route_after_s=0)
+    _stub_prs(monkeypatch, {("acme/poison", 21): {"status": "open", "head": "3" * 40}})
+    _stub_ci(monkeypatch, "success")
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="poisoned verdict", assignee="worker")
+        kb.add_comment(conn, tid, "worker",
+                       "Opened https://github.com/acme/poison/pull/21")
+        with kb.write_txn(conn):
+            conn.execute(
+                "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) "
+                "VALUES (?, NULL, 'deployer_handoff', ?, CAST(strftime('%s','now') AS INTEGER))",
+                (tid, json.dumps({"reviewer": "principal-engineer",
+                                  "deployer": "ops", "verdict": "no-go"})))
+        res = kbd.dispatch_once(conn, dry_run=False)
+        assert _status(conn, tid) == "review"
+        assert any("auto-routed" in (e[1] or {}).get("summary", "")
+                   for e in _events(conn, tid, "review_requested"))
+        assert dict(res.respawn_guarded).get(tid) is None  # resolved by routing, not lifting
+
+
+def test_seat_named_no_go_handoff_routes_and_never_lifts(
+    kanban_home, monkeypatch, caplog,
+) -> None:
+    """The verdict axis, isolated: a poison ``deployer_handoff`` whose
+    ``deployer`` names the card's CURRENT assignee IS seat-active (#313's rule
+    reads names and seat-exit, never the verdict), so only the fail-closed
+    verdict read can keep this orphan from lifting. ``no-go`` names no closer:
+    no lift, and B routes the card to review where a human sees the row.
+    Driven through the handler directly — via ``dispatch_once`` the
+    verdict-blind guard release would spawn ops before B ran, which is exactly
+    why this trust read lives handler-side too (PE round-1 endorsement)."""
+    _config(monkeypatch, route_after_s=0, escalate_after_s=10 ** 9)
+    _stub_prs(monkeypatch, {("acme/poison", 22): {"status": "open", "head": "4" * 40}})
+    _stub_ci(monkeypatch, "success")
+    from hermes_cli import kanban_db_respawn_guard as _guard
+
+    with caplog.at_level(logging.WARNING, logger="hermes.kanban.healer"):
+        with kbc.connect() as conn:
+            tid = kb.create_task(conn, title="poison seats the assignee", assignee="ops")
+            kb.add_comment(conn, tid, "ops",
+                           "Opened https://github.com/acme/poison/pull/22")
+            with kb.write_txn(conn):
+                conn.execute(
+                    "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) "
+                    "VALUES (?, NULL, 'deployer_handoff', ?, CAST(strftime('%s','now') AS INTEGER))",
+                    (tid, json.dumps({"reviewer": "principal-engineer",
+                                      "deployer": "ops", "verdict": "no-go"})))
+            # Premise: the seat-state axis IS active here — the red must come
+            # from the verdict read alone, or this cell pins nothing.
+            assert _guard._deployer_seat_active(conn, tid, "ops") is True
+            assert pr_hold._deployer_lane_lift(conn, tid) is False
+            assert pr_hold.resolve_pr_hold(conn, tid, dry_run=False) is None
+            assert _status(conn, tid) == "review"
+            assert any("auto-routed" in (e[1] or {}).get("summary", "")
+                       for e in _events(conn, tid, "review_requested"))
+    assert not [r for r in caplog.records
+                if "action=lifted" in r.getMessage() and tid in r.getMessage()]
+
+
+def test_seat_exit_after_go_handoff_routes_and_never_lifts(
+    kanban_home, monkeypatch, tmp_path,
+) -> None:
+    """Round-2 seat-state semantics — the behaviour the round-1 timestamp
+    compare got wrong. A real ``VERDICT: go`` hand-off lands, THEN an operator
+    moves the card off the seat (``assigned`` ops→dev). The go event is still
+    the newest ``deployer_handoff`` and still postdates the PR comment, but
+    the seat is exited: dev is no closer of that PR, and silently releasing
+    the hold would re-arm the very spawn-against-your-own-open-PR risk
+    ``active_pr`` exists to hold. B must route to review instead."""
+    _config(monkeypatch, route_after_s=0, escalate_after_s=10 ** 9)
+    head = "8" * 40
+    _stub_prs(monkeypatch, {("elight/hermes-agent", 309): {"status": "open", "head": head}})
+    _stub_ci(monkeypatch, "success")
+    import hermes_cli.reviewer_roles as rr
+
+    seat = tmp_path / "seat-config.yaml"
+    seat.write_text(_SEAT_YAML, encoding="utf-8")
+    monkeypatch.setattr(rr, "base_home_config_path", lambda: seat)
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="bounced off the seat", assignee="dev")
+        kb.add_comment(conn, tid, "fixture", "deliverable: none")
+        claim = kb.claim_task(conn, tid)
+        assert claim is not None
+        kb.add_comment(conn, tid, "dev",
+                       "Opened https://github.com/elight/hermes-agent/pull/309")
+        assert kb.request_review(
+            conn, tid, summary="PR up", reviewer="principal-engineer",
+            expected_run_id=claim.current_run_id)
+        review = kb.claim_review_task(conn, tid)
+        assert review is not None
+        assert kb.complete_task(
+            conn, tid,
+            summary="[principal-engineer] VERDICT: go\nMerge "
+                    "https://github.com/elight/hermes-agent/pull/309.",
+            expected_run_id=review.current_run_id) is True
+        task = kb.get_task(conn, tid)
+        assert task is not None
+        assert (task.status, task.assignee) == ("ready", "ops")
+
+        # The operator moves the card off the seat back to the implementer.
+        assert kb.assign_task(conn, tid, "dev") is True
+
+        assert pr_hold.resolve_pr_hold(conn, tid, dry_run=False) is None
+        assert _status(conn, tid) == "review"
+        assert any("auto-routed" in (e[1] or {}).get("summary", "")
+                   for e in _events(conn, tid, "review_requested"))
 
 
 # ---------------------------------------------------------------------------
