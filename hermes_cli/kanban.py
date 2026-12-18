@@ -27,7 +27,7 @@ from hermes_cli.kanban_db.failure_state import clear_failure_state
 from hermes_cli.kanban_output import (
     _ATTACHMENT_FIELDS, _RUNS_RUN_FIELDS, _SHOW_RUN_FIELDS, _bulk_apply, _err,
     _fmt_counts, _fmt_task_line, _fmt_ts, _json_out, _obj_dict, _print_json,
-    _task_to_dict,
+    _print_tag_fields, _task_to_dict,
 )
 from hermes_cli.kanban_boards import _dispatch_boards
 from hermes_cli.kanban_ops import (
@@ -385,6 +385,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
             goal_mode=bool(getattr(args, "goal_mode", False)),
             goal_max_turns=getattr(args, "goal_max_turns", None),
             completion_contract=getattr(args, "completion_contract", None),
+            feature=getattr(args, "feature", None),
             initial_status=getattr(args, "initial_status", "running"),
             creator_task_id=(os.environ.get("HERMES_KANBAN_TASK")
                              if is_dispatcher_owned_worker_context() else None),
@@ -437,6 +438,7 @@ def _cmd_list(args: argparse.Namespace) -> int:
         tasks = kb.list_tasks(
             conn, assignee=assignee, status=args.status, tenant=args.tenant, session_id=args.session,
             include_archived=args.archived, order_by=getattr(args, "sort", None),
+            feature=getattr(args, "feature", None),
             workflow_template_id=args.workflow_template_id, current_step_key=args.current_step_key,
         )
     if _json_out(args, [_task_to_dict(t) for t in tasks]):
@@ -517,8 +519,7 @@ def _cmd_show(args: argparse.Namespace) -> int:
     print(f"Task {task.id}: {task.title}")
     field("status", task.status)
     field("assignee", task.assignee or "-")
-    if task.tenant:
-        field("tenant", task.tenant)
+    _print_tag_fields(task, field)
     field("workspace", f"{task.workspace_kind}" + (f" @ {task.workspace_path}" if task.workspace_path else ""))
     if task.branch_name:
         field("branch", task.branch_name)
@@ -722,6 +723,11 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
     # dead config for the embedded dispatcher; kanban.max_in_flight_per_profile
     # is only read by the kanban-one-card plugin).
     caps = _dispatch_cap_lines(home_cfg)
+    # t_efa01e15: shared-workspace scan junk and silent "unknown" deferrals.
+    # A month of workspaces kept forever hid in WARNING lines nobody reads;
+    # the hygiene report makes it a named, per-board signal on this command.
+    from hermes_cli import kanban_db_workspace as kbw
+    hygiene = kbw.board_db_hygiene_report()
 
     if getattr(args, "json", False):
         # Per-task rows unchanged; the home-scope allowlist rides as a trailing row
@@ -729,11 +735,14 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
         _print_json([{"task_id": tid, **meta.get(tid, {}), "diagnostics": [d.to_dict() for d in dl]}
                      for tid, dl in diags_by_task.items()]
                     + [{"task_id": None, "dispatch_profiles": allowlist,
-                        "dispatch_caps": caps, "diagnostics": []}])
+                        "dispatch_caps": caps, "workspace_recycling": hygiene,
+                        "diagnostics": []}])
         return 0
 
     print(f"kanban.dispatch_profiles: {allowlist}")
     for line in caps:
+        print(line)
+    for line in kbw.render_hygiene_lines(hygiene):
         print(line)
     if not diags_by_task:
         print("No active diagnostics on this board.")

@@ -1,66 +1,81 @@
-"""Bounded-staleness response caches for the three polled session-list surfaces (8919).
+"""Bounded-staleness response caches for the polled session-list surfaces
+(8919 gate machinery, 8915 v3 INVALIDATION: the deltas DB).
 
-``projects.tree``, ``/api/profiles/sessions`` and ``/api/sessions`` fan out over every
-profile's ``state.db`` (~150 SQL statements plus per-row JSON per call). The SQL itself
-is 8-49 ms; what makes a poll take seconds is the Python around it, serialized on the
-GIL behind every other gateway thread (measured 2.3-4.2 s/call at 8 threads vs
-0.18-0.55 s across processes — wiki gateway-session-list-gil-bound-2026-12-11). A
-cache HIT therefore has to do (almost) no Python: one key lookup, a handful of stats,
-one defensive copy. That is the only lever that beats the GIL — a faster rebuild still
-pays the queue.
+``projects.tree``, ``/api/profiles/sessions``, ``/api/sessions`` and the desktop
+sidebar ``/api/profiles/sessions/sidebar`` (folded in by t_15ff704c; it used to run
+its own hand-rolled blocking cache) fan out over every profile's ``state.db`` (~150
+SQL statements plus per-row JSON per call). The SQL itself is 8-49 ms; what makes a
+poll take seconds is the Python around it, serialized on the GIL behind every other
+gateway thread (measured 2.3-4.2 s/call at 8 threads vs 0.18-0.55 s across processes
+— wiki gateway-session-list-gil-bound-2026-12-11). A cache HIT therefore has to do
+(almost) no Python: one key lookup, a handful of stats, one defensive copy. That is
+the only lever that beats the GIL — a faster rebuild still pays the queue.
 
-The rules are the two house patterns composed, not invented:
-
-* ``tui_gateway/profile_roster_cache.py`` supplies the per-store signature
-  (:func:`store_signature`: ``(name, mtime_ns, size)`` of ``state.db`` + WAL, empty-WAL
-  trimmed, :data:`VOLATILE` while a write landed inside the racy mtime window) and the
-  single-flight discipline. A signature that has moved INSIDE the racy window cannot
-  prove what changed, so the previous value keeps serving — bounded staleness instead
-  of a re-read on every poll of a busy store (the 2026-12-04 roster starvation: an
-  active gateway kept every store racy, every poll recomputed everything).
-* ``/api/profiles/sessions/sidebar`` supplies the TTL value (5.0 s,
-  ``profiles._SIDEBAR_CACHE_TTL_SECONDS`` — deliberately not re-invented here), the
-  defensive copy on store AND hit, and the never-cache-a-failed-scan rule (an
-  ``errors[]`` payload parked in front of a store that has already recovered would
-  read as data loss for the whole window).
+8915 v3 (Evan converged design, 2026-12-11) replaced the invalidation MECHANISM:
+``state.db``'s own stat gates NOTHING here anymore — that is the entire point. The
+gate is the profile's tiny tombstone DB (``persistence.sqlite.deltas``: written only
+by membership/identity/first-message transactions, AFTER their state.db commits — the
+ORDERING RULE enforced at the holder choke point), and the poll gate is one
+``stat()`` of it: unchanged → serve cached rows with ZERO queries to that profile;
+message storms are invisible BY CONSTRUCTION. When the gate moves,
+:func:`observe_gate` CONSUMES the tombstones in one BEGIN IMMEDIATE read+clear and
+re-stats AFTER its own write (own-write churn must not read as an event), so the
+caller rebuilds that profile — and that profile only (per-profile slice entries make
+the fan-out cost exactly "profiles that changed").
 
 Freshness of one entry, exactly:
 
-* age < TTL and every store signature unchanged          -> serve (settled stores);
-* age < TTL and some signature VOLATILE/None-paired      -> serve (the move cannot be
-  proven; staleness stays bounded by the TTL either way);
-* a SETTLED signature mismatch at ANY age                -> recompute synchronously
-  (a proven write invalidates immediately — this is what keeps a new session and a
-  pin visible on the next poll);
-* age >= TTL with nothing PROVEN changed                 -> serve the previous value
+* gate settled-equal and age < TTL                      -> serve (settled gate);
+* gate MOVED (or raced within the mtime tick — racy-treats-as-changed; the consume is
+  a µs transaction, so this tolerance is free where mtime granularity lies) ->
+  recompute synchronously at ANY age: a committed list-visible write is a PROVEN
+  change and lands on the next poll (the tree cache additionally rides the
+  ``bust_profile_tree`` write-side seam for mutations THIS process commits);
+* age >= TTL with the gate settled-equal                 -> serve the previous value
   and land the recompute on ONE background refresh per key (t_2e52e27b, the roster
-  t_defe0b51 shape). The fleet census that forced this: polled stores churn
-  continuously (46/60 live samples VOLATILE), so every TTL crossing was an
-  unprovable-move read and every crossing made a request pay the full rebuild
-  (~2.4 s wall in the gateway: fresh open + GIL convoy). The rebuild still happens —
-  off the request path. Serving stale is capped at ``_STALE_SERVE_CAP_FACTOR`` x TTL;
-  past the cap (the refresh leg never landed: starved or dead) the request pays
-  synchronously, so staleness stays bounded unconditionally;
-* ``bust(prefix)`` — the write-side seam of a mutation THIS process just committed —
-  drops that profile's entries and advances the cache's bust epoch: the next read
-  computes synchronously (a missing entry never stale-serves), and any compute that
-  STARTED before the bust (sync or background) discards its pre-write payload instead
-  of re-caching over the bust (the pin-race edge the epoch exists for);
-* no signature at all (no store to key on)               -> never cache: reading
-  nothing costs nothing and a store written later must not hide behind the entry.
+  t_defe0b51 shape). The gate never churns (message traffic never writes it), so a
+  TTL crossing is rare and the rebuild then costs a request path nothing. Serving
+  stale is capped at ``_STALE_SERVE_CAP_FACTOR`` x TTL; past the cap (the refresh leg
+  never landed: starved or dead) the request pays synchronously, so staleness stays
+  bounded unconditionally;
+* that TTL is now ONLY the backstop for an audit DRIFT (a writer site that forgot
+  its tap) and for facts no tombstone carries (the health latch flipping on a store
+  that stopped moving, a profile appearing); physics is gated, not polled. Default
+  180 s (the card's 120-300 s band): one cheap scan per profile per backstop
+  replaces the old 5 s TTL's hundreds; the wall-clock fields the old short TTL
+  protected (is_active) are re-stamped from cached row fields at response assembly;
+* a failed scan is never cached (the error shapes must stay immediately live), and
+  a profile without a ``state.db`` has nothing to key on (None signature);
+* ``HERMES_SESSION_LIST_CACHE_TTL_S=0`` (or negative) bypasses every cache — the
+  kill switch keeps its 8919 meaning.
+
+The projects sidecar (``projects.db``) keeps its file signature on the surfaces that
+read it: it is not touched by message traffic, so its stat is honest in this design,
+and project association lives THERE.
 
 The worst-case visibility of a write: a write THIS process made — the Vory write path
 — is visible on the very next poll (bust -> synchronous compute); an out-of-process
-write to a SETTLED store is visible on the very next poll too (proven change ->
-synchronous recompute); an out-of-process write to a CHURNING store is bounded by the
-TTL plus one background refresh, capped at 2 x TTL — inside the dashboard's 10 s
-staleness budget, and the same bound the roster cache ships.
+write that declared its tombstone (every enumerated list-visible mutation) is visible
+on the very next poll too (gate move -> proven change -> synchronous recompute); a
+write that forgot its tap (audit drift) is bounded by the TTL plus one background
+refresh, capped at 2 x TTL — the same bound the roster and tree caches ship.
+
+The rules remain the two house patterns composed: ``profile_roster_cache``'s
+single-flight discipline and defensive copy, and the sidebar's never-cache-a-failed-
+scan rule (an ``errors[]`` payload parked in front of a store that recovered reads as
+data loss).
 
 Per-profile granularity lives in ``PROFILES_SESSION_ROWS``: when the assembled
 fan-out response expires, each profile's ``(rows, total)`` slice is re-validated
 against ITS OWN signature, so one churning store costs one profile re-read, not the
 whole fan-out. That is what makes the recompute path cheap enough for the TTL to
-cross every window even under churn.
+cross every window even under churn. The sidebar composes the same two layers
+(``SIDEBAR`` assembled over ``SIDEBAR_SLICES``); note the composed bound: an
+assembled refresh leg built from stale-serving slices under sustained churn can
+carry one extra stale window (worst case ~2 refresh windows of visible age), while
+any SETTLED write cuts in synchronously at every layer. That is the bound this
+house already ships for nested caches; a settled store NEVER serves a proven write
+stale.
 
 Like the roster cache, this is its own module because ``methods_config``'s bodies are
 rebound onto ``server.py``'s globals (``method_ctx.bind_module``) — a cache dict
@@ -74,7 +89,7 @@ import threading
 import time
 from collections import OrderedDict
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Union
 
 from tui_gateway._env import env_float
 from tui_gateway.profile_roster_cache import VOLATILE, store_signature
@@ -82,11 +97,11 @@ from utils import mtime_is_racy
 
 _log = logging.getLogger(__name__)
 
-# 5.0 s, the sidebar's scan-cache TTL (profiles._SIDEBAR_CACHE_TTL_SECONDS); the env
-# knob is an operator kill switch (0 disables every cache here without a deploy), the
-# same escape-hatch shape as HERMES_ROSTER_MIN_RECOMPUTE_SECONDS. Parsed at import,
-# like the other gateway knobs; tests patch the module attribute.
-_DEFAULT_TTL_SECONDS = 5.0
+# The backstop window: what an AUDIT DRIFT costs, not what physics costs. The card's
+# band is 120-300 s; 180 sits mid-band. The env knob remains the operator kill switch
+# (0 disables every cache here without a deploy) and now also tunes the backstop.
+# Parsed at import, like the other gateway knobs; tests patch the module attribute.
+_DEFAULT_TTL_SECONDS = 180.0
 _CACHE_TTL_SECONDS = env_float("HERMES_SESSION_LIST_CACHE_TTL_S", _DEFAULT_TTL_SECONDS)
 
 #: Stale serving across the TTL crossing is capped at this multiple of the TTL
@@ -111,6 +126,153 @@ _MAX_PROFILE_ROWS_ENTRIES = 128
 # a cached ``None``-adjacent value can never masquerade as a hit (see peek's docstring
 # for why None payloads still recomputes, exactly as in ``get_or_compute``).
 MISS = object()
+
+# SWR background-refresh gauge (t_c93037b5 observability). Legs run on their own
+# threads and their cost lands on the SAME process that serves the dashboard, so
+# the lane gauges must see them: ``kicked`` counts legs spawned, ``in_flight``
+# counts legs currently running, ``failed`` counts legs that raised. Plain ints
+# under one small lock: this is a gauge, not bookkeeping.
+_refresh_stats_lock = threading.Lock()
+_refresh_stats = {"in_flight": 0, "kicked": 0, "failed": 0}
+
+
+def refresh_stats() -> dict:
+    """Process-wide SWR refresh counters for the fan-out lane gauges."""
+    with _refresh_stats_lock:
+        return dict(_refresh_stats)
+
+
+def _refresh_bump(field: str, delta: int = 1) -> None:
+    with _refresh_stats_lock:
+        _refresh_stats[field] += delta
+
+
+# ── the deltas gate (8915 v3) ───────────────────────────────────────────────
+# Process-wide per-profile gate observation. ONE consumer per event: the first
+# surface to observe a moved gate CONSUMES the tombstones (BEGIN IMMEDIATE read +
+# clear) and re-stats after its own write; every other surface compares against the
+# post-consume signature the registry returns, so a single membership change costs
+# one consume, not one per cache. Signatures are (mtime_ns, size, ino, healthy) —
+# the inode catches delete+recreate inside one mtime tick; healthy=False marks a
+# damaged deltas DB that was repaired to empty, forcing one cold rebuild.
+
+_GATE_SEEN: dict[str, tuple] = {}
+_GATE_TRUNCATED: set[str] = set()
+_GATE_LOCKS: dict[str, threading.Lock] = {}
+_GATE_LOCKS_LOCK = threading.Lock()
+
+
+def _gate_lock(path_key: str) -> threading.Lock:
+    with _GATE_LOCKS_LOCK:
+        lock = _GATE_LOCKS.get(path_key)
+        if lock is None:
+            if len(_GATE_LOCKS) > 512:
+                _GATE_LOCKS.clear()  # dropped locks only allow a duplicated consume
+            _GATE_LOCKS[path_key] = lock = threading.Lock()
+        return lock
+
+
+def _consume_quiet(state_db_path) -> tuple[None | list[str], bool]:
+    """Consume the deltas DB until QUIET. Returns ``(ids, healthy)``; ``ids is None``
+    means DEFERRED (locked deltas DB): nothing is considered consumed and the caller
+    must NOT record the gate signature — retry next poll.
+
+    QUIET matters: a tapper can commit BETWEEN our consume's COMMIT and the re-stat
+    below (the state.db commit happened before its tombstone, so the cold refetch of
+    this poll already includes its row — but the tombstone row is still sitting in the
+    table while the stat now reads as "recorded"). Without the sweep that late id is
+    invisible until the backstop TTL — the exact miss the gate exists to prevent. The
+    quiet answer costs one tiny EXISTS probe, and this whole path only runs on a real
+    gate move (a membership-scale, rare event)."""
+    from persistence_assembly import consume_session_deltas, session_deltas_dirty
+    ids, healthy = consume_session_deltas(state_db_path)
+    if ids is None:
+        return None, healthy
+    if ids:
+        for _ in range(3):  # bounded: an adversarial tapper only delays us; the TTL backstop covers
+            if not session_deltas_dirty(state_db_path):
+                break
+            more, ok = consume_session_deltas(state_db_path)
+            if more is None:
+                return None, ok
+            if not ok:
+                return [], False
+    return ids, healthy
+
+
+def observe_gate(state_db_path: Path | str) -> Optional[tuple]:
+    """The current gate signature of a profile's store — the value every surface puts
+    in its cache signature — or None when the profile has no ``state.db`` (the
+    existing never-cache-without-a-store rule).
+
+    Stateful by design: the first observation of a profile in this process TRUNCATES
+    the deltas DB BEFORE the cold scan (the STARTUP ORDERING RULE — tombstones created
+    during the build post-date the truncate and survive; erased ones belong to
+    pre-snapshot changes the scan already includes; truncating AFTER the build would
+    erase events that landed during the seconds-long build window). Afterwards, a
+    settled gate change (or any racy gate) consumes and re-stats; a settled equal gate
+    costs one ``stat()`` and touches nothing."""
+    from persistence_assembly import (deltas_gate_signature, session_deltas_dirty,
+                                      truncate_session_deltas)
+    db = Path(state_db_path)
+    if not db.exists():
+        return None
+    key = str(db)
+    with _gate_lock(key):
+        raw = deltas_gate_signature(db)
+        if raw is None or key not in _GATE_TRUNCATED:
+            # FIRST SIGHT (or the file vanished under us): the STARTUP ORDERING RULE —
+            # truncate/create BEFORE any cold scan reads this store. Tombstones written
+            # after this point post-date the snapshot the scan takes; the ones this
+            # truncate erases belong to changes the scan already includes. A store
+            # deleted and re-created under the same name re-enters through here.
+            truncate_session_deltas(db)
+            _GATE_TRUNCATED.add(key)
+            raw = deltas_gate_signature(db)
+        if raw is None:
+            # The deltas file cannot live beside this store (read-only profile dir):
+            # degrade THIS profile's gate to the 8919 state.db signature — correct,
+            # just storm-visible, exactly what every profile did before v3.
+            return ("fallback-store", *store_signature(db.parent))
+        seen = _GATE_SEEN.get(key)
+        healthy = True
+        if seen is None or raw != seen:
+            consumed, healthy = _consume_quiet(db)
+            if consumed is None:
+                # Deferred (locked): the tombstones are still in the table. Serve on
+                # the PREVIOUS signature and do NOT record the moved stat — the next
+                # poll re-enters this branch and retries. Recording it would swallow
+                # the pending events until the backstop TTL.
+                return None if seen is None else (*seen, True)
+            if not healthy:
+                _log.warning("deltas gate: repaired damaged deltas DB for %s (cold rebuild)", db)
+            # Re-stat AFTER the consume's own write: own-write churn must not read as
+            # an event on the next poll (the card's step-3 rule).
+            after = deltas_gate_signature(db)
+            if after is not None:
+                raw = after
+        elif mtime_is_racy(raw[0]):
+            # The stat sits inside the mtime-racy window: a commit in the SAME tick as
+            # the last recorded stat hides behind an unchanged (mtime,size,ino). Ask
+            # the table (one tiny open — and message traffic never puts the gate in
+            # this window, so it is rare by construction). Not dirty -> serve on and
+            # DO NOT consume: a consume's commit bookkeeping moves the gate mtime and
+            # would invalidate the very entry it just cleared (self-sustaining flap —
+            # measured on this box, 2026-12-11).
+            if session_deltas_dirty(db):
+                consumed, healthy = _consume_quiet(db)
+                if consumed is None:
+                    return None if seen is None else (*seen, True)
+                after = deltas_gate_signature(db)
+                if after is not None:
+                    raw = after
+        _GATE_SEEN[key] = raw
+        return (*raw, healthy)
+
+
+def gate_state_for_tests() -> tuple[dict, set]:
+    """Registry internals for test assertions (observed signatures, truncated set)."""
+    return _GATE_SEEN, _GATE_TRUNCATED
 
 
 def file_signature(path: str | Path) -> Optional[tuple]:
@@ -268,6 +430,8 @@ class ResponseCache:
         slot = self._refresh_lock(key)
         if not slot.acquire(blocking=False):
             return
+        _refresh_bump("kicked")
+        _refresh_bump("in_flight")
         with self._lock:
             epoch = self._bust_epoch
 
@@ -281,8 +445,10 @@ class ResponseCache:
                     return
                 self._store_if_current(key, current, copy.deepcopy(payload), epoch)
             except Exception:  # health: allow BLE001 -- deliberate background boundary: the stale entry keeps serving and the next poll retries; the full traceback is logged below
+                _refresh_bump("failed")
                 _log.exception("session-list cache background refresh failed for %r", key)
             finally:
+                _refresh_bump("in_flight", -1)
                 slot.release()
 
         _spawn_refresh(_refresh)
@@ -322,6 +488,32 @@ class ResponseCache:
         with self._lock:
             hit = self._fresh_copy(key, signature)
         return MISS if hit is None else hit
+
+    def peek_with_stale(self, key, signature: Optional[tuple]):
+        """``(fresh, stale)`` in ONE probe — the pair the pool-dispatch fan-out
+        needs (t_c93037b5 deadline policy).
+
+        ``fresh`` is exactly :meth:`peek`'s answer INCLUDING its expired-entry
+        drop: an entry between TTL and the cap is captured as ``stale`` AND
+        removed, so a downstream synchronous recompute behaves exactly as the
+        pre-deadline code did — the backstop that catches audit drift (a write
+        that declared nothing) within TTL plus one leg, and never silently
+        doubles into stale-on-stale-on-stale. The captured copy is ONLY ever
+        served when the pool answers a collect DEADLINE: with no pool, stale
+        material must never answer a poll on its own. Settled signature change,
+        age past the cap, TTL<=0 and ``signature=None`` all pair two MISSes,
+        exactly as :meth:`peek` misses. At most one deepcopy per probe."""
+        if signature is None or _CACHE_TTL_SECONDS <= 0:
+            return MISS, MISS
+        with self._lock:
+            verdict, payload = self._read_locked(key, signature)
+            if verdict == "stale":
+                self._entries.pop(key, None)  # peek's drop contract, kept
+        if verdict == "hit":
+            return payload, MISS
+        if verdict == "stale":
+            return MISS, payload
+        return MISS, MISS
 
     def store(self, key, signature: Optional[tuple], payload) -> None:
         """Insert ``payload`` under ``signature``, deep-copied exactly like
@@ -371,6 +563,89 @@ class ResponseCache:
             self._store_if_current(key, signature, snapshot, epoch)
             return payload
 
+    def get_or_compute_bounded(self, key, signature: Optional[tuple],
+                               compute: Callable[[Optional[float]], Any], *,
+                               budget_s: float,
+                               cacheable: Optional[Callable[[Any], bool]] = None,
+                               signature_fn: Optional[Callable[[], Optional[tuple]]] = None) -> Any:
+        """Wall-budgeted ``get_or_compute`` for polled surfaces (card t_e93030ef).
+
+        ``compute`` takes ONE positional argument: a ``time.monotonic()`` deadline
+        the leg may honour by answering partial (and marking its payload
+        ``degraded``), or ``None`` when the leg runs unbounded (background refresh,
+        TTL<=0 bypass, ``signature=None``). Fresh hit, settled-equal TTL crossing
+        (serve-previous + ONE kicked leg) and the past-cap drop are byte-for-byte
+        the ``get_or_compute`` rules — this method changes exactly ONE behaviour:
+
+        the proven-change (gate-churn) miss no longer recomputes on the request
+        thread. Measured (2026-12-14, deployed #407 bytes): under gateway
+        interpreter contention that synchronous leg measured p95 19.2 s / max
+        43.3 s, crossing Vory's 30 s client budget — the "inconsistently timing
+        out" sidebar. Instead:
+
+        * previous entry for this key exists within the staleness cap -> serve it
+          marked ``degraded:"stale"`` and kick the one background leg; the
+          degraded copy is never cached (the caller's ``cacheable`` must exclude
+          degraded payloads, and this method never stores one);
+        * no prior material -> ``compute(deadline)`` so the scan can answer
+          ``degraded:"partial"`` inside the budget. A full answer caches as
+          usual; a degraded one does NOT, and a full-refresh leg is kicked so
+          the cache WARM-CONVERGES instead of answering partial forever.
+
+        The freshness bound is unchanged: stale material only ever rides within
+        ``_STALE_SERVE_CAP_FACTOR`` x TTL, so the degrade is "one leg behind",
+        never unbounded. Exceptions propagate exactly as in ``get_or_compute``
+        (only the background leg swallows them).
+        """
+        if signature is None or _CACHE_TTL_SECONDS <= 0:
+            return compute(None)
+        with self._lock:
+            verdict, served = self._read_locked(key, signature)
+        if verdict in ("hit", "stale"):
+            if verdict == "stale":
+                self._kick_refresh(key, lambda: compute(None), cacheable,
+                                   signature_fn, signature)
+            return served
+        with self._flight_lock(key):
+            with self._lock:
+                verdict, served = self._read_locked(key, signature)
+                epoch = self._bust_epoch
+                previous = None if verdict in ("hit", "stale") else \
+                    self._previous_within_cap_locked(key)
+            if verdict in ("hit", "stale"):
+                return served
+            if previous is not None:
+                self._kick_refresh(key, lambda: compute(None), cacheable,
+                                   signature_fn, signature)
+                previous["degraded"] = "stale"
+                return previous
+            payload = compute(time.monotonic() + budget_s)
+            if cacheable is not None and not cacheable(payload):
+                if isinstance(payload, dict) and payload.get("degraded"):
+                    # Warm-convergence leg: a partial answer must not be the last
+                    # word — one unbounded leg per degraded poll at most.
+                    self._kick_refresh(key, lambda: compute(None), cacheable,
+                                       signature_fn, signature)
+                return payload
+            snapshot = copy.deepcopy(payload)
+            self._store_if_current(key, signature, snapshot, epoch)
+            return payload
+
+    def _previous_within_cap_locked(self, key):
+        """The stored payload for *key* regardless of signature, while the
+        staleness CAP holds — the material a budgeted miss degrades onto. Past
+        the cap the entry drops (the same backstop ``_read_locked`` applies), so
+        bounded staleness stays absolute. LOCK HELD."""
+        entry = self._entries.get(key)
+        if entry is None:
+            return None
+        _was, payload, at = entry
+        age = time.monotonic() - at
+        if age <= _STALE_SERVE_CAP_FACTOR * _CACHE_TTL_SECONDS:
+            return copy.deepcopy(payload)
+        self._entries.pop(key, None)
+        return None
+
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
@@ -380,30 +655,88 @@ class ResponseCache:
 
 
 # One instance per surfaced shape; tests and the (rare) operator reset use reset().
-PROJECTS_TREE = ResponseCache()
+# PROJECTS_TREE holds PER-PROFILE slices from both tree surfaces: the JSON-RPC twin
+# (t_2e52e27b: 4-tuple keys with the repo-discovery policy tail, one profile per
+# backend) and the HTTP fan-out fold (t_990f9134: 3-tuple
+# ``(home, preview_limit, session_limit)`` keys, discovery off, every profile in the
+# process). Up to two entries per profile means it needs the per-profile slice bound
+# (like SIDEBAR_SLICES), not the 32-entry assembled-response bound.
+PROJECTS_TREE = ResponseCache(max_entries=_MAX_PROFILE_ROWS_ENTRIES)
 PROFILES_SESSIONS = ResponseCache()
 PROFILES_SESSION_ROWS = ResponseCache(max_entries=_MAX_PROFILE_ROWS_ENTRIES)
 API_SESSIONS = ResponseCache()
+# The desktop sidebar (t_15ff704c): the assembled recents/cron/messaging payload and
+# its per-profile ``(recents, usage, cron, messaging)`` slices, on EXACTLY these same
+# rules. This is the fold that turns the sidebar's blocking TTL-crossing refresh
+# (measured mean 19.9 s, p95 >= 30 s, 1.87 worker-seconds per wall-second) into the
+# stale-while-revalidate shape: the poller gets the last answer immediately and the
+# scan lands on one background leg per key.
+SIDEBAR = ResponseCache()
+SIDEBAR_SLICES = ResponseCache(max_entries=_MAX_PROFILE_ROWS_ENTRIES)
+# GET /api/cron/jobs (t_e6386ba6, card 8989): per-profile RAW job records — the
+# assembled all-profiles answer is merged per request from these slices. Freshness
+# gate is the profile's ``cron/jobs.json`` file signature: unlike state.db it is a
+# small store rewritten only when a job changes, so a settled matching signature
+# really is proof nothing moved (the deliberate exception to the "never gate on a
+# file signature" rule above). A SETTLED out-of-band write is visible the next poll
+# (the stat proves the move); a racy-window write and audit drift are bounded by
+# TTL. In-process cron mutations bust the owning home (:func:`bust_profile_cron_jobs`)
+# and are visible on the next poll. The ticker-heartbeat age is deliberately NOT part
+# of the payload — the route re-reads that marker every poll, so a cached age can
+# never fake ticker liveness.
+CRON_JOBS = ResponseCache(max_entries=_MAX_PROFILE_ROWS_ENTRIES)
 
-_ALL = (PROJECTS_TREE, PROFILES_SESSIONS, PROFILES_SESSION_ROWS, API_SESSIONS)
+_ALL = (PROJECTS_TREE, PROFILES_SESSIONS, PROFILES_SESSION_ROWS, API_SESSIONS,
+        SIDEBAR, SIDEBAR_SLICES, CRON_JOBS)
 
 
 def reset() -> None:
-    """Drop every entry. Test seam and emergency hatch; correctness never depends on
-    it (signatures and the TTL already bound staleness)."""
+    """Drop every entry AND the gate registry. Test seam and emergency hatch;
+    correctness never depends on it (signatures and the TTL already bound
+    staleness). The gate registry must drop with the caches: a test harness that
+    rebuilds stores under the same paths needs a fresh first-sight truncate, not a
+    remembered signature for a file that no longer exists."""
     for cache in _ALL:
         cache.clear()
+    _GATE_SEEN.clear()
+    _GATE_TRUNCATED.clear()
+    with _refresh_stats_lock:
+        for field in _refresh_stats:
+            _refresh_stats[field] = 0
 
 
 def bust_profile_tree(profile_home) -> None:
-    """Write-side invalidation for ``projects.tree`` after a tree-shape mutation THIS
-    process committed (t_2e52e27b hard requirement #2: pin returns success and the
-    next tree render shows the pin, or the user is fighting a ghost).
+    """Write-side invalidation for ``projects.tree`` and the sidebar after a
+    tree-shape mutation THIS process committed (t_2e52e27b hard requirement #2: pin
+    returns success and the next tree render shows the pin, or the user is fighting
+    a ghost; t_15ff704c extends the same promise to the folded sidebar).
 
     The tree cache keys on the profile home *string*; the two ways that path reaches
     a handler (``_profile_home``/``_launch_home`` and ``store.scope.profile_dir``)
     differ by exactly one ``resolve()``, so both spellings are busted. Cheap: the
-    next poll rebuilds synchronously (the missing-entry path never stale-serves)."""
+    next poll rebuilds synchronously (the missing-entry path never stale-serves).
+    The sidebar's per-profile slices key the same way (home first) and are busted
+    per-home; its ASSEMBLED entries are fan-outs over every profile, so no key
+    carries a home prefix — the write clears them wholesale, the same cost the
+    dashboard mutation reset already pays per write (mutations are rare next to the
+    poll storm; one recompute per mutation is the whole cost)."""
     path = Path(profile_home)
     for spelling in dict.fromkeys((str(path), str(path.resolve()))):
         PROJECTS_TREE.bust(spelling)
+        SIDEBAR_SLICES.bust(spelling)
+    SIDEBAR.clear()
+
+
+def bust_profile_cron_jobs(profile_home) -> None:
+    """Write-side invalidation for the cron job list (t_e6386ba6) after a cron
+    mutation THIS process committed through ``web_server_cron._call_cron_for_profile``
+    (create/update/pause/resume/remove/cancel/fire-failure): the dashboard's own
+    write must show on the NEXT poll, read-after-write, exactly as
+    :func:`bust_profile_tree` promises for pins.
+
+    Per-profile keys only — the ``?profile=all`` answer is merged per request from
+    these slices, so no assembled entry exists to clear. Both home spellings busted
+    for the same one-``resolve()`` reason as :func:`bust_profile_tree`."""
+    path = Path(profile_home)
+    for spelling in dict.fromkeys((str(path), str(path.resolve()))):
+        CRON_JOBS.bust(spelling)

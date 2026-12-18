@@ -20,6 +20,7 @@ from persistence.sqlite.conversation._store.sql_common import _COMPRESSION_LOCK_
 from functools import partial
 from persistence.sqlite.conversation._store.compaction_display import later_tool_copy_ids, not_a_later_tool_copy_sql
 from persistence.sqlite.conversation._store.core import REACTIONS_METADATA_KEY, _CONTENT_JSON_PREFIX, _CONVERSATION_ROW_COLUMNS
+from persistence.sqlite.conversation._store.list_taps import _bump_session_counters
 from persistence.sqlite.conversation._store.identity import (
     _absorbed_uids_json, _restore_identity_columns, _stable_tool_key, _tool_call_uid_map, _tool_call_uid_or_none,
     _tool_call_uids_json, _uid_list,
@@ -310,19 +311,6 @@ def _decoded_repair_row(holder: StoreHolder, row) -> dict[str, Any]:
     return msg
 
 
-def _bump_session_counters(conn, session_id: str, inserted: int, tool_calls: int, *, unit: bool) -> None:
-    """Bump sessions.* counters after an insert; *unit* bakes the ``+ 1`` literal into the SQL."""
-    inc, params = ("1", ()) if unit else ("?", (inserted,))
-    if tool_calls > 0:
-        conn.execute(
-            f"""UPDATE sessions SET message_count = message_count + {inc},
-                       tool_call_count = tool_call_count + ? WHERE id = ?""",
-            (*params, tool_calls, session_id))
-    elif inserted > 0:
-        conn.execute(
-            f"UPDATE sessions SET message_count = message_count + {inc} WHERE id = ?", (*params, session_id))
-
-
 def append_message(
     holder: StoreHolder, session_id: str, role: str, content: str | None = None, tool_name: str | None = None, tool_calls: Any = None,
     tool_call_id: str | None = None, token_count: int | None = None, finish_reason: str | None = None, reasoning: str | None = None,
@@ -351,7 +339,7 @@ def append_message(
         _check_transcript_write_guards(holder, conn, session_id, compression_lock_holder,
             turn_lease_holder=turn_lease_holder, turn_lease_ttl_seconds=turn_lease_ttl_seconds)
         msg_id = conn.execute(_INSERT_MESSAGE_SQL, params).lastrowid
-        _bump_session_counters(conn, session_id, 1, _tool_calls_count(tool_calls), unit=True)
+        _bump_session_counters(conn, session_id, 1, _tool_calls_count(tool_calls), unit=True, holder=holder)
         return msg_id
     # THE critical write (failure aborts the turn): long patience so a sibling legitimately
     # holding the lock for seconds (VACUUM, checkpoint) can't kill it.
@@ -397,7 +385,7 @@ def _append_messages_in_transaction(holder: StoreHolder, conn, session_id, messa
         decode_row_fn=partial(_decoded_repair_row, holder),
     )
     inserted, tool_calls_total = _insert_message_rows(holder, conn, session_id, inserted_rows)
-    _bump_session_counters(conn, session_id, inserted, tool_calls_total, unit=False)
+    _bump_session_counters(conn, session_id, inserted, tool_calls_total, unit=False, holder=holder)
     return inserted
 
 

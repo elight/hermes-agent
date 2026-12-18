@@ -561,6 +561,23 @@ def _neutralize_gateway_guard_spawn(request, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _neutralize_cpu_load_guard(monkeypatch):
+    """Pin the CPU-load dispatch guards (t_bf3a5f0f) off for every test.
+
+    Both the kanban CPU lane and the cron tick hold classify ``load1/cores``
+    from ``/proc/loadavg`` — and that file is HOST-wide (containers share it).
+    Left live, a busy CI runner would silently shrink spawn budgets and flip
+    cron ticks to held: results would ride the runner's load, not the test.
+    Thresholds of 99 make every plausible load ``ok``. Guard tests script the
+    seams directly (``host_pressure.cpu_pressure_level``,
+    ``cron.scheduler_tick._cpu_pressure_level``) or ``setenv`` their own
+    thresholds — an in-test monkeypatch runs after this fixture and wins.
+    """
+    monkeypatch.setenv("HERMES_CPU_GUARD_ELEVATED", "99")
+    monkeypatch.setenv("HERMES_CPU_GUARD_CRITICAL", "99")
+
+
+@pytest.fixture(autouse=True)
 def _neutralize_git_safe_directory_read(request, monkeypatch):
     """Skip the ``git config --get-all safe.directory`` pre-read in ``noninteractive_git_env()``.
 
@@ -1076,9 +1093,34 @@ def _ensure_current_event_loop(request):
     finally:
         if created and loop is not None:
             try:
+                try:
+                    # Release to_thread workers and asyncgens before close:
+                    # loop.close() never reaps the default executor, and an
+                    # abandoned executor parks its asyncio_* threads (plus the
+                    # object graphs they hold) for the whole process (t_dd537189).
+                    loop.run_until_complete(loop.shutdown_asyncgens())
+                    loop.run_until_complete(loop.shutdown_default_executor())
+                except Exception:  # health: allow BLE001 -- teardown: whatever the wedged loop raises, close() below must still run
+                    pass
                 loop.close()
             finally:
                 asyncio.set_event_loop(None)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _asyncio_thread_tripwire(request):
+    """Fail the test file that leaks ``asyncio_*`` executor workers (t_b990c583).
+
+    Module-boundary check lives in ``tests.asyncio_thread_guard`` (mechanism and
+    env tunables there); late import like the other guards so a collection
+    failure cannot mask it.
+    """
+    yield
+    from tests.asyncio_thread_guard import check
+
+    failure = check(request.node.name)
+    if failure:
+        pytest.fail(failure)
 
 
 _REQUIRES_WAL_MARK = "requires_wal"

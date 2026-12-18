@@ -344,6 +344,12 @@ class StoreHolder:
         # is transient EMFILE, and a permanent flag would demote every reader forever.
         self._read_open_failed_at = 0.0
         self._wal_active, self._write_count = False, 0
+        # 8915 v3 deltas tap: ids declared by the CURRENT write transaction as having
+        # list-visible changes; _execute_write flushes them AFTER the commit (the
+        # ORDERING RULE — flag after the flagpole). None outside a flush-eligible
+        # transaction, so message-only transactions and read paths never tombstone.
+        self._pending_list_ids: Optional[list[str]] = None
+        self._deltas_tap_eligible = (not read_only and Path(db_path).name == "state.db")
         # File identity of the opened state.db, compared on every write so an out-of-band
         # replace cannot limp through in-place surgery (inode: mv/new-file; application_id: cp).
         self._db_file_identity: Optional[tuple] = None
@@ -898,17 +904,33 @@ class StoreHolder:
                     self._raise_if_db_replaced()
                     if self._conn is None:  # close() raced this writer
                         self._reopen_after_close_locked(context="write")
+                    # 8915 v3: arm the deltas stash for THIS attempt only (a retry
+                    # re-arms, so a rolled-back attempt's declarations die with it).
+                    self._pending_list_ids = [] if self._deltas_tap_eligible else None
                     self._conn.execute("BEGIN IMMEDIATE")
                     try:
                         fn_started = True
                         result = fn(self._conn)
                         self._conn.commit()
+                        pending_ids = self._pending_list_ids
+                        self._pending_list_ids = None
                     except BaseException:
+                        self._pending_list_ids = None
                         try:
                             self._conn.rollback()
                         except Exception:  # health: allow BLE001 S110 -- a failed rollback must not hide the error re-raised
                             pass
                         raise
+                # ORDERING RULE (8915 v3): tombstones flush ONLY after the state.db
+                # commit — flag after the flagpole. The gateway then only ever
+                # refetches when the triggering change is already durable; the sole
+                # residual desync is a LOST tombstone (crash in the gap), bounded by
+                # its TTL backstop. The stale-serve direction (tombstone visible,
+                # change invisible) cannot occur: it would need this line to run
+                # before the commit above.
+                if pending_ids:
+                    from persistence.sqlite import deltas
+                    deltas.tombstone_writes(self.db_path, pending_ids)
                 # Success — periodic best-effort checkpoint + FTS merge.
                 self._write_count += 1
                 if self._write_count % self._CHECKPOINT_EVERY_N_WRITES == 0:
@@ -1000,6 +1022,22 @@ class StoreHolder:
                 rowcount = conn.execute("SELECT changes()").fetchone()[0]
             return rowcount
         return self._execute_write(_do, patience_s=patience_s)
+
+    def note_list_mutation(self, session_id: str) -> None:
+        """8915 v3: declare INSIDE a write transaction that ``session_id``'s
+        list-visible facts changed (membership, identity, or the session's FIRST
+        message). :meth:`_execute_write` flushes the declarations to the profile's
+        deltas DB AFTER the commit and never before — a declaration is a promise the
+        transaction keeps, so a rollback or a lock-retry replay drops/re-drives it
+        with the transaction itself.
+
+        No-op outside an armed ``_execute_write`` (read paths, token-queue writes,
+        non-``state.db`` stores): a transaction that declares NOTHING writes NOTHING
+        to the deltas file, which is what keeps message traffic invisible to the
+        gateway's stat gate BY CONSTRUCTION."""
+        pending = self._pending_list_ids
+        if pending is not None and session_id:
+            pending.append(session_id)
 
     def _read_one(self, sql: str, params: Any = ()) -> Optional[sqlite3.Row]:
         """``fetchone()`` of one read-only statement via ``_read_ctx``."""

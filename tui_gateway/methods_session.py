@@ -5,8 +5,13 @@ helpers (``_sessions``, ``_ok``, ``_err``, ...) bare; module-level helpers are p
 server.py the same way (tests monkeypatching ``server.X`` still intercept)."""
 
 import contextlib
+import logging
+import time
 
+from ._env import env_float
 from .method_ctx import HandlerRegistry, bind_module
+
+logger = logging.getLogger(__name__)  # bind-time plumbing: handlers run on the server's logger
 
 _registry = HandlerRegistry()
 method = _registry.method
@@ -475,6 +480,12 @@ def _(rid, params: dict) -> dict:
 
 
 # ── session.resume ───────────────────────────────────────────────────
+#: A resume slower than this logs ``resume_trace ... phase=...ms`` (t_45e40e59). rpc_metrics already
+#: proved the p95 tail is INSIDE the handler (queue~0), not the pool queue; this names the phase so a
+#: 3 h window separates DB-read vs worker-spawn vs GIL-collateral instead of guessing.
+RESUME_TRACE_SLOW_MS = env_float("HERMES_RESUME_TRACE_SLOW_MS", 1000.0)
+
+
 class _Resume:
     """Per-call ``session.resume`` state. ``owns_db``: the DEDICATED profile handle is ours
     to close (handler ``finally``) until handed to the hydration worker or the agent."""
@@ -484,6 +495,11 @@ class _Resume:
 
     def __init__(self, rid, params: dict, target: str) -> None:
         self.rid, self.params, self.target = rid, params, target
+        # ``resume_trace`` phase ledger (t_45e40e59): monotonic marks appended at each boundary;
+        # ``trace_path`` names the branch taken so the log row reads as open/locate/build slices.
+        self._trace_marks: list[tuple[str, float]] = []
+        self._trace_start = self._trace_prev = time.perf_counter()
+        self.trace_path = "error"
         self.db, self.owns_db, self.found, self.profile_resume_cwd = None, False, None, ""
         self.cols = _int_param(params, "cols", 80)
         # ``profile`` (app-global remote mode): resume from another local profile's state.db.
@@ -494,6 +510,23 @@ class _Resume:
         self.omit_messages, self.eager_build = _flag(params, "omit_messages"), _flag(params, "eager_build")
         # inline_images=False renders image parts as "[image]" (#116511); default keeps data URIs.
         self.inline_images = "inline_images" not in params or _flag(params, "inline_images")
+
+    def mark(self, phase: str) -> None:
+        """Close one ``resume_trace`` phase: the ms since the last mark (or construction)."""
+        now = time.perf_counter()
+        self._trace_marks.append((phase, (now - self._trace_prev) * 1000))
+        self._trace_prev = now
+
+    def report_trace(self) -> None:
+        """One row per resume: WARN past the slow threshold (the p95 forensics feed), DEBUG below it.
+        Never raises: this is instrumentation, and a broken log row must not eat the user's chat."""
+        try:
+            total = (time.perf_counter() - self._trace_start) * 1000
+            parts = " ".join(f"{name}={ms:.0f}ms" for name, ms in self._trace_marks)
+            line = f"resume_trace session={self.target[:24]} path={self.trace_path} {parts} total={total:.0f}ms"
+            (logger.warning if total >= RESUME_TRACE_SLOW_MS else logger.debug)(line)
+        except Exception:  # health: allow BLE001 -- a failed trace never fails the resume
+            logger.debug("resume_trace reporting failed", exc_info=True)
 
     def mint(self, prompts: bool = True) -> tuple:
         """``(runtime sid, source, cwd)`` for the live record this resume registers (+ gateway prompts on)."""
@@ -921,6 +954,7 @@ def _(rid, params: dict) -> dict:
     # Profile scope: a DEDICATED handle we own until the agent takes it; else the shared launch db.
     ctx.db, ctx.owns_db = _profile_session_db(ctx.profile_home)
     ctx.persistence = _persistence_beside(ctx.db)
+    ctx.mark("open")
     try:
         if ctx.db is None:
             return _db_unavailable_error(rid, code=5000)
@@ -931,18 +965,32 @@ def _(rid, params: dict) -> dict:
             return resp
         ctx.profile_resume_cwd = (_resumable_stored_cwd(_str_param(ctx.found, "cwd"), ctx.profile_home)
                                   or _profile_default_cwd(ctx.profile_home))
+        ctx.mark("locate")
         with _session_resume_lock:  # fast path: reuse a session live IN THIS PROFILE, never another's
             live = _find_live_session_by_key(ctx.target, ctx.profile_home)
+        ctx.mark("attach")
         if live is not None:
-            return _resume_reuse_live(ctx, *live)
+            ctx.trace_path = "live_reuse"
+            resp = _resume_reuse_live(ctx, *live)
+            ctx.mark("build")
+            return resp
         from persistence.conversation.sessions import session_yolo_enabled
         from tools.approval_yolo import restore_session_yolo  # a fresh backend starts with an empty set
         restore_session_yolo(ctx.target, session_yolo_enabled((ctx.found or {}).get("model_config")))
-        if ctx.lazy:
-            return _resume_lazy(ctx)
-        return _resume_eager(ctx) if ctx.eager_build else (
-            _resume_deferred(ctx) if ctx.defer_history else _resume_cold(ctx))
+        if ctx.lazy:  # health: allow HX011 -- one branch per resume variant the trace must name
+            ctx.trace_path, resp = "lazy", _resume_lazy(ctx)
+        elif ctx.eager_build:
+            ctx.trace_path, resp = "eager", _resume_eager(ctx)
+        elif ctx.defer_history:
+            ctx.trace_path, resp = "deferred", _resume_deferred(ctx)
+        else:
+            ctx.trace_path, resp = "cold", _resume_cold(ctx)
+        ctx.mark("build")
+        return resp
     finally:
+        # Phase attribution lands before the handles close: report_trace never raises (health: BLE001
+        # is inside), and a failed resume is exactly the row the tail forensics reads.
+        ctx.report_trace()
         # A dedicated profile store this resume still owns is released here; its handle beside it with it.
         if ctx.owns_db and ctx.db is not None:
             with contextlib.suppress(Exception):
@@ -1157,7 +1205,9 @@ def _(rid, params: dict) -> dict:
                     return _err(rid, 4001, "session not found")
                 change = persistence.sessions.set_archived(key, archived)
             emit_session_deleted(persistence.scope.profile_dir, change.archived_ids, reason="archive", primary=key)
-            _bust_tree_cache(params)
+            # Live tier wrote through _session_db(session) — bust THAT home (the
+            # session's own, under multiplex); params tier keeps the fallback.
+            _bust_tree_cache(params, profile_home=(session or {}).get("profile_home"))
             return _ok(rid, {"archived": archived, "session_key": key})
         except Exception as e:
             return _err(rid, 5007, str(e))
@@ -1190,7 +1240,9 @@ def _(rid, params: dict) -> dict:
                 if not (key := persistence.sessions.resolve_id(target)):
                     return _err(rid, 4001, "session not found")
                 persistence.sessions.set_hidden(key, hidden)
-            _bust_tree_cache(params)
+            # Live tier wrote through _session_db(session) — bust THAT home (the
+            # session's own, under multiplex); params tier keeps the fallback.
+            _bust_tree_cache(params, profile_home=(session or {}).get("profile_home"))
             return _ok(rid, {"hidden": hidden, "session_key": key})
         except Exception as e:
             return _err(rid, 5007, str(e))

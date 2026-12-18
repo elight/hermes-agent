@@ -46,6 +46,101 @@ def _config_memory_max_mb() -> int:
         return _DEFAULT_MEMORY_MAX_MB
 
 
+# Scope CPU weight (t_bf3a5f0f): the 2026-12-09 voice-path incident was a
+# worker-scope launch convoy that starved the gateway/serve slice. Worker
+# scopes ask for half the default weight so the scheduler lets interactive
+# hermes units run first UNDER CONTENTION; an idle host never consults
+# weights, so there is no idle cost.
+_DEFAULT_WORKER_CPU_WEIGHT = 50
+_MAX_CPU_WEIGHT = 10000
+# Flipped True by the systemd-run probe when the host's systemd rejects
+# ``CPUWeight=`` (cpu controller not available for transient scopes); the
+# drop is sticky for the process lifetime, same pattern as
+# ``_SYSTEMD_RUN_NO_EXPAND`` for ``--expand-environment``.
+_CPU_WEIGHT_REJECTED = False
+
+
+def _worker_cpu_weight() -> int:
+    """``process.worker_cpu_weight`` from config.yaml; 0 disables the property.
+
+    Runtime knob without a DEFAULT_CONFIG entry (same doctrine as
+    ``terminal.local_memory_max_mb``): unset/unreadable reads 50; values are
+    clamped into systemd's 1..10000 range.
+    """
+    try:
+        from hermes_cli.config import cfg_get, read_raw_config
+
+        value = cfg_get(read_raw_config(), "process", "worker_cpu_weight")
+        if value is None:
+            return _DEFAULT_WORKER_CPU_WEIGHT
+        weight = int(value)
+    except Exception:  # health: allow BLE001 -- config reads raise arbitrarily on broken files; every registry path must fall back, never crash (same doctrine as _config_memory_max_mb)
+        return _DEFAULT_WORKER_CPU_WEIGHT
+    if weight <= 0:
+        return 0
+    return min(weight, _MAX_CPU_WEIGHT)
+
+
+def cpu_weight_properties() -> list[str]:
+    """``--property CPUWeight=...`` argv fragment for worker/probe scopes.
+
+    Empty when disabled (config 0 / non-positive) or once the probe has seen
+    this host's systemd reject the property.
+    """
+    if _CPU_WEIGHT_REJECTED:
+        return []
+    weight = _worker_cpu_weight()
+    if weight <= 0:
+        return []
+    return ["--property", f"CPUWeight={weight}"]
+
+
+def note_cpu_weight_rejection(stderr: bytes) -> bool:
+    """True when a failed ``systemd-run`` stderr shows it rejected ``CPUWeight=``.
+
+    Sticky-drop on the first sighting (re-probes keep it dropped) so hosts
+    without the cpu controller keep spawning scoped workers, just unweighted.
+    """
+    global _CPU_WEIGHT_REJECTED
+    if _CPU_WEIGHT_REJECTED or b"CPUWeight" not in (stderr or b""):
+        return False
+    _CPU_WEIGHT_REJECTED = True
+    logger.warning(
+        "systemd-run rejected CPUWeight= (cpu controller unavailable?); "
+        "worker scopes launch unweighted for this process lifetime")
+    return True
+
+
+# 1Password CLI daemon guard (t_7ecb3de3). A worker that runs ``op`` with session
+# caching (the default on UNIX) can spawn ``op daemon`` -- the cache RPC daemon --
+# INSIDE its transient scope. The daemon detaches and outlives the worker, keeping
+# the scope unit alive (``--collect`` cannot clean a scope with members): one such
+# scope sat 4.9 days holding a dead cron execution's cgroup. ``OP_CACHE=false`` is
+# the documented switch (op --help: ``--cache`` ... "set via the OP_CACHE
+# environment variable") that keeps an ``op`` call off the cache entirely, so it
+# never connects to or spawns the daemon. Off by default because it also removes
+# cached-session reuse for ``op`` calls made inside workers -- flipping it is an
+# operator decision made per host, never a spawn-time surprise.
+def op_daemon_guard_env(env: Optional[dict]) -> Optional[dict]:
+    """Add the ``op`` daemon guard to a worker's env when
+    ``process.op_daemon_guard`` is true; byte-identical env when not.
+
+    ``None`` means the child inherits the process env (single-profile session
+    workers); guarding that shape copies the environ so inheritance survives.
+    """
+    try:
+        from hermes_cli.config import cfg_get, read_raw_config
+
+        if not cfg_get(read_raw_config(), "process", "op_daemon_guard"):
+            return env
+    except Exception:  # health: allow BLE001 -- config reads raise arbitrarily on broken files; every registry path must fall back, never crash (same doctrine as _config_memory_max_mb)
+        return env
+    if env is None:
+        env = dict(os.environ)
+    env["OP_CACHE"] = "false"
+    return env
+
+
 def _worker_memory_max_bytes() -> int:
     """Finite per-job cgroup limit that can never widen host risk.
 
@@ -109,6 +204,19 @@ def _cgroup_of(pid: Optional[int] = None) -> str:
     except OSError:
         pass
     return ""
+
+
+def scope_unit_name(unit_suffix: str) -> str:
+    """The transient unit name a scoped spawn will get for *unit_suffix*.
+
+    The unit is minted by ``tools.process_registry._build_systemd_scope_argv`` as
+    ``hermes-worker-<suffix>`` (the wrapper is created before ``Popen``, so owners
+    cannot read the name off the child); this is the mirror owners (warm pool,
+    session cold path) and ``gateway.worker_scope_reaper`` match against.
+    ``tests/tools/test_process_registry_scope_mirror.py`` pins the mirror: if the
+    mint ever drifts, that test fails before a scope can escape the reaper.
+    """
+    return f"hermes-worker-{unit_suffix}"
 
 
 def runs_under_supervised_gateway() -> bool:
@@ -199,6 +307,7 @@ def scope_oom_killed_journal(unit: str) -> bool:
             # small tail window (t_f96e9788 review nit). ``--output=cat`` keeps
             # 200 lines cheap, and this runs only after a death-shaped exit code.
             ["journalctl", "--user", "-u", unit, "-n", "200", "--no-pager", "--output=cat"],
+            stdin=subprocess.DEVNULL,  # house rule: no child inherits our TTY stdin
             capture_output=True, text=True, timeout=5, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return False

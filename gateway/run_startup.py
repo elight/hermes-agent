@@ -1137,21 +1137,13 @@ class GatewayStartupMixin:
     def _register_config_hooks(fail_fmt: str, *fail_args, level: int = logging.DEBUG) -> None:
         """Register declarative shell hooks + outbound webhooks from the CURRENT scope's config.
 
-        The gateway never prompts (register_from_config defaults to ``interactive=False``), even
-        when a hidden console makes stdin look like a TTY, so consent must come from the allowlist,
-        --accept-hooks, HERMES_ACCEPT_HOOKS, or hooks_auto_accept: true; ``accept_hooks=False`` lets
-        register_from_config resolve env + config.
-        Never raises (logged at ``level``).
+        Body lives in ``agent.config_hooks`` so the restart-safe cron worker registers the
+        owning profile's hooks (#131764) without importing this module's gateway monolith
+        (t_3adfb2f2); this wrapper keeps logging on the gateway logger.
         """
-        try:
-            from hermes_cli.config import load_config
-            from agent.shell_hooks import register_from_config
-            from agent.outbound_webhooks import register_from_config as register_outbound_webhooks
-            _hooks_cfg = load_config()
-            register_from_config(_hooks_cfg, accept_hooks=False)
-            register_outbound_webhooks(_hooks_cfg)
-        except Exception:
-            logger.log(level, fail_fmt, *fail_args, exc_info=True)
+        from agent.config_hooks import register_config_hooks
+
+        register_config_hooks(fail_fmt, *fail_args, level=level, log_to=logger)
 
     def _recover_secondary_process_checkpoints(self, process_registry) -> int:
         """Replay every SERVED secondary profile's ``processes.json`` under its own scope.
