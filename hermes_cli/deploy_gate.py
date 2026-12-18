@@ -1,17 +1,27 @@
 # house: t_c5701324 — pre-merge deploy gate: no go verdict / no green CI at head = no merge
 # house: t_7c616cfd — no-CI repos satisfy the CI leg only by reviewer attestation at head, never by silence
+# house: t_35134d0b — verdict signers include the card's recorded reviewer (Evan 2026-12-14: ops reviews changelog cards)
 """Pre-merge gate for the deployer seat (card t_c5701324, docs/ops/deploy-runbook.md).
 
 The board hand-off (reviewer posts ``[<profile>] VERDICT: go`` then reassigns the card to
 ``ops``) makes the ops worker the merge authority. Before it touches the merge button it runs
 this command, which refuses — in writing, with evidence — unless all four hold:
 
-1. the card's latest verdict, authored by the reviewer profile, is ``go``. BOTH sanctioned
+1. the card's latest verdict, authored by a SIGNER profile, is ``go``. BOTH sanctioned
    transports are read: ``[<profile>] VERDICT: go`` comments, and the decider seat's
-   ``kanban_complete`` summary — the card's ``result`` field or the latest CLOSED run row
-   whose ``profile`` is the reviewer profile (card t_23b58d2f stalled when the GO lived
-   only in the completion summary). The evidence line names which lane carried the
-   verdict; two lanes that disagree refuse, citing both (card t_fd733cdd);
+   ``kanban_complete`` summary — the card's ``result`` field or the latest CLOSED run
+   row whose ``profile`` is the reviewer profile (card t_23b58d2f stalled when the GO
+   lived only in the completion summary). The evidence line names which lane carried
+   the verdict; two lanes that disagree refuse, citing both (card t_fd733cdd).
+   The SIGNERS are ``--reviewer-profile`` when passed (a full operator override),
+   else the default profile PLUS the card's RECORDED reviewer — the ``reviewer`` the
+   kernel books on the card's latest ``review_requested`` hand-off. Evan's ruling
+   2026-12-14 made ``ops`` the reviewer of changelog cards, and a gate that read only
+   the decider seat refused ops's ``[ops] VERDICT: go`` on t_5f739470 for ~15 h while
+   t_29cd7cd7 shipped only via an out-of-contract flag deviation (card t_35134d0b).
+   Signers whose verdicts disagree refuse exactly like disagreeing lanes do, citing
+   each author; a card with no hand-off record keeps the legacy single-signer rule
+   byte-for-byte;
 2. CI is green at the PR's CURRENT head commit — both GitHub CI sources are read
    and the worse wins: commit statuses (Woodpecker) AND Actions check-runs
    (Evan's standing rule: green CI on the PR's final head; a stale green does not
@@ -58,6 +68,7 @@ from hermes_cli import pr_pipeline
 EXIT_GO = 0
 EXIT_REFUSED = 2
 EXIT_UNDECIDED = 3
+DEFAULT_REVIEWER_PROFILE = "principal-engineer"  # the decider seat: the fallback signer
 
 # A merge re-merges: if origin/<base> moved past the point the PR branch contains, GitHub
 # merges a base+head product that nobody reviewed. Two review chains were voided this way
@@ -86,12 +97,17 @@ class TaskVerdictSources:
     """The task-row facts the completion-summary verdict lane parses (card t_fd733cdd).
 
     ``result`` is ``tasks.result``; ``runs`` are the card's CLOSED runs in start order
-    (``kanban_db.list_runs(include_active=False)``) — an open run's summary is not a
-    hand-off yet. Built by ``_board_task_verdicts``; tests pass a stand-in.
+    (``kanban_db.list_runs(conn, task_id, include_active=False)``) — an open run's
+    summary is not a hand-off yet. Built by ``_board_task_verdicts``; tests pass a
+    stand-in. ``recorded_reviewer`` is the ``reviewer`` booked on the card's latest
+    ``review_requested`` hand-off — the card's ACTUAL reviewer (card t_35134d0b:
+    Evan's ruling 2026-12-14 moved changelog-card review to ``ops``), ``None`` when
+    the card carries no readable hand-off record: legacy single-signer behaviour.
     """
 
     result: str | None = None
     runs: tuple[Any, ...] = ()
+    recorded_reviewer: str | None = None
 
 
 @dataclass(frozen=True)
@@ -102,12 +118,16 @@ class VerdictSource:
     ``location`` is the finer place named in a conflict refusal (``the card's
     `result` field`` / ``run 42 summary``); ``line`` is the source's first line,
     quoted verbatim in the refusal so the decider sees exactly what was parsed.
+    ``profile`` is the signer whose authorship this verdict carries — cited in the
+    conflict reason whenever the disagreeing records span more than one signer
+    (card t_35134d0b).
     """
 
     verdict: str
     lane: str
     location: str
     line: str
+    profile: str = ""
 
 
 # Legacy refusal wording, kept byte-identical (operators and card comments quote it).
@@ -264,7 +284,7 @@ def _comment_verdict(comments: Iterable[Any], profile: str) -> VerdictSource | N
     verdict, comment = latest
     where = f"comment {getattr(comment, 'id', '?')}"
     return VerdictSource(verdict=verdict, lane=where, location=where,
-                         line=_first_line(getattr(comment, "body", "")))
+                         line=_first_line(getattr(comment, "body", "")), profile=profile)
 
 
 def _summary_verdicts(task_sources: Any, profile: str) -> list[VerdictSource]:
@@ -281,7 +301,7 @@ def _summary_verdicts(task_sources: Any, profile: str) -> list[VerdictSource]:
     if verdict is not None:
         found.append(VerdictSource(verdict=verdict, lane="completion summary",
                                    location="the card's `result` field",
-                                   line=_first_line(result)))
+                                   line=_first_line(result), profile=profile))
     latest: Any = None
     for run in getattr(task_sources, "runs", None) or ():
         if getattr(run, "profile", None) == profile:
@@ -293,12 +313,20 @@ def _summary_verdicts(task_sources: Any, profile: str) -> list[VerdictSource]:
     if verdict is not None:
         found.append(VerdictSource(verdict=verdict, lane="completion summary",
                                    location=f"run {getattr(latest, 'id', '?')} summary",
-                                   line=_first_line(summary)))
+                                   line=_first_line(summary), profile=profile))
     return found
 
 
 def _conflict_reason(task_id: str, sources: list[VerdictSource]) -> str:
-    detail = " but ".join(f"{s.location} says {s.verdict!r} (first line {s.line!r})"
+    # Author attribution appears only when the disagreeing records span signers
+    # (card t_35134d0b); a single signer's lane conflict keeps the t_fd733cdd
+    # wording byte-identical.
+    multi_author = len({s.profile for s in sources}) > 1
+
+    def where(s: VerdictSource) -> str:
+        return f"{s.location} by {s.profile}" if multi_author else s.location
+
+    detail = " but ".join(f"{where(s)} says {s.verdict!r} (first line {s.line!r})"
                           for s in sources)
     return (f"verdict conflict on card {task_id}: {detail} — the verdict records "
             f"disagree: ops does not merge until the decider reconciles them so every "
@@ -306,24 +334,49 @@ def _conflict_reason(task_id: str, sources: list[VerdictSource]) -> str:
 
 
 def _verdict_lane(task_id: str, profile: str, comments: Iterable[Any],
-                  task_sources: Any) -> tuple[list[str], list[str]]:
+                  task_sources: Any,
+                  extra_profiles: Iterable[str] = ()) -> tuple[list[str], list[str]]:
     """Evidence lines + 0-or-1 refusal reason for rule 1 (the verdict lane).
 
-    A ``go`` from either lane is a go; two records that DISAGREE refuse (card
-    t_fd733cdd). With no verdict anywhere the legacy evidence line and refusal print
-    byte-identically — the no-verdict message is quoted in ops runbooks.
+    A ``go`` from any signer over either lane is a go; records that DISAGREE refuse
+    (card t_fd733cdd, extended across signers by card t_35134d0b). ``extra_profiles``
+    carries the card's recorded reviewer — the profile the kernel booked on the
+    ``review_requested`` hand-off — when it differs from the default signer (Evan's
+    ruling 2026-12-14: ops reviews changelog cards). With one signer and no verdict
+    anywhere the legacy evidence line and refusal print byte-identically — the
+    no-verdict message is quoted in ops runbooks.
     """
-    comment_src = _comment_verdict(comments, profile)
-    found = ([comment_src] if comment_src else []) + _summary_verdicts(task_sources, profile)
+    signers = [profile] + [p for p in extra_profiles if p and p != profile]
+    found: list[VerdictSource] = []
+    for signer in signers:
+        comment_src = _comment_verdict(comments, signer)
+        if comment_src:
+            found.append(comment_src)
+        found.extend(_summary_verdicts(task_sources, signer))
+    resolution: list[str] = []
+    if len(signers) > 1:
+        resolution.append(
+            f"card {task_id}: signer set = {', '.join(signers)} (recorded reviewer "
+            f"{', '.join(repr(s) for s in signers[1:])} from the card's "
+            f"review_requested hand-off)")
     if not found:
-        return ([f"card {task_id}: latest {profile} verdict = None"],
-                [_NO_VERDICT_REASON.format(task_id=task_id, profile=profile)])
-    evidence: list[str] = []
-    seen: set[tuple[str, str]] = set()
+        evidence = resolution + [f"card {task_id}: latest {s} verdict = None"
+                                 for s in signers]
+        if len(signers) == 1:
+            reason = _NO_VERDICT_REASON.format(task_id=task_id, profile=profile)
+        else:
+            names = " or ".join(f"`{s}`" for s in signers)
+            reason = (f"no `[...] VERDICT: go` line authored by {names} on card "
+                      f"{task_id}: the card's recorded reviewer is {signers[1]!r} "
+                      f"and the default signer is {profile!r}; neither verdict lane "
+                      f"carries a go")
+        return evidence, [reason]
+    evidence: list[str] = list(resolution)
+    seen: set[tuple[str, str, str]] = set()
     for src in found:
-        if (src.lane, src.verdict) not in seen:
-            seen.add((src.lane, src.verdict))
-            evidence.append(f"card {task_id}: latest {profile} verdict = {src.verdict} "
+        if (src.profile, src.lane, src.verdict) not in seen:
+            seen.add((src.profile, src.lane, src.verdict))
+            evidence.append(f"card {task_id}: latest {src.profile} verdict = {src.verdict} "
                             f"(source: {src.lane})")
     values = {src.verdict for src in found}
     if len(values) > 1:
@@ -344,6 +397,7 @@ def evaluate(
     task_sources: Any = None,
     drift: Any,
     no_ci: bool = False,
+    extra_profiles: Iterable[str] = (),
 ) -> Report:
     """Pure gate logic; ``gh`` is a ``pr_pipeline.GitHub`` (or test stand-in),
     ``comments`` the card's comments in ascending time order
@@ -354,10 +408,12 @@ def evaluate(
     silently skips the drift probe would be the hole this closed. ``no_ci``
     marks the repo as listed in ``kanban.pr_hold.no_ci_repos`` (t_7c616cfd):
     the CI leg is then satisfied ONLY by a reviewer attestation at head, never
-    by the silence that replaced CI."""
+    by the silence that replaced CI. ``extra_profiles`` adds signer profiles to
+    the verdict lane beside ``profile`` — main() fills it with the card's recorded
+    reviewer (card t_35134d0b); an empty iterable is the legacy single signer."""
     report = Report(ok=False, undecided=False)
     verdict_evidence, verdict_reasons = _verdict_lane(
-        task_id, profile, comments, task_sources)
+        task_id, profile, comments, task_sources, extra_profiles)
     report.evidence.extend(verdict_evidence)
     report.reasons.extend(verdict_reasons)
 
@@ -477,16 +533,44 @@ def _board_comments(board: str | None, task_id: str) -> list[Any]:
         return list(kanban_db.list_comments(conn, task_id))
 
 
+def _recorded_reviewer(events: Iterable[Any]) -> str | None:
+    """The card's ACTUAL reviewer: the ``reviewer`` on its LATEST ``review_requested``
+    hand-off (card t_35134d0b — Evan's ruling 2026-12-14: ops reviews changelog
+    cards, so the decider seat alone is not the only valid signer).
+
+    ``request_review`` books ``reviewer`` inside the same write transaction that moves
+    the card to ``review``, so this record exists wherever a hand-off happened. The
+    newest ``review_requested`` event wins (a re-review supersedes); a missing record
+    or a payload without a usable reviewer string yields ``None`` — the legacy
+    single-signer rule, never a dug-up older hand-off and never a guess.
+    """
+    for event in reversed(list(events)):
+        if getattr(event, "kind", None) != "review_requested":
+            continue
+        payload = getattr(event, "payload", None)
+        if not isinstance(payload, dict):
+            return None
+        reviewer = payload.get("reviewer")
+        if not isinstance(reviewer, str) or not reviewer.strip():
+            return None
+        return reviewer.strip()
+    return None
+
+
 def _board_task_verdicts(board: str | None, task_id: str) -> TaskVerdictSources:
-    """The card's ``result`` field and its CLOSED runs via the board's own DB seam —
-    the same ``connect_closing`` + ``kanban_db`` read path as :func:`_board_comments`
-    (one more read through the same door, no new I/O path; card t_fd733cdd)."""
+    """The card's ``result`` field, its CLOSED runs, and its recorded-reviewer hand-off
+    record via the board's own DB seam — the same ``connect_closing`` + ``kanban_db``
+    read path as :func:`_board_comments` (one more read through the same door, no new
+    I/O path; card t_fd733cdd; reviewer record card t_35134d0b)."""
     from hermes_cli import kanban_db, kanban_db_connect  # late: keeps --help/tests DB-free
 
     with kanban_db_connect.connect_closing(board=board) as conn:
         task = kanban_db.get_task(conn, task_id)
         runs = tuple(kanban_db.list_runs(conn, task_id, include_active=False))
-    return TaskVerdictSources(result=task.result if task is not None else None, runs=runs)
+        events = list(kanban_db.list_events(conn, task_id))
+    return TaskVerdictSources(result=task.result if task is not None else None,
+                              runs=runs,
+                              recorded_reviewer=_recorded_reviewer(events))
 
 
 def main(argv: list[str] | None = None, *, gh: Any = None,
@@ -508,8 +592,12 @@ def main(argv: list[str] | None = None, *, gh: Any = None,
     parser.add_argument("--repo-dir", default=".",
                         help="checkout of the PR's repo used to fetch origin and probe main "
                              "drift (default: the current directory — cd into the checkout)")
-    parser.add_argument("--reviewer-profile", default="principal-engineer",
-                        help="profile whose VERDICT lines count (default: principal-engineer)")
+    parser.add_argument("--reviewer-profile", default=None,
+                        help="profile whose VERDICT lines count, as a FULL override: "
+                             "when passed, ONLY this profile signs. When omitted the "
+                             "signers are principal-engineer PLUS the card's recorded "
+                             "reviewer (the review_requested hand-off record, card "
+                             "t_35134d0b)")
     args = parser.parse_args(argv)
 
     try:
@@ -529,11 +617,23 @@ def main(argv: list[str] | None = None, *, gh: Any = None,
         print(f"[gate] UNDECIDED: cannot read card {args.task} verdict sources: {exc}")
         return EXIT_UNDECIDED
 
+    # Signer resolution (card t_35134d0b): an explicit --reviewer-profile is the
+    # operator's full override, byte-identical to the pre-fix gate. Otherwise the
+    # default decider seat signs TOGETHER WITH the profile the kernel recorded as
+    # this card's reviewer — Evan's ruling 2026-12-14 put changelog-card review on
+    # ops, and a decider-seat-only signer stalled t_5f739470 for ~15 h.
+    profile = args.reviewer_profile or DEFAULT_REVIEWER_PROFILE
+    extra_signers: tuple[str, ...] = ()
+    recorded = getattr(task_sources, "recorded_reviewer", None)
+    if args.reviewer_profile is None and recorded and recorded != profile:
+        extra_signers = (recorded,)
+
     report = evaluate(
         repo=repo, pr_number=args.pr, task_id=args.task,
-        profile=args.reviewer_profile, gh=github, comments=comments,
+        profile=profile, gh=github, comments=comments,
         task_sources=task_sources, drift=probe,
         no_ci=pr_pipeline.is_no_ci_repo(repo),
+        extra_profiles=extra_signers,
     )
     for line in report.evidence:
         print(f"[gate] {line}")

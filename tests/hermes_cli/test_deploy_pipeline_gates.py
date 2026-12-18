@@ -32,6 +32,7 @@ from pathlib import Path
 import pytest
 
 from hermes_cli import deploy_gate, pr_pipeline
+from hermes_cli import kanban_db as kb, kanban_db_connect as kbc
 from hermes_cli.pr_pipeline import PipelineError
 
 REPO = "elight/hermes-agent"
@@ -549,6 +550,19 @@ def _pin_no_ci_config(monkeypatch):
     monkeypatch.setattr(cfgmod, "load_config", lambda *a, **k: {})
 
 
+@pytest.fixture
+def kanban_home(tmp_path, monkeypatch):
+    """Scratch board in a hermetic temp home (same recipe as tests/hermes_cli/
+    test_kanban_cli.py) — the board-read legs of the reviewer-record signer
+    resolution (card t_35134d0b) run against it, never the live board."""
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    kb.init_db()
+    return home
+
+
 def _set_no_ci(monkeypatch, *repos):
     import hermes_cli.config as cfgmod
 
@@ -789,8 +803,9 @@ GO_SUMMARY = "[principal-engineer] VERDICT: go\nround 1 approved; ship at this h
 NO_GO_SUMMARY = "[principal-engineer] VERDICT: no-go\nblocked on the drift probe"
 
 
-def _task(result=None, runs=()):
-    return deploy_gate.TaskVerdictSources(result=result, runs=tuple(runs))
+def _task(result=None, runs=(), reviewer=None):
+    return deploy_gate.TaskVerdictSources(result=result, runs=tuple(runs),
+                                          recorded_reviewer=reviewer)
 
 
 def _evaluate_task(gh, comments, task, drift=None):
@@ -916,6 +931,198 @@ class TestDeployGateMainSummaryLane:
                               task_fn=boom, drift_probe=FakeDrift())
         assert rc == deploy_gate.EXIT_UNDECIDED
         assert "cannot read card t_x" in capsys.readouterr().out
+
+
+# --- actual-reviewer signer (card t_35134d0b: Evan ruled 2026-12-14 that ops reviews
+#     changelog cards; the gate must accept the card's recorded reviewer, not only the
+#     decider seat) --------------------------------------------------------------------
+
+OPS_GO_COMMENT = "[ops] VERDICT: go — review per Evan's 2026-12-14 ruling; ship at this head"
+
+
+class TestActualReviewerSigner:
+    """Evan's ruling 2026-12-14 moved changelog-card review to ``ops``.
+
+    Measured cost of the single-signer gate: t_5f739470 (2026-12-15) — ops's
+    ``[ops] VERDICT: go`` could not pass the runbook-shaped gate and the card sat
+    ~15 h until a FRESH principal-engineer run duplicated the sign-off; t_29cd7cd7 —
+    merged only because the deployer improvised ``--reviewer-profile ops``, deviating
+    from the literal runbook command (the deployer seat may not invent deploy steps).
+
+    The board records the hand-off: ``request_review`` books ``reviewer`` on the
+    ``review_requested`` event, and that profile is the card's actual reviewer. The
+    verdict lane therefore signs for the default profile PLUS the recorded reviewer;
+    disagreeing signers refuse, extending the two-lane conflict doctrine (t_fd733cdd).
+    """
+
+    def _evaluate_signers(self, gh, comments, task, extra):
+        return deploy_gate.evaluate(repo=REPO, pr_number=134, task_id="t_x", profile=PROFILE,
+                                    gh=gh, comments=comments, task_sources=task,
+                                    extra_profiles=tuple(extra),
+                                    drift=FakeDrift())
+
+    def test_recorded_reviewer_comment_verdict_signs_the_gate(self):
+        comments = [Comment("ops", OPS_GO_COMMENT, id=6673)]
+        report = self._evaluate_signers(FakeGitHub(), comments, _task(reviewer="ops"), ("ops",))
+        assert report.ok and not report.undecided and not report.reasons
+        assert ("card t_x: latest ops verdict = go (source: comment 6673)"
+                in report.evidence)
+        assert any("signer set = principal-engineer, ops" in e
+                   and "recorded reviewer 'ops'" in e for e in report.evidence)
+
+    def test_signers_that_disagree_refuse_citing_each_author(self):
+        comments = [Comment("ops", OPS_GO_COMMENT, id=6673),
+                    Comment(PROFILE, f"[{PROFILE}] VERDICT: no-go hold the fold", id=6700)]
+        report = self._evaluate_signers(FakeGitHub(), comments, _task(reviewer="ops"), ("ops",))
+        assert not report.ok and not report.undecided
+        joined = " | ".join(report.reasons)
+        assert "conflict" in joined
+        assert "comment 6673 by ops" in joined and "comment 6700 by principal-engineer" in joined
+
+    def test_recorded_no_go_against_default_go_is_a_conflict(self):
+        comments = [Comment("ops", "[ops] VERDICT: no-go the entry states a falsehood", id=6701),
+                    Comment(PROFILE, f"[{PROFILE}] VERDICT: go", id=6673)]
+        report = self._evaluate_signers(FakeGitHub(), comments, _task(reviewer="ops"), ("ops",))
+        assert not report.ok
+        joined = " | ".join(report.reasons)
+        assert "conflict" in joined and "comment 6701 by ops" in joined
+
+    def test_both_signers_go_passes_and_both_lanes_print(self):
+        comments = [Comment("ops", OPS_GO_COMMENT, id=6673)]
+        task = _task(reviewer="ops", runs=[Run(id=44, profile=PROFILE, summary=GO_SUMMARY)])
+        report = self._evaluate_signers(FakeGitHub(), comments, task, ("ops",))
+        assert report.ok and not report.reasons
+        assert any("latest ops verdict = go" in e for e in report.evidence)
+        assert any("latest principal-engineer verdict = go" in e for e in report.evidence)
+
+    def test_default_signer_alone_still_signs_when_a_reviewer_is_recorded(self):
+        # The t_5f739470 resolution shape must keep working: ops reviewed, a fresh
+        # principal-engineer run signed the decider line, no ops VERDICT comment.
+        task = _task(reviewer="ops", runs=[Run(id=45, profile=PROFILE, summary=GO_SUMMARY)])
+        report = self._evaluate_signers(FakeGitHub(), [], task, ("ops",))
+        assert report.ok and not report.reasons
+
+    def test_no_verdict_from_either_signer_names_both(self):
+        report = self._evaluate_signers(FakeGitHub(), [], _task(reviewer="ops"), ("ops",))
+        assert not report.ok and not report.undecided
+        assert report.evidence[0].startswith("card t_x: signer set = principal-engineer, ops")
+        assert ("card t_x: latest principal-engineer verdict = None" in report.evidence
+                and "card t_x: latest ops verdict = None" in report.evidence)
+        joined = " | ".join(report.reasons)
+        assert "`principal-engineer` or `ops`" in joined
+        assert "recorded reviewer is 'ops'" in joined
+
+    def test_unrecorded_ops_verdict_never_signs(self):
+        # Regression guard for the security boundary: an author tag alone is not a
+        # signer. Without a review_requested record naming ops, the gate keeps the
+        # legacy single-signer refusal byte-for-byte.
+        comments = [Comment("ops", OPS_GO_COMMENT, id=6673)]
+        report = _evaluate_task(FakeGitHub(), comments, _task())
+        assert not report.ok
+        assert report.reasons[0] == (
+            "no `[...] VERDICT: go` line authored by `principal-engineer` on card t_x: "
+            "the reviewer hand-off has not happened, so there is nothing to deploy")
+
+    def test_recorded_reviewer_equal_to_default_keeps_legacy_output(self):
+        # Changelog cards still assigned to principal-engineer must not grow a
+        # signer-set line: main() passes no extra signer, so output is byte-identical.
+        comments = [Comment(PROFILE, f"[{PROFILE}] VERDICT: go", id=6137)]
+        report = _evaluate_task(FakeGitHub(), comments, _task(reviewer=PROFILE))
+        assert report.ok
+        assert report.evidence[0] == (
+            "card t_x: latest principal-engineer verdict = go (source: comment 6137)")
+        assert not any("signer set" in e for e in report.evidence)
+
+
+class TestActualReviewerSignerMain:
+    ARGS = ["--repo", REPO, "--pr", "134", "--task", "t_x", "--repo-dir", "/repo"]
+
+    def _run(self, gh, comments, task, extra_argv=()):
+        return deploy_gate.main(self.ARGS + list(extra_argv), gh=gh,
+                                comments_fn=lambda board, task_id: comments,
+                                task_fn=lambda board, task_id: task,
+                                drift_probe=FakeDrift())
+
+    def test_recorded_reviewer_signs_without_any_flag(self, capsys):
+        # The runbook command verbatim (no --reviewer-profile), ops-reviewed card:
+        # this is exactly the t_5f739470 shape that refused for ~15 h.
+        comments = [Comment("ops", OPS_GO_COMMENT, id=6673)]
+        rc = self._run(FakeGitHub(), comments, _task(reviewer="ops"))
+        assert rc == deploy_gate.EXIT_GO
+        out = capsys.readouterr().out
+        assert "[gate] card t_x: latest ops verdict = go (source: comment 6673)" in out
+        assert "recorded reviewer 'ops'" in out
+
+    def test_explicit_flag_overrides_the_recorded_reviewer(self):
+        # --reviewer-profile stays a full operator override: naming the default
+        # profile here EXCLUDES the recorded ops signer, refusing like pre-fix bytes.
+        comments = [Comment("ops", OPS_GO_COMMENT, id=6673)]
+        rc = self._run(FakeGitHub(), comments, _task(reviewer="ops"),
+                       ["--reviewer-profile", PROFILE])
+        assert rc == deploy_gate.EXIT_REFUSED
+
+    def test_default_profile_signs_with_a_recorded_other_reviewer(self, capsys):
+        comments = [Comment(PROFILE, f"[{PROFILE}] VERDICT: go", id=6137)]
+        rc = self._run(FakeGitHub(), comments, _task(reviewer="ops"))
+        assert rc == deploy_gate.EXIT_GO
+        assert "(source: comment 6137)" in capsys.readouterr().out
+
+
+class TestRecordedReviewerBoardRead:
+    """``_board_task_verdicts`` must surface the hand-off record.
+
+    These legs run against a scratch board in a hermetic temp home (the module's
+    offline rule holds: no network, no live board file).
+    """
+
+    def _handoff_event(self, conn, task_id, payload_json, event_id):
+        # Far-future created_at: list_events orders by created_at ASC, and the
+        # real hand-off in these tests carries "now" — the synthetic record must
+        # be unambiguously the NEWEST review_requested event.
+        conn.execute(
+            "INSERT INTO task_events (task_id, kind, payload, created_at) "
+            "VALUES (?, 'review_requested', ?, ?)",
+            (task_id, payload_json, 1799999999 + event_id),
+        )
+        conn.commit()
+
+    def _review_handoff(self, conn, tid, reviewer):
+        # The deliverable gate governs real hand-offs (it reads the card, not the
+        # gate under test); satisfy it the documented way, then hand off.
+        kb.add_comment(conn, tid, "fixture", "deliverable: none")
+        assert kb.request_review(conn, tid, reviewer=reviewer)
+
+    def test_request_review_record_is_surfaced(self, kanban_home):
+        conn = kbc.connect()
+        tid = kb.create_task(conn, title="Changelog entry: t_x", assignee="code-monkey")
+        self._review_handoff(conn, tid, "ops")
+        assert deploy_gate._board_task_verdicts(None, tid).recorded_reviewer == "ops"
+
+    def test_no_handoff_reads_none(self, kanban_home):
+        conn = kbc.connect()
+        tid = kb.create_task(conn, title="plain card", assignee="code-monkey")
+        assert deploy_gate._board_task_verdicts(None, tid).recorded_reviewer is None
+
+    def test_latest_handoff_wins(self, kanban_home):
+        conn = kbc.connect()
+        tid = kb.create_task(conn, title="re-reviewed card", assignee="code-monkey")
+        self._review_handoff(conn, tid, "ops")
+        self._handoff_event(conn, tid, json.dumps({"reviewer": PROFILE}), 2)
+        assert deploy_gate._board_task_verdicts(None, tid).recorded_reviewer == PROFILE
+
+    def test_malformed_latest_payload_reads_none(self, kanban_home):
+        # A broken newest record falls back to the legacy single signer — the gate
+        # never digs an older hand-off out of the pile to widen the signer set.
+        conn = kbc.connect()
+        tid = kb.create_task(conn, title="broken record", assignee="code-monkey")
+        self._handoff_event(conn, tid, json.dumps({"reviewer": 42}), 1)
+        assert deploy_gate._board_task_verdicts(None, tid).recorded_reviewer is None
+
+    def test_blank_reviewer_reads_none(self, kanban_home):
+        conn = kbc.connect()
+        tid = kb.create_task(conn, title="blank record", assignee="code-monkey")
+        self._handoff_event(conn, tid, json.dumps({"reviewer": "  "}), 1)
+        assert deploy_gate._board_task_verdicts(None, tid).recorded_reviewer is None
 
 
 # --- MainDriftProbe: the merge-time git ancestry probe (card t_a4978d29) ------------------
