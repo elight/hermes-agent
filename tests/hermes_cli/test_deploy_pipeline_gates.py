@@ -543,16 +543,18 @@ def _comments(*verdicts):
 def _pin_no_ci_config(monkeypatch):
     """The no-CI list is a config read; pin it module-wide so no test in this
     file can silently follow the developer's (or the fleet's post-t_7c616cfd)
-    ``~/.hermes/config.yaml``. Tests that want a no-CI repo say so explicitly."""
-    import hermes_cli.config as cfgmod
+    base-home ``config.yaml``. t_92a20bb1 resolves the block at the base home
+    through the config document reader, so that is the pinned seam. Tests that
+    want a no-CI repo say so explicitly."""
+    import hermes_cli.config_backend as backend
 
-    monkeypatch.setattr(cfgmod, "load_config", lambda *a, **k: {})
+    monkeypatch.setattr(backend, "read_config_doc_readonly", lambda path: {})
 
 
 def _set_no_ci(monkeypatch, *repos):
-    import hermes_cli.config as cfgmod
+    import hermes_cli.config_backend as backend
 
-    monkeypatch.setattr(cfgmod, "load_config", lambda *a, **k: {
+    monkeypatch.setattr(backend, "read_config_doc_readonly", lambda path: {
         "kanban": {"pr_hold": {"no_ci_repos": list(repos)}}})
 
 
