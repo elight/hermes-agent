@@ -2744,6 +2744,7 @@ export interface ProjectsTreeResult {
   projects: ProjectTreeNode[]
   active_id?: string | null
   scoped_session_ids?: string[]
+  degraded?: string | null
 }
 /** ``project_tree._project_node`` — explicit, auto (git root) or the synthetic Home bucket. */
 export interface ProjectTreeNode {

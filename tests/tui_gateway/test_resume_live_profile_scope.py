@@ -14,6 +14,7 @@ A's runtime — the turn then ran with A's persona and wrote A's memory
 
 from __future__ import annotations
 
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -74,7 +75,9 @@ def _resume(**params):
 
 
 def _register_live(sid: str, profile_home) -> dict:
-    record = {"session_key": "s1", "history": [], "last_active": 0.0}
+    # The fast path rebinds the transport under history_lock (t_7c11d475 lever B); a real live
+    # session always carries it.
+    record = {"session_key": "s1", "history": [], "last_active": 0.0, "history_lock": threading.Lock()}
     if profile_home is not None:
         record["profile_home"] = str(profile_home)
     with server._sessions_lock:
