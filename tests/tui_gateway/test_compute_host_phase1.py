@@ -4,6 +4,7 @@ import os
 import sys
 import threading
 import time
+import types
 
 
 from tui_gateway import compute_host, server
@@ -12,6 +13,33 @@ from tui_gateway.host_supervisor import (
     HostSupervisor,
     append_log_record,
 )
+import pytest
+
+
+def _time_shim(**swaps):
+    """The ``time`` namespace with only the named attributes swapped; every
+    other attribute stays the real thing.
+
+    Install this on the module under test — here ``tui_gateway.compute_host``
+    — never on the SHARED ``time`` module (t_121ee3f4, the shared-module
+    family): ``setattr(compute_host.time, "sleep", fake)`` wrote the shared
+    module, so every unrelated sleeper (background pollers, test helpers) got
+    the fake for the window's duration. ``compute_host`` bodies resolve
+    ``time`` in their own globals, so the namespace shim covers exactly the
+    call sites the old hijack did.
+    """
+    return types.SimpleNamespace(**{**vars(time), **swaps})
+
+
+@pytest.fixture(autouse=True)
+def _telemetry_off(monkeypatch):
+    """Hermetic telemetry knob: the deployed gateway env exports
+    HERMES_PERF_TELEMETRY=1 and every kanban worker shell inherits it, so
+    "offline" must be a fixture guarantee, not runner luck (t_b38f0229 pin).
+    """
+    import perf_telemetry
+
+    monkeypatch.setattr(perf_telemetry, "ENABLED", False)
 
 
 def _json_lines(out: io.StringIO) -> list[dict]:
@@ -321,13 +349,16 @@ def test_shutdown_drain_sleep_never_overshoots_the_reserve(monkeypatch):
 
     slept: list[float] = []
     clock = [100.0]
-    monkeypatch.setattr(compute_host.time, "monotonic", lambda: clock[0])
 
     def _recording_sleep(seconds: float) -> None:
         slept.append(seconds)
         clock[0] += seconds
 
-    monkeypatch.setattr(compute_host.time, "sleep", _recording_sleep)
+    monkeypatch.setattr(
+        compute_host,
+        "time",
+        _time_shim(monotonic=lambda: clock[0], sleep=_recording_sleep),
+    )
 
     host = ComputeHost(stdout=io.StringIO(), heartbeat_secs=0)
     release = threading.Event()

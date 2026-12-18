@@ -10,6 +10,9 @@ where the house is deliberately better than upstream. This step decides, mechani
   at-risk path WITH its ledger intent line, so the reviewer reads WHY before approving;
 * drift either way fails: a ``# house:`` marker with no ledger entry, or a ledger entry
   whose marker disappeared (both mean the guard no longer describes the tree);
+* a ``house-deleted`` ledger entry whose path is tracked again fails the build, naming
+  the path, card, file count, and intent (card t_f19ab9cf: the fork deleted GitHub
+  Actions; a merge that resurrects them must die here, not in review);
 * ``--pre-merge REF`` answers the updater's question — may REF merge unreviewed? Exit 0
   yes, exit 3 no (a distinct code so the updater never confuses "no" with "broken").
 
@@ -39,7 +42,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from hermes_cli import pr_pipeline
+# ``pr_pipeline`` (GitHub PR records) is imported lazily inside the --ci path only:
+# --drift/--list/--pre-merge are the OFFLINE modes — scripts/check runs --drift on every
+# judged tree, including minimal fixture trees that carry no network machinery at all
+# (card t_8234ba65 re-homed the drift leg from the retired CI step into scripts/check).
 from hermes_cli import upstream_divergence as ud
 
 
@@ -81,8 +87,18 @@ def main(argv: list[str] | None = None) -> int:
         for problem in problems:
             print(f"  - {problem}")
         return 1
+    try:
+        deleted = ud.deleted_path_problems(ledger, root)
+    except ud.LedgerError as exc:
+        print(f"✗ deleted-path guard cannot run: {exc}")
+        return 1
+    if deleted:
+        print("✗ house-deleted paths are back in the tracked tree:")
+        for problem in deleted:
+            print(f"  - {problem}")
+        return 1
     if args.drift:
-        print(f"✓ drift: {len(ledger)} ledger entries, all marked")
+        print(f"✓ drift: {len(ledger)} ledger entries, all marked or house-deleted-clean")
         return 0
     return _ci(root, args, ledger)
 
@@ -105,6 +121,7 @@ def _premerge(root: Path, args: argparse.Namespace) -> int:
 
 def _ci(root: Path, args: argparse.Namespace, ledger: list[ud.Entry]) -> int:
     """Gate the current PR: blast radius against the ledger, annotation, risk printout."""
+    from hermes_cli import pr_pipeline  # lazy: only --ci reads GitHub (offline modes import no network machinery)
     try:
         repo = pr_pipeline.resolve_repo(args.repo, cwd=str(root))
         sha = pr_pipeline.commit_sha(args.sha, cwd=str(root))
@@ -120,6 +137,17 @@ def _ci(root: Path, args: argparse.Namespace, ledger: list[ud.Entry]) -> int:
     if not base_sha:
         print("✗ divergence gate: PR record carries no base sha — cannot measure the diff")
         return 1
+    # The CI clone has the PR ref and its history, not main's newer tip (card
+    # t_97702c9c): fetch the base first, or every behind-main branch dies at the
+    # diff with `Invalid revision range` before this gate states a verdict.
+    try:
+        ud.ensure_revision(root, base_sha)
+    except ud.LedgerError as exc:
+        print(f"✗ divergence gate: {exc}")
+        return 1
+    note = ud.base_position_note(root, base_sha, sha)
+    if note:
+        print(note)
     try:
         touched = ud.pr_changed_files(root, base_sha, sha)
     except ud.LedgerError as exc:
@@ -148,6 +176,7 @@ def _find_pr(root: Path, repo: str, pr_number: int | None, sha: str) -> dict | N
     included, which are exactly the fields this gate decides on. A lookup that fails
     raises (PipelineError): fail closed, like every other ship gate.
     """
+    from hermes_cli import pr_pipeline  # lazy: --ci path only (see import note at the top)
     gh = pr_pipeline.GitHub()
     if pr_number is not None:
         return gh.pull_request(repo, pr_number)
