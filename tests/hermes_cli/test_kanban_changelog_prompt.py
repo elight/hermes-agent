@@ -17,7 +17,7 @@ import pytest
 
 import hermes_cli.kanban_db as kb
 import hermes_cli.reviewer_roles as rr
-from hermes_cli.kanban_db.changelog_prompt import _normalize_settings
+from hermes_cli.kanban_db.changelog_prompt import _normalize_settings, _pr_citations
 from hermes_cli.kanban_db_connect import connect as kbc_connect
 
 PR_A = "https://github.com/elight/hermes-agent/pull/901"
@@ -327,6 +327,138 @@ def test_closing_the_lead_card_promotes_the_next(conn, seat_on):
     assert statuses[second["id"]] == "ready"
     # Recursion guard holds even while the lane promotes: no third card.
     assert len(_prompt_cards(conn)) == 2
+
+
+# ------------------------------------------------------- coverage dedup (t_087f5bd9)
+#
+# One shipped PR often closes through several cards (review, deploy/merge,
+# verdict mirror). Measured 2026-12-14: reconciler PR #81 closed through
+# three cards and the seam fired THREE changelog cards; only the first
+# carried content, the seat closed the rest with no-entry rulings. Now the
+# PR citations a card carries (body/comments/run metadata) are its coverage
+# key: an overlap with an existing non-archived changelog card annotates
+# that card instead of minting a duplicate entry ask.
+
+RECON_URL = "https://github.com/elight/hermes-reconciler/pull/81"
+RECON_CITE = "elight/hermes-reconciler#81"
+
+
+def _ship_card(conn, title, *, cite=RECON_CITE, url=RECON_URL, feature=None):
+    """Close a card the way a shipped PR is actually recorded: the full pull
+    URL in the completion metadata, the ``owner/repo#n`` shorthand cited in
+    a comment (house convention posts the URL as a comment too)."""
+    tid = _feature_card(conn, title, feature)
+    kb.add_comment(conn, tid, "builder", f"shipped via {cite} ({url})")
+    _implement_and_complete(conn, tid, pr=url, merge=SHA_A)
+    return tid
+
+
+def _coverage_notes(conn, pid):
+    return [
+        row["body"] for row in conn.execute(
+            "SELECT body FROM task_comments WHERE task_id = ? AND author = ? ORDER BY id",
+            (pid, CREATOR),
+        )
+    ]
+
+
+def test_three_closers_of_one_shipped_pr_fire_one_card(conn, seat_on):
+    """The measured incident: three closers citing elight/hermes-reconciler#81
+    -> exactly ONE changelog card; closers 2 and 3 comment on it instead."""
+    first = _ship_card(conn, "Review: Matrix sender fence")
+    prompts = _prompt_cards(conn)
+    assert len(prompts) == 1
+    pid = prompts[0]["id"]
+    assert "changelog_prompt_fired" in _event_kinds(conn, first)
+    assert "changelog_prompt_covered" not in _event_kinds(conn, first)
+
+    second = _ship_card(conn, "Deploy/merge: Matrix sender fence")
+    third = _ship_card(conn, "Verdict mirror: Matrix sender fence")
+
+    # One shipped PR -> one changelog card, still exactly the first one.
+    assert [row["id"] for row in _prompt_cards(conn)] == [pid]
+    notes = _coverage_notes(conn, pid)
+    assert len(notes) == 2
+    for note, tid in zip(notes, (second, third)):
+        assert tid in note
+        assert RECON_CITE in note            # names the PR that overlaps
+        assert "also rides" in note
+        assert "seat decides if it adds anything" in note
+        payload = _event_payload(conn, tid, "changelog_prompt_covered")
+        assert payload is not None
+        assert payload["covered_by"] == pid
+        assert payload["overlap"] == [RECON_CITE]
+
+    # Reopen + re-complete the covered card: the note guard holds, no stack.
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status = 'ready' WHERE id = ?", (second,))
+    rerun = kb.claim_task(conn, second, claimer="builder:2")
+    assert rerun is not None
+    assert kb.complete_task(
+        conn, second, summary="re-shipped", metadata={"published_pr": RECON_URL,
+        "merge_commit": SHA_A}, expected_run_id=rerun.current_run_id,
+    ) is True
+    assert [row["id"] for row in _prompt_cards(conn)] == [pid]
+    assert len(_coverage_notes(conn, pid)) == 2
+
+
+def test_done_covering_card_still_absorbs_later_members(conn, seat_on):
+    """The rule is non-archived, ANY status: the seat already shipped the
+    entry and closed its card — a later member of the same PR comments on
+    that done card instead of opening one the seat would only close."""
+    _ship_card(conn, "Review: Matrix sender fence")
+    pid = _prompt_cards(conn)[0]["id"]
+    run = kb.claim_task(conn, pid, claimer="principal-engineer:1")
+    assert run is not None
+    assert kb.complete_task(
+        conn, pid, summary="entry committed",
+        metadata={"published_pr": "https://github.com/elight/hermes-agent/pull/909"},
+        expected_run_id=run.current_run_id,
+    ) is True
+    _ship_card(conn, "Deploy/merge: Matrix sender fence")
+    assert [row["id"] for row in _prompt_cards(conn)] == [pid]
+    notes = _coverage_notes(conn, pid)
+    assert len(notes) == 1 and "also rides" in notes[0]
+
+
+def test_archived_covering_card_does_not_absorb(conn, seat_on):
+    """Archived means the board threw the entry ask away — coverage does not
+    survive archiving, so the same PR's next closure files a fresh card."""
+    _ship_card(conn, "Review: Matrix sender fence")
+    pid = _prompt_cards(conn)[0]["id"]
+    assert kb.archive_task(conn, pid) is True
+    _ship_card(conn, "Deploy/merge: Matrix sender fence")
+    live = [row for row in _prompt_cards(conn) if row["status"] != "archived"]
+    assert len(live) == 1
+    assert live[0]["id"] != pid
+
+
+def test_closer_citing_no_covered_pr_still_fires(conn, seat_on):
+    """Rule 3: only ALREADY-covered content is suppressed. A card whose PR
+    nobody has covered — no citation comment of its own, the pull URL lives
+    only in the published_pr metadata — still files its own entry ask, so
+    single-changelog-card features keep working."""
+    _ship_card(conn, "Review: Matrix sender fence")  # covers reconciler#81
+    other = _feature_card(conn, "Fix the flake")     # cites nothing itself
+    _implement_and_complete(conn, other, pr=PR_B, merge=SHA_B)
+    prompts = _prompt_cards(conn)
+    assert len(prompts) == 2
+    assert f"single-card feature {other}" in prompts[1]["body"]
+    assert "changelog_prompt_fired" in _event_kinds(conn, other)
+    assert "changelog_prompt_covered" not in _event_kinds(conn, other)
+
+
+def test_citations_normalise_shorthand_and_url(conn):
+    """Coverage keys fold case and spelling: ``Elight/Hermes-Reconciler#81``
+    and the pull URL are ONE key; a bare ``#12``, a version, and a
+    zero-padded ``x/y#007`` are not PR citations."""
+    tid = kb.create_task(
+        conn, title="Cites", assignee="b",
+        body="Rides Elight/Hermes-Reconciler#81 and "
+             "https://github.com/elight/hermes-reconciler/pull/81/files; "
+             "not #12, not v1.0.0, not x/y#007",
+    )
+    assert _pr_citations(conn, tid) == {"elight/hermes-reconciler#81"}
 
 
 # ----------------------------------------------------------------- config
