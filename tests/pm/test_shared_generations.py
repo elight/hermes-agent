@@ -81,7 +81,11 @@ def fake_build(monkeypatch):
         cwd = Path(cwd)
         calls["validate"].append(str(cwd))
         if (cwd / ".fail-validate").exists():
-            raise RuntimeError("startup validation failed: probe refused")
+            # The exception the REAL validate_environment raises on rc != 0 (pm/recovery.py);
+            # a generic RuntimeError here once hid behind a blind `except Exception`, which
+            # round-3 review narrowed to corruption-shaped classes only.
+            from pm.package import InstallError
+            raise InstallError("venv", "startup validation failed: probe refused")
 
     monkeypatch.setattr("pm.environment.managed_environment", fake_managed_environment)
     monkeypatch.setattr("pm.workspace.lock_and_sync", fake_lock_and_sync)

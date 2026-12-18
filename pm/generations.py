@@ -59,6 +59,7 @@ def shared_generations_enabled() -> bool:
     try:
         return cfg_get(load_config_readonly(), "worktrees", "shared_dependency_generations",
                        default=False) is True
+    # health: allow BLE001 -- fail-closed config read: any config surprise selects a private build
     except Exception:
         return False
 

@@ -634,7 +634,12 @@ class Venv(StatePackage):
                 raise InstallError(self.name, "published shared generation is incomplete")
             validate_environment(venv_command(project, candidate, ("-I",)),
                                  env=source_build_environment(project), cwd=resolved_lock.parent)
-        except Exception as exc:
+        except (OSError, InstallError, subprocess.SubprocessError) as exc:
+            # Corruption-shaped failures only: an unreadable/missing interpreter (OSError),
+            # an incomplete tree or a failed probe (InstallError), a probe timeout
+            # (subprocess.SubprocessError). Any other exception is a bug in this probe and
+            # must crash loudly -- never be mistaken for a corrupt generation and wipe
+            # shared bytes another checkout may select.
             LOG.warning("shared dependency generation %s failed its probe (%s)", generation.name[:16], exc)
             from hermes_cli.runtime_state import leases_held
             from pm.generations import selected_pool_environments
