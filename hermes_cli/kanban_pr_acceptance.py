@@ -23,8 +23,16 @@ _PR = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([
 def validate_contract(value: str | None) -> str:
     if value is None or value == "local-only":
         return "local-only"
+    # ``pr-merged``: the PR itself is the deliverable and ops merges it on the
+    # decider's VERDICT: go (docs/ops/deploy-runbook.md). Completion is gated
+    # on the PR's mergedAt being non-null — an unmerged named PR can never
+    # close the card, no matter how green the prose reads.
+    if value == "pr-merged":
+        return "pr-merged"
     if not isinstance(value, str) or not (_REPO.fullmatch(value) or _PR.fullmatch(value)):
-        raise ValueError("completion_contract must be local-only, OWNER/REPO, or an exact GitHub PR URL")
+        raise ValueError(
+            "completion_contract must be local-only, pr-merged, OWNER/REPO, "
+            "or an exact GitHub PR URL")
     return value
 
 
@@ -48,6 +56,10 @@ def _api(endpoint: str, *, query: str | None = None, paginate: bool = False,
             raise _GateAuthError(f"HTTP {denied[1]} on {endpoint.split('?')[0]}") from None
         if exc.returncode == 4:  # gh's authentication-required exit: this profile has no login
             raise _GateAuthError(f"gh has no login for {endpoint.split('?')[0]}") from None
+        if _GRAPHQL_SYNTAX_ERROR.search(exc.stderr or ""):
+            # GitHub refused the query text itself. Static message only: never
+            # propagate gh stderr into a persisted receipt.
+            raise _GateQueryError("GraphQL query rejected as a syntax error") from None
         raise
     value = json.loads(result.stdout)
     if isinstance(value, dict) and value.get("errors"):
@@ -59,6 +71,23 @@ class _GateAuthError(RuntimeError):
     """gh was refused at HTTP 401/403/404 (or GraphQL returned no repository):
     this profile's login cannot see the repo — an identity problem to fix, not
     an infrastructure blip to retry."""
+
+
+class _GateQueryError(RuntimeError):
+    """GitHub refused our own query text at parse time (GraphQL syntax error).
+    The defect is in this module's query builder — re-authenticating gh or
+    waiting for the API changes nothing, and telling the next agent to
+    "check gh authentication" sends them down a dead end (t_3c111494,
+    durable receipt event #67887)."""
+
+
+# gh prints the GraphQL parser's refusal as ``gh: <message>`` on stderr: the
+# offending token (``actual: RCURLY ("}")``) plus an ``[line, column]``
+# location — captured verbatim from ``gh api graphql`` 2026-12-09 against the
+# five-brace regression. Validation refusals carry a parser ``Syntax error``
+# header. None of these signatures appear on network blips or auth refusals.
+_GRAPHQL_SYNTAX_ERROR = re.compile(
+    r'Syntax error|actual: [A-Z]+ \("|at \[\d+, \d+\]')
 
 
 # Every key gh can read a login from, github.com and GitHub Enterprise alike. All of them are
@@ -135,6 +164,65 @@ def _assignee_profile_home(assignee: str | None) -> str | None:
         raise _GateAuthError(f"assignee profile {assignee!r} cannot be resolved") from None
 
 
+def _pr_merged_query(owner: str, name: str, number: int) -> str:
+    """The ``pr-merged`` GraphQL query: merge facts only, four opening braces
+    and four closing (mergeCommit, pullRequest, repository, query). A fifth
+    closing brace is a parse error at column len(query) that GitHub refuses
+    wholesale — the whole arm then classified `infra` for two days while
+    every suite stayed green (t_3c111494). Pinned by the exact-literal test
+    and by the validating stub-gh transport test in
+    tests/hermes_cli/test_kanban_pr_acceptance.py."""
+    return ("{repository(owner:" + json.dumps(owner) + ",name:" + json.dumps(name)
+            + "){pullRequest(number:" + str(number)
+            + "){state mergedAt mergeCommit{oid}}}}")
+
+
+def _collect_pr_merged(receipt: dict, published_pr: str | None, profile_home: str | None) -> dict:
+    """``pr-merged`` contract arm — kept separate so ``collect_acceptance``
+    stays inside the complexity cap. Merged-PR gate: fetch only merge facts,
+    never the check suite — deploy_gate already gated CI at head before ops
+    merged, and this gate's whole job is that mergedAt is non-null.
+    """
+    match = _PR.fullmatch(published_pr or "")
+    if not match:
+        receipt["detail"] = (
+            "pr-merged cards name their PR: pass metadata.published_pr "
+            "(the exact https://github.com/OWNER/REPO/pull/N URL that shipped)."
+        )
+        return receipt
+    repo, number = match[1], int(match[2])
+    receipt["pr_url"] = published_pr
+    owner, name = repo.split("/")
+    query = _pr_merged_query(owner, name, number)
+    repository = _api("graphql", query=query, profile_home=profile_home)["data"]["repository"]
+    pr = (repository or {}).get("pullRequest")
+    if pr is None:  # a PR under a repo the login cannot read resolves to null too
+        raise _GateAuthError(f"GraphQL returned no pull request for {repo}#{number}")
+    receipt["pr_state"] = pr["state"]
+    receipt["merged_at"] = pr.get("mergedAt")
+    receipt["merge_commit"] = (pr.get("mergeCommit") or {}).get("oid")
+    if pr["state"] == "MERGED" and pr.get("mergedAt"):
+        receipt["ok"] = True
+        receipt["classification"] = "merged"
+        receipt["recovery"] = ""
+    elif pr["state"] == "CLOSED":
+        receipt["classification"] = "closed"
+        receipt["detail"] = f"PR {published_pr} was closed without merging."
+        receipt["recovery"] = (
+            "The deliverable did not land — do not complete. Reopen the PR or "
+            "hand the card back for rework."
+        )
+    else:
+        receipt["classification"] = "unmerged"
+        receipt["detail"] = f"PR {published_pr} is state {pr['state']} with mergedAt null."
+        receipt["recovery"] = (
+            "Merge it first: run the deploy gate (python -m hermes_cli.deploy_gate) "
+            "and merge only on its GO, then retry completion. This card is gated "
+            "on mergedAt by its pr-merged completion contract."
+        )
+    return receipt
+
+
 def collect_acceptance(contract: str, published_pr: str | None,
                        assignee: str | None = None) -> dict:
     receipt = {"ok": False, "classification": "missing", "head_sha": None,
@@ -143,6 +231,8 @@ def collect_acceptance(contract: str, published_pr: str | None,
                            "Use kanban_block if human input is needed; receipts remain on the task event log."}
     try:
         profile_home = _assignee_profile_home(assignee)
+        if contract == "pr-merged":
+            return _collect_pr_merged(receipt, published_pr, profile_home)
         declared = _PR.fullmatch(contract)
         url = contract if declared else published_pr
         match = _PR.fullmatch(url or "")
@@ -218,6 +308,21 @@ def collect_acceptance(contract: str, published_pr: str | None,
         receipt.update(classification="auth",
                        detail=f"GitHub refused the acceptance read ({exc}) as {login}; "
                               "fix that profile's GitHub credentials/access to the repository, then retry completion.")
+        return receipt
+    except _GateQueryError:
+        # The gate's own query text is malformed: a defect in this module, not
+        # a credential or availability problem. Fail closed with an honest
+        # diagnosis — the old `infra`/"check gh authentication" advice sent
+        # workers chasing a login that was fine (t_3c111494 event #67887).
+        receipt.update(classification="bad_query",
+                       detail="The acceptance gate sent GitHub a malformed GraphQL query. "
+                              "This is a defect in hermes_cli/kanban_pr_acceptance.py's query "
+                              "builder — gh authentication and GitHub availability are fine.")
+        receipt["recovery"] = (
+            "Do not retry completion and do not touch gh credentials; the receipt cannot "
+            "change. kanban_block this card and file a defect card against "
+            "hermes_cli/kanban_pr_acceptance.py (classification bad_query) so the query "
+            "builder is fixed and deployed; receipts remain on the task event log.")
         return receipt
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, IndexError):
         # Never persist gh stderr (credentials/host details); the failed phase is actionable.

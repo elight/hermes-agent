@@ -164,6 +164,10 @@ def _run_completion(tmp_path: Path, mode: str, *, sqlite: str | None = None) -> 
                      XDG_CONFIG_HOME=str(cell / "home/.config"), XDG_CACHE_HOME=str(cell / "home/.cache"),
                      XDG_STATE_HOME=str(cell / "home/.local/state"),
                      HERMES_GATEWAY_LOCK_DIR=str(cell / "home/.local/state/hermes/gateway-locks"))
+    # The child runs the cell's source tree on this interpreter on purpose — that is the
+    # documented opt-out of the owning-install retarget (see owning_install_root): the tree
+    # under test goes on PYTHONPATH, so the venv's owner cannot hijack the CLI under test.
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, [env.get("PYTHONPATH", ""), str(cell / "source")]))
     if sqlite is not None:
         payload = json.dumps({"base_prefix": sys.base_prefix, "executable": sys.executable,
                               "python_version": list(sys.version_info[:3]),
@@ -339,6 +343,9 @@ def test_zip_update_never_replays_a_refused_resume_after_the_commit_point(tmp_pa
                      HERMES_RUNTIME_DIR=str(tmp_path / "store"), PYTHONDONTWRITEBYTECODE="1",
                      XDG_CONFIG_HOME=str(cell / "home/.config"), XDG_CACHE_HOME=str(cell / "home/.cache"),
                      XDG_STATE_HOME=str(cell / "home/.local/state"))
+    # Same documented wrapper opt-out as _run_completion: the cell is the tree under update, and
+    # the driver imports the product from ROOT (sys.path.insert(0) at child start) either way.
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, (env.get("PYTHONPATH"), str(cell / "source"))))
     driver = tmp_path / "zip_parent.py"
     driver.write_text(_ZIP_PARENT, encoding="utf-8")
     done = subprocess.run([sys.executable, "-B", str(driver), str(ROOT), str(cell)],

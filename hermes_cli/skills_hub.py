@@ -16,6 +16,7 @@ from rich.table import Table
 
 # tools.skills_hub / tools.skills_guard are imported inside functions (cycles + startup cost).
 from hermes_constants import display_hermes_home
+from hermes_cli.config_home import HomeInitializationError
 
 _console = Console()
 
@@ -1659,7 +1660,15 @@ def skills_command(args) -> Optional[int]:
     # Desktop Hub reads the spawned action's exit code to decide whether to toast, so an exit-0
     # failure renders as "the button did nothing" while the reason sits unread in the action log.
     # Returned, not sys.exit()-ed: `hermes` turns a handler's int into the exit code.
-    return 1 if handler(args) is False else None
+    try:
+        failed = handler(args) is False
+    except (FileNotFoundError, HomeInitializationError) as exc:
+        # Home-posture refusals from guarded directory creation (poisoned profiles container,
+        # deleted named profile) are reported on one line with their repair guidance instead of
+        # trace-backed; the exit code matches the handler-False contract.
+        _console.print(f"[red]{exc}[/red]\n")
+        return 1
+    return 1 if failed else None
 
 
 # --- Slash command entry point (/skills in chat) ---

@@ -47,12 +47,15 @@ async def test_standalone_edits_commit_with_owner_guards(tmp_path, monkeypatch):
             assert first.json()['revision'] == 1
             assert (await client.patch('/api/sessions/edit-me', json=body)).json() == first.json()
             stale = await client.patch('/api/sessions/edit-me', json=body | {'request_id': 'r2', 'title': 'Stale'})
-            assert (stale.status_code, stale.json()['detail']) == (409, 'revision_conflict')
+            # t_4b7c3a01: the sidebar family is exempt from the revision fence — a stale rename
+            # commits last-write-wins instead of conflicting.
+            assert stale.status_code == 200, stale.text
+            assert stale.json()['revision'] == 2
             busy = await client.delete('/api/sessions/busy', params={
                 'request_id': 'd0', 'expected_revision': 0, 'expected_generation': 0})
             assert (busy.status_code, busy.json()['detail']) == (409, 'session_busy')
             gone = await client.delete('/api/sessions/edit-me', params={
-                'request_id': 'd1', 'expected_revision': 1, 'expected_generation': 0})
+                'request_id': 'd1', 'expected_revision': 2, 'expected_generation': 0})
             assert gone.status_code == 200, gone.text
             assert gone.json()['deleted_ids'] == ['edit-me']
         assert session_row(store, 'edit-me') is None

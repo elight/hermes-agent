@@ -1017,14 +1017,28 @@ class GatewayAgentCacheMixin:
         from gateway.run import _AGENT_CACHE_IDLE_TTL_SECS
         return self._agent_cache_bounds().idle_ttl_secs or _AGENT_CACHE_IDLE_TTL_SECS
 
+    def _live_work_cache_keys(self) -> set:
+        """Session identifiers holding live owner work (managed workers, spawning managed turns,
+        executing claims) — the same liveness the drain counts (``session_runtime_workers``). The
+        pressure sweep and the LRU cap must not shed these sessions' cache entries just because their
+        cached agent looks idle: the turn runs in another process and its owner-side cache is what
+        its settlement writes through (t_a2028186). A registry read that ever fails reads as nothing
+        pinned — the valve staying open is safer than a cache that never evicts."""
+        from gateway.session_runtime_workers import live_work_cache_keys
+        try:
+            return live_work_cache_keys(self)
+        except Exception:  # health: allow BLE001 — a failed pin read must not wedge the memory valve
+            return set()
+
     def _sweep_agent_cache_under_pressure(self) -> int:
         """Shed cached transcripts once the gateway heap nears its budget; returns count evicted.
 
         The LRU cap counts entries and the idle sweep counts seconds; neither knows one cached agent
         pins a full ``_session_messages`` transcript (tens of MB), so RSS climbs until the cgroup
         throttles. Above the anonymous-RSS budget this soft-evicts LRU agents (transcript rebuilt
-        from the persisted session next turn). Never touched: agents mid-turn, the most recently
-        used sessions, and transcripts not yet on disk.
+        from the persisted session next turn). Never touched: agents mid-turn, sessions with live
+        managed work or an executing claim (t_a2028186), the most recently used sessions, and
+        transcripts not yet on disk.
 
         A gateway serving many chats can hold every warm transcript for the TTL window.
         Pressure eviction bounds that heap before the cgroup throttles and SIGTERM can
@@ -1045,12 +1059,13 @@ class GatewayAgentCacheMixin:
         if rss_mb is None or rss_mb < bounds.memory_high_mb:
             return 0
         running_ids = self._running_agent_ids()
+        pinned = self._live_work_cache_keys()
 
         def _is_live(agent: Any) -> bool:
             return agent is not None and agent is not _AGENT_PENDING_SENTINEL and id(agent) not in running_ids
 
         def _is_evictable(key: str, agent: Any) -> bool:
-            return _is_live(agent) and transcript_persistence_caught_up(agent)
+            return key not in pinned and _is_live(agent) and transcript_persistence_caught_up(agent)
 
         with _lock:
             ordered = [(key, _first_agent(entry)) for key, entry in _cache.items()]
@@ -1110,8 +1125,8 @@ class GatewayAgentCacheMixin:
 
     def _enforce_agent_cache_cap(self) -> None:
         """Evict oldest cached agents past the LRU cap (requires _agent_cache_lock); cleanup on a
-        daemon thread. Mid-turn agents are SKIPPED, so the cache may stay over cap until the next
-        insert."""
+        daemon thread. Mid-turn agents and sessions with live managed work or executing claims are
+        SKIPPED, so the cache may stay over cap until the next insert."""
         _cache = getattr(self, "_agent_cache", None)
         # OrderedDict.popitem(last=False) pops oldest; plain dict lacks the arg so skip enforcement
         # if a test fixture swapped the cache type.
@@ -1124,8 +1139,10 @@ class GatewayAgentCacheMixin:
         # SKIPPED rather than evicting a newer entry — that would penalise a fresh session (no cache
         # history) to protect a long-running one. Cache may stay over cap until the next insert.
         cap = self._agent_cache_cap()
+        pinned = self._live_work_cache_keys()
         candidates = [(key, _tuple_agent(_cache.get(key))) for key in list(_cache.keys())[:max(0, len(_cache) - cap)]]
-        evict_plan = [(key, agent) for key, agent in candidates if agent is None or id(agent) not in running_ids]
+        evict_plan = [(key, agent) for key, agent in candidates
+                      if (agent is None or id(agent) not in running_ids) and key not in pinned]
         for key, _ in evict_plan:
             _cache.pop(key, None)
         remaining_over_cap = len(_cache) - cap
