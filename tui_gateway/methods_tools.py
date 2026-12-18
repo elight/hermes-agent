@@ -373,7 +373,7 @@ def _(rid, params: dict) -> dict:
     from tui_gateway.command_discovery import command_catalog
     scope = _session_home_scope(_sessions.get(params.get("session_id", "")), cwd=_completion_cwd(params),
                                 profile=params.get("profile"))
-    return _ok(rid, command_catalog(load_cfg=_load_cfg, module_loader=_tools_mod, scope=scope))
+    return _ok(rid, command_catalog(load_cfg=_load_cfg, module_loader=_tools_mod, scope=scope, cache=True))
 
 
 @method("cli.exec")
