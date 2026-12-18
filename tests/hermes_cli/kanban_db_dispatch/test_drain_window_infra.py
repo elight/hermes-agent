@@ -13,14 +13,16 @@ decided structurally, and the class splits in two:
 
 * An attempt that never reached its owner (no ``owner_admitted`` receipt) is
   the attach class of t_45b78d06: charged like any crash, paced per card by the
-  respawn guard's ``attach_backoff``, and excluded from the systemic same-error
-  census — a fleet of never-admitted deaths is a host window, not poison that
-  reproduces on any host. It never reaches ``blocker_auth`` either: an
-  admission stamp outranks the auth regex (test_admission_respawn_guard).
+  respawn guard's ``attach_backoff``, and — the t_de9e74d4 contract preserved —
+  subject to the systemic same-error park like any other death. What it can
+  never become is ``blocker_auth``: an admission stamp outranks the auth regex
+  (test_admission_respawn_guard), and the park names a systemic hold a human
+  lifts, not a credentials wall that never clears.
 * A death the OWNER'S LEDGER proves the host ended — an ``interrupted``
   admission settle behind rc=130 — and a kernel reclaim booking whose receipt
   says the same, are infrastructure (precedent 88a1c1f4b1): recorded, uncounted,
-  breaker untouched, respawn spaced on the shared cooldown.
+  breaker untouched, census-invisible, respawn spaced on the shared cooldown.
+  A restart-wave of these never parks a single card.
 
 These tests pin the receipted shapes at that precedent — and pin that the same
 WORDS without the receipt stay ordinary charged card failures.
@@ -213,11 +215,15 @@ def test_attach_deaths_are_spaced_by_the_backoff_not_the_cooldown(kanban_home, m
         assert kbrg.check_respawn_guard(conn, tid) == "attach_backoff"
 
 
-def test_attach_storm_never_joins_the_systemic_hold(kanban_home):
-    """Three cards die the SAME drain text in one tick. The systemic same-error
-    hold (>= 3 identical fingerprints -> sticky) is for poison that reproduces on
-    any host; a fleet of attempts that never reached an owner is a host window.
-    Every card pays one counted death and stays unblocked."""
+def test_attach_storm_parks_systemically_never_as_auth(kanban_home):
+    """Three cards die the SAME drain text in one tick, none admitted. The systemic
+    same-error hold (>= 3 identical fingerprints -> sticky) is main's, preserved:
+    three cards dying identically IS the "a human should look" shape (t_de9e74d4 —
+    "the systemic park the fix must not weaken"). What this PR changes is the
+    LABEL: each card pays one counted death, and the hold reads as a systemic
+    park, never as the never-clearing credentials wall (the 2026-11-20 incident).
+    The receipted shape below — what an update/drain wave actually books — parks
+    nothing."""
     with kbc.connect() as conn:
         tids = [kb.create_task(conn, title=f"storm-{i}", assignee="a") for i in range(3)]
         for i, tid in enumerate(tids):
@@ -225,8 +231,26 @@ def test_attach_storm_never_joins_the_systemic_hold(kanban_home):
         kbd.detect_crashed_workers(conn)
         for tid in tids:
             task = kb.get_task(conn, tid)
-            assert task.status == "ready", tid
+            assert task.status == "blocked", tid
             assert task.consecutive_failures == 1, tid
+            assert kbrg.check_respawn_guard(conn, tid) != "blocker_auth", \
+                "an admission stamp never becomes a credentials wall (the incident)"
+
+
+def test_receipted_wave_parks_nothing(kanban_home):
+    """The update/drain wave as it really books: three receipted interrupted
+    deaths in one tick. Infrastructure is out of the census by flag, so the
+    systemic hold never fires and the breaker never moves."""
+    with kbc.connect() as conn:
+        tids = [kb.create_task(conn, title=f"wave-{i}", assignee="a") for i in range(3)]
+        for i, tid in enumerate(tids):
+            _receipted_worker(conn, kanban_home.parent / f"owner-w{i}", tid, 70800 + i,
+                              tail="working", rc=130)
+        kbd.detect_crashed_workers(conn)
+        for tid in tids:
+            task = kb.get_task(conn, tid)
+            assert task.status == "ready", tid
+            assert task.consecutive_failures == 0, tid
             assert not conn.execute(
                 "SELECT 1 FROM task_events WHERE task_id=? AND kind='gave_up'",
                 (tid,)).fetchone()

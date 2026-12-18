@@ -237,18 +237,21 @@ def receipt_proves_interrupted_admission(conn, task_id) -> bool:
     return admission is not None and admission[0] == "terminal" and (admission[1] or "") == "interrupted"
 
 
-def record_reclaim_failure(conn, task_id, error, *, failure_limit=None, event_payload_extra=None) -> bool:
+def record_reclaim_failure(conn, task_id, error, *, failure_limit=None, infrastructure=False,
+                           event_payload_extra=None) -> bool:
     """Book a stale-claim reclaim through the dispatcher's breaker recorder (facade's call site).
 
-    Uncounted when the owner's receipt proves an interrupted admission (t_f686a76e: a
-    gateway-restart mark is not the card's fault; the guard's reclaimed-row text branch
-    spaces the retry); counted like any other reclaim otherwise.
+    ``infrastructure`` is the caller's structural proof (``receipt_proves_interrupted_admission``
+    read inside the reclaim txn: the recorder runs after the reclaim CLOSED the run the receipt
+    joins on). Uncounted when set (t_f686a76e: a gateway-restart mark is not the card's fault;
+    the guard's reclaimed-row text branch spaces the retry); counted like any other reclaim
+    otherwise.
     """
     from hermes_cli import kanban_db_dispatch as kbd
     return kbd._record_task_failure(
         conn, task_id, error, outcome="reclaimed", failure_limit=failure_limit,
         release_claim=False, end_run=False,
-        infrastructure=receipt_proves_interrupted_admission(conn, task_id),
+        infrastructure=infrastructure,
         event_payload_extra=event_payload_extra,
     )
 
