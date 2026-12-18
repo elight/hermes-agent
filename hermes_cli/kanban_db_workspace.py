@@ -153,7 +153,41 @@ def _sibling_board_db_files(conn: sqlite3.Connection) -> list[Path]:
     return found
 
 
+def _board_db_holds_tasks(db_file: Path) -> bool:
+    """True only when *db_file* is readable AND carries the kanban schema.
+
+    A freshly-created database file is a normal thing: a 0-byte ``kanban.db``
+    (some path opened it write-mode and never ran a statement) or a database
+    without a ``tasks`` table holds no live tasks, so the shared-workspace
+    scan must SKIP it — not answer "cannot tell". Three such stubs once froze
+    workspace recycling fleet-wide for a month (t_efa01e15): every cleanup on
+    every board deferred because one blank file sat on a sibling shelf.
+    Only a file that cannot be read AT ALL (corrupt header, permission
+    denied) stays fail-closed: the raised ``sqlite3.Error``/``OSError``
+    propagates and the caller defers.
+    """
+    try:
+        size = db_file.stat().st_size
+    except FileNotFoundError:
+        return False  # gone between enumeration and open: holds nothing
+    if size == 0:
+        _kb._log.debug("Skipping empty board db %s in shared-workspace scan (holds no tasks)", db_file)
+        return False
+    conn = sqlite3.connect(db_file.as_uri() + "?mode=ro", uri=True, timeout=1.0)
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks' LIMIT 1"
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        _kb._log.debug("Skipping board db %s without a tasks table in shared-workspace scan (holds no tasks)", db_file)
+    return row is not None
+
+
 def _other_board_uses_path(db_file: Path, task_id: str, key: str) -> bool:
+    if not _board_db_holds_tasks(db_file):
+        return False
     uri = db_file.as_uri() + "?mode=ro"
     other = sqlite3.connect(uri, uri=True, timeout=1.0)
     try:
@@ -359,6 +393,87 @@ def _is_managed_scratch_path(p: Path) -> bool:
     return _managed_scratch_path_info(p)[0]
 
 
+_FULL_CLONE_MAX_DEPTH = 2
+# Bounds on the size measurement: a nested clone of a multi-GB repo must not
+# stall complete_task in an unbounded os.walk (observed 31 s on the fleet's
+# hermes-agent clone). Cut off and report size_mb: null instead.
+_FULL_CLONE_SIZE_MAX_FILES = 20_000
+_FULL_CLONE_SIZE_MAX_SECONDS = 2.0
+
+
+def _dir_size_mb(path: Path) -> Optional[int]:
+    """Size of ``path`` in MB, or ``None`` when the bounded walk cut off."""
+    total = 0
+    files = 0
+    deadline = time.monotonic() + _FULL_CLONE_SIZE_MAX_SECONDS
+    for base, _dirs, names in os.walk(path, onerror=lambda *_: None):
+        for name in names:
+            with contextlib.suppress(OSError):
+                total += os.lstat(os.path.join(base, name)).st_size
+            files += 1
+            if files >= _FULL_CLONE_SIZE_MAX_FILES or time.monotonic() > deadline:
+                return None
+    return total // (1024 * 1024)
+
+
+def _flag_full_clone_in_workspace(
+    conn: sqlite3.Connection, task_id: str, workspace_path: str
+) -> None:
+    """Record a ``workspace_full_clone`` event + card comment when the task
+    workspace holds full git clones (t_bdc80dd8).
+
+    Repo-bound cards get a managed worktree; a nested ``git clone`` — a
+    ``.git`` DIRECTORY whose clone root sits at most ``_FULL_CLONE_MAX_DEPTH``
+    directories below the workspace root — defeats that lifecycle (gigabytes
+    per card, stale bases, worktrees of worktrees). A linked worktree's
+    ``.git`` FILE is the managed shape and is never flagged. The rule,
+    narrowly (t_bdc80dd8 review round 1):
+
+    * Scan only kanban-managed workspace kinds; the caller gates on
+      ``_REMOVABLE_KINDS`` (scratch/worktree). A ``dir`` workspace is the
+      operator's chosen persistent workdir — on this fleet it IS the canonical
+      clone — and flagging that cries wolf on every card.
+    * The workspace root's own ``.git`` is never a candidate: it belongs to
+      the repo the workspace was cut from (worktree pointer, or an inherited
+      default_workdir), not to a stray clone inside the workspace.
+    * The size measurement is bounded; ``size_mb`` is null when cut off.
+
+    Loud, never fatal: the caller's best-effort guard swallows any failure.
+    """
+    root = Path(workspace_path)
+    if not root.is_dir():
+        return
+    candidates: list[Path] = []
+    for depth in range(1, _FULL_CLONE_MAX_DEPTH + 1):
+        candidates.extend(root.glob("/".join(["*"] * depth) + "/.git"))
+    clones = [
+        (dot_git.parent, _dir_size_mb(dot_git.parent))
+        for dot_git in candidates
+        if dot_git.is_dir()  # .git FILE (worktree pointer) or absent: not a clone
+    ]
+    if not clones:
+        return
+    _kb._log.warning(
+        "Task %s workspace %s contains %d full git clone(s)",
+        task_id, root, len(clones),
+    )
+    for clone_root, size_mb in clones:
+        _kb._append_event(
+            conn, task_id, "workspace_full_clone",
+            {"path": str(clone_root), "size_mb": size_mb},
+        )
+    listing = "\n".join(
+        f"- {clone_root} ({'size not measured' if size_mb is None else f'{size_mb} MB'})"
+        for clone_root, size_mb in clones
+    )
+    _kb.add_comment(
+        conn, task_id, "hermes",
+        "workspace_full_clone: this task's workspace holds full git clone(s). "
+        "Repo-bound cards should work in the card's managed worktree; nested "
+        f"clones waste disk and go stale fast:\n{listing}",
+    )
+
+
 def _cleanup_workspace(conn: sqlite3.Connection, task_id: str) -> None:
     """Remove a task's scratch workspace dir and kill its stale tmux session.
     Called from :func:`complete_task` after the transaction commits; best-effort
@@ -371,6 +486,12 @@ def _cleanup_workspace(conn: sqlite3.Connection, task_id: str) -> None:
             return
         kind: Optional[str] = row["workspace_kind"]
         path: Optional[str] = row["workspace_path"]
+        if path and kind in _REMOVABLE_KINDS:
+            # Loud before anything is removed. Kanban-managed kinds only
+            # (scratch/worktree): a ``dir`` workspace is the operator's
+            # persistent workdir — flagging the canonical clone there would
+            # fire on every dir card on this board (t_bdc80dd8 review).
+            _flag_full_clone_in_workspace(conn, task_id, path)
         if kind not in _REMOVABLE_KINDS or not path:
             # Not removable itself, but completing may still unblock a deferred
             # parent scratch cleanup (e.g. a 'dir' child of a scratch parent).
@@ -686,6 +807,39 @@ def _repo_root_for_worktree_target(path: Path) -> Optional[Path]:
         current = current.parent
 
 
+_WORKTREE_BASE_FETCH_TIMEOUT = 20
+
+
+def _worktree_base_ref(repo_root: Path) -> str:
+    """Ref a brand-new card branch is cut from: ``origin/main`` (fetched,
+    bounded), local ``main``, or raise — never the clone's drifting ``HEAD``.
+
+    The canonical clone's ``HEAD`` is routinely a stale feature branch
+    (observed 5754 commits behind on the fleet's hermes-agent clone); cutting
+    from it rode that history into every card branch (t_bdc80dd8). An offline
+    fetch or a missing origin is not fatal — the ref probe below decides —
+    but with no ``main`` anywhere we fail loudly instead of guessing.
+    """
+    try:
+        _git(repo_root, "fetch", "--quiet", "origin", "main",
+             timeout=_WORKTREE_BASE_FETCH_TIMEOUT)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        # Offline / no origin remote / hung fetch. Not fatal: the ref probe
+        # below decides whether a main we already have is usable. _git never
+        # raises on a non-zero exit, so anything caught here is process-level;
+        # a blind catch would let a genuine bug hide (t_bdc80dd8 review).
+        _kb._log.debug("could not fetch origin/main in %s: %s", repo_root, exc)
+    for ref in ("refs/remotes/origin/main", "refs/heads/main"):
+        probe = _git(repo_root, "rev-parse", "--verify", "--quiet", ref, timeout=15)
+        if probe.returncode == 0:
+            return ref
+    head = _git(repo_root, "rev-parse", "--short", "HEAD", timeout=15).stdout.strip()
+    raise RuntimeError(
+        f"cannot base a new card branch in {repo_root}: neither origin/main "
+        f"nor local main exists; refusing to cut from HEAD ({head or 'unborn'})"
+    )
+
+
 def _ensure_git_worktree(repo_root: Path, target: Path, branch_name: str) -> None:
     """Materialize ``target`` as a linked git worktree under ``repo_root``."""
     target = target.expanduser()
@@ -696,7 +850,13 @@ def _ensure_git_worktree(repo_root: Path, target: Path, branch_name: str) -> Non
     if _git_branch_exists(repo_root, branch_name):
         args = ["worktree", "add", str(target), branch_name]
     else:
-        args = ["worktree", "add", "-b", branch_name, str(target), "HEAD"]
+        # New card branch: start from the reviewed mainline, not this clone's
+        # HEAD, which is often a stale feature branch (t_bdc80dd8). --no-track
+        # (review round 1): tracking origin/main would make a bare `git pull`
+        # merge main into the card, and push.default=upstream would push the
+        # card's work straight onto main.
+        base = _worktree_base_ref(repo_root)
+        args = ["worktree", "add", "--no-track", "-b", branch_name, str(target), base]
     result = _git(repo_root, *args, timeout=60)
     if result.returncode != 0:
         stderr = (result.stderr or result.stdout or "").strip()
@@ -836,6 +996,149 @@ def set_workspace_path(conn: sqlite3.Connection, task_id: str, path: Path | str)
 
 def set_branch_name(conn: sqlite3.Connection, task_id: str, branch_name: str) -> None:
     _set_task_column(conn, task_id, "branch_name", str(branch_name))
+
+
+# ---------------------------------------------------------------------------
+# Board-db hygiene / silent-deferral visibility (t_efa01e15)
+# ---------------------------------------------------------------------------
+
+_HYGIENE_LOOKBACK_SECONDS = 7 * 24 * 3600
+
+
+def _board_db_candidates() -> list[tuple[str, Path]]:
+    """``(board_slug, db_file)`` for every kanban DB on this machine: the
+    default board at ``<home>/kanban.db`` and every
+    ``<home>/kanban/boards/<dir>/kanban.db`` — the same raw on-disk layout
+    :func:`_sibling_board_db_files` walks (deliberately lax: a junk dir named
+    ``_archived`` must be inspected, whatever a slug validator thinks of it).
+    """
+    out: list[tuple[str, Path]] = []
+    try:
+        home = _kb.kanban_home()
+    except OSError:
+        return out
+    out.append((_kb.DEFAULT_BOARD, home / "kanban.db"))
+    root = _kb.boards_root()
+    with contextlib.suppress(OSError):
+        if root.is_dir():
+            for child in sorted(root.iterdir(), key=lambda p: p.name.lower()):
+                if child.is_dir():
+                    out.append((child.name, child / "kanban.db"))
+    return out
+
+
+def _classify_board_db(db_file: Path) -> Optional[str]:
+    """None when *db_file* could hold tasks; else why it cannot (junk) or
+    why it is unreadable (fail-closed material — it WILL defer cleanups)."""
+    try:
+        size = db_file.stat().st_size
+    except OSError:
+        return None  # gone — nothing to report
+    if size == 0:
+        return "empty file"
+    conn = None
+    try:
+        conn = sqlite3.connect(db_file.as_uri() + "?mode=ro", uri=True, timeout=1.0)
+        row = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks' LIMIT 1"
+        ).fetchone()
+    except sqlite3.Error as exc:
+        return f"unreadable: {exc}"
+    finally:
+        if conn is not None:
+            conn.close()
+    return None if row is not None else "no tasks table"
+
+
+def _count_unknown_deferrals(db_file: Path, cutoff: int) -> tuple[int, int]:
+    """``(count, last_ts)`` of ``workspace_cleanup_deferred_shared`` events
+    with ``reason == "unknown"`` at or after *cutoff*. Databases without the
+    schema or unreadable contribute nothing — the stub scan already names
+    them separately."""
+    import json
+    conn = None
+    try:
+        conn = sqlite3.connect(db_file.as_uri() + "?mode=ro", uri=True, timeout=1.0)
+        rows = conn.execute(
+            "SELECT created_at, payload FROM task_events "
+            "WHERE kind = ? AND created_at >= ? ORDER BY created_at DESC LIMIT 500",
+            ("workspace_cleanup_deferred_shared", cutoff),
+        ).fetchall()
+    except (OSError, sqlite3.Error):
+        return 0, 0
+    finally:
+        if conn is not None:
+            conn.close()
+    count = 0
+    last_ts = 0
+    for created_at, payload in rows:
+        try:
+            reason = json.loads(payload).get("reason")
+        except (TypeError, ValueError):
+            continue
+        if reason == "unknown":
+            count += 1
+            last_ts = max(last_ts, int(created_at or 0))
+    return count, last_ts
+
+
+def board_db_hygiene_report(*, lookback_seconds: int = _HYGIENE_LOOKBACK_SECONDS) -> dict:
+    """Fleet-visible summary of what poisons the shared-workspace scan.
+
+    A ``"unknown"`` deferral used to be whisper-only (WARNING in
+    ``errors.log``, never retried) — that is how three 0-byte stubs kept every
+    workspace on every machine for a month. This report is the loud version:
+    JSON-safe ``{"stub_board_dbs": [{"path", "why"}], "deferred_unknown":
+    {"count", "by_board", "last_at", "window_days"}, "healthy": bool}``.
+    Read-only: opens every board DB ``mode=ro``, never creates anything.
+    """
+    stubs: list[dict] = []
+    by_board: dict[str, int] = {}
+    total = 0
+    last_at = 0
+    cutoff = int(time.time()) - int(lookback_seconds)
+    for slug, db_file in _board_db_candidates():
+        if not db_file.is_file():
+            continue
+        why = _classify_board_db(db_file)
+        if why is not None:
+            stubs.append({"path": str(db_file), "why": why})
+        count, last_ts = _count_unknown_deferrals(db_file, cutoff)
+        if count:
+            by_board[slug] = by_board.get(slug, 0) + count
+            total += count
+            last_at = max(last_at, last_ts)
+    window_days = max(1, round(int(lookback_seconds) / 86400))
+    return {
+        "stub_board_dbs": stubs,
+        "deferred_unknown": {
+            "count": total, "by_board": by_board, "last_at": last_at,
+            "window_days": window_days,
+        },
+        "healthy": not stubs and total == 0,
+    }
+
+
+def render_hygiene_lines(report: dict) -> list[str]:
+    """Human lines for ``hermes kanban diagnostics``; empty when healthy —
+    a clean sweep stays silent, same contract as the gc cron."""
+    lines: list[str] = []
+    stubs = report.get("stub_board_dbs") or []
+    if stubs:
+        lines.append(
+            "workspace recycling: junk board dbs found (the shared-workspace "
+            "scan skips the harmless ones, but they are trash — delete them): "
+            + "; ".join(f"{s['path']} ({s['why']})" for s in stubs))
+    d = report.get("deferred_unknown") or {}
+    if d.get("count"):
+        boards = ", ".join(f"{b} ({n})" for b, n in sorted((d.get("by_board") or {}).items()))
+        lines.append(
+            f"workspace recycling: {d['count']} cleanup deferral(s) with reason=unknown "
+            f"in the last {d.get('window_days', 7)}d [boards: {boards}]. A workspace "
+            "held open by an unreadable board db is never retried on its own — read "
+            "the kanban log warnings, fix what cannot be read, then run "
+            "`hermes kanban gc`.")
+    return lines
 
 
 # Late-bound origin namespace (see module docstring); imported LAST so this

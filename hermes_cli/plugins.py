@@ -67,6 +67,7 @@ from hermes_cli.plugins_state import (
 )
 # PluginContext lives in plugins_context.py; this facade stays its public import path.
 from hermes_cli.plugins_context import PluginContext, _UNSET, _ignore_after_abandoned_load
+import turn_legs
 
 
 def get_bundled_plugins_dir() -> Path:
@@ -195,7 +196,8 @@ VALID_HOOKS: set[str] = {
     # | "idle", result: hermes_cli.kanban_db.DispatchResult (spawned, reclaimed, promoted,
     # reconciled_orphans, crashed, stale, timed_out, auto_blocked, rate_limited, auto_assigned_default,
     # respawn_guarded, skipped_per_profile_capped, skipped_unassigned, skipped_nonspawnable,
-    # skipped_locked). Privacy: result carries task ids, assignees, and workspace paths.
+    # skipped_parked_profile, parked_review_rows, escalated_review_deadlocks, skipped_locked).
+    # Privacy: result carries task ids, assignees, and workspace paths.
     # Gateway platform-boundary observer hooks (#64176). Observer-only; each callback isolated by
     # invoke_hook. This surface grants no adapter handles or platform actions. Fired today: Telegram
     # "reaction" + "message_edited"; Discord "message_edited", "message_deleted", "thread_created",
@@ -472,6 +474,11 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
             # ``on_plugin_loaded`` reports the plugins this sweep loads that the process did not have before
             # (boot: everything; a mid-run install/enable: just the newcomer), keyed on the pre-sweep set.
             loaded_before = frozenset(k for k, p in self._plugins.items() if not p.error and not p.deferred)
+            # Catalog-cache gate: which plugins and which plugin slash commands existed before the
+            # sweep. The fleet gateway force-rescans on a real cadence (~12/h measured 2026-12-16);
+            # a sweep that ends with the same command set changes nothing the catalog publishes,
+            # and must not clear the response cache every time (t_65026a17).
+            catalog_identity_before = (frozenset(self._plugin_commands), frozenset(self._plugins)) if force else None
             if force:
                 self.unload()  # the ledger owns teardown of process-global registries
             if env_var_enabled("HERMES_SAFE_MODE"):
@@ -503,6 +510,14 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
                     # process that never imported providers has nothing stale to reload.
                     if (providers := sys.modules.get("providers")) is not None:
                         providers.refresh_bound_home()
+                    # The slash-command catalog embeds the plugin command set in cached responses;
+                    # drop the cache only when this sweep replaced that identity (next open rebuilds
+                    # per scope). Non-forced discovery returns early and never lands here (t_65026a17).
+                    if catalog_identity_before is not None and (
+                            catalog_identity_before != (frozenset(self._plugin_commands), frozenset(self._plugins))):
+                        with suppress(ImportError):
+                            from tui_gateway.command_discovery import invalidate_command_catalog_cache
+                            invalidate_command_catalog_cache()
             except BaseException:
                 self._discovered = False
                 raise
@@ -945,6 +960,7 @@ def has_enabled_agent_plugin_mcp(raw_config: Mapping[str, Any]) -> bool:
     return PluginManager().has_enabled_portable_mcp(raw_config)
 
 
+@turn_legs.legged("plugin_load")
 def discover_plugins(force: bool = False) -> None:
     """Discover and load all plugins (idempotent; ``force=True`` rescans). Joins an in-flight
     background discovery instead of racing a second scan."""

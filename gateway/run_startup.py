@@ -1137,21 +1137,13 @@ class GatewayStartupMixin:
     def _register_config_hooks(fail_fmt: str, *fail_args, level: int = logging.DEBUG) -> None:
         """Register declarative shell hooks + outbound webhooks from the CURRENT scope's config.
 
-        The gateway never prompts (register_from_config defaults to ``interactive=False``), even
-        when a hidden console makes stdin look like a TTY, so consent must come from the allowlist,
-        --accept-hooks, HERMES_ACCEPT_HOOKS, or hooks_auto_accept: true; ``accept_hooks=False`` lets
-        register_from_config resolve env + config.
-        Never raises (logged at ``level``).
+        Body lives in ``agent.config_hooks`` so the restart-safe cron worker registers the
+        owning profile's hooks (#131764) without importing this module's gateway monolith
+        (t_3adfb2f2); this wrapper keeps logging on the gateway logger.
         """
-        try:
-            from hermes_cli.config import load_config
-            from agent.shell_hooks import register_from_config
-            from agent.outbound_webhooks import register_from_config as register_outbound_webhooks
-            _hooks_cfg = load_config()
-            register_from_config(_hooks_cfg, accept_hooks=False)
-            register_outbound_webhooks(_hooks_cfg)
-        except Exception:
-            logger.log(level, fail_fmt, *fail_args, exc_info=True)
+        from agent.config_hooks import register_config_hooks
+
+        register_config_hooks(fail_fmt, *fail_args, level=level, log_to=logger)
 
     def _recover_secondary_process_checkpoints(self, process_registry) -> int:
         """Replay every SERVED secondary profile's ``processes.json`` under its own scope.
@@ -1556,6 +1548,12 @@ class GatewayStartupMixin:
         await self._await_startup_boot_sends(
             planned_restart_notification_pending=_planned_restart_notification_pending(),
         )
+        # Approvals still pending when the previous process died must cancel LOUDLY: the fleet
+        # post-mortem found live gates a restart simply forgot (delivered cards, zero markers).
+        # Per-profile ledger -> WARNING naming each request + a cancellation notice in the chat.
+        with _log_suppressed(logging.WARNING, "Approval-ledger reconcile failed: %s"):
+            from gateway.approval_pending_ledger import reconcile_orphans
+            await reconcile_orphans(self)
         # Replay the previous run's pending spool before resume turns and queued inbound write live
         # rows: only this pass tells the store which sessions have spooled rows, and a live row
         # written first would get a lower row id than them for good.

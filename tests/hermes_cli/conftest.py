@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 import pytest
 
 
@@ -17,6 +19,64 @@ def all_assignees_spawnable(monkeypatch):
     """
     from hermes_cli import profiles
     monkeypatch.setattr(profiles, "profile_exists", lambda name: True)
+
+
+@pytest.fixture
+def dispatch_baseline_env(monkeypatch):
+    """Put the ambient environment in the shape a fresh dispatcher shell has.
+
+    Tests that drive ``kanban_db_dispatch._default_spawn`` assert the shape
+    of a dispatcher process started from a clean terminal. A kanban worker's
+    shell exports ~30 variables that lie about that (t_68ee476e):
+
+    * ``INVOCATION_ID``/``SYSTEMD_EXEC_PID`` (systemd-injected) make
+      ``tools.process_registry.restart_safe_gateway_child_argv`` take the
+      managed-systemd scope branch, so a Task without a current run id dies
+      with ``cannot create restart-safe systemd scope`` before any
+      assertion runs. This is what turned the tests red from a worker shell.
+    * ``HERMES_*`` carries the caller's live board and identity
+      (``HERMES_KANBAN_DB``/``HERMES_KANBAN_WORKSPACES_ROOT`` outrank
+      ``HERMES_HOME`` when the dispatcher resolves the board paths it pins
+      into the child env). The root test sandbox happens to clear the board
+      pins during a normal suite run, but spawn tests must not depend on
+      that fixture ordering, so they scrub their own baseline.
+
+    ``_HERMES_GATEWAY`` (supervised-gateway marker) and ``PYTHONPATH`` are
+    also stripped so a test observes only what the dispatcher itself pins.
+    ``monkeypatch`` restores every scrubbed key at teardown.
+    """
+    scrubbed = [
+        key
+        for key in os.environ
+        if key.startswith("HERMES_")
+        or key in {"_HERMES_GATEWAY", "INVOCATION_ID", "SYSTEMD_EXEC_PID", "PYTHONPATH"}
+    ]
+    for key in scrubbed:
+        monkeypatch.delenv(key, raising=False)
+    return scrubbed
+
+
+@pytest.fixture
+def indeterminate_updater_checkout(monkeypatch):
+    """Make update fleet-scope treat the updater's OWN checkout as unknown.
+
+    ``update_fleet_scope`` leaves a runtime alone when it can prove the runtime
+    runs a DIFFERENT Hermes checkout than the update is updating
+    (``gateway_pid_foreign_checkout`` vs ``_updater_code_root``). Pause tests
+    fabricate gateway look-alikes whose argv[0] is the TEST process's
+    interpreter, and some use ``os.getpid()`` as a live gateway identity. When
+    CI runs the checkout-under-update's own in-checkout venv both sides resolve
+    to one checkout and the rule stays out of the way — but running a worktree
+    through another checkout's shared venv (this repo's documented dev layout)
+    makes every fabricated gateway read "another Hermes checkout — left alone":
+    the fleet empties before the assertions and the home/argv/rollback contract
+    under test never executes. Pinning the updater's root to ``None`` selects
+    the rule's documented fallback ("an unreadable code root falls back to the
+    home rule"), so the HOME/argv predicates run on every host. The checkout
+    rule itself stays pinned by tests/hermes_cli/test_update_checkout_scope.py.
+    """
+    from hermes_cli import update_receipt
+    monkeypatch.setattr(update_receipt, "_updater_code_root", lambda: None)
 
 
 @pytest.fixture(autouse=True)

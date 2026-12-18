@@ -284,9 +284,18 @@ _rpc("process.list", 5010, live_session=True)(
     lambda rid, params, session: _ok(rid, {"processes": _session_processes(session)}))
 
 
-@_rpc("process.kill", live_session=True, fail_code=5010)
-def _(rid, params: dict, session) -> dict:
-    """Kill ONE background process, scoped to the caller's session (unlike process.stop's kill_all)."""
+@_rpc("process.kill", fail_code=5010)
+def _(rid, params: dict) -> dict:
+    """Kill ONE background process, scoped to the caller's session (unlike process.stop's kill_all).
+
+    Resolves with ``_sess_building``, not ``_sess``: the body reads only
+    ``session_key`` and the process-global registry, and background processes
+    outlive the agent that started them — a kill must land while the agent is
+    (re-)building. Waiting here would stall the socket's serial lane behind a
+    cold build (the approval-RPC reconnect loop class, t_37db4569)."""
+    session, err = _sess_building(params, rid)
+    if err:
+        return err
     proc_id = str(params.get("process_id") or "")
     if not proc_id:
         return _err(rid, 4012, "process_id required")
@@ -441,7 +450,7 @@ def _(rid, params: dict) -> dict:
     from tui_gateway.command_discovery import command_catalog
     scope = _session_home_scope(_sessions.get(params.get("session_id", "")), cwd=_completion_cwd(params),
                                 profile=params.get("profile"))
-    return _ok(rid, command_catalog(load_cfg=_load_cfg, module_loader=_tools_mod, scope=scope))
+    return _ok(rid, command_catalog(load_cfg=_load_cfg, module_loader=_tools_mod, scope=scope, cache=True))
 
 
 @method("cli.exec")

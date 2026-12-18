@@ -29,6 +29,23 @@ def managed_worker_units(authority):
             for sid, worker in list(getattr(authority, '_managed_workers', {}).items()) if not worker.closed.is_set()]
 
 
+def live_work_cache_keys(runner):
+    """Session identifiers the memory valve must not shed: sessions with a live managed worker, a
+    managed turn still spawning, or an executing claim. Both names are returned — the agent cache
+    keys entries by session key (route) while the managed registries key by session id — so callers
+    test cache keys against this set. A registry that is absent reads empty: the valve behaves as if
+    nothing were pinned (an open valve is safer than a frozen cache; t_a2028186)."""
+    keys = set()
+    for authority in all_authorities(runner):
+        keys.update(sid for sid, worker in list(getattr(authority, '_managed_workers', {}).items())
+                    if not worker.closed.is_set())
+        keys.update(getattr(authority, '_managed_spawning', {}))
+        for sid, live, _ in executing_sessions(authority):
+            keys.add(sid)
+            keys.add(live.route)
+    return keys
+
+
 def wedged_managed_turn_count(runner, timeout):
     """Live managed workers that sent no frame for ``timeout`` seconds and hold no open approval or
     clarify prompt (a human may answer it any time): the restart wait must not hold for them."""
@@ -190,21 +207,32 @@ def physical_workers(authority):
             yield worker, holder
 
 
-def stop_authority_work(authority):
+def stop_authority_work(authority, reason=None):
+    """Stop every unit of runtime the authority owns. ``reason``, when given, is stamped on
+    the cron cancellations and managed turns so a torn-down run reports the gateway's stop
+    cause instead of the misleading "fire ownership was lost" default (t_3bfb7f6a):
+    ownership was never lost, the gateway is stopping."""
     from gateway.run_runtime import stop_authority_turns
     from agent.interrupt_compat import request_hard_interrupt
-    stop_authority_turns(authority, in_process=True)
+    stop_authority_turns(authority, in_process=True, reason=reason)
     for _, holder in [*physical_workers(authority), *side_agents(authority)]:
         if holder and holder[0] is not None:
             request_hard_interrupt(holder[0], 'Profile runtime is stopping')
     for cancel in getattr(authority, '_cron_cancellations', {}).values():
-        cancel.set()
+        if reason is None:
+            cancel.set()
+            continue
+        try:
+            cancel.set(reason)
+        except TypeError:
+            # A plain threading.Event source: the stop is the contract, the cause best-effort.
+            cancel.set()
 
 
-async def join_authority_work(authority, timeout):
+async def join_authority_work(authority, timeout, reason=None):
     deadline = asyncio.get_running_loop().time() + timeout
     while True:
-        stop_authority_work(authority)
+        stop_authority_work(authority, reason=reason)
         if (not list(physical_workers(authority)) and not list(executing_sessions(authority))
                 and not mutation_tasks(authority) and not side_agents(authority)):
             return

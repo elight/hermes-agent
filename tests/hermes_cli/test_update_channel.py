@@ -249,6 +249,15 @@ class TestSetChannelCLI:
         monkeypatch.setattr(socket.socket, "connect", _denied("socket.connect"))
         # Real root, real filesystem — but a temp one, never the checkout.
         monkeypatch.setenv("HERMES_INSTALL_ROOT", str(tmp_path))
+        # Faked install root != this venv's owner: cmd_update's launcher retarget
+        # would re-exec pytest's argv onto the real checkout's CLI — exactly what
+        # the deny guards above exist to catch. Stub the seam (its own suite:
+        # tests/hermes_cli/test_update_owning_install.py) so the flags under test
+        # reach the preflight they must be handled in.
+        monkeypatch.setattr(
+            "hermes_cli.update_owning_install.retarget_to_owning_install",
+            lambda _root: None,
+        )
 
     def _home(self, tmp_path, monkeypatch):
         home = tmp_path / ".hermes"
