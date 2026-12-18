@@ -125,11 +125,11 @@ def finish_completed_run(d, fire_owner: Optional[str], execution_id: str, *, rec
     from functools import partial
     from cron.executions import FIRER_FINISHED_STATES, get_execution, recover_receipted_execution
     finish = partial(recover_receipted_execution, job_id=job['id']) if recovered else scheduler.finish_execution
-    # ``cancelled`` rides the live ledger write; the receipt-recovery write derives its status
-    # from the verified receipt itself.
+    # ``cancelled`` rides BOTH ledger writes: the live one and the receipt-recovery one (a fire
+    # a gateway stop tore down settles ``cancelled`` under the new owner too, t_3bfb7f6a).
     finished = finish(
         execution_id, success=d.success, error=d.error, delivery_outcome=delivery_outcome,
-        **({} if recovered else {"cancelled": d.restart_interrupted}))
+        cancelled=d.restart_interrupted)
     if recovered and finished is None:
         current = get_execution(execution_id)
         # A live foreign firer still owns this row. Keep its only recovery link until settlement.

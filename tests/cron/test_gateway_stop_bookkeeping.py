@@ -208,3 +208,57 @@ def test_gateway_directed_cancel_is_restart_class(tmp_path, monkeypatch):
     assert saved["last_status"] == "cancelled"
     assert int(saved.get("failure_streak") or 0) == 0
     assert _incident_rows(job_id) == []
+
+
+def test_reconcile_recovery_write_books_cancelled_on_the_ledger(tmp_path, monkeypatch):
+    """The reconcile seam's OWN ledger write must carry the cancelled verdict.
+
+    A fire beheaded by a gateway stop leaves a durable ``unknown`` receipt; the next owner
+    reconciles it through ``finish_completed_run(..., recovered=True)``, whose ledger write
+    goes to ``recover_receipted_execution`` (the receipt-recovery writer, not the
+    owner-fenced live writer). Before t_3bfb7f6a closed this seam the recovery writer had no
+    cancelled verdict at all: the reconcile settled jobs.json to ``cancelled`` but rewrote the
+    executions row ``failed`` — the exact paging row the card exists to remove, resurrected
+    by the second boot.
+    """
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    job = jobs.create_job(prompt="p", schedule="every 1h", deliver="local")
+    fire = jobs.claim_job_for_fire(job["id"], return_job=True, force=True)
+    record = executions.create_execution(job["id"], source="scheduler")
+    # The firer's CronExecutionUnknown shape: the row is durable ``unknown``, its owner gone.
+    assert executions.give_up_execution(record["id"], reason="Cron execution unverified")
+    running = dict(job, execution_id=record["id"], fire_claim=fire["fire_claim"])
+    delivery = scheduler._RunDelivery(
+        job=running, success=False, error="Cron job 'p' was stopped: Gateway restarting")
+    # reconcile_pending runs _save_compose_deliver first — it raises the flag on the delivery.
+    scheduler._save_compose_deliver(delivery, scheduler._FireOwnership(dict(running, fire_claim=None)),
+                                    "", "", adapters=None, loop=None, verbose=False,
+                                    execution_token=None)
+    assert delivery.restart_interrupted, "the gateway-stop family must classify before the write"
+    from cron.scheduler_bookkeeping import finish_completed_run
+    assert finish_completed_run(delivery, fire["fire_claim"]["by"], record["id"], recovered=True)
+    settled = executions.get_execution(record["id"])
+    assert settled["status"] == "cancelled", settled
+    # The honest cause still rides the row for post-mortems.
+    assert "Gateway restarting" in (settled["error"] or "")
+    saved = jobs.get_job(job["id"])
+    assert saved["last_status"] == "cancelled"
+    assert int(saved.get("failure_streak") or 0) == 0
+    assert _incident_rows(job["id"]) == []
+
+
+def test_recovery_write_still_books_real_failures_failed(tmp_path, monkeypatch):
+    """The cancelled kwarg must not launder a genuine failure out of the ledger."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    job = jobs.create_job(prompt="p", schedule="every 1h", deliver="local")
+    fire = jobs.claim_job_for_fire(job["id"], return_job=True, force=True)
+    record = executions.create_execution(job["id"], source="scheduler")
+    assert executions.give_up_execution(record["id"], reason="Cron execution unverified")
+    running = dict(job, execution_id=record["id"], fire_claim=fire["fire_claim"])
+    delivery = scheduler._RunDelivery(
+        job=running, success=False, error="HTTP 429 rate limit exceeded")
+    from cron.scheduler_bookkeeping import finish_completed_run
+    assert finish_completed_run(delivery, fire["fire_claim"]["by"], record["id"], recovered=True)
+    settled = executions.get_execution(record["id"])
+    assert settled["status"] == "failed", settled
+    assert int(jobs.get_job(job["id"]).get("failure_streak") or 0) == 1
