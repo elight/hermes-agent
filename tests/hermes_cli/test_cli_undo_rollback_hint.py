@@ -27,13 +27,16 @@ def setup(tmp_path, monkeypatch):
     monkeypatch.setenv("TERMINAL_CWD", str(project))  # after _make_cli: loading the CLI config sets it
     cli._session_db.close()
     owner = GatewayOwner(tmp_path, monkeypatch)
-    cli._session_db = owner.client()
-    # The in-process checkpoint manager answers /undo's hint and /rollback: the session is not rewired.
-    cli.session_id = cli._session_db.open_session(cli)
-    cli._prefill_input_buffer = MagicMock()
-    cli._confirm_destructive_slash = MagicMock(return_value=True)
-    yield cli, owner, project
-    owner.close()
+    try:
+        cli._session_db = owner.client()
+        # The in-process checkpoint manager answers /undo's hint and /rollback: the session is not rewired.
+        cli.session_id = cli._session_db.open_session(cli)
+        cli._prefill_input_buffer = MagicMock()
+        cli._confirm_destructive_slash = MagicMock(return_value=True)
+        yield cli, owner, project
+    finally:
+        # Teardown must reclaim the loop even when the test fails (t_dd537189).
+        owner.close()
 
 
 def _next_second():
