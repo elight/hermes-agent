@@ -333,7 +333,6 @@ class TestUpdatePromptInterception:
 class TestCmdUpdateGatewayMode:
     """Tests for cmd_update with --gateway flag."""
 
-    @pytest.mark.xfail(strict=True, reason="fork debt t_b28d7cd5: refuse policy now precedes the gateway stash prompt")
     def test_gateway_flag_enables_gateway_prompt_for_stash(self, tmp_path, monkeypatch):
         """With --gateway, stash restore uses _gateway_prompt instead of input()."""
         import subprocess
@@ -377,3 +376,51 @@ class TestCmdUpdateGatewayMode:
         assert "Restore" in gateway_prompt.call_args.args[0]
         assert (root / "notes.txt").read_text(encoding="utf-8") == "committed\n"
         assert git("stash", "show", "-p").endswith("+user edit")
+
+    def test_gateway_flag_with_yes_still_refuses_dirty_tree(self, tmp_path, monkeypatch):
+        """--yes has nobody to ask: the refuse policy still outranks the gateway prompt (t_b28d7cd5).
+
+        This pins the other half of the prompt-before-refuse ruling: only a human the run can
+        actually wait on -- the gateway-prompt path -- makes a dirty tree prompt-able.
+        """
+        import subprocess
+        from types import SimpleNamespace
+        from hermes_cli import main, update_cmd
+
+        root = tmp_path / "checkout"
+        root.mkdir()
+
+        def git(*args):
+            return subprocess.run(["git", *args], cwd=root, check=True, capture_output=True, text=True).stdout.strip()
+
+        git("init", "-b", "main")
+        git("config", "user.email", "test@example.invalid")
+        git("config", "user.name", "Test")
+        (root / "notes.txt").write_text("committed\n", encoding="utf-8")
+        git("add", ".")
+        git("commit", "-m", "baseline")
+        git("remote", "add", "origin", str(root))
+        (root / "notes.txt").write_text("user edit\n", encoding="utf-8")
+        monkeypatch.setattr(main, "PROJECT_ROOT", root)
+        monkeypatch.setattr(main, "_update_preflight_handled", lambda args: False)
+        monkeypatch.setattr("hermes_cli.update_owning_install.retarget_to_owning_install", lambda _root: None)
+        monkeypatch.setattr(main, "_install_hangup_protection", lambda **kw: None)
+        monkeypatch.setattr(main, "_finalize_update_output", lambda state: None)
+        monkeypatch.setattr(main, "_run_pre_update_backup", lambda args: None)
+        monkeypatch.setattr(main, "_pause_windows_gateways_for_update", lambda: None)
+        monkeypatch.setattr("hermes_cli.update_inventory.collect_runtime_inventory", lambda: None)
+        monkeypatch.setattr(update_cmd, "_prepare_git_command", lambda **_: (False, ["git"], False))
+        monkeypatch.setattr(update_cmd, "run_completion", lambda request: {"exit_code": 0, "receipt": None})
+        monkeypatch.setattr(update_cmd, "_updates_config", dict)
+        gateway_prompt = MagicMock(return_value="y")
+        monkeypatch.setattr(update_cmd, "_gateway_prompt", gateway_prompt)
+        monkeypatch.setattr("builtins.input", lambda *a: pytest.fail("--yes update read terminal input"))
+
+        with pytest.raises(SystemExit) as stop:
+            main.cmd_update(SimpleNamespace(gateway=True, branch="main", channel="main", yes=True))
+
+        assert stop.value.code == 1
+        # Refused before any prompt: the tree never moves, nothing is stashed or hidden.
+        gateway_prompt.assert_not_called()
+        assert (root / "notes.txt").read_text(encoding="utf-8") == "user edit\n"
+        assert git("stash", "list") == ""

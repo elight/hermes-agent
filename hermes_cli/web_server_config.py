@@ -155,12 +155,13 @@ _SCHEMA_OVERRIDES: dict[str, dict[str, Any]] = {
         "", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
     ),
     "updates.non_interactive_local_changes": _select(
-        "When the chat app / gateway updates Hermes (no terminal prompt), "
-        "what to do with uncommitted local source edits. 'refuse' (default) "
-        "aborts the update and names them — a dirty install checkout is a "
-        "hot-patch that belongs in the source clone; 'stash' keeps them "
-        "and re-applies them after the update; 'discard' throws them away. "
-        "Terminal updates always ask, regardless of this setting.",
+        "When an update has nobody to ask (no terminal and no gateway prompt: cron, "
+        "desktop, agent launches, or any --yes run), what to do with uncommitted local "
+        "source edits. 'refuse' (default) aborts the update and names them — a dirty "
+        "install checkout is a hot-patch that belongs in the source clone; 'stash' keeps "
+        "them and re-applies them after the update; 'discard' throws them away. Updates "
+        "that can reach a human — terminal updates and `hermes update --gateway` from "
+        "chat — always ask, regardless of this setting.",
         "refuse", "stash", "discard",
     ),
     "updates.refresh_cua_driver": {
