@@ -16,6 +16,23 @@ earlier history.
 
 ## [1.0.1] — pending release
 
+### Changed
+
+- **The repo left automatic per-PR CI (Evan's ruling 2026-12-14, card
+  t_7c616cfd).** `.woodpecker/gate.yaml` and `.woodpecker/nmm-suite.yaml` are
+  deleted and pinned `house-deleted` in the divergence ledger; llmbox's CI
+  poller dropped the repo from its watch list (elight/llmbox PR #402); the
+  GitHub `woodpecker-gate-required` ruleset was removed. Every merge into
+  `main` had been firing a ~2.5 h full-suite build on the box's one-at-a-time
+  agent. The replacement gate is the reviewer attestation at the final head
+  (tests-in-diff + reviewer-run `scripts/check` and targeted tests, evidence
+  posted on the PR — wording of record: the fleet `software-lifecycle` skill's
+  hermes-agent paragraph, mirrored in `docs/ops/deploy-runbook.md`), with the
+  sum of changed tests run daily on direwolf and the full suite weekly on
+  gozer. `deploy_gate`, the board's pr-hold, and worker prompts learned the
+  attestation via `kanban.pr_hold.no_ci_repos` (PR #437); unlisted repos keep
+  requiring real CI green unchanged.
+
 ### Fixed
 
 - **Kanban: changelog-entry cards queue behind each other instead of

@@ -40,6 +40,30 @@ def conn(tmp_path, monkeypatch):
         yield c
 
 
+NAMED = "hermes-agent"  # a named slug, like the production board on dev/cron hosts
+
+
+@pytest.fixture()
+def named_conn(tmp_path, monkeypatch):
+    """Home whose CURRENT board is a named slug.
+
+    This is the shape a bare ``hermes kanban dispatch`` runs on (no ``--board``,
+    so the tick passes ``board=None`` and every board authority must come from
+    ``current`` / ``HERMES_KANBAN_BOARD``).
+    """
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    kb.create_board(NAMED)
+    kb.set_current_board(NAMED)
+    db_path = kb.kanban_db_path(board=NAMED)
+    kb._INITIALIZED_PATHS.discard(str(db_path.resolve()))
+    kb.init_db(board=NAMED)
+    with kbc.connect() as c:  # no board arg: resolves through `current`, like the CLI
+        yield c
+
+
 def _entry(task_id, run_id, *, board="default", started_at=None, pid=None,
            host_start_time=None, systemd_unit=None, session_id=None):
     entry = {
@@ -178,6 +202,60 @@ class TestDispatchTick:
         result = kbd.dispatch_once(conn, spawn_fn=lambda *a, **k: 0, dry_run=True,
                                    max_spawn=0, reap_homes=[home], kill_fn=killed.append)
         assert result.reaped_run_jobs == [] and killed == []
+
+
+class TestNamedCurrentBoard:
+    """``board=None`` ticks on a host whose current board is a named slug.
+
+    ``kanban_ops._cmd_dispatch`` calls ``dispatch_once`` with no ``board`` at all,
+    so the reaper's board authority has to be resolved the same way the spawn
+    resolves the stamp it writes into ``HERMES_KANBAN_BOARD``. Demanding a literal
+    "default" made the durable sweep blind to the workers this very tick stamped
+    on every named-current host.
+    """
+
+    def test_board_none_tick_reaps_the_current_board_stamp(self, named_conn, tmp_path):
+        home = Path(os.environ["HERMES_HOME"])
+        tid, run_id = _finished_card(named_conn, tmp_path)
+        # Exactly what _default_spawn stamps for a board=None tick on this host:
+        # ``_normalize_board_slug(board) or get_current_board()``.
+        stamp = kb._normalize_board_slug(None) or kb.get_current_board()
+        assert stamp == NAMED
+        _write_processes_json(home, [_entry(tid, run_id, board=stamp)])
+        killed = []
+        result = kbd.dispatch_once(
+            named_conn, spawn_fn=lambda *a, **k: 0, dry_run=True, max_spawn=0,
+            reap_homes=[home], kill_fn=killed.append)
+        assert result.reaped_run_jobs == [tid]
+        assert killed and killed[0]["kanban_board"] == NAMED
+        assert "run_jobs_reaped" in _event_kinds(named_conn, tid)
+
+    def test_board_none_tick_spares_a_default_stamp_on_a_named_host(self, named_conn, tmp_path):
+        # The mirror image, and the dangerous half: run ids are per-board, so a
+        # "default"-stamped job belonging to the DEFAULT board can carry a run id
+        # that also exists on THIS board. A named host's tick has no authority
+        # over it — matching on a literal would burn a live job.
+        home = Path(os.environ["HERMES_HOME"])
+        tid, run_id = _finished_card(named_conn, tmp_path)
+        _write_processes_json(home, [_entry(tid, run_id, board=kb.DEFAULT_BOARD)])
+        killed = []
+        result = kbd.dispatch_once(
+            named_conn, spawn_fn=lambda *a, **k: 0, dry_run=True, max_spawn=0,
+            reap_homes=[home], kill_fn=killed.append)
+        assert result.reaped_run_jobs == [] and killed == []
+        assert "run_jobs_reaped" not in _event_kinds(named_conn, tid)
+
+    def test_explicit_named_board_tick_is_unchanged(self, named_conn, tmp_path):
+        # The gateway's per-board ticks pass the slug explicitly: same outcome.
+        home = Path(os.environ["HERMES_HOME"])
+        tid, run_id = _finished_card(named_conn, tmp_path)
+        _write_processes_json(home, [_entry(tid, run_id, board=NAMED)])
+        killed = []
+        result = kbd.dispatch_once(
+            named_conn, board=NAMED, spawn_fn=lambda *a, **k: 0, dry_run=True,
+            max_spawn=0, reap_homes=[home], kill_fn=killed.append)
+        assert result.reaped_run_jobs == [tid]
+        assert killed and killed[0]["kanban_board"] == NAMED
 
 
 class TestRealKill:

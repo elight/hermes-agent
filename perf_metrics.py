@@ -21,8 +21,10 @@ never the cap. ``proc`` has 2 values and doubles the worst-case series count (se
 Transport: the existing textfile pipeline (the one already carrying ``hermes_gateway_cgroup_*``
 from the Hermes VM to Prometheus via node_exporter's ``--collector.textfile.directory``,
 llmbox ``services/hermes-vm/``). Only the two monitored daemons write: ``process_identity``
-maps the argv subcommand (``gateway run`` -> ``gateway``, ``dashboard`` -> ``serve``) and
-EVERY other process — kanban worker, TUI, one-shot CLI — never writes a collector file.
+reads the kernel's cgroup placement for the two monitored units (the unit manager's own
+record — the argv subcommand tail it replaces was a leaky proxy, t_3fe745ab) and EVERY
+other process — kanban worker, TUI, one-shot CLI, test-rig unit — never writes a
+collector file.
 Each daemon's writer thread rewrites its OWN file ``hermes-perf-<proc>.prom`` every
 ``_INTERVAL_S`` (15-30 s band), atomically (tmp + ``os.replace``). Counters are cumulative;
 a reset at process start is contract-acceptable. ``host``/``instance`` come from the node
@@ -52,7 +54,6 @@ from __future__ import annotations
 import bisect
 import logging
 import os
-import sys
 import threading
 import time
 from pathlib import Path
@@ -107,34 +108,65 @@ _OUT_DEFAULT = "~/.hermes/metrics/hermes-perf.prom"
 # ── process identity (which textfile belongs to this process) ────────────────
 
 # The monitored host runs exactly two long-lived Hermes daemons, each a systemd user
-# unit; both ExecStarts carry the subcommand as the FIRST argv token after the program
-# (measured live 2026-12-11 from /proc/<MainPID>/cmdline of both units — the hermes
-# launcher runs ``python -I -c <bootstrap> <subcommand> ...``, so argv[1] IS the
-# subcommand):
-#   hermes-gateway.service:  ... gateway run
-#   hermes-serve.service:    ... dashboard --skip-build --no-open --host 0.0.0.0 --port 9119
-# The serve unit runs the DASHBOARD subcommand; its proc value stays ``serve`` because
-# monitoring names the unit, not the subcommand (the naming trap is pinned by test).
-def process_identity(argv: list[str] | None = None) -> str | None:
+# unit:
+#   hermes-gateway.service  -> proc "gateway"
+#   hermes-serve.service    -> proc "serve"   (it runs the DASHBOARD subcommand;
+#   monitoring names the unit, not the subcommand — the naming trap stays pinned)
+# The unit name is the identity source because the kernel — not the process — places
+# it: every unit process lands in its unit's cgroup and nothing else can forge that.
+# The argv subcommand token (t_e6042319 decision A's source) is what EVERY process
+# running the same command declares — the hermes-test rig's long-lived ``dashboard
+# --isolated`` process resolved "serve", won the lane lock at its first observe and
+# starved the production daemon's whole registry out of Prometheus for 1.5 days
+# (t_3fe745ab). Decision A's premise — "the unit manager's ExecStart already declares
+# the identity" — is completed here: the placement IS the declaration, never an env
+# knob (HX002) or config.
+_MONITORED_UNITS = {"hermes-serve.service": "serve",
+                    "hermes-gateway.service": "gateway"}
+_CGROUP_PATH = "/proc/self/cgroup"
+
+
+def _cgroup_unit_names() -> set[str]:
+    """Monitored-unit names in the kernel's cgroup placement of THIS process.
+
+    cgroup v2 lines read ``0::<path>``; v1 keeps ``<hierarchy>:<controllers>:<path>``.
+    Path COMPONENTS are compared exactly — a ``hermes-test-serve.service`` placement
+    must NOT match ``hermes-serve.service``. Empty set when /proc is absent
+    (Windows, containerized surfaces with a namespaced view): no identity, no writer
+    — the same fail-closed shape as every non-daemon process.
+    """
+    try:
+        raw = Path(_CGROUP_PATH).read_text(encoding="utf-8")
+    except OSError:
+        return set()
+    found: set[str] = set()
+    for line in raw.splitlines():
+        path = line.split(":", 2)[-1] if ":" in line else line
+        found.update(name for name in path.split("/") if name in _MONITORED_UNITS)
+    return found
+
+
+def process_identity() -> str | None:
     """Writer identity for this process: ``gateway`` | ``serve`` | ``None`` (never write).
 
-    Derived ONLY from the argv subcommand token (t_e6042319 PE decision A) — never from
-    an env knob (HX002) or config: the unit manager's ExecStart already declares the
-    identity. A process that is not one of the two monitored daemons (kanban worker,
-    TUI, one-shot CLI) gets ``None`` and NEVER touches the collector directory; that
-    also closes the latent hijack where any short-lived Hermes process could win the
-    old global directory lock and export an empty registry. ``gateway`` requires its
-    ``run`` token — ``hermes restart gateway`` NAMES the gateway without BEING it.
+    Which MONITORED systemd unit owns this process, read from the kernel's cgroup
+    placement — the unit manager's own record, kernel-written and unforgeable
+    (t_e6042319 decision A, completed by t_3fe745ab). Fail-closed: no monitored unit
+    in the placement -> ``None`` -> NEVER touches the collector directory; that also
+    closes the latent hijack where any short-lived Hermes process could win a lane
+    lock and export an empty registry. Kanban workers, the TUI, one-shot CLIs,
+    test-rig units, Desktop-spawned backends and containerized surfaces all get
+    ``None`` — the argv shape is irrelevant (the rig's ``dashboard`` argv is exactly
+    the production serve's; only the placement tells them apart).
     """
-    args = list(sys.argv if argv is None else argv)[1:]
-    if args and args[0] == "dashboard":  # the hermes-serve unit's subcommand
-        return "serve"
-    if args[:2] == ["gateway", "run"]:
-        return "gateway"
+    units = _cgroup_unit_names()
+    for unit, proc in _MONITORED_UNITS.items():
+        if unit in units:
+            return proc
     return None
 
 
-_PROC: str | None = None      # cached identity (argv is frozen for the process lifetime)
+_PROC: str | None = None      # cached identity (the placement is fixed for the process lifetime)
 _proc_resolved = False
 
 
@@ -646,10 +678,11 @@ def start_writer() -> bool:
     """Start the daemon writer thread on the first observation (idempotent).
 
     Refuses when this process is NOT one of the two monitored daemons
-    (``process_identity()`` -> None, t_e6042319): kanban workers, the TUI and
-    one-shot CLIs keep counting in memory but never touch the collector
-    directory — under the old global lock any of them could win it and export an
-    empty registry. Also refuses under the pytest harness (``PYTEST_CURRENT_TEST``):
+    (``process_identity()`` -> None, t_e6042319): kanban workers, the TUI,
+    one-shot CLIs and test-rig units keep counting in memory but never touch the
+    collector directory — under the old global lock any of them could win it and
+    export an empty registry. Also refuses under the pytest harness
+    (``PYTEST_CURRENT_TEST``):
     a suite that drives real transports (handle_ws, aiohttp TestServer) must not
     spawn a live writer that writes under the guarded home between assertions.
     The thread itself is pinned explicitly by
@@ -696,7 +729,7 @@ def reset() -> None:
         _writer_started = False
         _writer_stopped = True
         _PROC = None
-        _proc_resolved = False  # a test that swaps sys.argv must re-resolve identity
+        _proc_resolved = False  # a test that swaps the cgroup placement must re-resolve identity
         if _lock_handle not in (None, "noop"):
             _lock_handle.close()
         _lock_handle = None

@@ -111,6 +111,97 @@ def note_cpu_weight_rejection(stderr: bytes) -> bool:
     return True
 
 
+# systemd >= 253 accepts OOMPolicy= on a transient scope; < 253 rejects it
+# (systemd#102486), so the probe drops it on rejection exactly like CPUWeight.
+# Worker scopes ask for continue: the kernel memcg OOM killer reaps the biggest
+# process in the scope when it hits MemoryMax, and DefaultOOMPolicy=stop then
+# tears down the WHOLE scope — killing a healthy worker as collateral when a
+# memory-hungry child dies (t_3d265682). Measured on systemd 257: the continue
+# leg survives the child OOM kill (rc=0); the stop leg is torn down (rc=143).
+_OOM_POLICY_REJECTED = False
+
+
+def oom_policy_properties() -> list[str]:
+    """``--property OOMPolicy=continue`` for worker/probe scopes.
+
+    Empty once the probe has seen this host's systemd reject the property
+    (transient scopes on systemd < 253), so old hosts keep spawning scoped
+    workers, just with the default OOMPolicy.
+    """
+    if _OOM_POLICY_REJECTED:
+        return []
+    return ["--property", "OOMPolicy=continue"]
+
+
+def optional_scope_properties() -> list[str]:
+    """The scope properties a host may reject, in emission order.
+
+    ``CPUWeight=`` (no cpu controller) and ``OOMPolicy=`` (systemd < 253) are
+    best-effort: each is dropped on rejection so the scope itself still spawns.
+    One fragment keeps ``process_registry._systemd_scope_argv`` — a
+    FILE_LINES-frozen module — flat while the OOMPolicy knob is added.
+    """
+    return [*cpu_weight_properties(), *oom_policy_properties()]
+
+
+def note_oom_policy_rejection(stderr: bytes) -> bool:
+    """True when a failed ``systemd-run`` stderr shows it rejected ``OOMPolicy=``.
+
+    Sticky-drop on the first sighting (re-probes keep it dropped) so hosts
+    without OOMPolicy support keep spawning scoped workers.
+    """
+    global _OOM_POLICY_REJECTED
+    if _OOM_POLICY_REJECTED or b"OOMPolicy" not in (stderr or b""):
+        return False
+    _OOM_POLICY_REJECTED = True
+    logger.warning(
+        "systemd-run rejected OOMPolicy= (systemd < 253 for transient scopes?); "
+        "worker scopes launch with the default OOMPolicy for this process lifetime")
+    return True
+
+
+def note_scope_property_rejection(stderr: bytes) -> bool:
+    """True when a failed ``systemd-run`` stderr shows it rejected a scope
+    property (``CPUWeight=`` or ``OOMPolicy=``).
+
+    Both are checked on every call — no short-circuit — so a host reporting both
+    rejections in one stderr drops both at once. Each drop is sticky.
+    """
+    cpu_dropped = note_cpu_weight_rejection(stderr)
+    oom_dropped = note_oom_policy_rejection(stderr)
+    return cpu_dropped or oom_dropped
+
+
+# 1Password CLI daemon guard (t_7ecb3de3). A worker that runs ``op`` with session
+# caching (the default on UNIX) can spawn ``op daemon`` -- the cache RPC daemon --
+# INSIDE its transient scope. The daemon detaches and outlives the worker, keeping
+# the scope unit alive (``--collect`` cannot clean a scope with members): one such
+# scope sat 4.9 days holding a dead cron execution's cgroup. ``OP_CACHE=false`` is
+# the documented switch (op --help: ``--cache`` ... "set via the OP_CACHE
+# environment variable") that keeps an ``op`` call off the cache entirely, so it
+# never connects to or spawns the daemon. Off by default because it also removes
+# cached-session reuse for ``op`` calls made inside workers -- flipping it is an
+# operator decision made per host, never a spawn-time surprise.
+def op_daemon_guard_env(env: Optional[dict]) -> Optional[dict]:
+    """Add the ``op`` daemon guard to a worker's env when
+    ``process.op_daemon_guard`` is true; byte-identical env when not.
+
+    ``None`` means the child inherits the process env (single-profile session
+    workers); guarding that shape copies the environ so inheritance survives.
+    """
+    try:
+        from hermes_cli.config import cfg_get, read_raw_config
+
+        if not cfg_get(read_raw_config(), "process", "op_daemon_guard"):
+            return env
+    except Exception:  # health: allow BLE001 -- config reads raise arbitrarily on broken files; every registry path must fall back, never crash (same doctrine as _config_memory_max_mb)
+        return env
+    if env is None:
+        env = dict(os.environ)
+    env["OP_CACHE"] = "false"
+    return env
+
+
 def _worker_memory_max_bytes() -> int:
     """Finite per-job cgroup limit that can never widen host risk.
 
@@ -174,6 +265,19 @@ def _cgroup_of(pid: Optional[int] = None) -> str:
     except OSError:
         pass
     return ""
+
+
+def scope_unit_name(unit_suffix: str) -> str:
+    """The transient unit name a scoped spawn will get for *unit_suffix*.
+
+    The unit is minted by ``tools.process_registry._build_systemd_scope_argv`` as
+    ``hermes-worker-<suffix>`` (the wrapper is created before ``Popen``, so owners
+    cannot read the name off the child); this is the mirror owners (warm pool,
+    session cold path) and ``gateway.worker_scope_reaper`` match against.
+    ``tests/tools/test_process_registry_scope_mirror.py`` pins the mirror: if the
+    mint ever drifts, that test fails before a scope can escape the reaper.
+    """
+    return f"hermes-worker-{unit_suffix}"
 
 
 def runs_under_supervised_gateway() -> bool:
