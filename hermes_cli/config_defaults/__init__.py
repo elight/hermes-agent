@@ -96,14 +96,14 @@ DEFAULT_CONFIG = {
             "protect_recent": 8,
         },
         # Force-interrupt budget (seconds) once gateway stop()/drain has begun (SIGTERM, and the
-        # final phase of in-band restart). 0 = interrupt immediately. Keep under systemd
-        # TimeoutStopSec or risk SIGKILL mid-cleanup; for /restart prefer restart_after_turn_timeout
-        # so turns finish BEFORE stop().
-        "restart_drain_timeout": 0,
+        # final phase of in-band restart). 0 = interrupt immediately; the default (20 s, t_d73cf27e)
+        # gives in-flight turns a short grace. Keep under systemd TimeoutStopSec or risk SIGKILL
+        # mid-cleanup; for /restart prefer restart_after_turn_timeout so turns finish BEFORE stop().
+        "restart_drain_timeout": 20.0,
         # Floor under the stop()/drain wait (seconds) for cron jobs and api_server runs. Interrupted
         # chat turns resume on the next message, but an interrupted cron run is recorded as a
         # permanent failure and an interrupted /v1 run fails its waiting caller, so neither may
-        # inherit restart_drain_timeout's 0 (#82161, #132989). Clamped to the shutdown-watchdog
+        # inherit a shorter chat-turn drain (#82161, #132989). Clamped to the shutdown-watchdog
         # leash minus teardown headroom (~50s unless TimeoutStopSec is raised). 0 = opt out.
         "cron_drain_timeout": 30,
         # In-band restart (/restart, SIGUSR1, `hermes update`) is "restart when idle": the gateway

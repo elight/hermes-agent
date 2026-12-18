@@ -458,7 +458,7 @@ async def test_request_restart_after_turn_cap_elapsed_keeps_waiting_and_serving(
     assert force_restart(runner) is True
     await asyncio.wait_for(runner._restart_task, timeout=2.0)
     runner.stop.assert_awaited_once_with(restart=True, detached_restart=False, service_restart=True)
-    assert runner._restart_drain_timeout == 0.0
+    assert runner._restart_drain_timeout == 0.0  # a forced restart zeroes the chat drain budget
 
 
 @pytest.mark.asyncio

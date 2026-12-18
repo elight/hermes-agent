@@ -239,13 +239,19 @@ class GatewayConfigLoadersMixin:
         turn's platform, the unexpected-silence notice is one of them, so a healthy marker-only
         final in a shared chat stays silent instead. Never in a DM: there the notice is the only
         answer a direct question gets, and suppression predates this rule (legacy default).
+
+        Never on a reply-expected turn either (t_d73cf27e): a mention that passed the gate is owed
+        an answer, and the unexpected-silence notice IS that answer. The suppression flag hides
+        chatter, not an answer-replacement — with it on, a gate-passed mention used to end in
+        silence (the 2026-12-07 Matrix incident).
         """
         from gateway.response_filters import silence_allowed
         if silence_allowed(display_kind, reply_expected):
             return True
         allow = self._room_allow_silence(source)
         shared = str(getattr(source, "chat_type", "") or "").strip().lower() not in _DM_CHAT_TYPES
-        if allow is None and shared and self._silence_notice_suppressed(source):
+        if (allow is None and shared and reply_expected is not True
+                and self._silence_notice_suppressed(source)):
             silent = silence_allowed(display_kind, reply_expected, allow_silence=True, agent_result=agent_result)
             if silent:
                 logger.info("silence marker kept silent: warning notifications are suppressed for %s chat=%s",

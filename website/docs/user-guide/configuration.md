@@ -1283,17 +1283,18 @@ it lets in-flight chat turns keep running before it interrupts them:
 
 ```yaml
 agent:
-  restart_drain_timeout: 0          # default: interrupt in-flight chat turns at once
+  restart_drain_timeout: 20         # default: 20 s of grace before in-flight chat turns are interrupted (0 = at once)
   cron_drain_timeout: 30            # floor for cron jobs and api_server (/v1) runs
   restart_after_turn_timeout: 1800  # /restart and `gateway restart` restart when idle; warn (never interrupt) every N s
 ```
 
-With the default `0`, a restart interrupts a running turn immediately. The turn settles as
-interrupted and is never run again; the TUI and Desktop show a "Gateway restarting" (or "Gateway
-shutting down") notice on that turn, and you send the message again once Hermes reconnects.
+With the default `20`, a stop gives running turns 20 seconds to land before interrupting them; with
+`0` a restart interrupts a running turn immediately. An interrupted turn settles as
+interrupted and is never run again; the TUI, Desktop and the chat all show a "Gateway restarting" (or
+"Gateway shutting down") notice on that turn, and you send the message again once Hermes reconnects.
 Queued messages behind it are kept and run in order on the new gateway.
 
-Set a positive value if you would rather let turns finish:
+Set a positive value if you would rather let longer turns finish:
 
 ```yaml
 agent:
