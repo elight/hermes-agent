@@ -1359,13 +1359,12 @@ def _record_task_failure(
     unconditionally (caller applied its own bounded-retry policy).
 
     ``infrastructure=True``: the host refused the spawn (no restart-safe scope,
-    #114720) — nothing about the card ran, so the run and event are recorded
-    with ``infrastructure: true`` but ``consecutive_failures`` is left alone and
-    the breaker never trips; the card stays retryable and
-    :func:`check_respawn_guard` spaces the retries.
+    #114720) or the kernel PROVED the host ended the attempt: the owner's ledger
+    says the admission settled interrupted (t_f686a76e, passed by kanban_owner_recovery).
+    Uncounted; the breaker never trips and the respawn guard spaces the retry. Prose
+    never sets this flag — a crash booking quotes the worker's own words (t_de9e74d4).
     """
-    if failure_limit is None:
-        failure_limit = DEFAULT_FAILURE_LIMIT
+    failure_limit = DEFAULT_FAILURE_LIMIT if failure_limit is None else failure_limit
     error = error[:500]
     with _kb.write_txn(conn):
         row = conn.execute(

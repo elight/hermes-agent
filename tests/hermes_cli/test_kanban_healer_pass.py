@@ -23,12 +23,22 @@ from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_healer as heal
+from hermes_cli.kanban_worker_error import is_drain_window_error
 
-# Verbatim from the live census, as in test_kanban_healer.py (crash class).
+# Verbatim from the live census, as in test_kanban_healer.py. Its
+# owner-refusal tail makes it drain-class (t_f686a76e): the post-fix
+# breaker books it as infrastructure, so crash_park recreates the
+# pre-fix park shape around it.
 ERR_WORKER_LOST = (
     "pid 3743635 exited with code 1 [managed worker lost: managed_worker_failed] "
     "Worker's last output: 'Session: local-d596ecd3 Kanban owner refused: Kanban "
     "execution unknown; retained by owner Session: local-8b1d6728'"
+)
+# Real-crash stand-in used by crash_park to recreate a PRE-fix park on text
+# the post-t_f686a76e breaker books as infrastructure and never parks on.
+_LEGACY_TRIP_TEXT = (
+    "pid 1 exited with code 1 [legacy park stand-in] — breaker trip driven "
+    "to recreate the pre-fix kernel's park shape"
 )
 
 _BOARD = "test-board"
@@ -61,14 +71,38 @@ def _tables(connection) -> set[str]:
 
 def crash_park(connection, task_id: str, error: str) -> None:
     """Park like the real failure breaker (same procedure as
-    test_kanban_healer.py: drive the counter to the breaker limit)."""
+    test_kanban_healer.py: drive the counter to the breaker limit).
+
+    Drain-window text (t_f686a76e) is booked as infrastructure: the
+    post-fix breaker never parks on it. ERR_WORKER_LOST carries the
+    owner-refusal tail that the classifier now reads as an admission-
+    window death, so recreate the PRE-fix park shape: trip on a
+    real-crash stand-in, then stamp the recorded census text where the
+    pre-fix kernel wrote it (the healer reads last_failure_error)."""
+    tripped = _drive_breaker(connection, task_id, error)
+    if not tripped and is_drain_window_error(error):
+        tripped = _drive_breaker(connection, task_id, _LEGACY_TRIP_TEXT)
+        assert tripped, "legacy park simulation did not trip"
+        connection.execute("UPDATE tasks SET last_failure_error = ? WHERE id = ?",
+                           (error[:500], task_id))
+        connection.execute(
+            "UPDATE task_events SET payload = json_set(payload, '$.error', ?)"
+            " WHERE id = (SELECT id FROM task_events WHERE task_id = ?"
+            " AND kind = 'gave_up' ORDER BY id DESC LIMIT 1)",
+            (error[:500], task_id))
+        connection.commit()
+        return
+    assert tripped, "breaker did not trip"
+
+
+def _drive_breaker(connection, task_id: str, error: str) -> bool:
     tripped = False
     for _ in range(3):
         tripped = kbd._record_task_failure(connection, task_id, error,
                                            outcome="crashed")
         if tripped:
             break
-    assert tripped, "breaker did not trip"
+    return tripped
 
 
 def new_task(connection, title: str = "card") -> str:
