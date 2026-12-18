@@ -191,9 +191,10 @@ def check_respawn_guard(
 
     Called per ready/review row before any claim attempt. Priority order:
     ``"infrastructure_cooldown"`` (latest run is a ``spawn_failed`` the host
-    refused — no restart-safe scope — or a gateway update/drain-window
-    ``crashed``/``reclaimed`` booking (t_f686a76e), within the cooldown;
-    never counted),
+    refused — no restart-safe scope — a ``crashed`` booking the kernel flagged
+    with ``infrastructure`` (owner-wire loss, restart-receipt death), or a
+    gateway update/drain-window ``reclaimed`` booking (t_f686a76e), within the
+    cooldown; never counted),
     ``"rate_limit_cooldown"`` (latest run ``rate_limited`` within the cooldown;
     checked BEFORE ``blocker_auth`` because the requeue stamps a quota-flavored
     ``last_failure_error`` that would otherwise park the task forever — that
@@ -249,12 +250,14 @@ def check_respawn_guard(
     infrastructure = (latest_run is not None
                       and latest_run["outcome"] in ("spawn_failed", "crashed")
                       and bool(_kb._json_dict(latest_run["metadata"]).get("infrastructure"))) or (
-        # Drain-window crash/reclaim bookings share the cooldown (t_f686a76e):
-        # the road was closed; the card did not fail. The text classifier covers
-        # the bookings that carry no infrastructure metadata flag (owner-recovery
-        # reclaim rows), which the flag branch above cannot see.
+        # Reclaim bookings share the cooldown (t_f686a76e): the road was closed;
+        # the card did not fail. Text is consulted for THIS outcome only — a
+        # reclaim error is written by the kernel itself, while a crash booking
+        # quotes the worker's own output, and prose quoted there must never
+        # space or forgive anything (t_de9e74d4; the attach class owns the
+        # never-admitted crash shape at its own structural precedence below).
         latest_run is not None
-        and latest_run["outcome"] in ("crashed", "reclaimed")
+        and latest_run["outcome"] == "reclaimed"
         and is_drain_window_error(latest_run["error"] or ""))
     ended_at = _kb._to_epoch(latest_run["ended_at"]) if latest_run is not None and infrastructure else None
     if rl_cooldown > 0 and ended_at is not None and (now - ended_at) < rl_cooldown:

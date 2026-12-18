@@ -81,7 +81,7 @@ from hermes_cli.kanban_terminal_reap import (  # re-export: one impl, patched vi
 )
 from hermes_cli.kanban_review_staleness import warn_stale_reviews
 # Crash-text grammar lives in its own module (t_d63d98a8; FILE_LINES: dispatch may only shrink).
-from hermes_cli.kanban_worker_error import WORKER_OUTPUT_SEP, error_fingerprint as _error_fingerprint, is_drain_window_error
+from hermes_cli.kanban_worker_error import WORKER_OUTPUT_SEP, error_fingerprint as _error_fingerprint
 # Review-lane fan-out (t_1f2a243c): mode resolution + auditor tick (facade pattern, no cycle).
 from hermes_cli.kanban_db_dispatch import pr_hold, review_fanout_lane
 
@@ -1255,7 +1255,7 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
                 end_run=False,
             )
         else:
-            is_systemic = not is_drain_window_error(error_text) and fp_counts.get(_error_fingerprint(error_text), 0) >= 3
+            is_systemic = fp_counts.get(_error_fingerprint(error_text), 0) >= 3
             extra = {"pid": pid, "claimer": claimer}
             if is_systemic:
                 # Trips at 1, below any ``failure_limit``: hold it for an operator.
@@ -1349,14 +1349,13 @@ def _record_task_failure(
     unconditionally (caller applied its own bounded-retry policy).
 
     ``infrastructure=True``: the host refused the spawn (no restart-safe scope,
-    #114720) or the gateway's update/drain window killed or refused admission
-    (t_f686a76e, auto-classified below). Recorded with ``infrastructure: true``;
-    the breaker never trips, the card stays retryable, the respawn guard spaces
-    the retries.
+    #114720) or the kernel PROVED the host ended the attempt: the owner's ledger
+    says the admission settled interrupted (t_f686a76e, passed by kanban_owner_recovery).
+    Uncounted; the breaker never trips and the respawn guard spaces the retry. Prose
+    never sets this flag — a crash booking quotes the worker's own words (t_de9e74d4).
     """
     failure_limit = DEFAULT_FAILURE_LIMIT if failure_limit is None else failure_limit
     error = error[:500]
-    infrastructure = infrastructure or is_drain_window_error(error)  # drain window != card fault
     with _kb.write_txn(conn):
         row = conn.execute(
             "SELECT consecutive_failures, status, max_retries, current_run_id "

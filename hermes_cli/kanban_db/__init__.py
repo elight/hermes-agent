@@ -2234,7 +2234,9 @@ def release_stale_claims(
         "WHERE status = 'running' AND claim_expires IS NOT NULL "
         "  AND claim_expires < ?", (now,),
     ).fetchall()
-    from hermes_cli.kanban_owner_recovery import owner_reclaim_blocked, owner_reclaim_blocked_after_kill, reclaim_error
+    from hermes_cli.kanban_owner_recovery import (
+        owner_reclaim_blocked, owner_reclaim_blocked_after_kill, reclaim_error, record_reclaim_failure,
+    )
     for row in stale:
         if owner_reclaim_blocked(conn, row["id"]):
             continue
@@ -2291,13 +2293,11 @@ def release_stale_claims(
                 },
             )
             reclaimed += 1
-        # Own txn, after the reclaim commit (same shape as ``enforce_max_runtime``):
-        # the run ended without a verdict, so it counts toward the breaker and a
-        # trip flips the task to ``blocked`` + ``gave_up`` on top of ``reclaimed``.
-        _record_task_failure(
-            conn, row["id"], error,
-            outcome="reclaimed", failure_limit=failure_limit,
-            release_claim=False, end_run=False,
+        # Own txn, after the reclaim commit (same shape as ``enforce_max_runtime``): the run
+        # ended without a verdict, so the breaker books it unless the owner's receipt proves
+        # an interrupted admission (t_f686a76e; ``record_reclaim_failure`` decides structurally).
+        record_reclaim_failure(
+            conn, row["id"], error, failure_limit=failure_limit,
             event_payload_extra={"worker_pid": _opt_int(row["worker_pid"]), "retry_status": retry_status},
         )
         # Post-commit observer; every non-reclaim branch ``continue``d above.

@@ -94,17 +94,19 @@ def _wrapper_parts(wrapper: str) -> tuple[str, str]:
 # (rc=130 with the owner's ``[owner admission settled interrupted]`` receipt)
 # or their admission is refused (``Kanban owner refused: Kanban owner silent
 # for 190s: Gateway draining: not_ready`` / ``Gateway starting: deadline``).
-# Island board burned three cards to ``gave_up`` in the 2026-12-04
-# 06:10-06:20 window this way. None of it is the card's fault, so the
-# dispatcher books these as infrastructure (precedent 88a1c1f4b1).
-#
-# The t_517e3b60 wave widened the class past drain itself: every stamp the
-# owner/kernel writes when the HOST could not place or keep the attempt —
-# a lost execution lookup, a mid-boot spawn without a token, a unit-identity
-# flap. Levi's steering (t_517e3b60, verified at cd0ecb58): these outcomes
-# settle as infra cooldown requeues, never failure-counter ticks, never the
-# limit-1 give_up. The gateway owner never returns provider auth codes, so an
-# admission stamp always outranks auth-flavoured prose riding in the tail.
+# None of it is the card's fault. What this classifier decides is GUARD
+# questions only: does an admission-stamped ``last_failure_error`` outrank the
+# blocker_auth regex (the 2026-11-20 restart wave mislabeled exactly this and
+# held ready queues fleet-wide; the owner never returns provider auth codes),
+# and does a kernel-written reclaim booking space on the cooldown. The
+# BOOKING paths never read prose: whether a death counts is decided by exit
+# codes, the host-refused-spawn exception types, and the owner's receipt
+# (kanban_owner_recovery), because a worker's quoted output is the worker's
+# own words and any card bug can quote it (t_de9e74d4 census; t_45b78d06's
+# attach class is structural for the same reason). The t_517e3b60 wave widened
+# the class past drain itself: every stamp the owner/kernel writes when the
+# HOST could not place or keep the attempt — a lost execution lookup, a
+# mid-boot spawn without a token, a unit-identity flap.
 # NOT signatures: the ``[managed worker lost: ...]`` booking note — it names
 # the recovery PATH, not a cause (the module docstring's own rule). Generic
 # lost-worker deaths (stall, OOM, kill) must keep charging the breaker; the

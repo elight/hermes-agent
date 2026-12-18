@@ -1,20 +1,29 @@
-"""Gateway update/drain-window deaths are infrastructure, not card failures.
+"""Gateway update/drain-window deaths: who books them, and how they are spaced.
 
-Island board M1 (t_f686a76e): while the gateway drains or restarts for a
-``hermes update``, workers either die in flight (rc=130, owner note
+Island board M1 (t_f686a76e): while the gateway drains or restarts for an
+``hermes update``, workers either die in flight (rc=130, owner receipt
 ``[owner admission settled interrupted]``) or their admission is refused
 (``Kanban owner refused: Kanban owner silent for 190s: Gateway draining:
-not_ready`` / ``Gateway starting: deadline``). The dispatcher booked every one
-of these against the card's unified breaker: on the Dec-4 06:10–06:20 window
-three cards hit ``gave_up`` at ``failures: 2`` with the default
-``failure_limit: 2``, and any card already sitting at 1 died on the next
-window. Nothing about the card failed — the platform closed the road.
+not_ready`` / ``Gateway starting: deadline``). None of it is the card's fault.
 
-Precedent 88a1c1f4b1 (config-plane outage → ``infrastructure``): an
-infrastructure failure records the run but leaves ``consecutive_failures``
-alone. These tests pin the same treatment for the drain class, on every path
-that books it (crash sweep, systemic-same-error grouping, stale reclaim) and
-in the respawn guard that spaces the retry.
+Disposition (t_517e3b60 review round 3, preserved contracts): booking paths
+never read prose — a worker's quoted output is the worker's own words and any
+card bug can quote it (t_de9e74d4 census). Whether a drain death COUNTS is
+decided structurally, and the class splits in two:
+
+* An attempt that never reached its owner (no ``owner_admitted`` receipt) is
+  the attach class of t_45b78d06: charged like any crash, paced per card by the
+  respawn guard's ``attach_backoff``, and excluded from the systemic same-error
+  census — a fleet of never-admitted deaths is a host window, not poison that
+  reproduces on any host. It never reaches ``blocker_auth`` either: an
+  admission stamp outranks the auth regex (test_admission_respawn_guard).
+* A death the OWNER'S LEDGER proves the host ended — an ``interrupted``
+  admission settle behind rc=130 — and a kernel reclaim booking whose receipt
+  says the same, are infrastructure (precedent 88a1c1f4b1): recorded, uncounted,
+  breaker untouched, respawn spaced on the shared cooldown.
+
+These tests pin the receipted shapes at that precedent — and pin that the same
+WORDS without the receipt stay ordinary charged card failures.
 """
 
 from __future__ import annotations
@@ -30,6 +39,8 @@ from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_respawn_guard as kbrg
 from hermes_cli.kanban_worker_error import is_drain_window_error
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_seed import seed_admission, seed_session
 
 # Live texts from island-of-misfit-cards task_events, Dec 3-4 2026 (verbatim
 # shapes; pid/digits vary and the fingerprint normalizes them).
@@ -71,7 +82,42 @@ def _dead_worker_with_log(conn, tid: str, pid: int, tail: str, rc: int = 1) -> N
         )
 
 
-# --- grammar ----------------------------------------------------------------------
+def _receipted_worker(conn, root: Path, tid: str, pid: int, *, tail: str, rc: int,
+                      outcome: str = "interrupted") -> None:
+    """A dead worker whose PROFILE OWNER recorded how the attempt ended.
+
+    Same shape as :func:`_dead_worker_with_log` plus the two things only the
+    owner's serve can leave: the ``owner_admitted`` receipt event and the
+    admission row, in the owner ledger the receipt points at, settled
+    ``outcome``. This pair is the structural evidence the booking paths read;
+    prose quoting the same words carries no power (module docstring).
+    """
+    host = kb._claimer_id().split(":", 1)[0]
+    assert kb.claim_task(conn, tid, claimer=f"{host}:w{pid}") is not None
+    conn.execute(
+        "UPDATE tasks SET worker_pid=?, worker_started_at=NULL, started_at=?, claim_expires=?"
+        " WHERE id=?",
+        (pid, int(time.time()) - 120, int(time.time()) - 60, tid),
+    )
+    run_id = kb.get_task(conn, tid).current_run_id
+    request_id = f'kanban:["default","{tid}",1]'
+    root.mkdir(parents=True, exist_ok=True)
+    store = open_persistence(profile_scope(home=root), eager=True)
+    try:
+        seed_session(store, "sess-1", "cli")
+        seed_admission(store, "sess-1", request_id, "terminal", outcome)
+    finally:
+        store.close()
+    kb._append_event(conn, tid, "owner_admitted",
+                     {"db": str(root / "state.db"), "session_id": "sess-1",
+                      "pid": 999_999, "request_id": request_id}, run_id=run_id)
+    conn.commit()
+    log = kb.worker_log_path(tid)
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text(f"{tail}\n{KANBAN_WORKER_EXIT_TRAILER}{rc}\n", encoding="utf-8")
+
+
+# --- grammar (guard-level authority only; see module docstring) ----------------------
 
 @pytest.mark.parametrize("tail", DRAIN_TAILS)
 def test_refused_admission_crash_reads_as_drain_window(tail):
@@ -111,9 +157,27 @@ def test_ordinary_failures_are_not_drain_window(text):
     assert not is_drain_window_error(text)
 
 
-# --- crash sweep booking ------------------------------------------------------------
+def test_grammar_is_not_a_booking_authority():
+    """The booking package must never import the prose classifier again.
 
-def test_drain_death_does_not_burn_the_card(kanban_home):
+    t_517e3b60 disposition: prose decides GUARD questions only (blocker_auth
+    precedence, kernel-written reclaim spacing). If ``kanban_db_dispatch``
+    re-imports the grammar, the census and anti-forgery tests in this family
+    must be re-decided by a human — do not relax them to satisfy the import.
+    """
+    import pathlib
+
+    root = pathlib.Path(kbd.__file__).parent
+    offenders = [p.name for p in sorted(root.rglob("*.py"))
+                 if "is_drain_window_error" in p.read_text(encoding="utf-8")]
+    assert not offenders, f"booking package re-imported the prose classifier: {offenders}"
+
+
+# --- crash sweep booking: the attach class (never admitted), structural -------------
+
+def test_refused_admission_crash_is_a_counted_attach_death(kanban_home):
+    """rc=1 + client refusal, no owner receipt: the attach class charges (t_45b78d06),
+    stays visible, is not parked (budget left), and never becomes blocker_auth."""
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="m1", assignee="a")
         _dead_worker_with_log(conn, tid, 70001, DRAIN_TAILS[0])
@@ -125,43 +189,35 @@ def test_drain_death_does_not_burn_the_card(kanban_home):
             "SELECT outcome, error FROM task_runs WHERE task_id=? ORDER BY id DESC LIMIT 1",
             (tid,)).fetchone()
         assert task.status == "ready"
-        assert task.consecutive_failures == 0
+        assert task.consecutive_failures == 1, "attach class charges (t_45b78d06)"
         assert run["outcome"] == "crashed"  # the death stays visible, honestly booked
         assert "Gateway draining" in run["error"]
         assert not conn.execute(
             "SELECT 1 FROM task_events WHERE task_id=? AND kind='gave_up'", (tid,)).fetchone()
+        assert kbrg.check_respawn_guard(conn, tid) != "blocker_auth", \
+            "an admission stamp never becomes a credentials wall (the incident)"
 
 
-def test_repeated_drain_deaths_never_trip_the_breaker(kanban_home):
-    """failure_limit=2 (the shipped default): three drain windows, still alive."""
+def test_attach_deaths_are_spaced_by_the_backoff_not_the_cooldown(kanban_home, monkeypatch):
+    """The respawn guard answers ``attach_backoff`` for repeated attach deaths —
+    ``infrastructure_cooldown`` pre-empting it is the round-2 defect. The wide
+    cooldown stays armed here so a regression cannot hide."""
+    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "300")
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="m1", assignee="a")
-        for i, tail in enumerate(DRAIN_TAILS):
-            _dead_worker_with_log(conn, tid, 70100 + i, tail)
-            kbd.detect_crashed_workers(conn)
-        task = kb.get_task(conn, tid)
-        assert task.status == "ready"
-        assert task.consecutive_failures == 0
-
-
-def test_drain_death_does_not_reset_a_real_failure(kanban_home):
-    """Infrastructure leaves the counter ALONE — it neither burns nor forgives."""
-    with kbc.connect() as conn:
-        tid = kb.create_task(conn, title="m1", assignee="a")
-        _dead_worker_with_log(conn, tid, 70201, "RuntimeError: HTTP 500: bad tools")
+        _dead_worker_with_log(conn, tid, 70401, DRAIN_TAILS[0])
         kbd.detect_crashed_workers(conn)
-        assert kb.get_task(conn, tid).consecutive_failures == 1
-        _dead_worker_with_log(conn, tid, 70202, DRAIN_TAILS[1])
+        assert kbrg.check_respawn_guard(conn, tid) is None, "one death never delays anything"
+        _dead_worker_with_log(conn, tid, 70402, DRAIN_TAILS[0])
         kbd.detect_crashed_workers(conn)
-        task = kb.get_task(conn, tid)
-        assert task.status == "ready"
-        assert task.consecutive_failures == 1
+        assert kbrg.check_respawn_guard(conn, tid) == "attach_backoff"
 
 
-def test_drain_storm_does_not_trip_systemic_hold(kanban_home):
+def test_attach_storm_never_joins_the_systemic_hold(kanban_home):
     """Three cards die the SAME drain text in one tick. The systemic same-error
-    hold (≥3 identical fingerprints → sticky ``force_trip``) is for poison that
-    reproduces on any host; a fleet-wide window is not. None may block."""
+    hold (>= 3 identical fingerprints -> sticky) is for poison that reproduces on
+    any host; a fleet of attempts that never reached an owner is a host window.
+    Every card pays one counted death and stays unblocked."""
     with kbc.connect() as conn:
         tids = [kb.create_task(conn, title=f"storm-{i}", assignee="a") for i in range(3)]
         for i, tid in enumerate(tids):
@@ -170,37 +226,10 @@ def test_drain_storm_does_not_trip_systemic_hold(kanban_home):
         for tid in tids:
             task = kb.get_task(conn, tid)
             assert task.status == "ready", tid
-            assert task.consecutive_failures == 0, tid
-
-
-# --- stale reclaim path ---------------------------------------------------------------
-
-def test_stale_reclaim_after_owner_restart_does_not_burn(kanban_home):
-    """The reclaim error carries the owner's receipt splice (apply_attempt_note):
-    ``stale_lock=... [owner admission settled interrupted]``. Drain class too."""
-    with kbc.connect() as conn:
-        tid = kb.create_task(conn, title="m1", assignee="a")
-        burned = kbd._record_task_failure(
-            conn, tid,
-            error="stale_lock=host:41 pid 41 gone [owner admission settled interrupted]",
-            outcome="reclaimed", failure_limit=2, release_claim=False, end_run=False,
-        )
-        assert burned is False
-        assert kb.get_task(conn, tid).consecutive_failures == 0
-
-
-# --- respawn guard pacing -----------------------------------------------------------
-
-def test_drain_crash_gets_the_infrastructure_cooldown(kanban_home, monkeypatch):
-    # The card is retryable — but paced, like every other infrastructure
-    # refusal. The fixture zeroed the cooldown for deterministic sweeps;
-    # this test exercises the real spacing window.
-    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "300")
-    with kbc.connect() as conn:
-        tid = kb.create_task(conn, title="m1", assignee="a")
-        _dead_worker_with_log(conn, tid, 70401, DRAIN_TAILS[0])
-        kbd.detect_crashed_workers(conn)
-        assert kbrg.check_respawn_guard(conn, tid) == "infrastructure_cooldown"
+            assert task.consecutive_failures == 1, tid
+            assert not conn.execute(
+                "SELECT 1 FROM task_events WHERE task_id=? AND kind='gave_up'",
+                (tid,)).fetchone()
 
 
 def test_real_crash_gets_no_cooldown(kanban_home):
@@ -210,3 +239,105 @@ def test_real_crash_gets_no_cooldown(kanban_home):
         kbd.detect_crashed_workers(conn)
         assert kb.get_task(conn, tid).consecutive_failures == 1
         assert kbrg.check_respawn_guard(conn, tid) is None
+
+
+# --- crash sweep booking: the receipted shape, structural ---------------------------
+
+def test_receipted_restart_death_is_infrastructure(kanban_home, monkeypatch):
+    """rc=130 whose admission the OWNER'S ledger settled ``interrupted``: the
+    gateway restart ended the attempt (t_f686a76e). Uncounted, breaker
+    untouched, run flagged ``infrastructure`` — and spaced by the guard on that
+    flag."""
+    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "300")
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="m1", assignee="a")
+        _receipted_worker(conn, kanban_home.parent / "owner-a", tid, 70101,
+                          tail="working on it", rc=130)
+
+        kbd.detect_crashed_workers(conn)
+
+        task = kb.get_task(conn, tid)
+        assert task.status == "ready"
+        assert task.consecutive_failures == 0
+        run = conn.execute(
+            "SELECT outcome, metadata, error FROM task_runs WHERE task_id=?"
+            " ORDER BY id DESC LIMIT 1", (tid,)).fetchone()
+        assert run["outcome"] == "crashed", "the worker died; only the accounting changed"
+        assert kb._json_dict(run["metadata"]).get("infrastructure") is True
+        assert "owner admission settled interrupted" in run["error"]
+        assert not conn.execute(
+            "SELECT 1 FROM task_events WHERE task_id=? AND kind='gave_up'", (tid,)).fetchone()
+        assert kbrg.check_respawn_guard(conn, tid) == "infrastructure_cooldown"
+
+
+def test_receipt_words_without_the_receipt_stay_charged(kanban_home):
+    """Anti-forgery: quoting the receipt line, or any owner settle that is not
+    ``interrupted``, books an ordinary charged crash. The booking reads the
+    owner's admission row, never the note's prose."""
+    with kbc.connect() as conn:
+        forged = kb.create_task(conn, title="m2", assignee="a")
+        _dead_worker_with_log(conn, forged, 70202,
+                              "[owner admission settled interrupted] crash", rc=130)
+        kbd.detect_crashed_workers(conn)
+        assert kb.get_task(conn, forged).consecutive_failures == 1, \
+            "quoting the receipt is not the receipt"
+
+        settled = kb.create_task(conn, title="m3", assignee="a")
+        _receipted_worker(conn, kanban_home.parent / "owner-b", settled, 70203,
+                          rc=130, tail="done", outcome="completed")
+        kbd.detect_crashed_workers(conn)
+        assert kb.get_task(conn, settled).consecutive_failures == 1, \
+            "a completed admission settles as the card's own death"
+
+
+def test_infrastructure_leaves_a_real_failure_alone(kanban_home):
+    """Infrastructure neither burns nor forgives: the counter sits where the
+    card bug put it."""
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="m1", assignee="a")
+        _dead_worker_with_log(conn, tid, 70204, "RuntimeError: HTTP 500: bad tools")
+        kbd.detect_crashed_workers(conn)
+        assert kb.get_task(conn, tid).consecutive_failures == 1
+        _receipted_worker(conn, kanban_home.parent / "owner-c", tid, 70205,
+                          tail="working", rc=130)
+        kbd.detect_crashed_workers(conn)
+        task = kb.get_task(conn, tid)
+        assert task.status == "ready"
+        assert task.consecutive_failures == 1
+
+
+# --- stale reclaim path --------------------------------------------------------------
+
+def test_stale_reclaim_after_owner_restart_does_not_burn(kanban_home, monkeypatch):
+    """The reclaim of a receipted interrupted attempt books uncounted — from the
+    receipt lookup, not the note — and the guard spaces the retry on the
+    kernel-written reclaim text."""
+    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "300")
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="m1", assignee="a")
+        _receipted_worker(conn, kanban_home.parent / "owner-d", tid, 70601,
+                          tail="working", rc=130)
+        # Let the stale-claim reclaim (not the crash sweep) book this one.
+        assert kb.release_stale_claims(conn) == 1
+        task = kb.get_task(conn, tid)
+        assert task.status == "ready"
+        assert task.consecutive_failures == 0
+        run = conn.execute(
+            "SELECT outcome, error FROM task_runs WHERE task_id=? ORDER BY id DESC LIMIT 1",
+            (tid,)).fetchone()
+        assert run["outcome"] == "reclaimed"
+        assert "owner admission settled interrupted" in run["error"]
+        assert kbrg.check_respawn_guard(conn, tid) == "infrastructure_cooldown"
+
+
+def test_unreceipted_reclaim_still_burns(kanban_home):
+    """Without the owner's interrupted settle, a stale reclaim stays an ordinary
+    counted reclaim (missing evidence is never proof)."""
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="m1", assignee="a")
+        _dead_worker_with_log(conn, tid, 70701, "half-written turn")
+        conn.execute("UPDATE tasks SET claim_expires = ? WHERE id = ?",
+                     (int(time.time()) - 60, tid))
+        conn.commit()
+        assert kb.release_stale_claims(conn) == 1
+        assert kb.get_task(conn, tid).consecutive_failures == 1
