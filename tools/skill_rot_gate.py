@@ -184,26 +184,35 @@ def _reachable_files(skill_dir: Path, skill_md_text: str) -> set[str]:
 
 def check_skill(skill_dir: Path, registry: dict[str, list[Path]]) -> list[RuleFinding]:
     skill_dir = Path(skill_dir)
-    skill_md = skill_dir / "SKILL.md"
-    text = skill_md.read_text(encoding="utf-8-sig", errors="ignore")
+    text = (skill_dir / "SKILL.md").read_text(encoding="utf-8-sig", errors="ignore")
     name = skill_dir.name
-    findings: list[RuleFinding] = []
+    return (_size_findings(name, text)
+            + _dangling_findings(skill_dir, name, text, registry)
+            + _orphan_findings(skill_dir, name, text)
+            + _support_file_findings(skill_dir, name))
 
-    # 1. SKILL.md size against the wall the manager enforces (full file, chars).
+
+def _size_findings(name: str, text: str) -> list[RuleFinding]:
+    # SKILL.md size against the wall the manager enforces (full file, chars).
     if len(text) > MAX_SKILL_CONTENT_CHARS:
-        findings.append(RuleFinding(
+        return [RuleFinding(
             "over-hard-cap", name, "SKILL.md",
             f"SKILL.md is {len(text):,} chars, over the {MAX_SKILL_CONTENT_CHARS:,} "
             "cap every skill_manage write enforces — even one-line patches refuse. "
-            "Split topic depth into references/<topic>.md.", skill_dir=skill_dir))
-    elif len(text) > NEAR_CAP_CHARS:
-        findings.append(RuleFinding(
+            "Split topic depth into references/<topic>.md.")]
+    if len(text) > NEAR_CAP_CHARS:
+        return [RuleFinding(
             "near-hard-cap", name, "SKILL.md",
             f"SKILL.md is {len(text):,} chars; {MAX_SKILL_CONTENT_CHARS - len(text):,} "
             "of headroom left before writes refuse. Trim or split before it walls.",
-            fatal=False, skill_dir=skill_dir))
+            fatal=False)]
+    return []
 
-    # 2. Dangling links, both skill-local and cross-skill shapes.
+
+def _dangling_findings(skill_dir: Path, name: str, text: str,
+                       registry: dict[str, list[Path]]) -> list[RuleFinding]:
+    findings: list[RuleFinding] = []
+
     def line_of(pos: int) -> str:
         start = text.rfind("\n", 0, pos) + 1
         end = text.find("\n", pos)
@@ -224,21 +233,24 @@ def check_skill(skill_dir: Path, registry: dict[str, list[Path]]) -> list[RuleFi
         if (skill_dir / rel).exists():
             continue
         owner = _named_owner(text, m.start(), m.end(), registry)
-        if owner is not None:
-            if any((d / rel).exists() for d in registry[owner]):
-                continue  # resolvable cross-skill pointer
+        if owner is None:
+            findings.append(RuleFinding(
+                "dangling-reference", name, rel,
+                f"SKILL.md names '{rel}' but the file is not in the skill "
+                "directory and no owning skill is named nearby.", skill_dir=skill_dir))
+        elif any((d / rel).exists() for d in registry[owner]):
+            continue  # resolvable cross-skill pointer
+        else:
             findings.append(RuleFinding(
                 "dangling-reference", name, rel,
                 f"cross-skill pointer to `{owner}` names '{rel}' but no copy of "
                 f"`{owner}` has that file.", skill_dir=skill_dir))
-        else:
-            findings.append(RuleFinding(
-                "dangling-reference", name, rel,
-                f"SKILL.md names '{rel}' but the file is not in the skill "
-                "directory and no owning skill is named nearby.",
-                skill_dir=skill_dir))
+    return findings
 
-    # 3. Orphans: supporting files nothing reachable mentions.
+
+def _orphan_findings(skill_dir: Path, name: str, text: str) -> list[RuleFinding]:
+    # Orphans: supporting files nothing reachable mentions.
+    findings: list[RuleFinding] = []
     reachable = _reachable_files(skill_dir, text)
     for sub in ORPHAN_SCOPED_PREFIXES:
         base = skill_dir / sub
@@ -255,8 +267,12 @@ def check_skill(skill_dir: Path, registry: dict[str, list[Path]]) -> list[RuleFi
                 f"'{rel}' exists on disk but no SKILL.md or reachable reference "
                 "mentions it — invisible to every future reader of this skill.",
                 skill_dir=skill_dir))
+    return findings
 
-    # 4. Supporting files against the same caps (chars for text, bytes for all).
+
+def _support_file_findings(skill_dir: Path, name: str) -> list[RuleFinding]:
+    # Supporting files against the same caps (chars for text, bytes for all).
+    findings: list[RuleFinding] = []
     for sub in SKILL_LOCAL_PREFIXES:
         base = skill_dir / sub
         if not base.is_dir():
@@ -307,7 +323,8 @@ def _default_roots() -> list[Path]:
     base (its skills/, shared-skills/, and every profile) and always include
     $HERMES_HOME/skills in case it lives outside the base."""
     import os
-    base = Path.home() / ".hermes"
+    base = Path.home() / ".hermes"  # health: allow HX001 -- fleet scan spans the whole
+    # install base incl. the profiles root, deliberately not one profile's home
     env = os.environ.get("HERMES_HOME")
     if env and (Path(env) / "profiles").is_dir():
         base = Path(env)
