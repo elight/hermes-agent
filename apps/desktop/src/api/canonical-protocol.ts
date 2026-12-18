@@ -528,7 +528,13 @@ export class CanonicalDesktopProtocol {
     // `room_plumbing` is the serve socket's flag for a room member session: it only skips the stored
     // runtime overrides (serve's agent_factory), which the owner calls `follow_profile_config`. It
     // does not imply hidden there, so `hidden` stays whatever the caller sent.
-    const { reasoning_effort: effort, fast, service_tier: picked, room_plumbing: roomPlumbing, ...params } = input
+    //
+    // `idempotency_key` is the LEGACY wire's create identity (`session.create` #65410): the canonical
+    // contract refuses a key it does not declare, and its identity here is `request_id` (retained
+    // across retries below), so the shared create params carry both — the caller's stable intent —
+    // and this dial ignores the legacy copy rather than forwarding it.
+    const { reasoning_effort: effort, fast, service_tier: picked, room_plumbing: roomPlumbing,
+      idempotency_key: _legacyCreateKey, ...params } = input
     const tier = typeof picked === 'string' && picked ? picked : fast === true ? 'priority' : fast === false ? 'normal' : undefined
 
     if (roomPlumbing === true) { params.follow_profile_config = true }
