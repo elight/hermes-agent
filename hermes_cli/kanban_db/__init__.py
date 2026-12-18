@@ -2049,7 +2049,7 @@ def release_stale_claims(
     ).fetchall()
     from hermes_cli.kanban_owner_recovery import (
         owner_reclaim_blocked, owner_reclaim_blocked_after_kill, record_reclaim_failure, reclaim_error,
-        receipt_proves_interrupted_admission)
+        reclaims_as_infrastructure)
     for row in stale:
         if owner_reclaim_blocked(conn, row["id"]):
             continue
@@ -2080,8 +2080,8 @@ def release_stale_claims(
             if owner_reclaim_blocked_after_kill(conn, row["id"], signalled=bool(termination.get("termination_attempted"))):
                 continue
             retry_status, error = _retry_status_for_run(conn, row["id"]), reclaim_error(conn, row["id"], row["claim_lock"])
-            # Read HERE: the lookup joins current_run_id; _record_reclaim clears it below.
-            interrupted_admission = receipt_proves_interrupted_admission(conn, row["id"])
+            # Read HERE: both lookups join current_run_id; _record_reclaim clears it below.
+            infra_reclaim = reclaims_as_infrastructure(conn, row["id"])
             cur = conn.execute(
                 "UPDATE tasks SET status = ?, claim_lock = NULL, "
                 "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL "
@@ -2109,9 +2109,9 @@ def release_stale_claims(
             )
             reclaimed += 1
         # Own txn, after the reclaim commit (same shape as ``enforce_max_runtime``): the breaker
-        # books it unless the owner's receipt proves an interrupted admission (t_f686a76e).
+        # books it unless an interrupted-admission receipt with no lost worker exonerates it.
         record_reclaim_failure(conn, row["id"], error, failure_limit=failure_limit,
-                               infrastructure=interrupted_admission, event_payload_extra={
+                               infrastructure=infra_reclaim, event_payload_extra={
                                    "worker_pid": _opt_int(row["worker_pid"]), "retry_status": retry_status})
         # Post-commit observer; every non-reclaim branch ``continue``d above.
         if _kanban_observer_consumed("on_kanban_worker_stale_claim"):

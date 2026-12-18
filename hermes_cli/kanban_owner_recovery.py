@@ -237,11 +237,28 @@ def receipt_proves_interrupted_admission(conn, task_id) -> bool:
     return admission is not None and admission[0] == "terminal" and (admission[1] or "") == "interrupted"
 
 
+def reclaims_as_infrastructure(conn, task_id) -> bool:
+    """Booking rule for the reclaim paths: the receipt exonerates only when nothing died.
+
+    A kernel-recorded ``worker_lost`` on the current run (the same run the receipt joins)
+    outranks an interrupted-admission receipt: a lost managed worker is a real death and
+    keeps its breaker charge even behind the receipt — without this precedence a card
+    crash-looping workers behind gateway receipts would earn infinite respawn budget
+    (t_517e3b60 round-3 finding; pinned by the ``dead-pid-lost`` param of
+    test_an_elapsed_claim_never_stays_running_after_one_tick). The receipt-only shape —
+    a settled interrupted admission with no lost worker — stays exonerated: that is
+    exactly the gateway-restart mark of t_f686a76e.
+    """
+    if _latest_run_event(conn, task_id, "worker_lost"):
+        return False
+    return receipt_proves_interrupted_admission(conn, task_id)
+
+
 def record_reclaim_failure(conn, task_id, error, *, failure_limit=None, infrastructure=False,
                            event_payload_extra=None) -> bool:
     """Book a stale-claim reclaim through the dispatcher's breaker recorder (facade's call site).
 
-    ``infrastructure`` is the caller's structural proof (``receipt_proves_interrupted_admission``
+    ``infrastructure`` is the caller's structural proof (``reclaims_as_infrastructure``
     read inside the reclaim txn: the recorder runs after the reclaim CLOSED the run the receipt
     joins on). Uncounted when set (t_f686a76e: a gateway-restart mark is not the card's fault;
     the guard's reclaimed-row text branch spaces the retry); counted like any other reclaim
