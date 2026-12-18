@@ -1,6 +1,6 @@
 # house: t_c5701324 — pre-merge deploy gate: no go verdict / no green CI at head = no merge
 # house: t_7c616cfd — no-CI repos satisfy the CI leg only by reviewer attestation at head, never by silence
-# house: t_35134d0b — verdict signers include the card's recorded reviewer (Evan 2026-12-14: ops reviews changelog cards)
+# house: t_35134d0b — verdict signers include the card's recorded reviewer, never the card's own actor (Evan 2026-12-14: ops reviews changelog cards)
 """Pre-merge gate for the deployer seat (card t_c5701324, docs/ops/deploy-runbook.md).
 
 The board hand-off (reviewer posts ``[<profile>] VERDICT: go`` then reassigns the card to
@@ -19,9 +19,16 @@ this command, which refuses — in writing, with evidence — unless all four ho
    2026-12-14 made ``ops`` the reviewer of changelog cards, and a gate that read only
    the decider seat refused ops's ``[ops] VERDICT: go`` on t_5f739470 for ~15 h while
    t_29cd7cd7 shipped only via an out-of-contract flag deviation (card t_35134d0b).
-   Signers whose verdicts disagree refuse exactly like disagreeing lanes do, citing
-   each author; a card with no hand-off record keeps the legacy single-signer rule
-   byte-for-byte;
+   The recorded reviewer is ADMISSIBLE only when the board corroborates it as NOT
+   the card's actor: a profile that closed a ``review_requested`` run on the card,
+   or is positively booked as the hand-off's implementer, is the change's author —
+   an authority set must not be derivable from the hand-off field the implementer
+   itself passes, and ``request_review`` nulls the payload implementer exactly when
+   the actor named itself reviewer, so a hand-off attributing no actor corroborates
+   no reviewer (fail closed to the default signer, printed as a rejection line —
+   never silent). Signers whose verdicts disagree refuse exactly like disagreeing
+   lanes do, citing each author; a card with no hand-off record keeps the legacy
+   single-signer rule byte-for-byte;
 2. CI is green at the PR's CURRENT head commit — both GitHub CI sources are read
    and the worse wins: commit statuses (Woodpecker) AND Actions check-runs
    (Evan's standing rule: green CI on the PR's final head; a stale green does not
@@ -103,11 +110,17 @@ class TaskVerdictSources:
     ``review_requested`` hand-off — the card's ACTUAL reviewer (card t_35134d0b:
     Evan's ruling 2026-12-14 moved changelog-card review to ``ops``), ``None`` when
     the card carries no readable hand-off record: legacy single-signer behaviour.
+    ``recorded_implementer`` is the ``implementer`` booked on that SAME hand-off:
+    positively present exactly when the kernel saw an actor distinct from the
+    reviewer (``request_review`` nulls it when they are equal), so together with
+    ``runs`` it is the admissibility evidence that the recorded reviewer is not
+    the change's own author (round-2 finding 1, card t_35134d0b).
     """
 
     result: str | None = None
     runs: tuple[Any, ...] = ()
     recorded_reviewer: str | None = None
+    recorded_implementer: str | None = None
 
 
 @dataclass(frozen=True)
@@ -335,16 +348,20 @@ def _conflict_reason(task_id: str, sources: list[VerdictSource]) -> str:
 
 def _verdict_lane(task_id: str, profile: str, comments: Iterable[Any],
                   task_sources: Any,
-                  extra_profiles: Iterable[str] = ()) -> tuple[list[str], list[str]]:
+                  extra_profiles: Iterable[str] = (),
+                  signer_notes: Iterable[str] = ()) -> tuple[list[str], list[str]]:
     """Evidence lines + 0-or-1 refusal reason for rule 1 (the verdict lane).
 
     A ``go`` from any signer over either lane is a go; records that DISAGREE refuse
     (card t_fd733cdd, extended across signers by card t_35134d0b). ``extra_profiles``
     carries the card's recorded reviewer — the profile the kernel booked on the
     ``review_requested`` hand-off — when it differs from the default signer (Evan's
-    ruling 2026-12-14: ops reviews changelog cards). With one signer and no verdict
-    anywhere the legacy evidence line and refusal print byte-identically — the
-    no-verdict message is quoted in ops runbooks.
+    ruling 2026-12-14: ops reviews changelog cards). ``signer_notes`` are the
+    admissibility rejections main() resolved (round-2 finding 1, card t_35134d0b):
+    they print as evidence BEFORE the lane so a self-signing refusal never reads
+    as "the reviewer forgot to post". With one signer and no verdict anywhere the
+    legacy evidence line and refusal print byte-identically — the no-verdict
+    message is quoted in ops runbooks.
     """
     signers = [profile] + [p for p in extra_profiles if p and p != profile]
     found: list[VerdictSource] = []
@@ -353,7 +370,7 @@ def _verdict_lane(task_id: str, profile: str, comments: Iterable[Any],
         if comment_src:
             found.append(comment_src)
         found.extend(_summary_verdicts(task_sources, signer))
-    resolution: list[str] = []
+    resolution: list[str] = list(signer_notes)
     if len(signers) > 1:
         resolution.append(
             f"card {task_id}: signer set = {', '.join(signers)} (recorded reviewer "
@@ -398,6 +415,7 @@ def evaluate(
     drift: Any,
     no_ci: bool = False,
     extra_profiles: Iterable[str] = (),
+    signer_notes: Iterable[str] = (),
 ) -> Report:
     """Pure gate logic; ``gh`` is a ``pr_pipeline.GitHub`` (or test stand-in),
     ``comments`` the card's comments in ascending time order
@@ -410,10 +428,12 @@ def evaluate(
     the CI leg is then satisfied ONLY by a reviewer attestation at head, never
     by the silence that replaced CI. ``extra_profiles`` adds signer profiles to
     the verdict lane beside ``profile`` — main() fills it with the card's recorded
-    reviewer (card t_35134d0b); an empty iterable is the legacy single signer."""
+    reviewer once it clears the admissibility guard, and ``signer_notes`` carries
+    that guard's rejection lines when it did not (card t_35134d0b); empty
+    iterables are the legacy single signer."""
     report = Report(ok=False, undecided=False)
     verdict_evidence, verdict_reasons = _verdict_lane(
-        task_id, profile, comments, task_sources, extra_profiles)
+        task_id, profile, comments, task_sources, extra_profiles, signer_notes)
     report.evidence.extend(verdict_evidence)
     report.reasons.extend(verdict_reasons)
 
@@ -533,28 +553,120 @@ def _board_comments(board: str | None, task_id: str) -> list[Any]:
         return list(kanban_db.list_comments(conn, task_id))
 
 
-def _recorded_reviewer(events: Iterable[Any]) -> str | None:
-    """The card's ACTUAL reviewer: the ``reviewer`` on its LATEST ``review_requested``
+def _recorded_handoff(events: Iterable[Any]) -> tuple[str | None, str | None]:
+    """``(reviewer, implementer)`` from the card's LATEST ``review_requested``
     hand-off (card t_35134d0b — Evan's ruling 2026-12-14: ops reviews changelog
     cards, so the decider seat alone is not the only valid signer).
 
-    ``request_review`` books ``reviewer`` inside the same write transaction that moves
-    the card to ``review``, so this record exists wherever a hand-off happened. The
-    newest ``review_requested`` event wins (a re-review supersedes); a missing record
-    or a payload without a usable reviewer string yields ``None`` — the legacy
-    single-signer rule, never a dug-up older hand-off and never a guess.
+    ``request_review`` books both fields inside the same write transaction that
+    moves the card to ``review``, so this record exists wherever a hand-off
+    happened. The newest ``review_requested`` event wins (a re-review supersedes);
+    a missing record or a payload without a usable reviewer string yields
+    ``(None, None)`` — the legacy single-signer rule, never a dug-up older
+    hand-off and never a guess. ``implementer`` is reported only as a positively
+    booked non-blank string: its ABSENCE is precisely where the record must not
+    be trusted, because ``request_review`` nulls it exactly when the actor named
+    itself reviewer (round-2 finding 1, card t_35134d0b) — that case is what
+    :func:`_signer_admissibility`'s run leg exists to catch.
     """
     for event in reversed(list(events)):
         if getattr(event, "kind", None) != "review_requested":
             continue
         payload = getattr(event, "payload", None)
         if not isinstance(payload, dict):
-            return None
+            return None, None
         reviewer = payload.get("reviewer")
         if not isinstance(reviewer, str) or not reviewer.strip():
-            return None
-        return reviewer.strip()
+            return None, None
+        implementer = payload.get("implementer")
+        if not isinstance(implementer, str) or not implementer.strip():
+            implementer = None
+        return reviewer.strip(), implementer
+    return None, None
+
+
+def _handoff_actor_profiles(task_sources: TaskVerdictSources | None) -> set[str]:
+    """Profiles the board ATTRIBUTES hand-off action to on this card, lowercased.
+
+    Two facts count (round-2 finding 1, card t_35134d0b — an authority set must
+    not be derivable from data the applicant controls):
+    * a CLOSED run whose ``outcome`` is ``review_requested``: the transition
+      closes the holding worker's run under the profile it claimed with
+      (``kanban_db._end_run`` keeps the claim-time profile — the leg that still
+      names the actor when a self-nomination nulls the payload);
+    * a POSITIVELY booked ``implementer`` on the latest hand-off payload: present
+      exactly when the kernel saw actor != reviewer.
+    Blank/malformed rows are skipped, never guessed.
+    """
+    if task_sources is None:
+        return set()
+    actors: set[str] = set()
+    for run in task_sources.runs or ():
+        if getattr(run, "outcome", None) != "review_requested":
+            continue
+        profile = getattr(run, "profile", None)
+        if isinstance(profile, str) and profile.strip():
+            actors.add(profile.strip().lower())
+    recorded_impl = task_sources.recorded_implementer
+    if isinstance(recorded_impl, str) and recorded_impl.strip():
+        actors.add(recorded_impl.strip().lower())
+    return actors
+
+
+def _signer_admissibility(task_id: str, recorded: str,
+                          task_sources: TaskVerdictSources | None) -> str | None:
+    """The evidence line when the recorded reviewer must NOT join the signer set;
+    ``None`` when the board corroborates it as someone other than the actor.
+
+    Fail closed both ways (round-2 finding 1, card t_35134d0b — the extra signer
+    otherwise comes from a field the implementer itself passes, and a measured
+    exploit run reached MERGE GO):
+    * the recorded reviewer appears among the card's actors — it handed the card
+      to review, so it is the change's author and can never sign its own verdict;
+    * NO actor is attributed at all: the payload books no implementer and no
+      closed hand-off run attributes one, which is exactly what a self-nomination
+      on a never-claimed card looks like — the applicant's word corroborates
+      nothing, so the record signs nothing.
+    The rejection is PRINTED, never silent: ops must not read a self-signing
+    refusal as "the reviewer forgot to post".
+    """
+    actors = _handoff_actor_profiles(task_sources)
+    if recorded.strip().lower() in actors:
+        return (f"card {task_id}: recorded reviewer {recorded!r} REJECTED as signer: it "
+                f"acted on this card as implementer (its profile closed a "
+                f"'review_requested' hand-off), and the author of a change never "
+                f"signs its own verdict (card t_35134d0b)")
+    if not actors:
+        return (f"card {task_id}: recorded reviewer {recorded!r} REJECTED as signer: the "
+                f"hand-off books no implementer and no hand-off run attributes one, "
+                f"so nothing proves this reviewer is not the actor — fail closed to "
+                f"the default signer (card t_35134d0b)")
     return None
+
+
+def _resolve_signers(args: argparse.Namespace,
+                     task_sources: TaskVerdictSources | None
+                     ) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
+    """Who signs rule-1 verdicts: ``(profile, extra_signers, signer_notes)``.
+
+    An explicit ``--reviewer-profile`` is the operator's FULL override naming
+    exactly one signer (byte-identical legacy behaviour; the admissibility guard
+    is never consulted because the record is not read at all). Otherwise the
+    default decider seat signs, PLUS the card's recorded reviewer — but only when
+    the hand-off record is readable, names someone other than the default, and
+    :func:`_signer_admissibility` corroborates that reviewer as not-the-actor
+    (card t_35134d0b).
+    """
+    profile = args.reviewer_profile or DEFAULT_REVIEWER_PROFILE
+    if args.reviewer_profile is not None:
+        return profile, (), ()
+    recorded = getattr(task_sources, "recorded_reviewer", None)
+    if not recorded or recorded == profile:
+        return profile, (), ()
+    note = _signer_admissibility(args.task, recorded, task_sources)
+    if note is not None:
+        return profile, (), (note,)
+    return profile, (recorded,), ()
 
 
 def _board_task_verdicts(board: str | None, task_id: str) -> TaskVerdictSources:
@@ -568,9 +680,11 @@ def _board_task_verdicts(board: str | None, task_id: str) -> TaskVerdictSources:
         task = kanban_db.get_task(conn, task_id)
         runs = tuple(kanban_db.list_runs(conn, task_id, include_active=False))
         events = list(kanban_db.list_events(conn, task_id))
+    handoff = _recorded_handoff(events)
     return TaskVerdictSources(result=task.result if task is not None else None,
                               runs=runs,
-                              recorded_reviewer=_recorded_reviewer(events))
+                              recorded_reviewer=handoff[0],
+                              recorded_implementer=handoff[1])
 
 
 def main(argv: list[str] | None = None, *, gh: Any = None,
@@ -597,7 +711,8 @@ def main(argv: list[str] | None = None, *, gh: Any = None,
                              "when passed, ONLY this profile signs. When omitted the "
                              "signers are principal-engineer PLUS the card's recorded "
                              "reviewer (the review_requested hand-off record, card "
-                             "t_35134d0b)")
+                             "t_35134d0b) when the board corroborates it as not the "
+                             "card's implementer")
     args = parser.parse_args(argv)
 
     try:
@@ -621,19 +736,19 @@ def main(argv: list[str] | None = None, *, gh: Any = None,
     # operator's full override, byte-identical to the pre-fix gate. Otherwise the
     # default decider seat signs TOGETHER WITH the profile the kernel recorded as
     # this card's reviewer — Evan's ruling 2026-12-14 put changelog-card review on
-    # ops, and a decider-seat-only signer stalled t_5f739470 for ~15 h.
-    profile = args.reviewer_profile or DEFAULT_REVIEWER_PROFILE
-    extra_signers: tuple[str, ...] = ()
-    recorded = getattr(task_sources, "recorded_reviewer", None)
-    if args.reviewer_profile is None and recorded and recorded != profile:
-        extra_signers = (recorded,)
+    # ops, and a decider-seat-only signer stalled t_5f739470 for ~15 h — but only
+    # when the board corroborates that reviewer as NOT the card's actor: an
+    # authority set may never be derivable from the hand-off field the implementer
+    # itself passes (round-2 finding 1; _resolve_signers refuses self-nominations
+    # and prints the rejection rather than going silent).
+    profile, extra_signers, signer_notes = _resolve_signers(args, task_sources)
 
     report = evaluate(
         repo=repo, pr_number=args.pr, task_id=args.task,
         profile=profile, gh=github, comments=comments,
         task_sources=task_sources, drift=probe,
         no_ci=pr_pipeline.is_no_ci_repo(repo),
-        extra_profiles=extra_signers,
+        extra_profiles=extra_signers, signer_notes=signer_notes,
     )
     for line in report.evidence:
         print(f"[gate] {line}")

@@ -792,20 +792,23 @@ class TestDeployGateMain:
 
 @dataclass
 class Run:
-    """Stand-in for kanban_db.Run: the verdict lane reads .id, .profile and .summary only."""
+    """Stand-in for kanban_db.Run: the verdict lane reads .id, .profile and .summary;
+    the signer-admissibility guard additionally reads .outcome (card t_35134d0b)."""
 
     id: int = 0
     profile: str | None = None
     summary: str | None = None
+    outcome: str | None = None
 
 
 GO_SUMMARY = "[principal-engineer] VERDICT: go\nround 1 approved; ship at this head"
 NO_GO_SUMMARY = "[principal-engineer] VERDICT: no-go\nblocked on the drift probe"
 
 
-def _task(result=None, runs=(), reviewer=None):
+def _task(result=None, runs=(), reviewer=None, implementer=None):
     return deploy_gate.TaskVerdictSources(result=result, runs=tuple(runs),
-                                          recorded_reviewer=reviewer)
+                                          recorded_reviewer=reviewer,
+                                          recorded_implementer=implementer)
 
 
 def _evaluate_task(gh, comments, task, drift=None):
@@ -1045,13 +1048,17 @@ class TestActualReviewerSignerMain:
 
     def test_recorded_reviewer_signs_without_any_flag(self, capsys):
         # The runbook command verbatim (no --reviewer-profile), ops-reviewed card:
-        # this is exactly the t_5f739470 shape that refused for ~15 h.
+        # this is exactly the t_5f739470 shape that refused for ~15 h. The stub
+        # carries the implementer corroboration a real hand-off books whenever
+        # actor != reviewer (round-2 guard, card t_35134d0b).
         comments = [Comment("ops", OPS_GO_COMMENT, id=6673)]
-        rc = self._run(FakeGitHub(), comments, _task(reviewer="ops"))
+        rc = self._run(FakeGitHub(), comments,
+                       _task(reviewer="ops", implementer="code-monkey"))
         assert rc == deploy_gate.EXIT_GO
         out = capsys.readouterr().out
         assert "[gate] card t_x: latest ops verdict = go (source: comment 6673)" in out
         assert "recorded reviewer 'ops'" in out
+        assert "REJECTED as signer" not in out
 
     def test_explicit_flag_overrides_the_recorded_reviewer(self):
         # --reviewer-profile stays a full operator override: naming the default
@@ -1066,6 +1073,131 @@ class TestActualReviewerSignerMain:
         rc = self._run(FakeGitHub(), comments, _task(reviewer="ops"))
         assert rc == deploy_gate.EXIT_GO
         assert "(source: comment 6137)" in capsys.readouterr().out
+
+
+# --- signer admissibility guard (card t_35134d0b round 2, principal-engineer finding 1:
+#     the extra signer came from a field the implementer itself controls, so an
+#     implementer that named itself reviewer and posted its own VERDICT line reached
+#     MERGE GO from the verbatim runbook command — measured 1 of 1 exploit runs rc=0).
+#     Doctrine: an authority set must not be derivable from data the applicant controls. ---
+
+SELF_GO_COMMENT = "[code-monkey] VERDICT: go self-approved by the implementer"
+
+
+class TestSignerAdmissibilityGuard:
+    """The recorded reviewer may only join the signer set when it is NOT the actor.
+
+    Two facts can attribute the hand-off to an actor: a CLOSED run on this card
+    with ``outcome == 'review_requested'`` (the transition closes the holding
+    worker's run under the profile it claimed with), and a positively booked
+    ``implementer`` on the latest hand-off payload (present exactly when the
+    kernel saw actor != reviewer). A self-nomination — the recorded reviewer
+    appearing among the actors — drops the extra signer and prints the rejection
+    (never silence: ops must not read the refusal as "verdict missing"). A
+    hand-off that attributes NO actor at all corroborates no reviewer either:
+    ``request_review`` nulls the payload implementer exactly when
+    implementer == reviewer, and a never-claimed hand-off books no real run, so
+    an empty actor set means the applicant's word is the only evidence — fail
+    closed to the default signer (the module doctrine: silence never substitutes).
+    """
+
+    ARGS = ["--repo", REPO, "--pr", "134", "--task", "t_x", "--repo-dir", "/repo"]
+
+    def _run(self, gh, comments, task, extra_argv=()):
+        return deploy_gate.main(self.ARGS + list(extra_argv), gh=gh,
+                                comments_fn=lambda board, task_id: comments,
+                                task_fn=lambda board, task_id: task,
+                                drift_probe=FakeDrift())
+
+    def test_self_nomination_via_handoff_run_refuses_and_names_the_rejection(self, capsys):
+        # The holding-worker exploit: code-monkey's run closed the hand-off, then
+        # code-monkey named itself reviewer and signed its own card.
+        task = _task(reviewer="code-monkey",
+                     runs=[Run(id=7, profile="code-monkey",
+                               outcome="review_requested")])
+        rc = self._run(FakeGitHub(), [Comment("code-monkey", SELF_GO_COMMENT, id=2)], task)
+        assert rc == deploy_gate.EXIT_REFUSED
+        out = capsys.readouterr().out
+        assert ("recorded reviewer 'code-monkey' REJECTED as signer: it acted on "
+                "this card as implementer") in out
+        assert "no `[...] VERDICT: go` line authored by `principal-engineer`" in out
+        assert "signer set = principal-engineer, code-monkey" not in out
+
+    def test_self_nomination_without_any_actor_evidence_refuses(self, capsys):
+        # The principal-engineer probe's exact World A: a never-claimed hand-off
+        # books implementer=None (the kernel nulls it when actor == reviewer) and
+        # no real run — nothing corroborates the reviewer as distinct from the
+        # actor, so the record signs nothing.
+        task = _task(reviewer="code-monkey")
+        rc = self._run(FakeGitHub(), [Comment("code-monkey", SELF_GO_COMMENT, id=2)], task)
+        assert rc == deploy_gate.EXIT_REFUSED
+        out = capsys.readouterr().out
+        assert "REJECTED as signer" in out
+        assert "books no implementer" in out
+
+    def test_corroborated_independent_reviewer_still_signs(self, capsys):
+        # World B must keep working: the payload positively books implementer
+        # 'code-monkey' next to reviewer 'ops' — that corroboration admits ops.
+        task = _task(reviewer="ops", implementer="code-monkey")
+        rc = self._run(FakeGitHub(), [Comment("ops", OPS_GO_COMMENT, id=3)], task)
+        assert rc == deploy_gate.EXIT_GO
+        out = capsys.readouterr().out
+        assert "REJECTED as signer" not in out
+        assert "signer set = principal-engineer, ops" in out
+
+    def test_runs_leg_corroborates_an_independent_reviewer(self):
+        # Re-review shapes: the hand-off run's profile (not the reviewer) names
+        # the actor; a reviewer distinct from every actor is admitted.
+        task = _task(reviewer="ops",
+                     runs=[Run(id=7, profile="code-monkey",
+                               outcome="review_requested")])
+        rc = self._run(FakeGitHub(), [Comment("ops", OPS_GO_COMMENT, id=3)], task)
+        assert rc == deploy_gate.EXIT_GO
+
+    def test_actor_match_wins_over_other_corroboration(self):
+        # If ANY actor leg names the recorded reviewer it is out, even when
+        # another leg corroborates it (a re-routed hand-off cannot launder the
+        # self-nomination).
+        task = _task(reviewer="code-monkey", implementer="innocent",
+                     runs=[Run(id=7, profile="code-monkey",
+                               outcome="review_requested")])
+        rc = self._run(FakeGitHub(), [Comment("code-monkey", SELF_GO_COMMENT, id=2)], task)
+        assert rc == deploy_gate.EXIT_REFUSED
+
+    def test_non_handoff_runs_never_make_a_profile_an_actor(self):
+        # A reviewer's own review activity (claimed from review, completed with
+        # the verdict) is NOT implementer activity; only 'review_requested'
+        # closes count, and blank/malformed run rows are skipped, not guessed.
+        task = _task(reviewer="ops", implementer="code-monkey", runs=[
+            Run(id=8, profile="ops", outcome="completed", summary=GO_SUMMARY),
+            Run(id=9, profile=None, outcome="review_requested"),
+            Run(id=10, profile="  ", outcome="review_requested"),
+        ])
+        rc = self._run(FakeGitHub(), [Comment("ops", OPS_GO_COMMENT, id=3)], task)
+        assert rc == deploy_gate.EXIT_GO
+
+    def test_explicit_flag_stays_a_full_override_past_the_guard(self, capsys):
+        # The operator override names exactly one signer and never consults the
+        # hand-off record, so no rejection line may print and no refusal may
+        # come from the guard leg.
+        task = _task(reviewer="code-monkey",
+                     runs=[Run(id=7, profile="code-monkey",
+                               outcome="review_requested")])
+        rc = self._run(FakeGitHub(), [Comment(PROFILE, f"[{PROFILE}] VERDICT: go", id=1)],
+                       task, ["--reviewer-profile", PROFILE])
+        assert rc == deploy_gate.EXIT_GO
+        assert "REJECTED as signer" not in capsys.readouterr().out
+
+    def test_legacy_no_handoff_record_is_untouched(self, capsys):
+        # Cards with no review_requested record keep the legacy single-signer
+        # output byte-for-byte: no guard line, legacy refusal wording.
+        rc = self._run(FakeGitHub(), [], _task())
+        assert rc == deploy_gate.EXIT_REFUSED
+        out = capsys.readouterr().out
+        assert "REJECTED as signer" not in out
+        assert ("no `[...] VERDICT: go` line authored by `principal-engineer` on "
+                "card t_x: the reviewer hand-off has not happened, so there is "
+                "nothing to deploy") in out
 
 
 class TestRecordedReviewerBoardRead:
@@ -1096,7 +1228,11 @@ class TestRecordedReviewerBoardRead:
         conn = kbc.connect()
         tid = kb.create_task(conn, title="Changelog entry: t_x", assignee="code-monkey")
         self._review_handoff(conn, tid, "ops")
-        assert deploy_gate._board_task_verdicts(None, tid).recorded_reviewer == "ops"
+        sources = deploy_gate._board_task_verdicts(None, tid)
+        assert sources.recorded_reviewer == "ops"
+        # The corroboration leg of the round-2 guard: a real hand-off with
+        # actor != reviewer books the implementer positively.
+        assert sources.recorded_implementer == "code-monkey"
 
     def test_no_handoff_reads_none(self, kanban_home):
         conn = kbc.connect()
@@ -1123,6 +1259,79 @@ class TestRecordedReviewerBoardRead:
         tid = kb.create_task(conn, title="blank record", assignee="code-monkey")
         self._handoff_event(conn, tid, json.dumps({"reviewer": "  "}), 1)
         assert deploy_gate._board_task_verdicts(None, tid).recorded_reviewer is None
+
+    # --- round-2 (principal-engineer finding 1): the guard must be pinned on the
+    #     REAL hand-off path. A hand-built payload cannot express the nulling trap:
+    #     request_review sets payload implementer=None exactly when the actor named
+    #     itself reviewer, so the run rows are the actor authority there. ---
+
+    def _claim(self, conn, tid):
+        claimed = kb.claim_task(conn, tid)
+        assert claimed is not None and claimed.current_run_id is not None
+        return claimed.current_run_id
+
+    def _gate(self, tid):
+        # The runbook command against this scratch board: the module's own board
+        # readers, fake GitHub, fake drift. Only the verdict leg is under test.
+        from unittest import mock
+
+        with mock.patch.object(pr_pipeline, "is_no_ci_repo", lambda repo: False):
+            return deploy_gate.main(
+                ["--repo", REPO, "--pr", "134", "--task", tid, "--repo-dir", "/repo"],
+                gh=FakeGitHub(), drift_probe=FakeDrift())
+
+    def test_real_handoff_self_nomination_while_holding_refuses(self, kanban_home, capsys):
+        conn = kbc.connect()
+        tid = kb.create_task(conn, title="changelog entry", assignee="code-monkey")
+        run_id = self._claim(conn, tid)
+        kb.add_comment(conn, tid, "fixture", "deliverable: none")
+        assert kb.request_review(conn, tid, reviewer="code-monkey",
+                                 expected_run_id=run_id)
+        # The nulling trap, pinned: the payload CANNOT answer who acted.
+        booked = [e.payload or {} for e in kb.list_events(conn, tid)
+                  if e.kind == "review_requested"][-1]
+        assert booked["implementer"] is None and booked["reviewer"] == "code-monkey"
+        task = deploy_gate._board_task_verdicts(None, tid)
+        actors = [r for r in task.runs if r.outcome == "review_requested"]
+        assert [a.profile for a in actors] == ["code-monkey"]  # the run-row authority
+        kb.add_comment(conn, tid, "code-monkey", SELF_GO_COMMENT)
+        conn.close()
+        assert self._gate(tid) == deploy_gate.EXIT_REFUSED
+        out = capsys.readouterr().out
+        assert ("recorded reviewer 'code-monkey' REJECTED as signer: it acted on "
+                "this card as implementer") in out
+        assert "signer set = principal-engineer, code-monkey" not in out
+
+    def test_real_handoff_never_claimed_self_nomination_refuses(self, kanban_home, capsys):
+        # The principal-engineer probe's World A verbatim (force=True hand-off on
+        # an unclaimed card + self-authored GO): must refuse, not reach MERGE GO.
+        conn = kbc.connect()
+        tid = kb.create_task(conn, title="probe A", assignee="code-monkey")
+        kb.add_comment(conn, tid, "fixture", "deliverable: none")
+        assert kb.request_review(conn, tid, reviewer="code-monkey", force=True)
+        booked = [e.payload or {} for e in kb.list_events(conn, tid)
+                  if e.kind == "review_requested"][-1]
+        assert booked["implementer"] is None and booked["reviewer"] == "code-monkey"
+        kb.add_comment(conn, tid, "code-monkey", SELF_GO_COMMENT)
+        conn.close()
+        assert self._gate(tid) == deploy_gate.EXIT_REFUSED
+        out = capsys.readouterr().out
+        assert "REJECTED as signer" in out and "books no implementer" in out
+
+    def test_real_handoff_ops_review_signs_the_gate(self, kanban_home, capsys):
+        conn = kbc.connect()
+        tid = kb.create_task(conn, title="changelog entry for ops", assignee="code-monkey")
+        run_id = self._claim(conn, tid)
+        kb.add_comment(conn, tid, "fixture", "deliverable: none")
+        assert kb.request_review(conn, tid, reviewer="ops", expected_run_id=run_id)
+        task = deploy_gate._board_task_verdicts(None, tid)
+        assert task.recorded_implementer == "code-monkey"  # corroboration is booked
+        kb.add_comment(conn, tid, "ops", OPS_GO_COMMENT)
+        conn.close()
+        assert self._gate(tid) == deploy_gate.EXIT_GO
+        out = capsys.readouterr().out
+        assert "REJECTED as signer" not in out
+        assert "signer set = principal-engineer, ops" in out
 
 
 # --- MainDriftProbe: the merge-time git ancestry probe (card t_a4978d29) ------------------

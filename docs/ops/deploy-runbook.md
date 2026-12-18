@@ -63,7 +63,12 @@ completion call; the kernel turns it into the durable comment and the reassign:
    booked on the card's latest `review_requested` event — plus `principal-engineer`
    as the default (card t_35134d0b, Evan's ruling 2026-12-14: changelog cards are
    reviewed by `ops`, and a decider-seat-only signer refused ops's `[ops] VERDICT:
-   go` on t_5f739470 for ~15 h). No flag is needed and none should be improvised:
+   go` on t_5f739470 for ~15 h). The recorded reviewer signs only when the board
+   corroborates it as NOT the card's author: a profile that handed the card to
+   review (its `review_requested` run, or the hand-off's booked implementer) is
+   rejected as a signer with a printed `REJECTED as signer` evidence line, and a
+   hand-off attributing no implementer corroborates no reviewer — fail closed to
+   the default signer. No flag is needed and none should be improvised:
    `--reviewer-profile` remains an operator override that names exactly one signer.
    Two signers that disagree refuse like disagreeing lanes do, citing each author.
 2. The kernel carries the hand-off inside that one `kanban_complete`, so the decider
