@@ -661,11 +661,18 @@ def test_perf_record_ms_covers_the_serial_lane_wait(monkeypatch):
         await asyncio.wait_for(task, 5)
 
     asyncio.run(scenario())
-    by_op = {r["op"]: r for r in records}
+    # The ws close now emits TWO records per timed op: the duration (kind=request, the
+    # default) and the lane-wait split (kind=dispatch-wait, card t_10431cf3). Read the
+    # duration half from request-kind records only.
+    by_op = {r["op"]: r for r in records if r.get("kind", "request") == "request"}
     assert by_op["fast"]["ms"] >= 300, f"serial-lane wait missing from ms: {by_op}"
     assert by_op["slow"]["ms"] >= 350, by_op
     # emit() takes kind="request" as its DEFAULT (finish_ws passes none), so read it tolerantly.
     assert by_op["fast"].get("kind", "request") == "request" and by_op["fast"]["status"] == "ok"
+    # The sibling wait record names the same queueing from the other side: fast queued
+    # (wait >= ~300 ms) while slow, dispatched instantly, did not (wait < 50 ms).
+    waits = {r["op"]: r for r in records if r.get("kind") == "dispatch-wait"}
+    assert waits["fast"]["ms"] >= 300 and waits["slow"]["ms"] < 50, waits
 
 
 def test_perf_pool_record_covers_the_serial_lane_wait_and_carries_the_receive_stamp(monkeypatch):
@@ -742,7 +749,8 @@ def test_perf_pool_record_covers_the_serial_lane_wait_and_carries_the_receive_st
     assert seen["inline_ctx_stamp"] is not None, "dispatch context carried no receive stamp (inline)"
     assert seen["pool_ctx_stamp"] is not None, "dispatch context carried no receive stamp (pool)"
     assert seen["wait_seen_s"] >= 0.30, f"pool worker saw a post-wait stamp: {seen}"
-    pool = next(r for r in records if r["op"] == "perf.pool_probe")
+    pool = next(r for r in records if r["op"] == "perf.pool_probe"
+                and r.get("kind", "request") == "request")  # skip the sibling wait record
     assert pool["ms"] >= 300, f"pool record missing the serial-lane wait: {records}"
     assert pool.get("kind", "request") == "request" and pool["status"] == "ok"
 

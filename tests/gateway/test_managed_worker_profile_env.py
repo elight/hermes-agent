@@ -56,3 +56,35 @@ def test_launch_scrub_runs_before_the_turn_context_is_injected(tmp_path, monkeyp
     assert 'LAUNCH_ONLY' not in env
     assert env['BETA_ONLY_TOKEN'] == 'beta-secret'
     assert dict(os.environ) == before
+
+
+def test_scrub_is_a_terminal_prefix_rule_not_a_name_list(tmp_path, monkeypatch):
+    """The scrub drops EVERY inherited ``TERMINAL_*`` name, not just the ones a list happens to
+    name. Terminal policy is the profile's own ``terminal.*`` config — the child re-bridges it (a
+    managed worker gets the owning profile's frozen scope) — so any inherited value is launch
+    residue. Derived names (``TERMINAL_DOCKER_IMAGE_PINNED``, written by the config bridge but
+    absent from ``TERMINAL_CONFIG_ENV_MAP``) and knobs a config gains later can never enter a fixed
+    list; the name list missed exactly that. The one exception is the administrator-managed
+    ``.env``: its names are policy for every profile, not the launch profile's, so they survive."""
+    from hermes_cli import env_loader
+    from tools.environments.local import strip_launch_profile_env
+    root = tmp_path / '.hermes'
+    beta = root / 'profiles' / 'beta'
+    beta.mkdir(parents=True)
+    (root / '.env').write_text('HERMES_MODEL=launch-model\nTERMINAL_ENV=docker\n')
+    monkeypatch.setenv('HERMES_HOME', str(root))
+    # The names the admin-managed .env supplied to this process (what managed_dotenv_keys reports).
+    monkeypatch.setattr(env_loader, '_MANAGED_DOTENV_KEYS', {'TERMINAL_TIMEOUT'}, raising=True)
+    env = strip_launch_profile_env({
+        'TERMINAL_ENV': 'docker',               # mapped name: dropped before, still dropped
+        'TERMINAL_DOCKER_IMAGE': 'launch-image',  # mapped name
+        'TERMINAL_DOCKER_IMAGE_PINNED': '1',    # bridge-derived, in NO map — the leak this fixes
+        'TERMINAL_SOMETHING_FUTURE': 'on',      # a terminal knob nobody has listed yet
+        'terminal_lowercase_knob': 'on',        # a casing variant is the same variable
+        'TERMINAL_TIMEOUT': '180',              # managed .env policy: the one survivor
+        'HERMES_MODEL': 'launch-model',         # the name-list side is unchanged
+        'PATH': '/usr/bin',                     # machine-global: stays
+    }, beta)
+    assert {k for k in env if k.upper().startswith('TERMINAL_')} == {'TERMINAL_TIMEOUT'}, env
+    assert 'HERMES_MODEL' not in env
+    assert env['PATH'] == '/usr/bin'

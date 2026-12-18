@@ -539,7 +539,10 @@ def _(rid, params: dict) -> dict:
         from gateway.session_client import client_problem, normalized_client
         if problem := client_problem(params["client"]):
             return _err(rid, 4001, f"client {problem}")
-        transport.client_identity = normalized_client(params["client"])
+        # note_client_identity stores the label AND logs the connection's attribution line
+        # (peer=/client=/version=/kind=/profile=) once per distinct label — the storm-
+        # attribution field the Dec-15 forensics lacked (card t_10431cf3).
+        transport.note_client_identity(normalized_client(params["client"]))
     if "server_requests" in params:
         server_requests.advertise(transport, bool(params.get("server_requests")))
     if "desktop_local" in params and hasattr(transport, "auth_identity"):

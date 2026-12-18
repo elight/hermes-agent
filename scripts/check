@@ -10,8 +10,12 @@ profile-archive and blob-size guards that CI runs in workflows of their own.
     python scripts/check --install-hook [pre-commit|pre-push]   # run it automatically
     python scripts/check --uninstall-hook
 
-The Woodpecker gate runs the same command (``.woodpecker/gate.yaml``), so a green local run
-means a green CI lane. Hooks are skippable (``--no-verify``); CI is not. The code-health part
+The Woodpecker gate ran the same command (``.woodpecker/gate.yaml``) until that
+CI retired 2026-12-15 (t_7c616cfd); now this same command run at the final head
+IS the reviewer's targeted check, whose evidence rides the PR with the
+attestation. Hooks are skippable (``--no-verify``); the reviewer attestation is
+not — the deploy gate requires it for repos on ``kanban.pr_hold.no_ci_repos``.
+The code-health part
 honours the ``ENFORCEMENT`` switch in ``scripts/code_health/config.py`` (blocking/advisory/off).
 """
 

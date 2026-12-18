@@ -159,6 +159,15 @@ class WarmSpare:
     def pid(self) -> int:
         return self.process.pid
 
+    @property
+    def live_pid(self) -> int:
+        """The interpreter's own pid as it self-reported in hello — under a scoped
+        spawn ``process.pid`` is the ``systemd-run`` wrapper (a trampoline), and RSS
+        budgeting must read the real spare. Falls back to the handle for fakes that
+        report no usable pid."""
+        pid = self.hello.get("pid")
+        return pid if isinstance(pid, int) and pid > 0 else self.process.pid
+
     def alive(self) -> bool:
         return self.process.poll() is None
 
@@ -265,7 +274,7 @@ class WarmWorkerPool:
                     self._spares[home].remove(dead)
                 if len(live) >= int(self._settings['spares_per_profile']):
                     return
-                used = sum(_rss_mb(s.pid) for spares in self._spares.values() for s in spares if s.alive())
+                used = sum(_rss_mb(s.live_pid) for spares in self._spares.values() for s in spares if s.alive())
                 if used + ESTIMATE_MB > float(self._settings['max_total_mb']):
                     logger.info('warm worker pool: at budget (%.0f MB live, cap %s MB); not warming another '
                                 'spare for %s yet', used, self._settings['max_total_mb'], self._homes.get(home))
@@ -281,19 +290,34 @@ class WarmWorkerPool:
             self._spares.setdefault(home, []).append(spare)
             self._warm_failures.pop(home, None)
         logger.info('warm worker pool: spare ready for %s (pid %s, %.1f MB)',
-                    self._homes.get(home), spare.pid, _rss_mb(spare.pid))
+                    self._homes.get(home), spare.live_pid, _rss_mb(spare.live_pid))
 
     def _warm_spawn(self, home_path: Path) -> WarmSpare:
         from gateway.session_managed_worker_log import worker_log_path
         config_json = json.dumps(warm_binding_config(home_path))
         sha = config_sha(json.loads(config_json))
-        env = _worker_env(SimpleNamespace(profile_id=home_path))  # profile scope or None (launch inherit)
+        from tools.process_registry_cgroup import op_daemon_guard_env
+        # profile scope or None (launch inherit); the op guard is a no-op unless opted in
+        env = op_daemon_guard_env(_worker_env(SimpleNamespace(profile_id=home_path)))
         from hermes_cli._startup_fast import project_root_str
         cwd = project_root_str()  # the checkout the gateway itself runs from, per the lint
         log_path = worker_log_path(home_path)
-        process = self._spawn([sys.executable, '-m', 'agent.warm_worker', '--home', str(home_path)],
+        # t_7ecb3de3: a warm spare and every sidecar it spawns (MCP node servers, chrome,
+        # pyright) leave the gateway's cgroup through the same scoped path cron/kanban
+        # workers use, so the gateway's CPUWeight=200 actually protects its event loop
+        # from them. The handle we get back is then the systemd-run trampoline -- the
+        # hello frame still carries the real interpreter's pid (live_pid), and every
+        # pipe passes through the wrapper unchanged (the kanban worker client has run
+        # behind this exact wrapper for months). Degrades to today's direct spawn on
+        # hosts without a user bus: chat never breaks over cgroup plumbing.
+        from gateway.session_worker_spawn import register_scoped_process, scoped_session_command
+        argv, unit = scoped_session_command(
+            [sys.executable, '-m', 'agent.warm_worker', '--home', str(home_path)],
+            f"{home_path.name}-warm")
+        process = self._spawn(argv,
                               cwd=str(cwd), stdin=subprocess.PIPE, env=env, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL if log_path is None else subprocess.PIPE, **WORKER_POPEN)
+        register_scoped_process(unit, process)
         try:
             hello = _read_frame_deadline(process.stdout, HELLO_DEADLINE_SECONDS)
             if set(hello) != {'type', 'pid', 'birth', 'ancestors'} or hello['type'] != 'hello':
