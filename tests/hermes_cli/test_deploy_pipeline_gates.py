@@ -1,16 +1,20 @@
 """Tests for the ship-pipeline gates (card t_c5701324).
 
-Three surfaces, all offline (no network, no board DB):
+Four surfaces, all offline (no network, no board DB):
 
 * ``hermes_cli.pr_pipeline`` — the verdict-line contract, the ``## Rollback`` section rule,
   and the GitHub client's fail-closed behaviour (fake opener raising HTTP errors).
 * ``hermes_cli.deploy_gate`` — ops's pre-merge gate: refuses without a go verdict, refuses
-  without green CI at the PR head, refuses without a rollback plan, and fails closed when
-  GitHub is unreadable. 0/2/3 exit codes.
+  without green CI at the PR head, refuses without a rollback plan, refuses when main
+  drifted past the reviewed head (card t_a4978d29), and fails closed when GitHub is
+  unreadable. 0/2/3 exit codes.
+* ``hermes_cli.deploy_gate.MainDriftProbe`` — the merge-time ancestry rule: scripted-git
+  unit tests pin the command shapes, and an end-to-end test against a real local git
+  repo proves the fetch/ancestry behaviour the rule claims (card t_a4978d29).
 * ``scripts.check_pr_rollback`` — the CI step: fails a PR body without ``## Rollback``,
   passes a compliant one, passes a non-PR build, fails closed on lookup errors.
 
-Style per tests/AGENTS.md: fake the boundary (opener/gh), not the logic under test.
+Style per tests/AGENTS.md: fake the boundary (opener/gh/git), not the logic under test.
 """
 
 from __future__ import annotations
@@ -19,9 +23,11 @@ import email.message
 import io
 import json
 import os
+import shutil
 import subprocess
 import urllib.error
 from dataclasses import dataclass
+from pathlib import Path
 
 import pytest
 
@@ -31,28 +37,39 @@ from hermes_cli.pr_pipeline import PipelineError
 REPO = "elight/hermes-agent"
 SHA = "a" * 40
 PROFILE = "principal-engineer"
+TIP = "d" * 40   # a fresh origin/<base> tip
+MB = "c" * 40    # the merge-base of that tip and the PR head (the reviewed base)
 
 
 @dataclass
 class Comment:
-    """Stand-in for kanban_db.Comment: the gate reads .author and .body only."""
+    """Stand-in for kanban_db.Comment: the verdict lane reads .author, .body and .id
+    (the id names the comment lane in the evidence line, card t_fd733cdd)."""
 
     author: str
     body: str
+    id: int = 0
 
 
-def _pull(body: str, *, state: str = "open", sha: str = SHA) -> dict:
-    return {"number": 134, "state": state, "body": body, "head": {"sha": sha}}
+def _pull(body: str, *, state: str = "open", sha: str = SHA, base_ref: str = "main",
+          base_repo: str = REPO) -> dict:
+    return {
+        "number": 134, "state": state, "body": body, "head": {"sha": sha},
+        "base": {"ref": base_ref, "repo": {"full_name": base_repo}},
+    }
 
 
 class FakeGitHub:
     """pr_pipeline.GitHub stand-in returning canned answers (or raising PipelineError)."""
 
-    def __init__(self, *, pr=None, ci=None, boom=None):
+    def __init__(self, *, pr=None, ci=None, boom=None, att=None):
         self._pr = pr if pr is not None else _pull(BODY_OK)
         self._ci = ci if ci is not None else (
             "success", [], ["statuses: 1 green (ci/woodpecker/manual/gate)", "check-runs: none"])
         self._boom = boom
+        self._att = att if att is not None else (True, ["attestation at head: attested"])
+        self.ci_calls = []
+        self.att_calls = []
 
     def pull_request(self, repo, number):
         if self._boom == "pr":
@@ -60,14 +77,38 @@ class FakeGitHub:
         return self._pr
 
     def ci_state_at_head(self, repo, sha):
+        self.ci_calls.append((repo, sha))
         if self._boom == "ci":
             raise PipelineError("simulated: status endpoint down")
         return self._ci
+
+    def attestation_at_head(self, repo, number, head_sha):
+        self.att_calls.append((repo, number, head_sha))
+        if self._boom == "att":
+            raise PipelineError("simulated: attestation read down")
+        return self._att
 
     def open_prs_for_commit(self, repo, sha):
         if self._boom == "prs":
             raise PipelineError("simulated: commit->PR lookup down")
         return [] if self._pr.get("state") != "open" else [self._pr]
+
+
+class FakeDrift:
+    """``MainDriftProbe`` stand-in: a canned ``DriftVerdict``, or PipelineError."""
+
+    def __init__(self, *, verdict=None, boom=None):
+        self._verdict = verdict if verdict is not None else deploy_gate.DriftVerdict(
+            ancestor=True, main_tip=SHA, reviewed_base=SHA)
+        self._boom = boom
+        self.calls = []
+
+    def probe(self, *, repo, pr_number, base_ref, head):
+        self.calls.append({"repo": repo, "pr_number": pr_number,
+                           "base_ref": base_ref, "head": head})
+        if self._boom:
+            raise PipelineError("simulated: git fetch origin unreachable")
+        return self._verdict
 
 
 class FakeResponse(io.BytesIO):
@@ -498,9 +539,28 @@ def _comments(*verdicts):
     return [Comment(PROFILE, f"[{PROFILE}] VERDICT: {v}") for v in verdicts]
 
 
-def _evaluate(gh, comments):
+@pytest.fixture(autouse=True)
+def _pin_no_ci_config(monkeypatch):
+    """The no-CI list is a config read; pin it module-wide so no test in this
+    file can silently follow the developer's (or the fleet's post-t_7c616cfd)
+    ``~/.hermes/config.yaml``. Tests that want a no-CI repo say so explicitly."""
+    import hermes_cli.config as cfgmod
+
+    monkeypatch.setattr(cfgmod, "load_config", lambda *a, **k: {})
+
+
+def _set_no_ci(monkeypatch, *repos):
+    import hermes_cli.config as cfgmod
+
+    monkeypatch.setattr(cfgmod, "load_config", lambda *a, **k: {
+        "kanban": {"pr_hold": {"no_ci_repos": list(repos)}}})
+
+
+def _evaluate(gh, comments, drift=None, no_ci=False):
     return deploy_gate.evaluate(repo=REPO, pr_number=134, task_id="t_x",
-                                profile=PROFILE, gh=gh, comments=comments)
+                                profile=PROFILE, gh=gh, comments=comments,
+                                drift=drift if drift is not None else FakeDrift(),
+                                no_ci=no_ci)
 
 
 class TestDeployGateEvaluate:
@@ -581,15 +641,128 @@ class TestDeployGateEvaluate:
         assert "check-runs: 2 green (pytest (3.11), pytest (3.12))" in joined
 
 
+class TestNoCiRepoAttestation:
+    """Card t_7c616cfd: on a repo listed in ``kanban.pr_hold.no_ci_repos`` the
+    CI leg is the reviewer attestation at head — never silence, and the CI
+    status read is not consulted at all (the repo no longer posts checks)."""
+
+    def test_attestation_at_head_satisfies_the_ci_leg(self):
+        gh = FakeGitHub(att=(True, ["attestation at head: principal-engineer names the head"]))
+        report = _evaluate(gh, _comments("go"), no_ci=True)
+        assert report.ok and not report.undecided and not report.reasons
+        joined = " | ".join(report.evidence)
+        assert "no_ci_repos" in joined and "attestation at head" in joined
+        assert gh.att_calls == [(REPO, 134, SHA)]
+        assert gh.ci_calls == []  # no status read at all on a no-CI repo
+
+    def test_missing_attestation_refuses_never_passes_on_silence(self):
+        gh = FakeGitHub(att=(False, ["attestation absent"]))
+        report = _evaluate(gh, _comments("go"), no_ci=True)
+        assert not report.ok and not report.undecided
+        joined = " | ".join(report.reasons)
+        assert "attestation" in joined and SHA[:10] in joined
+
+    def test_unreadable_attestation_is_undecided_not_pass(self):
+        gh = FakeGitHub(boom="att")
+        report = _evaluate(gh, _comments("go"), no_ci=True)
+        assert not report.ok and report.undecided
+
+    def test_no_ci_flag_off_leaves_the_ci_leg_byte_identical(self):
+        gh = FakeGitHub(ci=("pending", [], ["statuses: none", "check-runs: none"]))
+        report = _evaluate(gh, _comments("go"))
+        assert not report.ok
+        assert gh.att_calls == []  # CI repos never consult the attestation lane
+        assert gh.ci_calls == [(REPO, SHA)]
+
+    def test_main_takes_the_list_from_config(self, monkeypatch):
+        _set_no_ci(monkeypatch, REPO)
+        gh = FakeGitHub(ci=("pending", [], ["statuses: none", "check-runs: none"]),
+                        att=(True, ["attestation at head: attested"]))
+        rc = deploy_gate.main(["--repo", REPO, "--pr", "134", "--task", "t_x",
+                               "--repo-dir", "/repo"],
+                              gh=gh, comments_fn=lambda board, task: _comments("go"),
+                              drift_probe=FakeDrift())
+        assert rc == deploy_gate.EXIT_GO
+        assert gh.att_calls == [(REPO, 134, SHA)] and gh.ci_calls == []
+
+    def test_main_default_config_keeps_ci_leg_in_force(self):
+        gh = FakeGitHub(ci=("pending", [], ["statuses: none", "check-runs: none"]),
+                        att=(True, ["attestation at head: attested"]))
+        rc = deploy_gate.main(["--repo", REPO, "--pr", "134", "--task", "t_x",
+                               "--repo-dir", "/repo"],
+                              gh=gh, comments_fn=lambda board, task: _comments("go"),
+                              drift_probe=FakeDrift())
+        assert rc == deploy_gate.EXIT_REFUSED
+        assert gh.att_calls == []
+
+
+class TestMainDriftRule:
+    """Rule 4 (card t_a4978d29): origin's base tip must be an ancestor of the PR head.
+
+    Pure ancestry — the gate refuses whenever the freshly fetched base branch contains
+    commits the reviewed head does not, no matter which files those commits touch.
+    """
+
+    def _drifted(self):
+        return FakeDrift(verdict=deploy_gate.DriftVerdict(
+            ancestor=False, main_tip=TIP, reviewed_base=MB))
+
+    def test_passes_when_main_tip_is_ancestor(self):
+        report = _evaluate(FakeGitHub(), _comments("go"))  # FakeDrift default: ancestor
+        assert report.ok and not report.reasons
+        joined = " | ".join(report.evidence)
+        assert "is an ancestor of head" in joined  # the clean answer is evidence, not silence
+
+    def test_refuses_when_main_drifted(self):
+        report = _evaluate(FakeGitHub(), _comments("go"), drift=self._drifted())
+        assert not report.ok and not report.undecided
+        assert f"main drifted {MB}..{TIP} since review" in report.evidence
+        joined = " | ".join(report.reasons)
+        assert f"moved {MB}..{TIP} past the reviewed base" in joined
+        assert "fresh review" in joined
+
+    def test_probe_receives_pr_base_and_head(self):
+        drift = FakeDrift()
+        gh = FakeGitHub(pr=_pull(BODY_OK, base_ref="release/3.2"))
+        _evaluate(gh, _comments("go"), drift=drift)
+        assert drift.calls == [{"repo": REPO, "pr_number": 134,
+                                "base_ref": "release/3.2", "head": SHA}]
+
+    def test_unreadable_probe_is_undecided_not_pass(self):
+        report = _evaluate(FakeGitHub(), _comments("go"), drift=FakeDrift(boom=True))
+        assert not report.ok and report.undecided
+
+    def test_drift_and_missing_rollback_accumulate(self):
+        gh = FakeGitHub(pr=_pull(BODY_MISSING))
+        report = _evaluate(gh, _comments("go"), drift=self._drifted())
+        assert not report.ok and not report.undecided
+        assert any("Rollback" in r for r in report.reasons)
+        assert any("re-merge nobody reviewed" in r for r in report.reasons)
+
+
 class TestDeployGateMain:
-    def _run(self, gh, comments, **overrides):
-        args = ["--repo", REPO, "--pr", "134", "--task", "t_x"]
-        return deploy_gate.main(args, gh=gh, comments_fn=lambda board, task: comments)
+    def _run(self, gh, comments, drift=None):
+        args = ["--repo", REPO, "--pr", "134", "--task", "t_x", "--repo-dir", "/repo"]
+        return deploy_gate.main(args, gh=gh, comments_fn=lambda board, task: comments,
+                                drift_probe=drift if drift is not None else FakeDrift())
 
     def test_exit_codes(self):
         assert self._run(FakeGitHub(), _comments("go")) == deploy_gate.EXIT_GO
         assert self._run(FakeGitHub(), []) == deploy_gate.EXIT_REFUSED
         assert self._run(FakeGitHub(boom="pr"), _comments("go")) == deploy_gate.EXIT_UNDECIDED
+
+    def test_drift_refusal_exits_2_with_evidence_line(self, capsys):
+        drifted = FakeDrift(verdict=deploy_gate.DriftVerdict(
+            ancestor=False, main_tip=TIP, reviewed_base=MB))
+        rc = self._run(FakeGitHub(), _comments("go"), drift=drifted)
+        assert rc == deploy_gate.EXIT_REFUSED
+        out = capsys.readouterr().out
+        assert f"[gate] main drifted {MB}..{TIP} since review" in out
+        assert "[gate] REFUSED: do not merge" in out
+
+    def test_probe_failure_exits_3(self):
+        assert self._run(FakeGitHub(), _comments("go"),
+                         drift=FakeDrift(boom=True)) == deploy_gate.EXIT_UNDECIDED
 
     def test_board_read_failure_is_undecided(self):
         def boom(board, task):
@@ -598,6 +771,371 @@ class TestDeployGateMain:
         args = ["--repo", REPO, "--pr", "134", "--task", "t_x"]
         assert deploy_gate.main(args, gh=FakeGitHub(), comments_fn=boom) == \
             deploy_gate.EXIT_UNDECIDED
+
+
+# --- completion-summary verdict lane (card t_fd733cdd: a summary-only GO must not stall) ---
+
+
+@dataclass
+class Run:
+    """Stand-in for kanban_db.Run: the verdict lane reads .id, .profile and .summary only."""
+
+    id: int = 0
+    profile: str | None = None
+    summary: str | None = None
+
+
+GO_SUMMARY = "[principal-engineer] VERDICT: go\nround 1 approved; ship at this head"
+NO_GO_SUMMARY = "[principal-engineer] VERDICT: no-go\nblocked on the drift probe"
+
+
+def _task(result=None, runs=()):
+    return deploy_gate.TaskVerdictSources(result=result, runs=tuple(runs))
+
+
+def _evaluate_task(gh, comments, task, drift=None):
+    return deploy_gate.evaluate(repo=REPO, pr_number=134, task_id="t_x", profile=PROFILE,
+                                gh=gh, comments=comments, task_sources=task,
+                                drift=drift if drift is not None else FakeDrift())
+
+
+class TestCompletionSummaryVerdictLane:
+    """The decider seat's sanctioned transport is kanban_complete, not a comment.
+
+    The gate therefore parses the task row too: the card's ``result`` field and the
+    latest CLOSED run whose ``profile`` is the verdict profile (the run-row profile is
+    the author test). Card t_23b58d2f stalled when the GO lived only in the completion
+    summary; both lanes present and disagreeing must refuse, citing each verdict line
+    and where it was found.
+    """
+
+    def test_comment_only_go_still_passes_with_lane_label(self):
+        comments = [Comment(PROFILE, f"[{PROFILE}] VERDICT: go", id=6137)]
+        report = _evaluate_task(FakeGitHub(), comments, _task())
+        assert report.ok and not report.reasons
+        assert ("card t_x: latest principal-engineer verdict = go "
+                "(source: comment 6137)") in report.evidence
+
+    def test_summary_only_go_passes(self):
+        # The exact t_23b58d2f stall: review recorded via kanban_complete, zero comments.
+        report = _evaluate_task(
+            FakeGitHub(), [], _task(runs=[Run(id=42, profile=PROFILE, summary=GO_SUMMARY)]))
+        assert report.ok and not report.reasons
+        assert ("card t_x: latest principal-engineer verdict = go "
+                "(source: completion summary)") in report.evidence
+
+    def test_card_result_field_go_passes(self):
+        report = _evaluate_task(FakeGitHub(), [], _task(result=GO_SUMMARY))
+        assert report.ok
+
+    def test_summary_only_no_go_refuses(self):
+        report = _evaluate_task(
+            FakeGitHub(), [], _task(runs=[Run(id=42, profile=PROFILE,
+                                              summary=NO_GO_SUMMARY)]))
+        assert not report.ok and not report.undecided
+        assert not any("conflict" in r for r in report.reasons)
+        assert any("the reviewer said stop" in r for r in report.reasons)
+
+    def test_comment_go_vs_summary_no_go_refuses_citing_both(self):
+        comments = [Comment(PROFILE, f"[{PROFILE}] VERDICT: go", id=6137)]
+        report = _evaluate_task(
+            FakeGitHub(), comments,
+            _task(runs=[Run(id=42, profile=PROFILE, summary=NO_GO_SUMMARY)]))
+        assert not report.ok and not report.undecided
+        joined = " | ".join(report.reasons)
+        assert "conflict" in joined
+        assert "comment 6137" in joined and "run 42" in joined
+        assert "'go'" in joined and "'no-go'" in joined
+        assert f"[{PROFILE}] VERDICT: no-go" in joined  # the cited verdict lines
+        # both lanes print as evidence, each labelled with its source
+        assert any("(source: comment 6137)" in e for e in report.evidence)
+        assert any("(source: completion summary)" in e for e in report.evidence)
+
+    def test_summary_from_other_profile_is_ignored(self):
+        runs = [
+            Run(id=1, profile="ops", summary="[ops] VERDICT: go\nmerged by the deployer"),
+            Run(id=2, profile=PROFILE, summary="[ops] VERDICT: go\nquoted another profile"),
+        ]
+        report = _evaluate_task(FakeGitHub(), [], _task(runs=runs))
+        assert not report.ok
+        assert report.evidence[0] == "card t_x: latest principal-engineer verdict = None"
+        assert "conflict" not in " ".join(report.reasons)
+
+    def test_latest_closed_run_of_profile_wins(self):
+        runs = [Run(id=1, profile=PROFILE, summary=GO_SUMMARY),
+                Run(id=2, profile=PROFILE, summary=NO_GO_SUMMARY)]
+        report = _evaluate_task(FakeGitHub(), [], _task(runs=runs))
+        assert not report.ok
+        assert any("the reviewer said stop" in r for r in report.reasons)
+
+    def test_result_field_vs_run_summary_conflict(self):
+        report = _evaluate_task(
+            FakeGitHub(), [],
+            _task(result=GO_SUMMARY, runs=[Run(id=7, profile=PROFILE,
+                                               summary=NO_GO_SUMMARY)]))
+        assert not report.ok
+        joined = " | ".join(report.reasons)
+        assert "conflict" in joined and "result" in joined and "run 7" in joined
+
+    def test_no_verdict_anywhere_keeps_the_legacy_refusal_wording(self):
+        report = _evaluate_task(FakeGitHub(), [], _task())
+        assert report.evidence[0] == "card t_x: latest principal-engineer verdict = None"
+        assert report.reasons[0] == (
+            "no `[...] VERDICT: go` line authored by `principal-engineer` on card t_x: "
+            "the reviewer hand-off has not happened, so there is nothing to deploy")
+
+    def test_evaluate_without_task_sources_still_works(self):
+        report = _evaluate(FakeGitHub(), _comments("go"))  # default task_sources=None
+        assert report.ok
+
+
+class TestDeployGateMainSummaryLane:
+    ARGS = ["--repo", REPO, "--pr", "134", "--task", "t_x", "--repo-dir", "/repo"]
+
+    def _run(self, gh, comments, task):
+        return deploy_gate.main(self.ARGS, gh=gh,
+                                comments_fn=lambda board, task_id: comments,
+                                task_fn=lambda board, task_id: task,
+                                drift_probe=FakeDrift())
+
+    def test_summary_only_go_exits_go(self, capsys):
+        task = _task(runs=[Run(id=42, profile=PROFILE, summary=GO_SUMMARY)])
+        assert self._run(FakeGitHub(), [], task) == deploy_gate.EXIT_GO
+        assert "(source: completion summary)" in capsys.readouterr().out
+
+    def test_summary_no_go_exits_refused(self):
+        task = _task(runs=[Run(id=42, profile=PROFILE, summary=NO_GO_SUMMARY)])
+        assert self._run(FakeGitHub(), [], task) == deploy_gate.EXIT_REFUSED
+
+    def test_task_row_read_failure_is_undecided(self, capsys):
+        def boom(board, task_id):
+            raise RuntimeError("board db locked")
+
+        rc = deploy_gate.main(self.ARGS, gh=FakeGitHub(),
+                              comments_fn=lambda board, task_id: [],
+                              task_fn=boom, drift_probe=FakeDrift())
+        assert rc == deploy_gate.EXIT_UNDECIDED
+        assert "cannot read card t_x" in capsys.readouterr().out
+
+
+# --- MainDriftProbe: the merge-time git ancestry probe (card t_a4978d29) ------------------
+
+
+@dataclass
+class Proc:
+    """subprocess.CompletedProcess stand-in for scripted git runs."""
+
+    returncode: int = 0
+    stdout: str = ""
+    stderr: str = ""
+
+
+ORIGIN_URL = "git@github.com:elight/hermes-agent.git\n"
+GIT_BIN = shutil.which("git") or "git"  # the class skipif guards real use; the `or` types it
+
+
+def _scripted_probe(results, *, repo_dir="/repo"):
+    """``MainDriftProbe`` whose git replays ``results`` (``Proc``, or an Exception to
+    raise) in call order. Returns ``(probe, calls)`` recording ``(argv, kwargs)``."""
+    remaining = list(results)
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append((list(argv), kwargs))
+        if not remaining:
+            raise AssertionError(f"git called past the scripted results: {argv}")
+        item = remaining.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    return deploy_gate.MainDriftProbe(repo_dir=repo_dir, run=run), calls
+
+
+def _green_git(drifted: bool = False):
+    """Script for one full probe call: origin url, fetch, two rev-parses,
+    ``merge-base --is-ancestor``, ``merge-base``."""
+    return [
+        Proc(0, ORIGIN_URL),
+        Proc(0),
+        Proc(0, TIP + "\n"),
+        Proc(0, SHA + "\n"),
+        Proc(1 if drifted else 0),
+        Proc(0, (MB if drifted else TIP) + "\n"),
+    ]
+
+
+class TestMainDriftProbeScripted:
+    def test_clean_probe_sequence_and_verdict(self):
+        probe, calls = _scripted_probe(_green_git())
+        verdict = probe.probe(repo=REPO, pr_number=134, base_ref="main", head=SHA)
+        assert verdict.ancestor and verdict.main_tip == TIP and verdict.reviewed_base == TIP
+        # argv layout: ["git", "-C", <dir>, <subcommand>, ...] — the identity read must
+        # be plumbing `config --get`, not `remote get-url` (which applies insteadOf).
+        assert [c[0][3] for c in calls] == ["config", "fetch", "rev-parse", "rev-parse",
+                                            "merge-base", "merge-base"]
+
+    def test_fetch_refspecs_are_pinned(self):
+        # The /pulls-vs-/pull-requests lesson, applied to git: the exact refspec spelling
+        # is load-bearing. +refs/heads/<base> refreshes the base tip (a stale LOCAL
+        # refs/remotes/origin/main is exactly the lie this probe exists to catch);
+        # refs/pull/<n>/head fetches the exact reviewed head, fork PRs included;
+        # refs/gate/* confines every ref the probe writes away from real refs.
+        probe, calls = _scripted_probe(_green_git())
+        probe.probe(repo=REPO, pr_number=134, base_ref="main", head=SHA)
+        assert calls[1][0] == ["git", "-C", "/repo", "fetch", "--quiet", "origin",
+                               "+refs/heads/main:refs/gate/base",
+                               "+refs/pull/134/head:refs/gate/pr-head"]
+
+    def test_every_git_is_devnull_timeout_and_explicit_encoding(self):
+        probe, calls = _scripted_probe(_green_git())
+        probe.probe(repo=REPO, pr_number=134, base_ref="main", head=SHA)
+        assert calls  # sanity: the script really ran
+        for _, kwargs in calls:
+            assert kwargs["stdin"] is subprocess.DEVNULL
+            assert kwargs["encoding"] == "utf-8"
+            assert kwargs["timeout"] > 0  # a hung git must never hang the gate
+
+    def test_drift_sequence_answers_not_ancestor(self):
+        probe, _ = _scripted_probe(_green_git(drifted=True))
+        verdict = probe.probe(repo=REPO, pr_number=134, base_ref="main", head=SHA)
+        assert not verdict.ancestor
+        assert verdict.main_tip == TIP and verdict.reviewed_base == MB
+
+    def test_wrong_checkout_refuses_before_any_fetch(self):
+        probe, calls = _scripted_probe([Proc(0, "git@github.com:evil/other.git\n")])
+        with pytest.raises(PipelineError, match="not elight/hermes-agent"):
+            probe.probe(repo=REPO, pr_number=134, base_ref="main", head=SHA)
+        assert len(calls) == 1  # the wrong main is never even fetched, let alone judged
+
+    def test_non_github_origin_refuses(self):
+        probe, _ = _scripted_probe([Proc(0, "/srv/some/other/tree\n")])
+        with pytest.raises(PipelineError, match="no GitHub origin"):
+            probe.probe(repo=REPO, pr_number=134, base_ref="main", head=SHA)
+
+    def test_head_moved_during_run_is_undecided_not_drift(self):
+        results = [Proc(0, ORIGIN_URL), Proc(0), Proc(0, TIP + "\n"), Proc(0, "e" * 40 + "\n")]
+        probe, calls = _scripted_probe(results)
+        with pytest.raises(PipelineError, match="head moved"):
+            probe.probe(repo=REPO, pr_number=134, base_ref="main", head=SHA)
+        assert len(calls) == 4  # no ancestry verdict about a head that no longer exists
+
+    def test_fetch_failure_is_pipeline_error(self):
+        probe, _ = _scripted_probe([Proc(0, ORIGIN_URL), Proc(128, "", "fetch-pack: died")])
+        with pytest.raises(PipelineError, match="exited 128 in '/repo': fetch-pack: died"):
+            probe.probe(repo=REPO, pr_number=134, base_ref="main", head=SHA)
+
+    def test_unusable_base_ref_refuses_before_any_git(self):
+        for bad in ("", "feature..main", "/leading-slash", "-rf"):
+            probe, calls = _scripted_probe(_green_git())
+            with pytest.raises(PipelineError, match="not a usable branch name"):
+                probe.probe(repo=REPO, pr_number=134, base_ref=bad, head=SHA)
+            assert calls == []
+
+    def test_malformed_head_sha_refuses_before_any_git(self):
+        probe, calls = _scripted_probe(_green_git())
+        with pytest.raises(PipelineError, match="not a commit sha"):
+            probe.probe(repo=REPO, pr_number=134, base_ref="main", head="https://evil.example")
+        assert calls == []
+
+    def test_git_that_cannot_run_is_pipeline_error(self):
+        probe, _ = _scripted_probe([OSError("No such file or directory: 'git'")])
+        with pytest.raises(PipelineError, match="failed to run"):
+            probe.probe(repo=REPO, pr_number=134, base_ref="main", head=SHA)
+
+    def test_unrelated_histories_refuse(self):
+        # bare `merge-base` exits 1 when the histories share nothing: nothing may be
+        # concluded about a merge product between unrelated roots.
+        results = [Proc(0, ORIGIN_URL), Proc(0), Proc(0, TIP + "\n"), Proc(0, SHA + "\n"),
+                   Proc(1), Proc(1, "", "no merge base")]
+        probe, _ = _scripted_probe(results)
+        with pytest.raises(PipelineError, match="merge-base"):
+            probe.probe(repo=REPO, pr_number=134, base_ref="main", head=SHA)
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+class TestMainDriftProbeRealGit:
+    """End-to-end against a real local git repo — the non-vacuity proof for the command
+    shapes: the fetch really updates ``refs/gate/*`` from origin (not from the stale
+    local remote-tracking ref), ancestry really answers, and a folded branch really
+    passes. Fully offline: 'origin' is a local bare repo reached via url.insteadOf, and
+    the checkout carries a GitHub-shaped origin URL so the slug guard runs too."""
+
+    def _git(self, cwd, *args):
+        proc = subprocess.run(
+            [GIT_BIN, "-C", str(cwd), *args], capture_output=True,
+            text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL,
+            check=False)
+        assert proc.returncode == 0, f"git {' '.join(args)}: {proc.stderr.strip()}"
+        return proc.stdout.strip()
+
+    def _commit(self, cwd, name, text):
+        (Path(cwd) / name).write_text(text, encoding="utf-8")
+        ident = ("-c", "user.name=gate-test", "-c", "user.email=gate@test.invalid",
+                 "-c", "commit.gpgsign=false")
+        self._git(cwd, *ident, "add", "--", name)
+        self._git(cwd, *ident, "commit", "-m", name)
+        return self._git(cwd, "rev-parse", "HEAD")
+
+    def _clone(self, url, dest):
+        subprocess.run([GIT_BIN, "clone", str(url), str(dest)],
+                       capture_output=True, text=True, encoding="utf-8",
+                       stdin=subprocess.DEVNULL, check=True)
+
+    def _scene(self, tmp_path):
+        """main at C; PR branch (refs/pull/134/head) at B, forked at A — one drifted."""
+        origin = tmp_path / "origin.git"
+        subprocess.run([GIT_BIN, "init", "--bare", "--initial-branch=main",
+                        str(origin)], capture_output=True, text=True, encoding="utf-8",
+                       stdin=subprocess.DEVNULL, check=True)
+        seed = tmp_path / "seed"
+        self._clone(origin, seed)
+        sha_a = self._commit(seed, "base.txt", "A\n")
+        self._git(seed, "push", "origin", "main")
+        work = tmp_path / "work"
+        self._clone(origin, work)
+        self._git(work, "checkout", "-b", "feature")
+        sha_b = self._commit(work, "feature.txt", "B\n")
+        self._git(work, "push", "origin", "HEAD:refs/pull/134/head")
+        # main moves PAST the branch point on origin while work stays unfetched:
+        # work's refs/remotes/origin/main is stale at A — reading it would GO, the
+        # fresh fetch finds C — reading truth refuses. That difference IS the rule.
+        sha_c = self._commit(seed, "later.txt", "C\n")
+        self._git(seed, "push", "origin", "main")
+        self._git(work, "config", f"url.{origin}.insteadOf", ORIGIN_URL.strip())
+        self._git(work, "remote", "set-url", "origin", ORIGIN_URL.strip())
+        return work, {"a": sha_a, "b": sha_b, "c": sha_c}
+
+    def test_branch_behind_main_is_drift(self, tmp_path):
+        work, shas = self._scene(tmp_path)
+        # Before the probe, the checkout's remote-tracking ref sits stale at A: reading
+        # local state would say main has not moved. The probe fetches instead.
+        assert self._git(work, "rev-parse", "refs/remotes/origin/main") == shas["a"]
+        probe = deploy_gate.MainDriftProbe(repo_dir=str(work))
+        verdict = probe.probe(repo=REPO, pr_number=134, base_ref="main", head=shas["b"])
+        assert not verdict.ancestor
+        assert verdict.main_tip == shas["c"]       # fresh from origin, not the stale ref
+        assert verdict.reviewed_base == shas["a"]  # where the branch left main
+        # The fetch really talked to origin (git's opportunistic update included):
+        # the answer came from the remote, not the checkout's stale local state.
+        assert self._git(work, "rev-parse", "refs/gate/base") == shas["c"]
+        assert self._git(work, "rev-parse", "refs/remotes/origin/main") == shas["c"]
+
+    def test_branch_with_main_folded_passes(self, tmp_path):
+        work, shas = self._scene(tmp_path)
+        probe = deploy_gate.MainDriftProbe(repo_dir=str(work))
+        first = probe.probe(repo=REPO, pr_number=134, base_ref="main", head=shas["b"])
+        assert not first.ancestor  # the scene really is drifted before the fold
+        ident = ("-c", "user.name=gate-test", "-c", "user.email=gate@test.invalid",
+                 "-c", "commit.gpgsign=false")
+        self._git(work, "fetch", "origin", "+refs/heads/main:refs/remotes/origin/main")
+        self._git(work, *ident, "merge", "--no-edit", "refs/remotes/origin/main")
+        sha_m = self._git(work, "rev-parse", "HEAD")
+        self._git(work, "push", "origin", "+HEAD:refs/pull/134/head")
+        verdict = probe.probe(repo=REPO, pr_number=134, base_ref="main", head=sha_m)
+        assert verdict.ancestor and verdict.main_tip == shas["c"]
+        # folded branch: merge-base(main_tip, head) == main_tip itself
+        assert verdict.reviewed_base == shas["c"]
 
 
 # --- CI step ---------------------------------------------------------------------------------

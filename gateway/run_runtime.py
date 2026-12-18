@@ -143,6 +143,21 @@ def park_profile(runner, name, reason):
     _record_parked_profiles(parked)
 
 
+# The reason prefix of the one park class the periodic profile watcher re-offers: a serve that
+# failed while an earlier serve's writer was still live. That writer may settle later, and
+# ``serve_profile_runtime`` re-drives its retirement with a fresh ``TURN_SETTLE_SECONDS`` grace on
+# every re-offer, so the park converges without a control-socket command. Every other park reason
+# names a terminal verdict (config refusal, unusable store, home owned by another gateway) and is
+# re-offered only by an explicit control-socket rescan. ``park_profile`` truncates at 500 chars;
+# the classifier reads the front of the string, which truncation can never reach.
+STUCK_STOP_PARK_REASON = 'stopping after a failed serve; ownership retained'
+
+
+def is_stuck_stop_park(reason) -> bool:
+    """True for the transient park class the periodic watcher re-offers (see STUCK_STOP_PARK_REASON)."""
+    return str(reason).startswith(STUCK_STOP_PARK_REASON)
+
+
 def unpark_profile(runner, name):
     parked = parked_profile_map(runner)
     if parked.pop(name, None) is not None:
@@ -328,6 +343,16 @@ def managed_turn_count(runner):
     return uncounted_runtime_work(runner)
 
 
+def active_async_delegation_count() -> int:
+    """Process-local async delegations that a graceful restart must not amputate. A module
+    function, not a mixin method: every stop-path double gets it without a stub."""
+    try:
+        from tools.async_delegation import active_count
+        return active_count()
+    except Exception:  # health: allow BLE001 -- a count probe on the stop path must never raise
+        return 0
+
+
 def stop_authority_turns(authority, *, in_process=False, reason=None):
     """Cooperative Stop for every turn *authority* is executing: the control a user's Stop sends to a
     managed worker (acknowledged, or terminated within STOP_ACK_SECONDS, and the admission settles
@@ -393,7 +418,25 @@ def _stop_spawning_managed(authority, workers, reason):
 
 def stop_managed_turns(runner, reason=None):
     """``stop_authority_turns`` across every served authority (whole-runtime shutdown)."""
+    # The gateway stop / `hermes update` seam: warm spares drain on warm-quit (exit 0) before
+    # anything else settles — a spare must never die by signal here (the archived exit-130
+    # class). Idempotent; no-op when the pool is not configured.
+    from gateway.session_worker_pool import stop_warm_pool
+    stop_warm_pool()
     return sum(stop_authority_turns(authority, reason=reason) for authority in _authorities(runner))
+
+
+def _profile_stop_reason(runner) -> str:
+    """The honest cause a profile-authority stop stamps on turns and cron cancellations
+    (t_3bfb7f6a): restart vs shutdown tracks the same flags ``_shutdown_interrupt_reason``
+    uses; a plain retire (profile hot-swap) says so explicitly. Every string is in cron's
+    gateway-stop family, so a torn-down run books ``cancelled`` and never a paging failure."""
+    from gateway.run import _INTERRUPT_REASON_GATEWAY_RESTART, _INTERRUPT_REASON_GATEWAY_SHUTDOWN
+    if getattr(runner, '_restart_requested', False):
+        return _INTERRUPT_REASON_GATEWAY_RESTART
+    if getattr(runner, '_draining', False):
+        return _INTERRUPT_REASON_GATEWAY_SHUTDOWN
+    return "Gateway stopping profile work"
 
 
 def interrupt_side_agents(runner, reason):
@@ -414,17 +457,23 @@ async def _retire_profile_authority(authority, timeout=None):
     history, so the caller must keep the profile's reservation and store handles."""
     from gateway.session_cron import unbind_owner
     from gateway.session_runtime_workers import join_authority_work, stop_authority_work
+    from gateway.session_worker_pool import close_warm_spares
     timeout = TURN_SETTLE_SECONDS if timeout is None else timeout
     authority.retiring = True
     if getattr(authority.runner, 'session_ticket_store', None) is not None:
         _publish_served_set(authority.runner)  # discovery and tickets stop naming it now
-    stop_authority_work(authority)
+    # Stamp the honest stop cause on everything this retire stops, cron runs included
+    # (t_3bfb7f6a) — a drained run must report "Gateway …", never "ownership was lost".
+    stop_reason = _profile_stop_reason(authority.runner)
+    stop_authority_work(authority, reason=stop_reason)
+    close_warm_spares(authority.profile_id)  # a leaving profile takes its idle spares with it
+    # (unserve, profile delete via rescan, restart): they hold no session and owe no settlement.
     from gateway.session_llm_oneshot import stop as stop_oneshots
     stop_oneshots(authority)
     service = getattr(authority, 'hosted_room_service', None)
     rooms = None if service is None else asyncio.ensure_future(asyncio.to_thread(service.stop, timeout=timeout))
     try:
-        await join_authority_work(authority, timeout)
+        await join_authority_work(authority, timeout, reason=stop_reason)
         workers_stopped = True
     except TimeoutError:
         logger.error('Profile %s workers did not stop; ownership retained', authority.profile_id)
@@ -476,9 +525,12 @@ async def serve_profile_runtime(runner, name, home):
     existing = registry.for_home(home)
     if existing is not None and getattr(existing, 'retiring', False):
         # An earlier failed attempt kept this authority because its writer outlived Stop. It refuses
-        # every admission, so serving it would start adapters on a dead profile: finish its
-        # retirement without waiting, or refuse (the caller parks and keeps the reservation).
-        if not await _retire_profile_authority(existing, timeout=0):
+        # every admission, so serving it would start adapters on a dead profile: give the writer one
+        # more full settle window (a turn that missed the first deadline may have finished since),
+        # or refuse — the caller parks the profile and the watcher re-offers this class every tick,
+        # so each re-drive spends at most one grace and a wedged turn delays recovery, never
+        # forfeits it.
+        if not await _retire_profile_authority(existing, timeout=TURN_SETTLE_SECONDS):
             raise ProfileOwnershipRetained(f'an earlier serve of {home} is still stopping')
         registry.remove(home)
     elif existing is not None:
@@ -793,9 +845,14 @@ async def settle_gateway_runtime(runner, budget=None, reason=None):
             logger.warning('%d authority task(s) did not settle within %.0fs; left for recovery',
                            len(pending), wait)
     from gateway.session_runtime_workers import join_authority_work
+    # Every cron cancellation these joins fire carries the shutdown/restart cause
+    # (t_3bfb7f6a), so interrupted runs book cancelled with an honest reason.
+    stop_reason = reason or _profile_stop_reason(runner)
     for authority in authorities:
         try:
-            await join_authority_work(authority, max(0.0, deadline - asyncio.get_running_loop().time()))
+            await join_authority_work(
+                authority, max(0.0, deadline - asyncio.get_running_loop().time()),
+                stop_reason)
         except TimeoutError:
             logger.warning('Profile %s still has live writers at shutdown; its admissions stay for recovery',
                            getattr(authority, 'profile_id', '?'))

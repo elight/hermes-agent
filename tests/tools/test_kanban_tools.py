@@ -61,7 +61,9 @@ def worker_env(monkeypatch, tmp_path):
     kb.init_db()
     conn = kbc.connect()
     try:
-        tid = kb.create_task(conn, title="worker-test", assignee="test-worker")
+        # The deliverable gate (hermes_cli.kanban_deliverable_gate) refuses fixture-card
+        # completions with nothing durable; these fixtures honestly declare that.
+        tid = kb.create_task(conn, title="worker-test", assignee="test-worker", body="deliverable: none")
         kb.claim_task(conn, tid)
         run_id = kb._current_run_id(conn, tid)
     finally:
@@ -192,7 +194,9 @@ def test_complete_happy_path(worker_env):
         run = kb.latest_run(conn, worker_env)
         assert run.outcome == "completed"
         assert run.summary == "got the thing done"
-        assert run.metadata == {"files": 2}
+        assert run.metadata == {"files": 2, "deliverables_warning": "no manifest"}
+        # ^ the deliverable gate stamps this by design when a card completes on
+        # the sentinel without a manifest (kanban_deliverable_gate docstring).
     finally:
         conn.close()
 
@@ -901,7 +905,10 @@ def test_worker_lifecycle_through_tools(worker_env):
         assert parent.current_run_id is None
         run = kb.latest_run(conn, worker_env)
         assert run.outcome == "completed"
-        assert run.metadata == {"child_task": child_out["task_id"]}
+        assert run.metadata == {"child_task": child_out["task_id"],
+                                # the deliverable gate stamps this when the card
+                                # completes on the sentinel without a manifest.
+                                "deliverables_warning": "no manifest"}
         # Child is todo (parent just finished, but recompute_ready may
         # have promoted it — complete_task runs recompute internally).
         child = kb.get_task(conn, child_out["task_id"])
@@ -1050,7 +1057,7 @@ def test_orchestrator_complete_any_task_allowed(monkeypatch, tmp_path):
     kb.init_db()
     conn = kbc.connect()
     try:
-        tid = kb.create_task(conn, title="child to close out")
+        tid = kb.create_task(conn, title="child to close out", body="deliverable: none")
         conn.execute("UPDATE tasks SET status='ready' WHERE id=?", (tid,))
         conn.commit()
     finally:
@@ -1544,3 +1551,70 @@ class TestDefaultTaskId:
         assert kt._default_task_id("") == worker_env
         assert kt._default_task_id("   ") == worker_env
         assert kt._default_task_id(None) == worker_env
+
+
+# ---------------------------------------------------------------------------
+# Feature tag (card t_50207eb5): create arg, parent inheritance, show surface
+# ---------------------------------------------------------------------------
+
+def test_create_feature_arg_and_show(worker_env):
+    from tools import kanban_tools as kt
+    out = json.loads(kt._handle_create({
+        "title": "tagged child", "assignee": "peer",
+        "parents": [worker_env], "feature": "Changelog",
+    }))
+    assert out["ok"] is True
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    conn = kbc.connect()
+    try:
+        assert kb.get_task(conn, out["task_id"]).feature == "changelog"
+    finally:
+        conn.close()
+    shown = json.loads(kt._handle_show({"task_id": out["task_id"]}))
+    assert shown["task"]["feature"] == "changelog"
+
+
+def test_create_feature_inherited_and_conflict(worker_env):
+    from tools import kanban_tools as kt
+    # Tag the worker's own card, then a tool child inherits it.
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    conn = kbc.connect()
+    try:
+        conn.execute("UPDATE tasks SET feature = 'changelog' WHERE id = ?", (worker_env,))
+        conn.commit()
+    finally:
+        conn.close()
+    out = json.loads(kt._handle_create({"title": "child", "assignee": "peer",
+                                        "parents": [worker_env]}))
+    assert out["ok"] is True
+    conn = kbc.connect()
+    try:
+        assert kb.get_task(conn, out["task_id"]).feature == "changelog"
+    finally:
+        conn.close()
+    bad = json.loads(kt._handle_create({
+        "title": "child", "assignee": "peer", "parents": [worker_env, "t_nonexistent"],
+        "feature": "two words!",
+    }))
+    assert "feature" in bad["error"]
+
+
+def test_list_feature_filter_and_summary_field(monkeypatch, worker_env):
+    """kanban_list scopes by feature and every summary row carries feature
+    (card t_23b58d2f: agents must be able to group a feature's cards)."""
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="alpha card", feature="alpha")
+    # kanban_list is orchestrator-only; drop the worker binding for this call.
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    scoped = json.loads(kt._handle_list({"feature": "alpha"}))
+    assert [t["id"] for t in scoped["tasks"]] == [tid]
+    assert scoped["tasks"][0]["feature"] == "alpha"
+    everything = json.loads(kt._handle_list({}))
+    by_id = {t["id"]: t for t in everything["tasks"]}
+    assert by_id[tid]["feature"] == "alpha"
+    assert by_id[worker_env]["feature"] is None
