@@ -117,15 +117,10 @@ def main():
     os.environ['HERMES_KANBAN_CRASH_GRACE_SECONDS'] = '0'
     kb.create_board('owned')  # explicit creation; connect() never creates a board (#43243)
     with closing(connect(board='owned')) as conn:
-        tid = kb.create_task(conn, title='KANBAN_TASK_SENTINEL', body='Acceptance: finish owned card', assignee='default',
+        tid = kb.create_task(conn, title='KANBAN_TASK_SENTINEL', body='Acceptance: finish owned card\n\ndeliverable: none\n', assignee='default',
             workspace_kind=ws_kind, workspace_path=ws_path, skills=['owned-skill'],
             goal_mode=peer.mode in {'complete', 'worktree'}, goal_max_turns=2,
             max_runtime_seconds=3600 if peer.mode == 'timeout' else None)
-        # The deliverable gate (Evan's ruling 2026-11-28) refuses complete_task for a run that left
-        # no durable work product, and this synthetic card never can: without the sanctioned
-        # sentinel the goal worker's kanban_complete is refused, the finalize nudge goes unanswered,
-        # and the card lands 'blocked' instead of 'done'. Standalone line, outside any fence.
-        kb.add_comment(conn, tid, 'fixture', 'deliverable: none')
     env = dict(os.environ)
     receipt, clients = {}, []
     original_popen = subprocess.Popen

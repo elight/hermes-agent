@@ -31,7 +31,7 @@ def test_claim_freezes_task_policy_and_rejects_forgery(tmp_path, monkeypatch):
     from contextlib import closing
     kb.create_board('owned')  # explicit creation; connect() never creates a board (#43243)
     with closing(connect(board='owned')) as conn:
-        task_id = kb.create_task(conn, title='Owned acceptance', body='Goal criteria', assignee='default',
+        task_id = kb.create_task(conn, title='Owned acceptance', body='Goal criteria\ndeliverable: none', assignee='default',
             workspace_kind='dir', workspace_path=str(workspace), skills=['owned-skill'], goal_mode=True,
             goal_max_turns=3, model_override='loop-model', provider_override='custom')
         kb.recompute_ready(conn)
@@ -170,3 +170,53 @@ def test_claim_reclaimed_before_admission_marker_is_refused(tmp_path, monkeypatc
     assert calls == []
     with closing(connect(board='owned')) as conn:
         assert conn.execute("SELECT count(*) FROM task_events WHERE task_id=? AND kind='owner_admitted'", (task_id,)).fetchone()[0] == 0
+
+
+def test_run_task_resume_omits_the_display_inventory(tmp_path, monkeypatch):
+    """The dispatcher reads only the receipt + session_id from the kanban.run reply, so run_task
+    must ask resume to skip the banner inventory (tool-registry recompute + skills scan) that no
+    machine reader consumes and that parked the dispatch RPC for seconds on dispatcher waves."""
+    import asyncio
+    from contextlib import closing
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect
+    from gateway.session_contract import SessionActor
+    monkeypatch.setenv('HERMES_KANBAN_HOME', str(tmp_path))
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+    monkeypatch.delenv('HERMES_KANBAN_DB', raising=False)
+    monkeypatch.delenv('HERMES_DELEGATED_CHILD', raising=False)
+    monkeypatch.setattr('hermes_cli.profiles.resolve_profile_env', lambda name: str(tmp_path) if name == 'default' else str(tmp_path / name))
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+    kb.create_board('owned')
+    with closing(connect(board='owned')) as conn:
+        task_id = kb.create_task(conn, title='Owned', assignee='default', workspace_kind='dir', workspace_path=str(workspace))
+        kb.recompute_ready(conn)
+        old = kb.claim_task(conn, task_id)
+    assert old is not None
+    config = {'model': {'default': 'loop-model', 'provider': 'custom'}, 'platform_toolsets': {'cli': ['terminal']}}
+    monkeypatch.setattr('gateway.run._load_gateway_config', lambda: config)
+
+    class _ResumeReached(Exception):
+        pass
+
+    calls = []
+    def create_local_session(authority, actor, params, *, trusted_policy=None, trusted_secrets=None):
+        return SimpleNamespace(session_id='owner-session', profile_id=str(tmp_path))
+    monkeypatch.setattr('gateway.session_local.create_local_session', create_local_session)
+    async def submit(actor, submission, **kwargs):
+        calls.append(('submit', submission))
+    async def resume(ref, params):
+        calls.append(('resume', params))
+        raise _ResumeReached  # stop at the resume wiring; the receipt is not this test's subject
+    authority = SimpleNamespace(profile_id=str(tmp_path), persistence=storage_handle(tmp_path), submit=submit)
+    actor = SessionActor('owner', str(tmp_path), frozenset({'session:create'}), 'transport')
+    connection = SimpleNamespace(authority=authority, actor=actor, native_owner=True, resume=resume)
+    params = dict(board='owned', task_id=task_id, run_id=old.current_run_id, claim_lock=old.claim_lock)
+    from gateway.session_kanban import run_task
+    with pytest.raises(_ResumeReached):
+        asyncio.run(run_task(connection, params))
+    resume_params = [call[1] for call in calls if call[0] == 'resume']
+    assert resume_params, calls
+    assert resume_params[0].get('omit_inventory') is True
