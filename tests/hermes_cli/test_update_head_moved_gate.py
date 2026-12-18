@@ -46,6 +46,15 @@ def _patch_update_deps(monkeypatch, tmp_path, run_side_effect):
     """
     monkeypatch.setattr(hermes_main.subprocess, "run", run_side_effect)
     monkeypatch.setattr(hermes_main, "PROJECT_ROOT", tmp_path)
+    # cmd_update retargets to the venv's owning install when PROJECT_ROOT differs
+    # from the venv owner — which this faked root always is. The retarget re-execs
+    # sys.executable -m hermes_cli.main with pytest's argv (live CLI, SystemExit)
+    # before the flow under test runs. Covered by its own suite,
+    # tests/hermes_cli/test_update_owning_install.py.
+    monkeypatch.setattr(
+        "hermes_cli.update_owning_install.retarget_to_owning_install",
+        lambda _root: None,
+    )
     (tmp_path / ".git").mkdir()  # pass the "is a git repo" gate
     monkeypatch.setattr(
         hermes_main, "_resolve_update_branch", lambda args: "main"

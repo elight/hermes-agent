@@ -1,6 +1,6 @@
 """``prune_idle_entries(..., only_prefixes=...)``: the suite scratch root is shared.
 
-The suite writes ``r-*`` (per-attempt) and ``b-*`` (relocated basetemp) entries into a
+The suite writes ``r-*`` (per-attempt) and ``b-*`` (routed session basetemp) entries into a
 root that foreign tooling also populates (``pytest-of-*``, compile caches, other
 tools' directories). A mis-scaled idle bound must never be able to reach a foreign
 directory, so the caller names the prefixes it owns; anything else is invisible to

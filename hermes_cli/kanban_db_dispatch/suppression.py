@@ -1,3 +1,4 @@
+# house: t_7dcb7881 — spawns are deferred while the assignee profile is parked
 """Why a dispatcher tick with a non-empty ready queue spawned nothing.
 
 Topic module of ``hermes_cli.kanban_db_dispatch`` (t_69607cbc): home of
@@ -79,11 +80,13 @@ def describe_suppression(results: Iterable) -> str:
     Covers the respawn-guard reasons with their task ids (``blocker_auth`` /
     ``recent_success`` / ``active_pr`` — t_b13a4839: counts alone hid WHICH
     cards were held), the rate-limit cooldown, a contended board dispatch
-    lock, the memory-pressure hold, the per-profile concurrency cap
+    lock, the memory/CPU-pressure holds, the per-profile concurrency cap
     (``skipped_per_profile_capped`` — deferred, NOT stuck, picked up when the
     assignee frees up; t_69607cbc: before this it was reported nowhere, so a
     cap-bound queue printed the misleading "check profile health" line),
-    non-spawnable control-plane assignees, and in-tick cap overrides by
+    non-spawnable control-plane assignees, parked assignee profiles
+    (``skipped_parked_profile`` — the unpark verb rides along so the operator
+    sees the fix without opening the board), and in-tick cap overrides by
     external patches (plugins). When nothing was held back, returns ``""``.
     """
     results = list(results)
@@ -91,9 +94,13 @@ def describe_suppression(results: Iterable) -> str:
     ids: dict[str, list[str]] = {}
     guard_boards: set[str] = set()
     pressure: Optional[str] = None
+    cpu: Optional[str] = None
     capped = nonspawnable = 0
+    parked = 0
     capped_by: dict[str, int] = {}
     capped_boards: set[str] = set()
+    parked_by: dict[str, int] = {}
+    parked_boards: set[str] = set()
     cap_overrides: set[tuple[str, Optional[int], int]] = set()
     for res in results:
         if res is None:
@@ -107,20 +114,26 @@ def describe_suppression(results: Iterable) -> str:
             counts["skipped_locked"] = counts.get("skipped_locked", 0) + 1
         if getattr(res, "board", None) and res.respawn_guarded:
             guard_boards.add(res.board)
-        memory_pressure = getattr(res, "memory_pressure", None)
-        if memory_pressure:
-            pressure = memory_pressure
+        pressure = getattr(res, "memory_pressure", None) or pressure
+        cpu = getattr(res, "cpu_pressure", None) or cpu
         for task_id, assignee, current in res.skipped_per_profile_capped or []:
             capped += 1
             capped_by[assignee or "(unassigned)"] = capped_by.get(assignee or "(unassigned)", 0) + 1
             if getattr(res, "board", None):
                 capped_boards.add(res.board)
         nonspawnable += len(res.skipped_nonspawnable or [])
+        for task_id, who in getattr(res, "skipped_parked_profile", None) or []:
+            parked += 1
+            parked_by[who or "(unknown)"] = parked_by.get(who or "(unknown)", 0) + 1
+            if getattr(res, "board", None):
+                parked_boards.add(res.board)
         for assignee, configured, effective in getattr(res, "cap_overrides", None) or []:
             cap_overrides.add((assignee, configured, effective))
     parts = [f"{k}={v}" + (f"[{','.join(ids[k])}]" if k in ids else "") for k, v in sorted(counts.items())]
     if pressure:
         parts.append(f"memory_pressure={pressure}")
+    if cpu:
+        parts.append(f"cpu_pressure={cpu}")
     if guard_boards:
         parts.append(f"respawn_guard_on={'+'.join(sorted(guard_boards))}")
     if capped:
@@ -132,6 +145,10 @@ def describe_suppression(results: Iterable) -> str:
         parts.append(f"per_profile_capped={capped} ({named}{where})")
     if nonspawnable:
         parts.append(f"nonspawnable={nonspawnable}")
+    if parked:
+        named = ", ".join(f"{name}={n}" for name, n in sorted(parked_by.items(), key=lambda kv: (-kv[1], kv[0])))
+        where = f" on {'+'.join(sorted(parked_boards))}" if parked_boards else ""
+        parts.append(f"parked={parked} ({named}{where}; unpark: hermes -p <profile> gateway start)")
     if cap_overrides:
         # ``configured`` None = home config set no cap at all ("unset").
         ov = ", ".join(

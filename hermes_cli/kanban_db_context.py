@@ -1,3 +1,4 @@
+# house: t_7c616cfd — deployer-seat wording names the reviewer attestation for no-CI repos
 """Worker-context rendering for ``build_worker_context``: the capped markdown sections a spawned
 worker reads about its task (header, attachments, prior attempts, parent handoffs, role
 history, comments).
@@ -69,7 +70,7 @@ def _ctx_metadata_line(metadata: Any) -> Optional[str]:
         return None
     try:
         return f"_metadata_: `{_ctx_cap(json.dumps(metadata, ensure_ascii=False, sort_keys=True))}`"
-    except Exception:
+    except Exception:  # health: allow BLE001 -- context rendering never breaks on one bad payload
         return None
 
 
@@ -214,6 +215,106 @@ def _ctx_role_history(lines: list[str], conn: sqlite3.Connection, task: Task, no
         lines.append(
             f"- {row['id']} — {row['title']} ({_ctx_stamp(_kb._to_epoch(row['ended_at']) or 0, now)}): {first}"
         )
+    lines.append("")
+
+
+def _ctx_card_repos_no_ci(conn: sqlite3.Connection, task) -> bool:
+    """True when the card identifies a GitHub PR whose repo is on the
+    ``kanban.pr_hold.no_ci_repos`` list (t_7c616cfd).
+
+    Deliberately narrow: only PR URLs in the card's body or comments identify
+    the repo — the same regex the respawn guard and pr_hold match with, so
+    wording and gating never disagree about which card rides which repo. A
+    card that names no PR keeps the DEFAULT (CI-green) wording: an unknown
+    repo is never treated as CI-exempt. Late imports: this module loads inside
+    kanban_db's own load; pr_hold pulls the dispatch package."""
+    try:
+        from hermes_cli import pr_pipeline as _pp
+        from hermes_cli.kanban_db_dispatch.pr_hold import pr_repos_in_text
+    except Exception:  # health: allow BLE001 -- the default wording is the safe degradation
+        return False
+    try:
+        rows = conn.execute(
+            "SELECT body FROM task_comments WHERE task_id = ?", (task.id,)
+        ).fetchall()
+    except Exception:  # health: allow BLE001 -- unreadable comments degrade to the default
+        return False
+    slugs = set(pr_repos_in_text(task.body or ""))
+    for row in rows:
+        try:
+            slugs.update(pr_repos_in_text(row["body"] or ""))
+        except Exception:  # health: allow BLE001 -- one odd comment row must not skew the wording
+            continue
+    return any(_pp.is_no_ci_repo(slug) for slug in slugs)
+
+
+def _ctx_deployer_seat(lines: list[str], conn: sqlite3.Connection, task) -> None:
+    """Ship-chain section for cards touching the deployer seat: the exact
+    merge-gate command, the mergedAt-completion rule, and the deployer seat's
+    standing instructions (``docs/pipeline-prompts/deployer.md``). Rendered
+    only when a live ``kanban.reviewer_roles`` table exists AND the card is in
+    the chain (assignee is the deployer, a ``pr-merged`` contract, or a
+    landed deployer hand-off) — boards without the table read byte-identical
+    contexts."""
+    try:
+        from hermes_cli import reviewer_roles
+
+        decider, deployer = reviewer_roles.seat_profiles()
+    except Exception:  # health: allow BLE001 -- seat rendering is advisory, never fatal to a context build
+        return
+    if not decider or not deployer:
+        return
+    assignee = (task.assignee or "").lower()
+    in_chain = (
+        assignee == deployer.lower()
+        or getattr(task, "completion_contract", None) == "pr-merged"
+        or _kb._latest_event(conn, task.id, "deployer_handoff") is not None
+    )
+    if not in_chain:
+        return
+    lines.append("## Deployer seat (kanban.reviewer_roles)")
+    if assignee == deployer.lower():
+        lines.append(f"You hold the deployer seat (`{deployer}`) on this board's ship chain.")
+    else:
+        lines.append(f"Ship-chain seats on this board: decider=`{decider}`, deployer=`{deployer}`.")
+    ci_tail = (
+        # t_7c616cfd: a repo without per-PR CI must never be told "CI must be
+        # green" — a conscientious worker reading that sentence against
+        # silence self-blocks or refuses to request review, a behavioral jam
+        # no config flip clears. There the attestation form is the instruction.
+        "This repo is on kanban.pr_hold.no_ci_repos: no per-PR CI runs there — "
+        "post your test evidence, request review, and the reviewer attests at "
+        "the final head sha; the deploy gate accepts only that attestation "
+        "(software-lifecycle, hermes-agent rule). Never force-push or rewrite "
+        "the reviewed branch."
+        if _ctx_card_repos_no_ci(conn, task) else
+        "CI must be green at the head you merge; never force-push or rewrite "
+        "the reviewed branch."
+    )
+    lines.append(
+        f"- Merge/ship ONLY through the gate: `cd ~/.hermes/hermes-agent; export "
+        f"GH_TOKEN=\"$(gh auth token)\"; .venv/bin/python -m hermes_cli.deploy_gate "
+        f"--repo <owner>/<repo> --pr <n> --task {task.id}` — merge only on GO (exit 0); "
+        f"paste the `[gate]` evidence lines as a comment either way. {ci_tail}"
+    )
+    lines.append(
+        "- Complete with metadata.published_pr = the exact PR URL; the card stays refused "
+        "until GitHub reports mergedAt non-null, so an unmerged PR cannot close the card."
+    )
+    lines.append(
+        "- Never deploy unreviewed code, invent or repair deploy steps, or touch "
+        "production data beyond the card's literal steps (docs/ops/deploy-runbook.md)."
+    )
+    # Producer is reviewer_roles.deployer_seat_context(), which stores the
+    # prompt_file body under 'prompt_text' (pinned by
+    # test_seat_prompt_text_lands_under_the_documented_key). The old
+    # 'deployer_prompt' lookup here read None for every board: header only,
+    # prompt silently dropped (Levi, PR #183 round 2).
+    prompt = reviewer_roles.deployer_seat_context().get("prompt_text")
+    if prompt:
+        lines.append("")
+        lines.append("### Deployer seat instructions")
+        lines.append(_ctx_cap(prompt.strip()))
     lines.append("")
 
 

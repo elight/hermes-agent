@@ -16,6 +16,10 @@ from persistence.sqlite._state.repair import (
     _db_opens_cleanly, _exclusive_repair_db_guard, _live_writer_holds_db, repair_state_db_schema,
     state_db_has_structural_damage,
 )
+from persistence.sqlite.housekeeping.reasoning_reclaim import (
+    estimate_reasoning_duplicates as _estimate_reasoning_duplicates,
+    reclaim_reasoning_duplicates as _reclaim_reasoning_duplicates,
+)
 from persistence import PermanentStoreError, StoreContention
 from persistence.core.admin import WRITE_PROBE_SKIPPED, RepairGuard
 from sqlite_support import (
@@ -141,6 +145,19 @@ class DoctorAdmin(AdminFile):
         """Operator-facing refusal for structural maintenance while another process holds the file; ``None`` when
         the store is provably quiet."""
         return held_store_refusal(self.db_path, command=command, force_hint=force_hint)
+
+    def estimate_reasoning_duplicates(self) -> dict[str, Any]:
+        """Read-only census of the duplicate ``reasoning_content`` copies the one-copy encoding would drop."""
+        estimate = _estimate_reasoning_duplicates(self.db_path)
+        return {"rows": estimate.rows, "bytes": estimate.bytes,
+                "min_id": estimate.min_id, "max_id": estimate.max_id}
+
+    def reclaim_reasoning_duplicates(self, *, batch_rows: int = 5000) -> dict[str, Any]:
+        """NULL the duplicate ``reasoning_content`` copies in resumable batches (see the housekeeping module for
+        the predicate and the live-writer caveat the CLI enforces through :meth:`held_refusal`)."""
+        result = _reclaim_reasoning_duplicates(self.db_path, dry_run=False, batch_rows=batch_rows)
+        return {"rows_reclaimed": result.rows_reclaimed, "bytes_reclaimed": result.bytes_reclaimed,
+                "batches": result.batches}
 
     def live_writer_holds(self) -> bool:
         """True when another process (or a connection outside this call) still holds the file, or that cannot

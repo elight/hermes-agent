@@ -263,7 +263,11 @@ if not HOST_LOCK_DIR_AT_CONFTEST_IMPORT:
 # conftest (that is the repo root), and pytest fails a run that loads a
 # non-root conftest carrying ``pytest_plugins`` after startup (e.g. ``pytest .``).
 # Fixtures imported here register exactly as if they were defined here.
-from tests._fixtures.env_filter import _HERMES_BEHAVIORAL_VARS, _looks_like_credential
+from tests._fixtures.env_filter import (
+    _HERMES_BEHAVIORAL_VARS,
+    _SUPERVISOR_UNIT_VARS,
+    _looks_like_credential,
+)
 from tests._fixtures.live_system_guard import (
     _GATEWAY_LOOKALIKE_MARK,
     _LIVE_SYSTEM_GUARD_BYPASS_MARK,
@@ -290,6 +294,16 @@ def _hermetic_environment(tmp_path, tmp_path_factory, monkeypatch):
 
     # 2. Blank behavioral HERMES_* vars that could change test semantics.
     for name in _HERMES_BEHAVIORAL_VARS:
+        monkeypatch.delenv(name, raising=False)
+
+    # 2b. Blank supervisor unit-membership markers (systemd's INVOCATION_ID
+    #     et al.). A test run hosted by a service unit -- dispatcher-spawned
+    #     workers, cron units, systemd CI runners -- would otherwise inherit
+    #     "this process lives in a managed unit" and flip production spawn
+    #     topology (restart_safe_gateway_child_argv refuses in-process Kanban
+    #     children there). Tests that need a systemd host setenv these
+    #     themselves; this fixture runs first, so they still win.
+    for name in _SUPERVISOR_UNIT_VARS:
         monkeypatch.delenv(name, raising=False)
 
     # Honcho's fallback host/config resolution legitimately reads the user's
@@ -456,6 +470,48 @@ def _reset_foreground_exit_fence():
 
 
 @pytest.fixture(autouse=True)
+def _drain_browse_readers():
+    """The serve browse pool is process-wide with an idle TTL: drain it after every test so a
+    pooled read handle on one test's tmp store cannot cross the boundary into the next."""
+    yield
+    try:
+        import persistence_assembly
+
+        persistence_assembly.close_browse_readers()
+    except Exception:
+        pass
+
+
+@pytest.fixture(autouse=True)
+def _reset_profile_list_cache():
+    """The roster walk cache is process-wide with a TTL: drop it around every test so
+    profile.yaml writes and fake list walks cannot leak across test boundaries."""
+    if (mod := sys.modules.get("hermes_cli.profiles")) is not None:
+        mod.invalidate_profile_list_cache()
+    yield
+    if (mod := sys.modules.get("hermes_cli.profiles")) is not None:
+        mod.invalidate_profile_list_cache()
+
+
+@pytest.fixture(autouse=True)
+def _skill_sig_cache_neutralized(monkeypatch):
+    """Zero the skills-signature recompute floor for every test (t_4cab1969).
+
+    The cache is process-wide: tests pin immediate visibility of on-disk skill writes (the CFG-8
+    freshness contract), so the floor must not serve a stale signature across a test boundary —
+    the kill switch makes every probe a fresh walk, the pre-cache behaviour. Cache tests set the
+    knob explicitly. Entries drop around each test so trees cannot leak between boundaries."""
+    monkeypatch.setenv("HERMES_SKILLS_SIG_MIN_RECOMPUTE_SECONDS", "0")
+    if (mod := sys.modules.get("agent.skill_commands")) is not None:
+        mod.invalidate_skill_sig_cache()
+        mod._sig_last_pass_cost = 0.0
+    yield
+    if (mod := sys.modules.get("agent.skill_commands")) is not None:
+        mod.invalidate_skill_sig_cache()
+        mod._sig_last_pass_cost = 0.0
+
+
+@pytest.fixture(autouse=True)
 def _neutralize_kanban_memory_guard(request, monkeypatch):
     """Pin the kanban dispatcher's memory guard to "no data" for every test.
 
@@ -475,6 +531,50 @@ def _neutralize_kanban_memory_guard(request, monkeypatch):
     except Exception:
         return
     monkeypatch.setattr(_kbd_mod, "_system_memory_sample", dict, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _neutralize_gateway_guard_spawn(request, monkeypatch):
+    """Never let a test spawn the gateway's machine-singleton guard unit.
+
+    ``start_gateway`` boots ``gateway.memory_guard.start_memory_guard``, which
+    runs ``systemd-run --user`` for real and hands the unit
+    ``Restart=always``/``RestartSec=5``. Any test that drives the real bootstrap
+    with a capped cgroup (the ``start_gateway`` startup-order suites do) leaves
+    a transient ``hermes-memory-guard.service`` in the developer's user manager,
+    pointed at a pytest tmp home: a kill-rung guard whose gateway is long dead,
+    that systemd restarts forever. Card t_aebdf250 found one ACTIVE on a real
+    box, with its home directory already deleted.
+
+    Pinning the seam to ``None`` reproduces the no-systemd case every existing
+    test was already written against. A test that genuinely wants the unit opts
+    in with ``@pytest.mark.real_memory_guard_unit`` and owns verified teardown
+    (see ``tests/gateway/test_memory_guard_e2e.py``).
+    """
+    if request.node.get_closest_marker("real_memory_guard_unit"):
+        return
+    try:
+        from gateway import memory_guard as _gm
+    except ImportError:
+        return
+    monkeypatch.setattr(_gm, "start_memory_guard", lambda *a, **k: None, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _neutralize_cpu_load_guard(monkeypatch):
+    """Pin the CPU-load dispatch guards (t_bf3a5f0f) off for every test.
+
+    Both the kanban CPU lane and the cron tick hold classify ``load1/cores``
+    from ``/proc/loadavg`` — and that file is HOST-wide (containers share it).
+    Left live, a busy CI runner would silently shrink spawn budgets and flip
+    cron ticks to held: results would ride the runner's load, not the test.
+    Thresholds of 99 make every plausible load ``ok``. Guard tests script the
+    seams directly (``host_pressure.cpu_pressure_level``,
+    ``cron.scheduler_tick._cpu_pressure_level``) or ``setenv`` their own
+    thresholds — an in-test monkeypatch runs after this fixture and wins.
+    """
+    monkeypatch.setenv("HERMES_CPU_GUARD_ELEVATED", "99")
+    monkeypatch.setenv("HERMES_CPU_GUARD_CRITICAL", "99")
 
 
 @pytest.fixture(autouse=True)
@@ -993,9 +1093,34 @@ def _ensure_current_event_loop(request):
     finally:
         if created and loop is not None:
             try:
+                try:
+                    # Release to_thread workers and asyncgens before close:
+                    # loop.close() never reaps the default executor, and an
+                    # abandoned executor parks its asyncio_* threads (plus the
+                    # object graphs they hold) for the whole process (t_dd537189).
+                    loop.run_until_complete(loop.shutdown_asyncgens())
+                    loop.run_until_complete(loop.shutdown_default_executor())
+                except Exception:  # health: allow BLE001 -- teardown: whatever the wedged loop raises, close() below must still run
+                    pass
                 loop.close()
             finally:
                 asyncio.set_event_loop(None)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _asyncio_thread_tripwire(request):
+    """Fail the test file that leaks ``asyncio_*`` executor workers (t_b990c583).
+
+    Module-boundary check lives in ``tests.asyncio_thread_guard`` (mechanism and
+    env tunables there); late import like the other guards so a collection
+    failure cannot mask it.
+    """
+    yield
+    from tests.asyncio_thread_guard import check
+
+    failure = check(request.node.name)
+    if failure:
+        pytest.fail(failure)
 
 
 _REQUIRES_WAL_MARK = "requires_wal"
@@ -1081,28 +1206,45 @@ _AUDIO_GUARD_BYPASS_MARK = "real_audio_playback"
 _ALLOW_MACOS_KEYCHAIN_MARK = "allow_macos_keychain"
 
 
-def _relocate_basetemp_outside_operator_home(config) -> None:
-    """Move pytest's basetemp out of the operator's platform-native Hermes home.
+def _route_basetemp_to_scratch_lane(config) -> None:
+    """Put pytest's basetemp on the suite scratch lane, outside the operator's home.
 
-    Every per-test sandbox is ``<basetemp>/.../hermes_test``. ``get_default_hermes_root()``
-    prefers the platform-native home whenever ``HERMES_HOME`` sits *under* it, so a basetemp
-    inside ``~/.hermes`` (or ``%LOCALAPPDATA%\\hermes``, where ``TEMP`` commonly lives on
-    Windows) turns the sandbox back into the live install and ``get_profile_dir("default")``
-    writes fixtures over the operator's config.yaml / .env / MEMORY.md (#111101).
+    Two guarantees:
+
+    1. Never inside the platform-native Hermes home (#111101). Every per-test sandbox
+       is ``<basetemp>/.../hermes_test``, and ``get_default_hermes_root()`` prefers the
+       native home whenever ``HERMES_HOME`` sits *under* it, so a basetemp inside
+       ``~/.hermes`` (or ``%LOCALAPPDATA%\\hermes``, where ``TEMP`` commonly lives on
+       Windows) turns the sandbox back into the live install and writes fixtures over
+       the operator's config.yaml / .env / MEMORY.md.
+    2. Every session shares the scratch lane's GC contract (t_5059d17d). Left to
+       itself, bare ``pytest`` uses ``/tmp/pytest-of-<user>/pytest-N`` with keep-last-3
+       pruning that only runs when the *next* session starts: a run killed mid-suite
+       skips it entirely, and the installer/e2e family keeps a ~5 GiB sandbox per
+       session — on a RAM-backed ``/tmp`` a wave of killed workers drove hermes-vm to
+       91% tmpfs and full swap in under two hours (t_c5b9d9f2). On the scratch lane a
+       clean exit deletes the session root at unconfigure, and a killed run's ``b-*``
+       root is swept by the next run that starts.
+
+    An explicit ``--basetemp`` and the per-file runner's ``PYTEST_DEBUG_TEMPROOT``
+    lane (its own per-attempt ``r-*`` roots, already on the scratch lane and GC'd on
+    the runner's bounds) win as long as they stay outside the native home.
     """
     from hermes_constants import _get_platform_default_hermes_home
 
     native = _get_platform_default_hermes_home().resolve()
     factory = config._tmp_path_factory
     given = factory._given_basetemp
-    candidate = given if given is not None else Path(
-        os.environ.get("PYTEST_DEBUG_TEMPROOT") or tempfile.gettempdir()
-    )
-    if not candidate.resolve().is_relative_to(native):
-        return
+    if given is not None:
+        if not given.resolve().is_relative_to(native):
+            return  # explicit --basetemp outside the home: the operator's choice wins
+    else:
+        temproot = os.environ.get("PYTEST_DEBUG_TEMPROOT")
+        if temproot and not Path(temproot).resolve().is_relative_to(native):
+            return  # the runner owns this attempt's scratch; do not double-wrap it
     # The system temp dir may itself be inside the home (Windows TEMP under the
     # Hermes home). The repo is no escape either: the default install checks it
-    # out *inside* the home (~/.hermes/hermes-agent). The relocated basetemp goes
+    # out *inside* the home (~/.hermes/hermes-agent). The routed basetemp goes
     # into ONE prunable root outside the home, never loose into the operator's
     # $HOME (123 ``hermes-pytest-basetemp-*`` dirs piled up there in a day, one per
     # test file the per-file runner spawned). It is removed when this pytest exits
@@ -1114,11 +1256,11 @@ def _relocate_basetemp_outside_operator_home(config) -> None:
     )
     factory._given_basetemp = safe
     config.option.basetemp = str(safe)
-    config._hermes_relocated_basetemp = safe
+    config._hermes_routed_basetemp = safe
 
 
 def _pytest_scratch_temp_root(native: Path) -> Path:
-    """The root for relocated basetemps: the suite scratch root (``scripts/suite_scratch.py``)
+    """The root for scratch-lane basetemps: the suite scratch root (``scripts/suite_scratch.py``)
     — tmpfs-backed when the host can afford the churn, disk root with a free-space floor
     otherwise — plain-named (not dot-prefixed; hidden-dir search tests would see every
     fixture as hidden) and shared with the runner's per-attempt roots as one prunable tree
@@ -1133,8 +1275,8 @@ def _pytest_scratch_temp_root(native: Path) -> Path:
     return root
 
 
-def _remove_relocated_basetemp(config) -> None:
-    safe = getattr(config, "_hermes_relocated_basetemp", None)
+def _remove_routed_basetemp(config) -> None:
+    safe = getattr(config, "_hermes_routed_basetemp", None)
     if safe is not None:
         shutil.rmtree(safe, ignore_errors=True)
 
@@ -1196,7 +1338,7 @@ def _reap_session_hermes_processes(config) -> list[int]:
 
     factory = getattr(config, "_tmp_path_factory", None)
     # The basetemp pytest already created (never create one at teardown just to scan it).
-    roots = [getattr(config, "_hermes_relocated_basetemp", None), os.environ.get("HERMES_TEST_SANDBOX_HOME"),
+    roots = [getattr(config, "_hermes_routed_basetemp", None), os.environ.get("HERMES_TEST_SANDBOX_HOME"),
              getattr(factory, "_basetemp", None)]
     pids = _processes_with_hermes_home_under(roots)
     for pid in pids:
@@ -1243,13 +1385,13 @@ def require_mcp_2_sdk():
 
 def pytest_unconfigure(config):
     _reap_session_hermes_processes(config)
-    _remove_relocated_basetemp(config)
+    _remove_routed_basetemp(config)
 
 
 @pytest.hookimpl(trylast=True)  # after _pytest.tmpdir has built config._tmp_path_factory
 def pytest_configure(config):
     """Register markers used by hermetic conftest."""
-    _relocate_basetemp_outside_operator_home(config)
+    _route_basetemp_to_scratch_lane(config)
     config.addinivalue_line(
         "markers",
         f"{_LIVE_SYSTEM_GUARD_BYPASS_MARK}: bypass the live-system guard "
@@ -1313,6 +1455,13 @@ def pytest_configure(config):
         "real_memory_guard: bypass the autouse fixture that pins the kanban "
         "dispatcher's memory guard to 'no data' — only for tests that "
         "exercise the guard itself with their own patched samples.",
+    )
+    config.addinivalue_line(
+        "markers",
+        "real_memory_guard_unit: bypass the autouse fixture that keeps the "
+        "gateway boot leg from spawning hermes-memory-guard.service — only for "
+        "the e2e that spawns a guard unit of its own NAME and verifies its "
+        "teardown removed it.",
     )
     config.addinivalue_line(
         "markers",
@@ -1510,18 +1659,55 @@ def _fenced_getaddrinfo(host, *args, **kwargs):
 socket.getaddrinfo = _fenced_getaddrinfo
 
 
+# tools.skills_hub resolves its hub paths (HERMES_HOME, SKILLS_DIR, HUB_DIR,
+# LOCK_FILE, QUARANTINE_DIR, AUDIT_LOG, TAPS_FILE, INDEX_CACHE_DIR) live via
+# PEP 562 module __getattr__, and its resolvers deliberately treat a real
+# module attribute as a test injection. monkeypatch.setattr / patch.object
+# cannot undo that: hasattr() sees the dynamic value, and their teardown
+# writes it back as a REAL module attribute, shadowing __getattr__ forever
+# after. One test then pins the whole pytest process to its own tmp_path —
+# tests/tools/test_pr_6656_regressions.py did exactly that and leaked its
+# lock file into every later skill-install test (t_9ce6f00d). Restore the
+# fresh-import invariant after each test: none of these names live in the
+# module __dict__.
+_HUB_DYNAMIC_PATH_NAMES = (
+    "HERMES_HOME",
+    "SKILLS_DIR",
+    "HUB_DIR",
+    "LOCK_FILE",
+    "QUARANTINE_DIR",
+    "AUDIT_LOG",
+    "TAPS_FILE",
+    "INDEX_CACHE_DIR",
+)
+
+
+def _restore_hub_dynamic_paths() -> None:
+    hub = sys.modules.get("tools.skills_hub")
+    if hub is not None:
+        for name in _HUB_DYNAMIC_PATH_NAMES:
+            hub.__dict__.pop(name, None)
+
+
 @pytest.hookimpl(wrapper=True)
 def pytest_runtest_protocol(item, nextitem):
     """Open the fence for ``live`` canaries and ``allow_network`` tests (PM toolchain and wheel
     downloads, which run real installs on purpose). The whole protocol is wrapped, so a
-    module-scoped fixture the test sets up downloads under the same opening."""
-    if item.get_closest_marker("live") is None and item.get_closest_marker("allow_network") is None:
-        return (yield)
-    _NETWORK_ALLOWED.set()
+    module-scoped fixture the test sets up downloads under the same opening. Then, after EVERY
+    test (both marker branches, even a raising one), restore tools.skills_hub's dynamic hub
+    paths. This is the module's only ``pytest_runtest_protocol``: a second def of this name
+    here would silently replace this one (ruff F811) — fold new cross-test duties into this
+    wrapper instead."""
     try:
-        return (yield)
+        if item.get_closest_marker("live") is None and item.get_closest_marker("allow_network") is None:
+            return (yield)
+        _NETWORK_ALLOWED.set()
+        try:
+            return (yield)
+        finally:
+            _NETWORK_ALLOWED.clear()
     finally:
-        _NETWORK_ALLOWED.clear()
+        _restore_hub_dynamic_paths()
 
 
 @pytest.fixture

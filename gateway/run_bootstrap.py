@@ -1011,6 +1011,16 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
         # Now the attach channel answers: republish the host record with the settled served set.
         _refresh_host_gateway_record(runner)
         _log_standalone_profiles_at_boot(runner)
+        # Warm worker pool (t_28a431d3): no-op unless gateway.warm_workers.enabled in this
+        # launch profile's config; spawns are background threads and never block startup.
+        from gateway.session_worker_pool import configure_pool
+        from hermes_constants import get_hermes_home
+        configure_pool(get_hermes_home())
+        # Idle-scope reaper (t_7ecb3de3): sweeps leaked hermes-worker-* scopes off every
+        # owning store's truth. No-op off systemd hosts; a daemon thread that starts
+        # after boot work, never before the listener.
+        from gateway.worker_scope_reaper import start_scope_reaper
+        start_scope_reaper()
         from gateway.run_api import await_session_socket_preload
         _early_verdict, ws_preload, _unclean_exit = await _start_gateway_listener_and_runner(
             runner, _signal_initiated_shutdown, idle_exit=idle_exit)
@@ -1031,6 +1041,15 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
             # READY only once adapters, cron and housekeeping run; missing systemd state just disables watchdog.
             publish_gateway_runtime_ready(runner)
             runner._start_systemd_watchdog()
+            # Backstop for THIS gateway's own cgroup (t_fd4b6abb): a sibling transient service
+            # measures hermes-gateway.service as a whole and survives the gateway being
+            # throttled or OOM-killed, so it can name and contain runaways the per-job
+            # registry scopes (#176) never saw. Best-effort by design: no systemd-run, no
+            # memory cap, or a disabled guard leaves the gateway exactly as it was before.
+            from gateway.memory_guard import start_memory_guard_for_runner
+            from gateway.run import _best_effort
+            _best_effort(lambda: start_memory_guard_for_runner(runner),
+                         "memory guard spawn failed (non-fatal): %s")
             if idle_exit:
                 from gateway.run_idle_exit import arm_unmanaged_idle_exit
                 arm_unmanaged_idle_exit(runner)

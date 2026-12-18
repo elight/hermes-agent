@@ -15,10 +15,10 @@ reviewer roles post one comment each when a card enters the review lane:
 
 | Role | Profile name (tag) | Notes |
 |---|---|---|
-| Architect 1 | `principal-engineer` | Levi. Keeps its existing profile name. |
-| Architect 2 | `architect2` | Tentative name; if Evan renames it, only the tag changes, never the grammar. |
-| Correctness | `correctness` | Tentative name, same rule. |
-| Test | `test` | Tentative name, same rule. |
+| Architect 1 | `architect-a` | Live profile (Evan ruling 2026-12-04; was the tentative `principal-engineer`). Levi's `principal-engineer` is the decider seat, never a reviewer tag. |
+| Architect 2 | `architect-b` | Live profile (same ruling; was `architect2`). If Evan renames it, only the tag changes, never the grammar. |
+| Correctness | `correctness` | Live profile name, same rename rule. |
+| Test | `test-viewer` | Renamed by Evan 2026-12-04 (`test` is a reserved Hermes profile name); same rule otherwise. |
 
 The auditor is 100% code, no LLM (Evan's rule). A comment that fails any check
 below counts as a reviewer death: the auditor retries that reviewer per the
@@ -144,18 +144,18 @@ so skills do not be surprised). Severities:
 One per role. These are copied verbatim into the reference checker's self-test
 (`review_format_check.py --self-test`), so they are guaranteed to parse.
 
-### 2.1 `principal-engineer` — Architect 1, two findings + a preamble line
+### 2.1 `architect-a` — Architect 1, two findings + a preamble line
 
 ```
-[principal-engineer] Review of the dispatch retry change, callers-first pass.
+[architect-a] Review of the dispatch retry change, callers-first pass.
 FINDING: hermes_cli/kanban_db_dispatch.py#L2147-L2150 _force_load_skill mutates the shared skill registry instead of a per-run copy, so concurrent reviews cross-load skills; violates Single Responsibility — the claim path should ask, not mutate. must-fix
 FINDING: hermes_cli/kanban_db_dispatch.py#L2224-L2230 the comment says ready and review loops share one budget but nothing enforces it; extract a named Budget class (Extract Class). should-fix
 ```
 
-### 2.2 `architect2` — Architect 2, precedent-first pass
+### 2.2 `architect-b` — Architect 2, precedent-first pass
 
 ```
-[architect2]
+[architect-b]
 FINDING: plugins/kanban/service.py#L88-L104 this re-implements per-profile lock files; hermes_cli/update_lock.py#L595-L620 already solves profile-scoped locking and is used by two other callers — adopt that precedent (Don't Repeat Yourself) or justify in a comment. should-fix
 ```
 
@@ -166,18 +166,18 @@ FINDING: plugins/kanban/service.py#L88-L104 this re-implements per-profile lock 
 FINDING: hermes_cli/review_auditor.py#L140-L152 delay factor is 2 (3s, 6s, 12s), card and spec say factor 3 (3s, 9s, 27s); the retry schedule is wrong for every retry. must-fix
 ```
 
-### 2.4 `test` — unhandled input + a test that proves nothing
+### 2.4 `test-viewer` — unhandled input + a test that proves nothing
 
 ```
-[test]
+[test-viewer]
 FINDING: tests/test_review_auditor.py#L201-L218 no test feeds an author/tag mismatch comment; E_AUTHOR has zero coverage and would regress silently. should-fix
 FINDING: tests/test_review_auditor.py#L220-L235 test_accept_valid passes the same string on pre- and post-change code (body with no findings predates this change), so it cannot fail on broken code — assert against the old parser's failure too. must-fix
 ```
 
-### 2.5 No-findings comment (any role; shown for `test`)
+### 2.5 No-findings comment (any role; shown for `test-viewer`)
 
 ```
-[test] No findings.
+[test-viewer] No findings.
 ```
 
 ---
@@ -187,15 +187,15 @@ FINDING: tests/test_review_auditor.py#L220-L235 test_accept_valid passes the sam
 | # | author (recorded) | body | error(s) | why |
 |---|---|---|---|---|
 | 1 | `correctness` | `correctness: found two issues\nFINDING: src/a.py#L1-L2 bad must-fix` | E_TAG | no square brackets on line 1. |
-| 2 | `correctness` | `[test]\nFINDING: src/a.py#L1-L2 bad must-fix` | E_AUTHOR | tag says `test`, author is `correctness` — signing as another reviewer. |
-| 3 | `test` | `[test]` | E_NO_REPORT | bare tag: neither findings nor the exact no-findings sentence. |
-| 4 | `test` | `[test]\nFINDING: src/a.py#L1-L2 bad` | E_FINDING | severity token missing. |
-| 5 | `test` | `[test]\nFINDING: src/a.py bad, see lines 1-2, must-fix` | E_FINDING | no `#Lstart-Lend` GitHub anchor. |
-| 6 | `test` | `[test]\nFINDING: src/a.py#L2-L1 inverted range, nit` | E_RANGE | start > end. |
-| 7 | `test` | `[test]\nFINDING: src/a.py#L5-L5 the cache key ignores the profile name\nso two profiles collide should-fix` | E_FINDING | finding wrapped across two lines: the `FINDING:` line has no trailing severity (the wrapped tail fell into ignored prose), so the line fails the shape check — keep one finding on one line. |
-| 8 | `test` | `[test] LGTM. No findings.` | E_NO_REPORT | no-findings body must be the exact sentence; extra prose makes it a body with zero findings that is not the exact sentence. |
-| 9 | `test` | `[test]\nFINDING: src/a.py#L1-L2 wrong MUST-FIX` | E_FINDING | severity is case-sensitive, lowercase only. |
-| 10 | `test` | `[test]\nFINDING: /abs/src/a.py#L1-L2 path from repo root required nit` | E_FINDING | leading `/` — path must be repo-root-relative. |
+| 2 | `correctness` | `[test-viewer]\nFINDING: src/a.py#L1-L2 bad must-fix` | E_AUTHOR | tag says `test-viewer`, author is `correctness` — signing as another reviewer. |
+| 3 | `test-viewer` | `[test-viewer]` | E_NO_REPORT | bare tag: neither findings nor the exact no-findings sentence. |
+| 4 | `test-viewer` | `[test-viewer]\nFINDING: src/a.py#L1-L2 bad` | E_FINDING | severity token missing. |
+| 5 | `test-viewer` | `[test-viewer]\nFINDING: src/a.py bad, see lines 1-2, must-fix` | E_FINDING | no `#Lstart-Lend` GitHub anchor. |
+| 6 | `test-viewer` | `[test-viewer]\nFINDING: src/a.py#L2-L1 inverted range, nit` | E_RANGE | start > end. |
+| 7 | `test-viewer` | `[test-viewer]\nFINDING: src/a.py#L5-L5 the cache key ignores the profile name\nso two profiles collide should-fix` | E_FINDING | finding wrapped across two lines: the `FINDING:` line has no trailing severity (the wrapped tail fell into ignored prose), so the line fails the shape check — keep one finding on one line. |
+| 8 | `test-viewer` | `[test-viewer] LGTM. No findings.` | E_NO_REPORT | no-findings body must be the exact sentence; extra prose makes it a body with zero findings that is not the exact sentence. |
+| 9 | `test-viewer` | `[test-viewer]\nFINDING: src/a.py#L1-L2 wrong MUST-FIX` | E_FINDING | severity is case-sensitive, lowercase only. |
+| 10 | `test-viewer` | `[test-viewer]\nFINDING: /abs/src/a.py#L1-L2 path from repo root required nit` | E_FINDING | leading `/` — path must be repo-root-relative. |
 
 ---
 

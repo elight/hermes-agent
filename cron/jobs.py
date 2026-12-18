@@ -965,17 +965,19 @@ def _compute_grace_seconds(schedule: dict, grace_minutes: Any = None) -> int:
 
 
 # A recurring dispatch within this many seconds of schedule renders "on time": a busy once-a-minute
-# ticker can slip a couple of minutes — normal cadence, not gateway downtime.
-# See #99879.
+# ticker can slip a couple of minutes — normal cadence, not gateway downtime. See #99879.
 _LATE_DISPATCH_TOLERANCE_SECONDS = 300
 
 
-def _classify_dispatch_lateness(lateness_seconds: float, grace_seconds: int) -> str:
-    """``on_time`` (within ticker slack), ``late`` (within the catch-up grace window), or
-    ``catch_up`` (beyond grace; accumulated misses skipped, executed once now)."""
+def _classify_dispatch_lateness(lateness_seconds: float, grace_seconds: int,
+                                cadence_seconds: Optional[float] = None) -> str:
+    """``on_time`` (ticker slack), ``late`` (within grace, or >= one whole job cadence — card
+    t_fded46dd: alternating-skip beats left sub-5-min jobs half a cadence late, invisible under
+    the fixed 300s tolerance), ``catch_up`` (beyond grace; accumulated misses skipped, run once)."""
     if lateness_seconds > grace_seconds:
         return "catch_up"
-    if lateness_seconds > _LATE_DISPATCH_TOLERANCE_SECONDS:
+    if ((cadence_seconds and lateness_seconds >= cadence_seconds)
+            or lateness_seconds > _LATE_DISPATCH_TOLERANCE_SECONDS):
         return "late"
     return "on_time"
 
@@ -3213,21 +3215,19 @@ def _evaluate_due_job(job: dict[str, Any], scan: _DueScan, run_claim_ttl: float)
         job["run_claim"] = claim
         scan.persist(job["id"], run_claim=claim)
 
-    # Missed-run visibility: persist scheduled-vs-actual timing so separate CLI processes can show a
-    # late catch-up. Recurring only — expired one-shots were retired above; manual triggers aren't
-    # late.
+    # Missed-run visibility (#99879): persist scheduled-vs-actual timing on recurring dispatches so
+    # separate CLI processes can show a late catch-up (one-shots were retired above; manual isn't).
     if not manual_run and recurring:
         lateness = max(0.0, _elapsed_seconds(now, d.next_run_dt))
-        # See #99879.
         dispatch_stamp = {
             "scheduled_at": next_run,
             "dispatched_at": now.isoformat(),
             "lateness_seconds": round(lateness, 1),
-            "kind": _classify_dispatch_lateness(lateness, grace),
+            "kind": _classify_dispatch_lateness(
+                lateness, grace, _schedule_cadence_seconds(job.get("schedule") or {})),
         }
         job["last_dispatch"] = dispatch_stamp
-        # The tick advances next_run_at past this occurrence before any fire claim exists; the
-        # stamp survives a process death in that window so the slot is restored, not lost.
+        # Survives process death between tick-advance and fire claim: slot restored, not lost.
         from cron.occurrences import pending_slot_stamp
 
         scan.persist(
