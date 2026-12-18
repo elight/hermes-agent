@@ -904,6 +904,28 @@ event("groups.changed", GroupsChangedPayload,
       doc="A Group Chat log, task or live status moved; an open room re-reads its log delta and groups.state.")
 
 
+# ── per-session tombstone fan-out (``change_watcher._broadcast_session_events_if_changed``) ──
+# Evan's ruling (t_b7739a48): a session-list mutation pushes per affected SESSION —
+# the client refreshes that session's partial and nothing else; a deleted session's
+# partial resolves to nothing, so the row drops. A full-list reload stays the
+# connect/resync mechanism and is BANNED from the delete path (re-baking ghost rows
+# from a pre-delete snapshot is the bug this event replaces).
+
+
+class SessionChangedPayload(Payload):
+    """One session's list-visible facts changed. ``revision`` is the tombstone revision
+    from the profile's deltas DB: monotonic per profile, so a client can fence a late
+    snapshot that predates the event."""
+    session_id: str
+    revision: int
+
+
+event("session.changed", SessionChangedPayload,
+      doc="One session's list-visible facts changed (per-session tombstone fan-out): refresh that "
+          "session's partial ONLY — a deleted session's partial resolves to nothing, dropping the "
+          "row is the whole update; never reload the whole list on this signal.")
+
+
 __all__ = [
     "BillingBlock", "BillingStepUpVerificationPayload", "BrowserProgressPayload", "ChangeSignalPayload", "ErrorPayload",
     "ErrorSurface", "FreeTierChallengePayload", "GatewayReadyPayload", "GroupsChangedPayload",
@@ -912,7 +934,7 @@ __all__ = [
     "NotificationClearPayload", "NotificationShowPayload", "OpenPayload", "PaneRevealPayload",
     "PetChangedPayload", "PetGenerateProgressPayload", "PetHatchProgressPayload", "PreviewClosePayload",
     "PreviewOpenPayload", "PreviewRestartProgressPayload", "ReactionPayload", "ResumePhaseStatus",
-    "ReviewSummaryPayload", "SessionControlSnapshot", "SessionControlUpdatePayload",
+    "ReviewSummaryPayload", "SessionChangedPayload", "SessionControlSnapshot", "SessionControlUpdatePayload",
     "SessionReclaimedPayload", "SessionResumeProgressPayload", "SessionTitlePayload", "SessionUsagePayload",
     "SetupReadyPayload", "SideAgentCompletePayload", "SkinPayload", "StatusUpdatePayload",
     "StreamDeltaPayload", "SubagentEventPayload", "SubagentOutputTailEntry", "TerminalClosePayload",

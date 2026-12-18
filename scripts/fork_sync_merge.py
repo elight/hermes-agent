@@ -45,8 +45,12 @@ Non-negotiable rules encoded here:
   mirror push (the tick stops before upstream enters nmm through a pointer
   that never moved).
 - Every stop that a human must see files one kanban card, deduplicated by an
-  idempotency key of ``<kind>:<sha>`` so one break gives one card, not one per
-  cron tick. ``FORKSYNC_CARD_MODE=print`` writes the card to stdout instead —
+  idempotency key so one break gives one card, not one per cron tick. Most
+  keys are ``<kind>:<sha>``; a merge CONFLICT keys on the target state —
+  ``<kind>:<target sha>:<conflicted-paths hash>`` — because one standing
+  conflict outlives many ticks while fork main keeps moving, and a
+  source-SHA key minted a fresh card per tick for the same unresolved break.
+  ``FORKSYNC_CARD_MODE=print`` writes the card to stdout instead —
   that is the seam the test rig uses, standing in for a throwaway fork pair.
 
 The script is stdlib-only and keeps its own clone under a state dir (default
@@ -56,6 +60,7 @@ a merge surface (docs/upstream-roll-forward.md Step 4).
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -291,8 +296,12 @@ def push_ref(git: Git, from_sha: str, branch: str, cfg: Config,
     return True
 
 
-def file_card(kind: str, sha: str, title: str, body: str) -> bool:
-    """One card per (kind, sha). The kanban idempotency key is the dedup.
+def file_card(kind: str, key_suffix: str, title: str, body: str) -> bool:
+    """One card per (kind, key_suffix). The kanban idempotency key is the dedup.
+
+    ``key_suffix`` is what makes two stops the same break or different ones:
+    a SHA for most kinds, ``<target sha>:<conflicted-paths hash>`` for merge
+    conflicts (see ``conflict_key_suffix``).
 
     Returns True only when the kernel accepted the request (a dedup hit is
     an acceptance: the card for that break is already open). A CLI that
@@ -302,7 +311,7 @@ def file_card(kind: str, sha: str, title: str, body: str) -> bool:
     ``FORKSYNC_KANBAN_BOARD`` overrides the board for live proofs on a
     scratch board; production leaves it unset.
     """
-    key = f"fork-sync:{kind}:{sha}"
+    key = f"fork-sync:{kind}:{key_suffix}"
     mode = os.environ.get("FORKSYNC_CARD_MODE", "cli")
     if mode == "print":
         print(json.dumps({"card": True, "kind": kind, "key": key,
@@ -340,6 +349,28 @@ def file_card(kind: str, sha: str, title: str, body: str) -> bool:
         pass
     log("card_filed", kind=kind, key=key, task=task)
     return True
+
+
+CONFLICT_HASH_CHARS = 16
+
+
+def conflict_key_suffix(target_sha: str, files: list[str]) -> str:
+    """Idempotency suffix for conflict cards: target state, not source SHA.
+
+    One standing conflict survives every cron tick until a human lands the
+    fix, and fork main keeps moving under it (PRs land hourly). Keying on
+    the source SHA minted a fresh card per tick for the SAME break — the
+    2026-12-06 episode filed 5 cards and 30 failed runs for one conflict.
+    The target tip plus a hash of the sorted conflicted paths names the
+    break itself: repeats of one standing conflict fold into the open card,
+    while a moved target tip (the old conflict was resolved) or a different
+    file set (a genuinely new conflict) still files fresh. The source SHAs
+    live on in the card body and the per-tick ``event=conflict`` log line,
+    so the ledger still names every tip that was blocked.
+    """
+    listing = "\n".join(sorted(files))
+    digest = hashlib.sha256(listing.encode("utf-8")).hexdigest()[:CONFLICT_HASH_CHARS]
+    return f"{target_sha}:{digest}"
 
 
 def conflict_body(source: str, source_sha: str, target: str, target_sha: str,
@@ -385,7 +416,7 @@ def merge_branch(git: Git, cfg: Config, source: str, source_sha: str, kind: str)
         git.run("reset", "--hard", tip_ref, check=False)
         if fetch_fork_ref(git, target) != target_sha:
             log("remote_moved_during_conflict", kind=kind)
-        file_card(kind, source_sha,
+        file_card(kind, conflict_key_suffix(target_sha, files),
                   f"fork-sync: merge conflict {kind} at {source_sha[:10]} into {target}",
                   conflict_body(source, source_sha, target, target_sha, files, ""))
         log("conflict", kind=kind, source=source_sha[:10], target=target_sha[:10],

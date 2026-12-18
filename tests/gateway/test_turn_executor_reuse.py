@@ -11,8 +11,38 @@ from __future__ import annotations
 import contextvars
 import threading
 import time
+import types
 
+import pytest
+
+from gateway import turn_executor
 from gateway.turn_executor import _UnboundedThreadExecutor
+
+
+def _threading_shim(**swaps):
+    """The ``threading`` namespace with only the named attributes swapped; every
+    other attribute stays the real thing.
+
+    Install this on the consumer module (here ``gateway.turn_executor``) — never
+    write attributes on the SHARED ``threading`` module or its classes
+    (t_b38f0229 recipe, class-method leg by t_98b913c8): ``setattr(threading.Thread,
+    "start", fake)`` holds process-wide for the window, so every unrelated spawn —
+    telemetry's QueueListener, background pollers, other fixtures — gets the fake too.
+    ``turn_executor`` builds its worker threads through its own module globals, so the
+    namespace shim covers exactly the spawns the old class hijack intercepted.
+    """
+    return types.SimpleNamespace(**{**vars(threading), **swaps})
+
+
+@pytest.fixture(autouse=True)
+def _telemetry_off(monkeypatch):
+    """Hermetic telemetry knob: the deployed gateway env exports
+    HERMES_PERF_TELEMETRY=1 and every kanban worker shell inherits it, so
+    "offline" must be a fixture guarantee, not runner luck (t_b38f0229 pin).
+    """
+    import perf_telemetry
+
+    monkeypatch.setattr(perf_telemetry, "ENABLED", False)
 
 
 def _wait_parked(ex, n=1):
@@ -72,11 +102,12 @@ def test_submit_to_a_parked_worker_starts_no_thread_and_shutdown_releases_it(mon
     parked = ex._idle[0].thread
     assert parked is not None
 
-    def no_thread_start(self):
-        raise AssertionError("submit started a thread on the event loop while a worker was parked")
+    class _NoThreadStart(threading.Thread):
+        def start(self):
+            raise AssertionError("submit started a thread on the event loop while a worker was parked")
 
     with monkeypatch.context() as m:
-        m.setattr(threading.Thread, "start", no_thread_start)
+        m.setattr(turn_executor, "threading", _threading_shim(Thread=_NoThreadStart))
         assert ex.submit(lambda: "ran").result(5) == "ran"
     _wait_parked(ex)
     # A parked worker holds no work: shutdown counts nothing live and the worker exits.

@@ -103,3 +103,115 @@ def test_prompt_signed_tags_match_the_seat_profile(seat: str) -> None:
         f"at conventions {wrong}, but seat {seat} routes to profile '{profile}'; "
         "such reports are rejected E_AUTHOR and count as dead reviews"
     )
+
+
+# --- shipped skill bodies (card t_a2990ee2) ---------------------------------
+# The seat PROMPTS were retagged on t_dd916d85; the role SKILL bodies are the
+# second half of what a reviewer seat actually reads, and the live install
+# mapping (t_c9ddff52) routes skill DIRECTORY names to profiles. A skill whose
+# example blocks sign a tag other than the profile loading it teaches reports
+# the auditor will reject E_AUTHOR. Retired reviewer tags (pre-rename architect
+# names, and principal-engineer, which is only ever the decider seat) must not
+# appear as a signed tag in any shipped skill body.
+
+SKILL_BODY_SEATS = {
+    "architect1-review": "architect-a",
+    "architect2-review": "architect-b",
+    "correctness-review": "correctness",
+    "test-review": "test-viewer",
+}
+RETIRED_REVIEWER_TAGS = ("principal-engineer", "architect1", "architect2")
+SKILL_BLOCK_RE = re.compile(r"^```[a-z-]*\n(.*?)^```", re.MULTILINE | re.DOTALL)
+
+
+def _skill_body(skill: str) -> str:
+    return (
+        ROOT / "optional-skills" / "review" / skill / "SKILL.md"
+    ).read_text(encoding="utf-8")
+
+
+def _signed_tag_claims(text: str) -> list[tuple[str, str]]:
+    """Every (convention, tag) pair a body or mirror asserts about signed tags."""
+    claims: list[tuple[str, str]] = [
+        ("author-arg", m["tag"]) for m in AUTHOR_RE.finditer(text)
+    ]
+    for block in SKILL_BLOCK_RE.findall(text):
+        first_line = block.split("\n", 1)[0]
+        m = EXAMPLE_TAG_RE.match(first_line)
+        if m:
+            claims.append(("example", m["tag"]))
+    return claims
+
+
+def _assert_no_retired_signed_tags(text: str, where: str) -> None:
+    for retired in RETIRED_REVIEWER_TAGS:
+        assert f"[{retired}]" not in text, (
+            f"{where}: signed tag [{retired}] is retired — principal-engineer is "
+            "the decider seat only and the architect seats live as "
+            "architect-a / architect-b (Evan ruling 2026-12-04)"
+        )
+        assert f"--author {retired}" not in text, (
+            f"{where}: checker example still passes --author {retired}"
+        )
+
+
+@pytest.mark.parametrize("skill", sorted(SKILL_BODY_SEATS))
+def test_skill_body_signed_tags_match_the_loading_profile(skill: str) -> None:
+    profile = SKILL_BODY_SEATS[skill]
+    text = _skill_body(skill)
+    claims = _signed_tag_claims(text)
+    assert claims, f"{skill}: body carries no checkable signed-tag convention"
+    wrong = [(c, t) for c, t in claims if t != profile]
+    assert not wrong, (
+        f"{skill}: body signs as {sorted({t for _, t in claims if t != profile})} at "
+        f"{wrong}, but the live install mapping loads it on profile '{profile}'; "
+        "such reports die E_AUTHOR at the auditor"
+    )
+
+
+@pytest.mark.parametrize("skill", sorted(SKILL_BODY_SEATS))
+def test_skill_bodies_never_sign_retired_tags(skill: str) -> None:
+    _assert_no_retired_signed_tags(_skill_body(skill), skill)
+
+
+# --- generated website mirrors (card t_9adfb7c7) ------------------------------
+# website/scripts/generate-skill-docs.py mirrors each SKILL.md into
+# website/docs/user-guide/skills/optional/review/. The mirrors are byte-lagged:
+# PR #208 retagged the bodies while the committed pages still taught
+# `[principal-engineer]` / `[architect2]` signatures — the exact E_AUTHOR-killing
+# tags this guard exists to eliminate. test_skill_pages_match_shipped_skills.py
+# compares PATHS only, never content, and the docs drift leg
+# (just docs-check-generated) lives in GitHub Actions lanes this fork leaves
+# queued forever — Woodpecker's ci/woodpecker/manual/gate is the enforced gate.
+# So the body rule runs again HERE, against the mirror text: a page that lags
+# its retagged body reddens both checks, because the mirror embeds the body
+# verbatim.
+
+WEBSITE_MIRROR_DIR = (
+    ROOT / "website" / "docs" / "user-guide" / "skills" / "optional" / "review"
+)
+
+
+def _website_mirror(skill: str) -> str:
+    page = WEBSITE_MIRROR_DIR / f"review-{skill}.md"
+    assert page.is_file(), f"website mirror page missing for {skill}: {page}"
+    return page.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("skill", sorted(SKILL_BODY_SEATS))
+def test_website_mirror_signed_tags_match_the_loading_profile(skill: str) -> None:
+    profile = SKILL_BODY_SEATS[skill]
+    text = _website_mirror(skill)
+    claims = _signed_tag_claims(text)
+    assert claims, f"review-{skill}.md: mirror carries no checkable signed-tag convention"
+    wrong = [(c, t) for c, t in claims if t != profile]
+    assert not wrong, (
+        f"review-{skill}.md: mirror signs as {sorted({t for _, t in claims if t != profile})} "
+        f"at {wrong}, but its skill body loads on profile '{profile}' — the page is a "
+        "stale mirror; re-run website/scripts/generate-skill-docs.py and commit"
+    )
+
+
+@pytest.mark.parametrize("skill", sorted(SKILL_BODY_SEATS))
+def test_website_mirrors_never_sign_retired_tags(skill: str) -> None:
+    _assert_no_retired_signed_tags(_website_mirror(skill), f"review-{skill}.md")

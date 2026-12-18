@@ -2769,6 +2769,7 @@
                 "failure_class": {
                   "enum": [
                     "aborted_before_apply",
+                    "backup_staging_unavailable",
                     "branch_missing",
                     "branch_unsupported",
                     "build_failed",

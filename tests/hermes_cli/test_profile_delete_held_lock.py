@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+import hermes_cli
 from hermes_cli import profile_cmd, profiles, profiles_remove
 from hermes_constants import named_profile_has_identity
 
@@ -38,8 +39,11 @@ def profile(tmp_path, monkeypatch):
 
 
 def _hold(profile_dir):
+    # cwd must be the repo root so the holder child can import gateway.*: profiles became a
+    # package, so profiles.__file__'s parent.parent is now hermes_cli/, not the repo root.
+    repo_root = Path(hermes_cli.__file__).resolve().parent.parent
     holder = subprocess.Popen([sys.executable, "-c", _HOLDER, str(profile_dir)], stdin=subprocess.PIPE,
-                              stdout=subprocess.PIPE, text=True, cwd=str(Path(profiles.__file__).parent.parent))
+                              stdout=subprocess.PIPE, text=True, cwd=str(repo_root))
     assert holder.stdout.readline().strip() == "held"
     return holder
 

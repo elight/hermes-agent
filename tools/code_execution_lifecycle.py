@@ -130,15 +130,20 @@ def _is_inert_python(code: str) -> bool:
 
 
 def lifecycle_guard_rejection(code: str) -> Optional[str]:
-    """Rejection text when *code* may run a gateway-lifecycle command, else None."""
+    """Rejection text when *code* may run a gateway-lifecycle command, else None.
+
+    Data-exempted scan: a lifecycle-shaped string literal used as data (a SQL literal the cell
+    queries with, prose in a docstring) matches the raw regex but executes nothing, and the
+    masker's fail-closed rules keep any cell that could still launch the command rejected.
+    """
     from cron.lifecycle_guard import (
         HOST_INTERPRETER_KILL_REJECTION,
-        contains_gateway_lifecycle_command,
+        contains_executed_gateway_lifecycle_command,
         contains_host_interpreter_kill,
         first_gateway_lifecycle_match,
     )
 
-    if not contains_gateway_lifecycle_command(code) or _is_inert_python(code):
+    if not contains_executed_gateway_lifecycle_command(code) or _is_inert_python(code):
         return None
     if contains_host_interpreter_kill(code):
         return HOST_INTERPRETER_KILL_REJECTION

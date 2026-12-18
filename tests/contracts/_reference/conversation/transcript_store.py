@@ -257,6 +257,18 @@ def _identity_keys(message: NewMessage) -> dict[str, JsonValue]:
     return out
 
 
+def _derive_reasoning_carrier(msg: dict[str, Any]) -> None:
+    """Storage-encoding restore (``messages_sql.derive_reasoning_content``, t_3e2947b0): an assistant
+    row whose carrier is absent/NULL beside non-empty reasoning read model-restores the carrier —
+    the duplicate was stored once; a stored value of any kind (pad, empty string, different text)
+    is never overwritten."""
+    if msg.get("role") != "assistant":
+        return
+    reasoning = msg.get("reasoning")
+    if reasoning and msg.get("reasoning_content") is None:
+        msg["reasoning_content"] = reasoning
+
+
 def _decoded_row(message: NewMessage) -> dict[str, JsonValue]:
     """A stored row decoded for a live dict (``SessionMessagesMixin._decoded_repair_row``: present keys only, reasoning on assistant rows)."""
     message = copy.deepcopy(message)
@@ -280,6 +292,7 @@ def _decoded_row(message: NewMessage) -> dict[str, JsonValue]:
         for key in ("reasoning", "reasoning_content"):
             if getattr(message, key) is not None:
                 row[key] = getattr(message, key)
+        _derive_reasoning_carrier(row)  # one-copy encoding: restore the carrier key
         for key in _SIDECARS:
             if getattr(message, key):
                 row[key] = _replayed_sidecar(getattr(message, key))
@@ -484,6 +497,7 @@ def _replay_dict(row: _StoredRow, *, include_row_ids: bool, include_summary_mark
         msg.update((key, getattr(m, key)) for key in ("finish_reason", "reasoning") if getattr(m, key))
         if m.reasoning_content is not None:
             msg["reasoning_content"] = m.reasoning_content
+        _derive_reasoning_carrier(msg)  # one-copy encoding: restore the replay carrier key
         msg.update((key, _replayed_sidecar(getattr(m, key))) for key in _SIDECARS if getattr(m, key))
     return msg
 

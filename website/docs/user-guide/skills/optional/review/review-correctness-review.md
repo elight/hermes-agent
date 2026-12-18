@@ -43,8 +43,8 @@ name changes, only the tag changes, never the method below.
 - A card enters the review lane and your profile's mapping row says your role is Correctness
   (the mapping of profile name → role → review prompt is built by wiring card t_25a0538e).
 - You are asked to judge whether a diff implements the card it came from.
-- Don't use for: architecture/convention/pattern findings (Architect 1 `principal-engineer`,
-  Architect 2 `architect2`); test-input coverage findings (`test-viewer`); implementing or fixing code.
+- Don't use for: architecture/convention/pattern findings (Architect 1 `architect-a`,
+  Architect 2 `architect-b`); test-input coverage findings (`test-viewer`); implementing or fixing code.
 - Out-of-lane observations: do NOT file them under `[correctness]` — a forged-lane finding
   corrupts the verdict accounting. Drop a prose line (prose is ignored by the auditor), or stay
   silent.

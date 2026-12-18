@@ -22,10 +22,12 @@ from hermes_cli.observability.shared_metrics_consent import OFFER_VERSION
 
 from tests.gateway.test_normal_runtime_boot import control
 from tests.fixtures.child_env import hermes_child_env
+from tests.fixtures.tool_gates import require_tool
 
 
 @pytest.mark.platforms("linux")
 def test_native_classic_fresh_resume_and_oneshot(tmp_path, model_peer, request):
+    require_tool("tmux", "the live CLI session runs in tmux")
     home = tmp_path / "state"
     home.mkdir(mode=0o700)
     user = tmp_path / "user"

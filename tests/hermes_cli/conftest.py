@@ -56,6 +56,29 @@ def dispatch_baseline_env(monkeypatch):
     return scrubbed
 
 
+@pytest.fixture
+def indeterminate_updater_checkout(monkeypatch):
+    """Make update fleet-scope treat the updater's OWN checkout as unknown.
+
+    ``update_fleet_scope`` leaves a runtime alone when it can prove the runtime
+    runs a DIFFERENT Hermes checkout than the update is updating
+    (``gateway_pid_foreign_checkout`` vs ``_updater_code_root``). Pause tests
+    fabricate gateway look-alikes whose argv[0] is the TEST process's
+    interpreter, and some use ``os.getpid()`` as a live gateway identity. When
+    CI runs the checkout-under-update's own in-checkout venv both sides resolve
+    to one checkout and the rule stays out of the way — but running a worktree
+    through another checkout's shared venv (this repo's documented dev layout)
+    makes every fabricated gateway read "another Hermes checkout — left alone":
+    the fleet empties before the assertions and the home/argv/rollback contract
+    under test never executes. Pinning the updater's root to ``None`` selects
+    the rule's documented fallback ("an unreadable code root falls back to the
+    home rule"), so the HOME/argv predicates run on every host. The checkout
+    rule itself stays pinned by tests/hermes_cli/test_update_checkout_scope.py.
+    """
+    from hermes_cli import update_receipt
+    monkeypatch.setattr(update_receipt, "_updater_code_root", lambda: None)
+
+
 @pytest.fixture(autouse=True)
 def _suppress_concurrent_hermes_gate(request, monkeypatch):
     """Default ``_detect_concurrent_hermes_instances`` to ``[]`` for every test.
