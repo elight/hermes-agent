@@ -122,10 +122,12 @@ class TestSystemdCgroupIsolation:
             if value == "--property"
         ]
         assert "MemoryAccounting=yes" in properties
-        # systemd rejects OOMPolicy= on transient --scope units across the versions
-        # users run (239/245/249, #102486); emitting it fails the probe and every
-        # cron worker dispatch. MemoryMax + MemoryAccounting carry the isolation.
-        assert not any(p.startswith("OOMPolicy=") for p in properties), properties
+        # OOMPolicy=continue contains a child OOM kill to the victim instead of
+        # DefaultOOMPolicy=stop tearing down the whole scope and killing the live
+        # worker as collateral (t_3d265682). Hosts whose systemd rejects it on
+        # transient scopes (<253, #102486) drop it via the probe's sticky note;
+        # the argv is built with the default (accepting) state, so it is present.
+        assert "OOMPolicy=continue" in properties, properties
         memory_max = next(
             value for value in properties if value.startswith("MemoryMax=")
         )
@@ -544,11 +546,13 @@ class TestSystemdCgroupIsolation:
         assert first is True
         assert second is True
         assert len(probe_calls) == 1, "probe must run only once (cached)"
-        # The probe must not carry OOMPolicy= either: that is the argv systemd
-        # rejected on scope units and cached as "unavailable" (#102486).
+        # The probe shares the spawn argv, so it carries OOMPolicy=continue too:
+        # the rejection note watches the probe's stderr for that property on
+        # systemd <253 hosts (#102486), so the probe must exercise what the spawn
+        # emits. Built with the default (accepting) state, it is present.
         probe_argv = probe_calls[0][0]
-        assert not any(
-            value.startswith("OOMPolicy=") for value in probe_argv if isinstance(value, str)
+        assert any(
+            value.startswith("OOMPolicy=continue") for value in probe_argv if isinstance(value, str)
         ), probe_argv
 
     @pytest.mark.platforms("linux")

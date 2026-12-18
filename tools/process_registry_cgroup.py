@@ -111,6 +111,67 @@ def note_cpu_weight_rejection(stderr: bytes) -> bool:
     return True
 
 
+# systemd >= 253 accepts OOMPolicy= on a transient scope; < 253 rejects it
+# (systemd#102486), so the probe drops it on rejection exactly like CPUWeight.
+# Worker scopes ask for continue: the kernel memcg OOM killer reaps the biggest
+# process in the scope when it hits MemoryMax, and DefaultOOMPolicy=stop then
+# tears down the WHOLE scope — killing a healthy worker as collateral when a
+# memory-hungry child dies (t_3d265682). Measured on systemd 257: the continue
+# leg survives the child OOM kill (rc=0); the stop leg is torn down (rc=143).
+_OOM_POLICY_REJECTED = False
+
+
+def oom_policy_properties() -> list[str]:
+    """``--property OOMPolicy=continue`` for worker/probe scopes.
+
+    Empty once the probe has seen this host's systemd reject the property
+    (transient scopes on systemd < 253), so old hosts keep spawning scoped
+    workers, just with the default OOMPolicy.
+    """
+    if _OOM_POLICY_REJECTED:
+        return []
+    return ["--property", "OOMPolicy=continue"]
+
+
+def optional_scope_properties() -> list[str]:
+    """The scope properties a host may reject, in emission order.
+
+    ``CPUWeight=`` (no cpu controller) and ``OOMPolicy=`` (systemd < 253) are
+    best-effort: each is dropped on rejection so the scope itself still spawns.
+    One fragment keeps ``process_registry._systemd_scope_argv`` — a
+    FILE_LINES-frozen module — flat while the OOMPolicy knob is added.
+    """
+    return [*cpu_weight_properties(), *oom_policy_properties()]
+
+
+def note_oom_policy_rejection(stderr: bytes) -> bool:
+    """True when a failed ``systemd-run`` stderr shows it rejected ``OOMPolicy=``.
+
+    Sticky-drop on the first sighting (re-probes keep it dropped) so hosts
+    without OOMPolicy support keep spawning scoped workers.
+    """
+    global _OOM_POLICY_REJECTED
+    if _OOM_POLICY_REJECTED or b"OOMPolicy" not in (stderr or b""):
+        return False
+    _OOM_POLICY_REJECTED = True
+    logger.warning(
+        "systemd-run rejected OOMPolicy= (systemd < 253 for transient scopes?); "
+        "worker scopes launch with the default OOMPolicy for this process lifetime")
+    return True
+
+
+def note_scope_property_rejection(stderr: bytes) -> bool:
+    """True when a failed ``systemd-run`` stderr shows it rejected a scope
+    property (``CPUWeight=`` or ``OOMPolicy=``).
+
+    Both are checked on every call — no short-circuit — so a host reporting both
+    rejections in one stderr drops both at once. Each drop is sticky.
+    """
+    cpu_dropped = note_cpu_weight_rejection(stderr)
+    oom_dropped = note_oom_policy_rejection(stderr)
+    return cpu_dropped or oom_dropped
+
+
 # 1Password CLI daemon guard (t_7ecb3de3). A worker that runs ``op`` with session
 # caching (the default on UNIX) can spawn ``op daemon`` -- the cache RPC daemon --
 # INSIDE its transient scope. The daemon detaches and outlives the worker, keeping
