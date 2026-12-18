@@ -19,7 +19,7 @@ from typing import Literal, NamedTuple, Optional
 # and it is the same function object whose module globals (Path, os.sysconf, os.environ)
 # the cap-sizing tests patch.
 from tools.process_registry_cgroup import (
-    _worker_memory_max_bytes, cpu_weight_properties, note_cpu_weight_rejection)
+    _worker_memory_max_bytes, note_scope_property_rejection, optional_scope_properties)
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +53,7 @@ _SYSTEMD_RUN_NO_EXPAND = True
 def _systemd_scope_argv(binary: str, unit_name: str, *argv: str) -> list[str]:
     """``systemd-run --user --scope`` argv shared by the probe and real spawns.
     ``--collect`` self-cleans the scope after exit; ``--unit`` names it for systemctl.
-    No ``OOMPolicy=``: transient scopes reject it on systemd <253 (#102486).
+    ``OOMPolicy=continue`` spares a live worker on a child OOM kill (t_3d265682).
     ``--expand-environment=no`` keeps the command byte-identical (#132385).
     ``MemorySwapMax=0`` makes ``MemoryMax`` lethal: with swap allowed, a runaway at the
     cap thrashes (reclaim stalls, host-wide IO pressure) instead of being OOM-killed —
@@ -61,14 +61,14 @@ def _systemd_scope_argv(binary: str, unit_name: str, *argv: str) -> list[str]:
     minute (t_0deb97a1). No swap means the cap throttles, exactly like the unit cgroup.
     ``CPUWeight=`` (config ``process.worker_cpu_weight``, default 50) makes worker
     scopes yield CPU to the gateway/serve slice under contention (t_bf3a5f0f);
-    dropped automatically on hosts whose systemd rejects the property."""
+    OOMPolicy and CPUWeight drop on hosts whose systemd rejects them."""
     no_expand = ["--expand-environment=no"] if _SYSTEMD_RUN_NO_EXPAND else []
     return [
         binary, "--user", "--scope", "--quiet", *no_expand, "--unit", unit_name, "--collect",
         "--property", "MemoryAccounting=yes",
         "--property", f"MemoryMax={_worker_memory_max_bytes()}",
         "--property", "MemorySwapMax=0",
-        *cpu_weight_properties(),
+        *optional_scope_properties(),
         "--", *argv,
     ]
 
@@ -179,8 +179,8 @@ def _systemd_run_user_scope_available() -> bool:
                             # systemd < 254 rejects the option: drop it and probe again.
                             _SYSTEMD_RUN_NO_EXPAND = False
                             continue
-                        if note_cpu_weight_rejection(stderr):
-                            # No cpu controller: drop CPUWeight and probe again (t_bf3a5f0f).
+                        if note_scope_property_rejection(stderr):
+                            # Host rejected a scope property (CPUWeight/OOMPolicy): drop, retry.
                             continue
                         break
                     available = result.returncode == 0

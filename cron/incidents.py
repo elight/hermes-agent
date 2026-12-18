@@ -31,6 +31,13 @@ EXECUTIONS_FILE: Optional[Path] = None
 # and wants it silent. Only ``closed`` is terminal; a repeat of a resolved error re-opens it.
 INCIDENT_STATES = ("detected", "alerted", "resolved", "closed")
 _FAILURE_TYPE_ORDER = (
+    # A gateway restart/shutdown that tore the run down: infrastructure, not the job's fault.
+    # First so its exact texts outrank generic keywords the terminal strings may also carry.
+    ("restart_interrupted", (
+        "gateway restarting", "gateway shutting down", "gateway stopping", "gateway shutdown",
+        "gateway draining", "interrupted by gateway shutdown", "interrupted by shutdown",
+        "cancel requested via gateway",
+    )),
     ("rate_limit", (r"\b429\b", "rate limit", "usage limit", "quota")),
     ("timeout", ("timeout", "timed out")),
     ("auth", (r"\b401\b", "unauthorized", "authentication", "auth")),
