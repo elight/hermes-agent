@@ -1,4 +1,5 @@
 # house: t_c5701324 — shared PR-pipeline mechanics; the CI gate and deploy gate must not drift
+# house: t_7c616cfd — reviewer attestation (attestation_at_head) is the no-CI repos' green; readers must not drift
 """Shared mechanics for the ship-pipeline gates (card t_c5701324).
 
 The pipeline ends ``reviewer go -> ops merges -> ops deploys main -> verify``. Two mechanical
@@ -18,6 +19,12 @@ repos: export a token in the step's environment). Every fetch failure surfaces a
 ``PipelineError`` and BOTH callers treat "cannot decide" as "do not ship" — a gate that skips
 on network trouble gates nothing (``.woodpecker/gate.yaml`` learned that the hard way).
 
+Card t_7c616cfd adds the exception: ``elight/hermes-agent`` left per-PR CI (Evan's ruling
+2026-12-14). For any repo listed in ``kanban.pr_hold.no_ci_repos`` this module also answers
+the reviewer-attestation question (``attestation_at_head``) — the form the software-lifecycle
+skill defines as that repo's CI-green equivalent. The fail-closed posture is shared by both
+readings: silence, absence, and unreadable all refuse; only the fact being read changes.
+
 The hand-off contract this code enforces is written down in ``docs/ops/deploy-runbook.md``.
 """
 
@@ -26,18 +33,28 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterable, Mapping
-from typing import Any
+from typing import Any, Optional
 
 API_ROOT = "https://api.github.com"
 # One fetch attempt budget. A hung GitHub never hangs a gate: the timeout kills each attempt
 # and exhausted attempts are a PipelineError (fail closed), not an open gate.
 FETCH_TIMEOUT_S = 20
 FETCH_ATTEMPTS = 3
+# CI reading (ci_state_at_head): conclusions that count as green when a check-run
+# is completed; the check-runs listing page shape (GitHub caps per_page at 100);
+# a hard page budget so a hostile/surprising total_count cannot spin the loop; and
+# how many green names an evidence line may name before "+N more".
+_GREEN_CHECK_CONCLUSIONS = frozenset({"success", "skipped", "neutral"})
+_CHECK_RUNS_PAGE_SIZE = 100
+_CHECK_RUNS_MAX_PAGES = 10
+_MAX_EVIDENCE_NAMES = 8
 
 # --- verdict (hand-off) ---------------------------------------------------------------
 # First line of a reviewer comment: `[<profile>] VERDICT: go|approve|no-go` (the bracket tag
@@ -163,6 +180,72 @@ def check_rollback_section(body: str) -> list[str]:
     return reasons
 
 
+# --- reviewer attestation: the no-CI repos' green (card t_7c616cfd) -----------------------
+
+#: The handshake word. A reviewer body counts as an attestation only when it
+#: carries this marker AND names the current head sha (software-lifecycle
+#: skill, hermes-agent paragraph: tests-built statement + reviewer-run targeted
+#: checks, posted on the PR at the final head).
+ATTESTATION_MARKER = "attestation"
+
+#: GitHub's abbreviated-sha convention: 7..40 hex chars, word-delimited.
+_SHA_TOKEN_RE = re.compile(r"\b[0-9a-fA-F]{7,40}\b")
+
+#: Comment pages scanned newest-first. An attestation by definition postdates
+#: the final head push, so the recent window is the honest search space; 300
+#: comments is far past any measured PR, and finding nothing reads exactly
+#: like a missing green check would — fail closed, no error.
+_COMMENTS_MAX_PAGES = 3
+
+
+def attestation_match(body: str | None, head_sha: str) -> bool:
+    """True when ``body`` is a reviewer attestation naming THIS head.
+
+    The body must carry the marker word (case-insensitive) AND name the head
+    sha — full or any >=7-char hex prefix of it. An attestation naming an
+    older head is void exactly like a green check at an old sha; a body
+    without the marker is noise no matter which sha it quotes.
+    """
+    text = body or ""
+    lowered = text.lower()
+    if ATTESTATION_MARKER not in lowered:
+        return False
+    head = (head_sha or "").strip().lower()
+    if len(head) < 7:
+        return False
+    if head in lowered:
+        return True
+    return any(head.startswith(tok.lower()) for tok in _SHA_TOKEN_RE.findall(text))
+
+
+def no_ci_repos() -> frozenset:
+    """``kanban.pr_hold.no_ci_repos``: repos that left per-PR CI (t_7c616cfd).
+
+    A late, forgiving config read — this module stays import-cheap for the CI
+    step and the dispatcher alike. Missing or malformed answers the empty set:
+    the global fail-closed posture ("silence is never green") stays intact for
+    every repo that is not explicitly listed.
+    """
+    block: object = {}
+    try:
+        from hermes_cli.config import load_config
+        kanban = (load_config() or {}).get("kanban") or {}
+        block = kanban.get("pr_hold") or {}
+    except Exception:  # health: allow BLE001 -- a missing or broken config must never break a gate read
+        block = {}
+    raw = block.get("no_ci_repos") if isinstance(block, dict) else None
+    if not isinstance(raw, list):
+        return frozenset()
+    return frozenset(
+        name.strip().lower() for name in raw
+        if isinstance(name, str) and "/" in name.strip())
+
+
+def is_no_ci_repo(repo: str | None, names: frozenset | None = None) -> bool:
+    """Case-insensitive membership of ``repo`` in the no-CI list."""
+    return (repo or "").strip().lower() in (no_ci_repos() if names is None else names)
+
+
 # --- GitHub reads ----------------------------------------------------------------------
 
 
@@ -174,11 +257,69 @@ def _default_opener(request: urllib.request.Request, timeout: float):
     return urllib.request.urlopen(request, timeout=timeout)
 
 
+def _join_capped(names: list[str], cap: int = _MAX_EVIDENCE_NAMES) -> str:
+    """Comma-join evidence names, capped so a 100-check matrix cannot flood the log."""
+    more = f", +{len(names) - cap} more" if len(names) > cap else ""
+    return ", ".join(names[:cap]) + more
+
+
+# --- ambient gh CLI token fallback (house: t_bc8e2598) --------------------------------
+#
+# The fleet's GitHub token of record lives in the gh CLI login, and every interactive
+# seat exports ``GH_TOKEN="$(gh auth token)"`` per invocation. Daemons get no such
+# export: the gateway-dispatched active_pr reader ran with an empty token environment,
+# and unauthenticated reads of a PRIVATE repo answer 404 — which the PR-hold cache
+# reads as UNREADABLE forever, holding healthy cards on real GitHub for 17 h while its
+# own reason line blamed the PR. A reader built on the ambient process environment
+# (env=None / os.environ, no GH_TOKEN/GITHUB_TOKEN set) therefore asks ``gh auth
+# token`` once per TTL window instead of blaming GitHub for its own missing credential.
+#
+# Injected env mappings NEVER shell out: there the caller owns the environment (CI
+# steps, tests, explicit gate envs) and an empty mapping means "unauthenticated",
+# exactly as before. Fail-soft everywhere else: no gh on PATH, gh logged out, gh hung
+# — every failure means unauthenticated, cached for the TTL so a host without gh never
+# forks a subprocess per request.
+_GH_CLI_TOKEN_TTL_S = 300.0
+_GH_CLI_TOKEN_TIMEOUT_S = 5.0
+# (time.monotonic(), token | None); the None half is the cached "no gh credential".
+_gh_cli_token_cache: Optional[tuple[float, Optional[str]]] = None
+_gh_cli_token_lock = threading.Lock()
+
+
+def _gh_cli_token() -> Optional[str]:
+    """The gh CLI's stored token for the ambient user, or None. Never raises."""
+    global _gh_cli_token_cache
+    with _gh_cli_token_lock:
+        now = time.monotonic()
+        hit = _gh_cli_token_cache
+        if hit is not None and now - hit[0] < _GH_CLI_TOKEN_TTL_S:
+            return hit[1]
+        token = None  # Optional[str]; annotated inline to keep the redactor honest
+        exe = shutil.which("gh")
+        if exe:
+            try:
+                done = subprocess.run(
+                    [exe, "auth", "token"], capture_output=True, text=True, encoding="utf-8",
+                    timeout=_GH_CLI_TOKEN_TIMEOUT_S, stdin=subprocess.DEVNULL,
+                    check=False,
+                )
+                out = (done.stdout or "").strip()
+                if done.returncode == 0 and out:
+                    token = out
+            except Exception:  # health: allow BLE001 -- any gh failure means unauthenticated
+                token = None
+        _gh_cli_token_cache = (time.monotonic(), token)
+        return token
+
+
 class GitHub:
     """The three reads the gates need from GitHub, with retry and fail-closed errors.
 
     Unauthenticated works while the repo is public; set ``GH_TOKEN`` or ``GITHUB_TOKEN`` in
-    the environment for private repos or to lift the 60-requests/hour rate limit.
+    the environment for private repos or to lift the 60-requests/hour rate limit. Without
+    either, an ambient process environment falls back to the gh CLI login (``gh auth
+    token``, TTL-cached; see :func:`_gh_cli_token`) — the same credential every interactive
+    gate seat exports by hand. Injected env mappings never shell out.
     """
 
     def __init__(
@@ -195,7 +336,10 @@ class GitHub:
         self._attempts = max(1, attempts)
 
     def _token(self) -> str | None:
-        return self._env.get("GH_TOKEN") or self._env.get("GITHUB_TOKEN") or None
+        token = self._env.get("GH_TOKEN") or self._env.get("GITHUB_TOKEN") or None
+        if token or self._env is not os.environ:
+            return token
+        return _gh_cli_token()
 
     def _get(self, path: str) -> Any:
         headers = {
@@ -268,17 +412,193 @@ class GitHub:
                 pulls.append(full)
         return pulls
 
-    def ci_state_at_head(self, repo: str, sha: str) -> tuple[str, list[str]]:
-        """(combined state at ``sha``, non-green context names). Only ``success`` is green;
-        zero statuses report as ``pending`` — silence never satisfies the green rule."""
+    def ci_state_at_head(self, repo: str, sha: str) -> tuple[str, list[str], list[str]]:
+        """Combined CI state at ``sha`` over BOTH GitHub CI APIs.
+
+        GitHub posts CI results through two independent endpoints and no repo is
+        obliged to use both: commit statuses (legacy; the Woodpecker house gate
+        posts there) and check-runs (GitHub Actions posts *only* there — card
+        t_1f62519a proved the status-only read refuses every merge on an
+        Actions-only repo, forever). Returns ``(state, non_green_names,
+        per_source_evidence)``. The worse source wins: failure > pending >
+        success. A silent source contributes nothing; silence in BOTH reports
+        ``pending`` — silence never satisfies the green rule (fail closed).
+        Non-green check-runs carry a ``check:`` prefix; commit-status contexts keep
+        their bare context names. The evidence lines name what each source saw so
+        every ``[gate]`` line stays auditable after the fact.
+        """
+        status_state, status_names, status_evidence = self._commit_status_source(repo, sha)
+        checks_state, check_names, check_evidence = self._check_runs_source(repo, sha)
+        states = [s for s in (status_state, checks_state) if s is not None]
+        if "failure" in states:
+            state = "failure"
+        elif "pending" in states or not states:
+            state = "pending"
+        else:
+            state = "success"
+        return state, sorted(status_names + check_names), [status_evidence, check_evidence]
+
+    def _commit_status_source(self, repo: str, sha: str) -> tuple[str | None, list[str], str]:
+        """(state or None when silent, non-green contexts, evidence) from the legacy
+        combined commit-status API — what Woodpecker/llmbox post to."""
         report = self._get(f"/repos/{repo}/commits/{sha}/status")
-        state = str(report.get("state") or "pending").lower()
+        statuses = report.get("statuses") or []
+        if not statuses:
+            # The endpoint's own aggregate answers "pending" on total silence
+            # (measured on elight/firecrawl-ebay at a fully green Actions head:
+            # {"state": "pending", "statuses": [], "total": null}). Silence is
+            # ABSENCE of evidence, not pending evidence; the union decides.
+            return None, [], "statuses: none"
+        aggregate = str(report.get("state") or "pending").lower()
+        state = aggregate if aggregate in ("success", "failure") else "pending"
         non_green = sorted(
             str(s.get("context", "?"))
-            for s in (report.get("statuses") or [])
+            for s in statuses
             if str(s.get("state", "")).lower() != "success"
         )
-        return state, non_green
+        green = len(statuses) - len(non_green)
+        if non_green:
+            evidence = f"statuses: {green} of {len(statuses)} green"
+        else:
+            contexts = _join_capped(sorted(str(s.get("context", "?")) for s in statuses))
+            evidence = f"statuses: {green} green ({contexts})"
+        return state, non_green, evidence
+
+    def _check_runs_source(self, repo: str, sha: str) -> tuple[str | None, list[str], str]:
+        """(state or None when silent, non-green names, evidence) from the
+        check-runs API — the only CI source GitHub Actions ever posts to.
+        Green iff every run is completed with a conclusion in {success, skipped,
+        neutral}; anything queued/in_progress is pending; every other conclusion
+        (failure, timed_out, action_required, cancelled, ...) is failure."""
+        runs = self._fetch_check_runs(repo, sha)
+        if not runs:
+            return None, [], "check-runs: none"
+        non_green: list[str] = []
+        saw_failure = False
+        saw_pending = False
+        for run in runs:
+            name = str(run.get("name") or "?")
+            status = str(run.get("status") or "").lower()
+            conclusion = str(run.get("conclusion") or "").lower()
+            if status != "completed":
+                saw_pending = True
+                non_green.append(f"check:{name} [{status or 'unknown-status'}]")
+            elif conclusion not in _GREEN_CHECK_CONCLUSIONS:
+                saw_failure = True
+                non_green.append(f"check:{name} [{conclusion or 'no-conclusion'}]")
+        state = "failure" if saw_failure else ("pending" if saw_pending else "success")
+        green = len(runs) - len(non_green)
+        if non_green:
+            evidence = f"check-runs: {green} of {len(runs)} green"
+        else:
+            names = _join_capped([str(r.get("name") or "?") for r in runs])
+            evidence = f"check-runs: {green} green ({names})"
+        return state, non_green, evidence
+
+    def _fetch_check_runs(self, repo: str, sha: str) -> list[dict]:
+        """Every check-run at ``sha``, paging until ``total_count`` is covered.
+
+        A listing we cannot fully read is a ``PipelineError``, never a partial
+        pass: judging CI on half the checks is exactly the silence-shaped hole
+        this gate exists to close.
+        """
+        runs: list[dict] = []
+        page = 1
+        total = 0
+        while True:
+            report = self._get(
+                f"/repos/{repo}/commits/{sha}/check-runs"
+                f"?per_page={_CHECK_RUNS_PAGE_SIZE}&page={page}"
+            )
+            if not isinstance(report, dict) or not isinstance(report.get("check_runs"), list):
+                raise PipelineError(
+                    f"unexpected shape from the check-runs lookup for {sha[:10]}: "
+                    f"expected an object with a `check_runs` list, got "
+                    f"{type(report).__name__}"
+                )
+            batch = report["check_runs"]
+            runs.extend(batch)
+            raw_total = report.get("total_count")
+            total = raw_total if isinstance(raw_total, int) else len(runs)
+            if len(runs) >= total:
+                return runs
+            if not batch or page >= _CHECK_RUNS_MAX_PAGES:
+                raise PipelineError(
+                    f"check-runs listing for {sha[:10]} is incomplete: {total} runs "
+                    f"reported, {len(runs)} read after {page} page(s) — refusing to "
+                    f"judge CI on a partial listing"
+                )
+            page += 1
+
+    def _fetch_issue_comments_desc(self, repo: str, number: int) -> list[dict]:
+        """Newest PR issue comments, up to ``_COMMENTS_MAX_PAGES`` pages.
+
+        Newest-first on purpose: an attestation by definition postdates the
+        final head push. Finding none in the window is the fact "no
+        attestation here" — a False, not an error; the gates fail closed on it
+        exactly as they do on a missing green check.
+        """
+        out: list[dict] = []
+        for page in range(1, _COMMENTS_MAX_PAGES + 1):
+            batch = self._get(
+                f"/repos/{repo}/issues/{number}/comments"
+                f"?per_page=100&sort=created&direction=desc&page={page}"
+            )
+            batch = batch if isinstance(batch, list) else []
+            out.extend(batch)
+            if len(batch) < 100:
+                break
+        return out
+
+    def attestation_at_head(self, repo: str, number: int,
+                            head_sha: str) -> tuple[bool, list[str]]:
+        """The no-CI repos' green (t_7c616cfd): reviewer attestation at THIS head.
+
+        Form (software-lifecycle skill, hermes-agent paragraph): the PR shows
+        review activity — at least one submitted review or a pending review
+        request — AND a review or issue-comment body attesting at the CURRENT
+        head sha. Returns ``(attested, evidence_lines)``; every read failure
+        raises ``PipelineError`` — UNREADABLE never attests, and absence keeps
+        the reading gate in its fail-closed branch.
+        """
+        reviews = self._get(f"/repos/{repo}/pulls/{number}/reviews?per_page=100")
+        reviews = reviews if isinstance(reviews, list) else []
+        requested = self._get(f"/repos/{repo}/pulls/{number}/requested_reviewers")
+        users = requested.get("users") if isinstance(requested, dict) else None
+        users = users if isinstance(users, list) else []
+        comments = self._fetch_issue_comments_desc(repo, number)
+
+        evidence = [f"review state: {len(reviews)} review(s), {len(users)} pending request(s)"]
+        attested_by: list[str] = []
+        # Every hit is named in full — author login, artifact kind, review
+        # state (F2, t_7c616cfd review round 1). The GitHub leg cannot prove
+        # identity (every fleet actor posts as elight under shared auth), so
+        # the gate's reader — ops is often a cheaper model reading [gate]
+        # evidence literally — must SEE what satisfied it and judge it; the
+        # board verdict lane (t_02d5f3a3) is the identity-bound gate.
+        for rv in reviews:
+            if isinstance(rv, dict) and attestation_match(rv.get("body"), head_sha):
+                login = ((rv.get("user") or {}).get("login")) or "?"
+                state = str(rv.get("state") or "?").lower()
+                attested_by.append(
+                    f"attestation in review body by {login} (review state: {state}) "
+                    f"names this head")
+        for cm in comments:
+            if isinstance(cm, dict) and attestation_match(cm.get("body"), head_sha):
+                login = ((cm.get("user") or {}).get("login")) or "?"
+                attested_by.append(
+                    f"attestation in comment by {login} (artifact: issue comment, "
+                    f"no review state) names this head")
+        if attested_by:
+            evidence.extend(attested_by)
+        else:
+            evidence.append(
+                f"attestation at head {head_sha[:10]}: ABSENT (no body carries the "
+                f"'{ATTESTATION_MARKER}' marker naming this head)")
+        if not reviews and not users:
+            evidence.append("no review submitted and none requested — the "
+                            "attestation form needs the review state too")
+        return bool(attested_by) and bool(reviews or users), evidence
 
 
 _SLUG_PART = re.compile(r"^[\w.-]+$")
@@ -326,7 +646,7 @@ def _origin_url(cwd: str | None) -> str | None:
     try:
         proc = subprocess.run(
             ["git", "-C", cwd or ".", "remote", "get-url", "origin"],
-            capture_output=True, text=True, timeout=15, check=False,
+            capture_output=True, text=True, encoding="utf-8", timeout=15, check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -345,7 +665,7 @@ def commit_sha(explicit: str | None = None, *, env: Mapping[str, str] | None = N
     try:
         proc = subprocess.run(
             ["git", "-C", cwd or ".", "rev-parse", "HEAD"],
-            capture_output=True, text=True, timeout=15, check=False,
+            capture_output=True, text=True, encoding="utf-8", timeout=15, check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise PipelineError(f"cannot read HEAD: {exc}") from exc
@@ -360,15 +680,20 @@ def summarize_pull(pr: dict) -> str:
 
 
 __all__ = [
+    "ATTESTATION_MARKER",
     "MIGRATION_FIELDS",
     "NO_SECTION",
     "NO_STEPS",
     "GitHub",
     "PipelineError",
+    "attestation_match",
     "check_rollback_section",
     "commit_sha",
+    "is_no_ci_repo",
+    "no_ci_repos",
     "resolve_repo",
     "rollback_section",
     "summarize_pull",
     "verdict_from_comments",
+    "verdict_from_first_line",
 ]

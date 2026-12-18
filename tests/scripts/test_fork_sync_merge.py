@@ -9,7 +9,8 @@ that keeps test junk off the real elight branches (the t_f974061f lesson).
 
 The card sink is ``FORKSYNC_CARD_MODE=print``: the card the automation *would*
 file is printed to stdout as one JSON line, so conflict/CI tests assert on the
-card itself, including its ``fork-sync:<kind>:<sha>`` idempotency key.
+card itself, including its ``fork-sync:<kind>:…`` idempotency key — a SHA for
+most breaks, ``<target sha>:<conflicted-paths hash>`` for merge conflicts.
 """
 from __future__ import annotations
 
@@ -210,7 +211,11 @@ def test_conflict_stops_cleanly_target_untouched_and_card_filed(tmp_path):
     assert len(cards) == 1
     card = cards[0]
     assert card["kind"] == "main->nmm"
-    assert card["key"] == f"fork-sync:main->nmm:{main_sha}"
+    # Target-state key: <nmm tip>:<conflicted-paths hash>. The main SHA must
+    # stay out of the key (it moves every tick under a standing conflict) but
+    # stay in the body (the resolver needs the blocked tip named).
+    assert card["key"].startswith(f"fork-sync:main->nmm:{before}:")
+    assert main_sha not in card["key"]
     assert "shared.txt" in card["body"]
     assert main_sha in card["body"]
 
@@ -223,6 +228,73 @@ def test_repeated_conflict_reuses_one_idempotency_key(tmp_path):
     first = rig.cards(rig.run("merge-main"))[0]["key"]
     second = rig.cards(rig.run("merge-main"))[0]["key"]
     assert first == second, "one break must map to one card across cron ticks"
+
+
+def test_standing_conflict_with_moving_main_folds_into_one_key(tmp_path):
+    # The 2026-12-06 episode: one conflict stands unresolved while PRs keep
+    # landing on main. Every tick sees a NEW main SHA; all ticks must carry
+    # the SAME key so the kernel holds one card, not one mint per tick.
+    rig = build_rig(tmp_path)
+    rig.advance_upstream("UPSTREAM rewrote shared\n", path="shared.txt")
+    assert rig.run("sync-upstream").returncode == 0
+    first_main = rig.advance_main("OURS again (fork rewrote shared)\n", path="shared.txt")
+    first = rig.cards(rig.run("merge-main"))[0]
+
+    later_main = rig.advance_main("another PR landed\n", path="later.txt")
+    proc = rig.run("merge-main")
+    assert proc.returncode == 10, proc.stdout
+    second = rig.cards(proc)[0]
+
+    assert later_main != first_main, "premise: the source SHA moved"
+    assert second["key"] == first["key"], "one standing conflict, one card key"
+    assert later_main in second["body"], "the body still names THIS tick's blocked tip"
+
+
+def test_conflict_on_new_file_set_files_fresh_key(tmp_path):
+    # A genuinely new conflict must not hide behind the standing card: when
+    # main's next PR clashes on a SECOND upstream-touched file, the sorted
+    # path set changes, so the key changes and the kernel files fresh.
+    rig = build_rig(tmp_path)
+    rig.advance_upstream("UPSTREAM rewrote shared\n", path="shared.txt")
+    assert rig.run("sync-upstream").returncode == 0
+    rig.advance_main("OURS again (fork rewrote shared)\n", path="shared.txt")
+    first = rig.cards(rig.run("merge-main"))[0]
+
+    rig.advance_upstream("UPSTREAM added policy\n", path="policy.txt")
+    assert rig.run("sync-upstream").returncode == 0
+    rig.advance_main("OURS added a clashing policy\n", path="policy.txt")
+    proc = rig.run("merge-main")
+    assert proc.returncode == 10, proc.stdout
+    second = rig.cards(proc)[0]
+
+    assert "policy.txt" in second["body"]
+    assert second["key"] != first["key"], "a new conflicted-file set is a new break"
+
+
+def test_target_tip_move_under_a_standing_conflict_files_fresh_key(tmp_path):
+    # A standing conflict against a NEW nmm tip is a different break: the
+    # standing card describes a merge attempt against a tip that no longer
+    # exists (the previous conflict was resolved, or other work landed).
+    # Fresh target tip -> fresh key, even with an identical file set.
+    rig = build_rig(tmp_path)
+    rig.advance_upstream("UPSTREAM rewrote shared\n", path="shared.txt")
+    assert rig.run("sync-upstream").returncode == 0
+    rig.advance_main("OURS again (fork rewrote shared)\n", path="shared.txt")
+    first = rig.cards(rig.run("merge-main"))[0]
+
+    nmm_tip = rig.remote_sha("nmm")
+    assert nmm_tip and nmm_tip == first["key"].split(":")[2]  # premise
+    _git(rig.seed, "fetch", "--quiet", "fork")  # the nmm tip was authored by the automation
+    _git(rig.seed, "checkout", "--quiet", "-B", "nmmfix", nmm_tip)
+    nmm2 = _commit(rig.seed, "other.txt", "a PR that landed on nmm\n", "unrelated nmm PR")
+    _git(rig.seed, "push", "--quiet", "fork", f"{nmm2}:refs/heads/nmm")
+
+    proc = rig.run("merge-main")
+    assert proc.returncode == 10, proc.stdout
+    second = rig.cards(proc)[0]
+
+    assert second["key"].startswith(f"fork-sync:main->nmm:{nmm2}:")
+    assert second["key"] != first["key"]
 
 
 # --- race and refusal paths ---------------------------------------------------
@@ -577,10 +649,7 @@ def test_check_ci_unreadable_clock_stays_quiet_but_says_so(tmp_path):
 # --- card CLI contract -----------------------------------------------------------
 
 
-def test_card_cli_args_carry_board_assignee_and_key(tmp_path, monkeypatch):
-    rig = build_rig(tmp_path)
-    log = tmp_path / "hermes-args.txt"
-    rig.fake("hermes", f"#!/bin/sh\nprintf '%s\\n' \"$@\" >> {log}\n")
+def _load_module():
     spec = importlib.util.spec_from_file_location("fork_sync_merge", SCRIPT)
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
@@ -591,6 +660,27 @@ def test_card_cli_args_carry_board_assignee_and_key(tmp_path, monkeypatch):
         spec.loader.exec_module(module)
     finally:
         del sys.modules["fork_sync_merge"]
+    return module
+
+
+def test_conflict_key_suffix_is_order_independent_and_path_scoped():
+    # The key hashes the SORTED path set: git's report order must not decide
+    # the identity of a break, and a different file set must be a new key.
+    module = _load_module()
+    tip = "t" * 40
+    a = module.conflict_key_suffix(tip, ["b.py", "a.py"])
+    b = module.conflict_key_suffix(tip, ["a.py", "b.py"])
+    c = module.conflict_key_suffix(tip, ["a.py"])
+    assert a == b, "git's path order must not mint a second card"
+    assert a != c, "a different conflicted-file set is a different key"
+    assert a.startswith(f"{tip}:") and len(a) == len(tip) + 1 + 16
+
+
+def test_card_cli_args_carry_board_assignee_and_key(tmp_path, monkeypatch):
+    rig = build_rig(tmp_path)
+    log = tmp_path / "hermes-args.txt"
+    rig.fake("hermes", f"#!/bin/sh\nprintf '%s\\n' \"$@\" >> {log}\n")
+    module = _load_module()
     monkeypatch.setenv("PATH", f"{rig.bin}:/usr/bin:/bin")
     monkeypatch.delenv("FORKSYNC_CARD_MODE", raising=False)
 

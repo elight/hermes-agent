@@ -263,7 +263,11 @@ if not HOST_LOCK_DIR_AT_CONFTEST_IMPORT:
 # conftest (that is the repo root), and pytest fails a run that loads a
 # non-root conftest carrying ``pytest_plugins`` after startup (e.g. ``pytest .``).
 # Fixtures imported here register exactly as if they were defined here.
-from tests._fixtures.env_filter import _HERMES_BEHAVIORAL_VARS, _looks_like_credential
+from tests._fixtures.env_filter import (
+    _HERMES_BEHAVIORAL_VARS,
+    _SUPERVISOR_UNIT_VARS,
+    _looks_like_credential,
+)
 from tests._fixtures.live_system_guard import (
     _GATEWAY_LOOKALIKE_MARK,
     _LIVE_SYSTEM_GUARD_BYPASS_MARK,
@@ -290,6 +294,16 @@ def _hermetic_environment(tmp_path, tmp_path_factory, monkeypatch):
 
     # 2. Blank behavioral HERMES_* vars that could change test semantics.
     for name in _HERMES_BEHAVIORAL_VARS:
+        monkeypatch.delenv(name, raising=False)
+
+    # 2b. Blank supervisor unit-membership markers (systemd's INVOCATION_ID
+    #     et al.). A test run hosted by a service unit -- dispatcher-spawned
+    #     workers, cron units, systemd CI runners -- would otherwise inherit
+    #     "this process lives in a managed unit" and flip production spawn
+    #     topology (restart_safe_gateway_child_argv refuses in-process Kanban
+    #     children there). Tests that need a systemd host setenv these
+    #     themselves; this fixture runs first, so they still win.
+    for name in _SUPERVISOR_UNIT_VARS:
         monkeypatch.delenv(name, raising=False)
 
     # Honcho's fallback host/config resolution legitimately reads the user's
@@ -517,6 +531,50 @@ def _neutralize_kanban_memory_guard(request, monkeypatch):
     except Exception:
         return
     monkeypatch.setattr(_kbd_mod, "_system_memory_sample", dict, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _neutralize_gateway_guard_spawn(request, monkeypatch):
+    """Never let a test spawn the gateway's machine-singleton guard unit.
+
+    ``start_gateway`` boots ``gateway.memory_guard.start_memory_guard``, which
+    runs ``systemd-run --user`` for real and hands the unit
+    ``Restart=always``/``RestartSec=5``. Any test that drives the real bootstrap
+    with a capped cgroup (the ``start_gateway`` startup-order suites do) leaves
+    a transient ``hermes-memory-guard.service`` in the developer's user manager,
+    pointed at a pytest tmp home: a kill-rung guard whose gateway is long dead,
+    that systemd restarts forever. Card t_aebdf250 found one ACTIVE on a real
+    box, with its home directory already deleted.
+
+    Pinning the seam to ``None`` reproduces the no-systemd case every existing
+    test was already written against. A test that genuinely wants the unit opts
+    in with ``@pytest.mark.real_memory_guard_unit`` and owns verified teardown
+    (see ``tests/gateway/test_memory_guard_e2e.py``).
+    """
+    if request.node.get_closest_marker("real_memory_guard_unit"):
+        return
+    try:
+        from gateway import memory_guard as _gm
+    except ImportError:
+        return
+    monkeypatch.setattr(_gm, "start_memory_guard", lambda *a, **k: None, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _neutralize_cpu_load_guard(monkeypatch):
+    """Pin the CPU-load dispatch guards (t_bf3a5f0f) off for every test.
+
+    Both the kanban CPU lane and the cron tick hold classify ``load1/cores``
+    from ``/proc/loadavg`` — and that file is HOST-wide (containers share it).
+    Left live, a busy CI runner would silently shrink spawn budgets and flip
+    cron ticks to held: results would ride the runner's load, not the test.
+    Thresholds of 99 make every plausible load ``ok``. Guard tests script the
+    seams directly (``host_pressure.cpu_pressure_level``,
+    ``cron.scheduler_tick._cpu_pressure_level``) or ``setenv`` their own
+    thresholds — an in-test monkeypatch runs after this fixture and wins.
+    """
+    monkeypatch.setenv("HERMES_CPU_GUARD_ELEVATED", "99")
+    monkeypatch.setenv("HERMES_CPU_GUARD_CRITICAL", "99")
 
 
 @pytest.fixture(autouse=True)
@@ -1035,9 +1093,34 @@ def _ensure_current_event_loop(request):
     finally:
         if created and loop is not None:
             try:
+                try:
+                    # Release to_thread workers and asyncgens before close:
+                    # loop.close() never reaps the default executor, and an
+                    # abandoned executor parks its asyncio_* threads (plus the
+                    # object graphs they hold) for the whole process (t_dd537189).
+                    loop.run_until_complete(loop.shutdown_asyncgens())
+                    loop.run_until_complete(loop.shutdown_default_executor())
+                except Exception:  # health: allow BLE001 -- teardown: whatever the wedged loop raises, close() below must still run
+                    pass
                 loop.close()
             finally:
                 asyncio.set_event_loop(None)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _asyncio_thread_tripwire(request):
+    """Fail the test file that leaks ``asyncio_*`` executor workers (t_b990c583).
+
+    Module-boundary check lives in ``tests.asyncio_thread_guard`` (mechanism and
+    env tunables there); late import like the other guards so a collection
+    failure cannot mask it.
+    """
+    yield
+    from tests.asyncio_thread_guard import check
+
+    failure = check(request.node.name)
+    if failure:
+        pytest.fail(failure)
 
 
 _REQUIRES_WAL_MARK = "requires_wal"
@@ -1372,6 +1455,13 @@ def pytest_configure(config):
         "real_memory_guard: bypass the autouse fixture that pins the kanban "
         "dispatcher's memory guard to 'no data' — only for tests that "
         "exercise the guard itself with their own patched samples.",
+    )
+    config.addinivalue_line(
+        "markers",
+        "real_memory_guard_unit: bypass the autouse fixture that keeps the "
+        "gateway boot leg from spawning hermes-memory-guard.service — only for "
+        "the e2e that spawns a guard unit of its own NAME and verifies its "
+        "teardown removed it.",
     )
     config.addinivalue_line(
         "markers",

@@ -1,0 +1,5 @@
+node_modules/
+results.json
+playwright-report/
+test-results/
+report.tar.gz

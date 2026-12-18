@@ -48,6 +48,11 @@ _SUSPECT_SUBSTRINGS = (
     "hermes-gateway", "desktop-gateway",
 )
 
+#: Basenames that identify the Hermes CLI entrypoint itself (module spellings
+#: are matched on the joined line). Mirrors the canonical matcher's entrypoint
+#: gate in ``gateway.status_inline_source._gateway_command_subcommand``.
+_HERMES_ENTRYPOINT_BASENAMES = frozenset({"hermes", "hermes.exe"})
+
 
 def _own_cgroup_path() -> str | None:
     """Return the cgroup v2 path for the calling process, or None."""
@@ -112,9 +117,10 @@ def _maybe_gateway_runtime(cmdline: str) -> bool:
     Never consulted to prove a process IS the gateway — only to decide which PIDs
     phase 1 holds for the canonical matcher instead of killing. Deliberately
     over-holds: the real runtime matcher (``gateway.status_inline_source``) needs a
-    Hermes entrypoint plus the ``gateway run``/``restart`` subcommand (or a
-    gateway-dedicated entrypoint), and every one of those shapes carries the tokens
-    checked here. A memory bomb's command line (``python -c "bytearray(2**33)"``,
+    Hermes entrypoint plus the ``gateway run``/``restart`` subcommand — or a bare
+    ``gateway`` token, which it also reads as runtime — or a gateway-dedicated
+    entrypoint, and every one of those shapes carries the tokens checked here.
+    A memory bomb's command line (``python -c "bytearray(2**33)"``,
     a pytest sweep — repo paths like ``tests/gateway/`` are path components, never
     bare ``gateway`` tokens) is killed without any project import at all.
     """
@@ -126,6 +132,20 @@ def _maybe_gateway_runtime(cmdline: str) -> bool:
     # The Hermes CLI spells the runtime as `… gateway run|restart`; token-set
     # membership, NOT adjacency: `--profile <name>` sits between them.
     if "gateway" in tokens and any(token in ("run", "restart") for token in tokens):
+        return True
+    # Bare `gateway` verb, no `run`: the canonical matcher reads "bare `gateway`
+    # runs" (legacy/hand-written units use `hermes gateway`, `-p`/`--profile`
+    # selectors, `--replace` tails). Missing these would SIGKILL a live gateway
+    # before adjudication; over-holds (e.g. `hermes gateway status`) cost one
+    # phase-2 verdict. The entrypoint basename is quote-stripped and slash-normalized
+    # exactly as the canonical matcher does it: a bare split leaves quotes glued to a
+    # quoted ExecStart's basename, which would kill the unit it is naming.
+    if "gateway" in tokens and (
+        any(token.strip("\"'").replace("\\", "/").rsplit("/", 1)[-1]
+            in _HERMES_ENTRYPOINT_BASENAMES for token in tokens)
+        or "hermes_cli.main" in lowered
+        or "hermes_cli/main.py" in lowered
+    ):
         return True
     # One-token argv payloads (inline JXA scripts) hide the embedded argv inside.
     return any(fragment in lowered for fragment in _SUSPECT_SUBSTRINGS)

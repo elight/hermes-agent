@@ -30,6 +30,14 @@ DASHBOARD_DEFAULTS = {
     # pin a half-open leg — and its resumed session's poller thread — for minutes. 0 disables.
     # Linux only (TCP_USER_TIMEOUT); other platforms ignore the key. Docs: user-guide/configuration.
     "tcp_user_timeout_s": 45.0,
+    # App-level dead-peer backstop (seconds): close a WebSocket leg that has received NOTHING for this
+    # long after the client proved it heartbeats (``gateway.ping`` ~15s desktop/web, bare ``ping``
+    # 3-20s Vory). Kernel keepalives and tcp_user_timeout_s above cannot see this case over an overlay
+    # (Tailscale's LOCAL daemon answers probes and ACKs data for the vanished far app, so the leg
+    # never errors and the session/poller teardown never runs — 2026-12-06 flap incident: one leaked
+    # session + notification-poller thread per reconnect). Clients that never heartbeat are never
+    # closed by this. 120 = 8 missed desktop pings; 0 disables. Config-only (no env override).
+    "ws_ping_idle_s": 120.0,
     # Grace (seconds) before a WS-orphaned gateway session is interrupted/reaped after its
     # client disconnects. 0 = park forever. Env: HERMES_TUI_WS_ORPHAN_REAP_GRACE_S.
     "ws_orphan_reap_grace_s": 20.0,

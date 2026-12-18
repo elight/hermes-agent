@@ -1312,6 +1312,41 @@ gateway in the middle of its drain. launchd caps its stop timeout at 60 s, so on
 is limited to what fits inside that.
 :::
 
+## Warm Worker Spares
+
+Starting a chat session normally pays a full cold boot first: a fresh Python process, the
+plugin and tool imports (seconds), then the profile's config binding — tens of seconds before
+the model sees your message. A warm worker pool keeps idle, fully-imported spare workers
+alive for the profiles you pick, so the next session starts from a ready process instead.
+
+```yaml
+gateway:
+  warm_workers:
+    enabled: false                # off until you turn it on: an unconfigured gateway boots
+                                  # exactly as before
+    profiles: [support, ops]      # the COMMON profiles only — chat-active seats (names
+                                  # from ~/.hermes/profiles/, not the launch profile).
+                                  # Leave bench/one-off/review seats out: they never take
+                                  # a spare, they only make the box pay for one
+    spares_per_profile: 2         # single-use: a session consumes its spare, and a fresh
+                                  # one spawns after refill_after_seconds
+    idle_seconds: 3600            # a spare with no session demand for this long exits on
+                                  # its own (low-demand profiles stop paying rent)
+    max_total_mb: 6300            # live spare memory ceiling for the whole pool; warming
+                                  # pauses while the pool is at its budget
+    refill_after_seconds: 5       # pause after a take before the replacement spawns
+    sweep_seconds: 30             # housekeeping cadence (idle exits, deleted-profile reap)
+```
+
+Every spare is bound to exactly one profile at spawn and is never handed to another profile,
+never reused: a spare that would need to re-bind its config exits instead. A session takes a
+spare only when the gateway's frozen session config matches the spare's binding exactly; any
+doubt (a changed config, a bypass/`--yolo`/safe-mode session) falls back to today's cold
+spawn. Deleting a profile retires its spares; so does a gateway restart or `hermes update`
+(each spare drains clean, exit 0). Budget before you enable: a warm spare costs roughly a
+quarter to a half of a live worker's memory while idle — measure your own box with `ps`
+(`agent.warm_worker` processes) and set `max_total_mb` accordingly.
+
 ## Session Stall Watchdog
 
 The gateway runs a notify-only stall watchdog (`agent.session_stall_timeout`, default `300` seconds, `0` = disabled). When a busy session has a **pending inbound follow-up** and the agent's shared activity clock has been idle for at least this long, the gateway logs a WARNING and sends the user a one-shot notification:
@@ -2447,6 +2482,7 @@ display:
   focus_view: false       # CLI focus view (/focus) — reduced output, display-only
   platforms: {}           # Per-platform display overrides (see below)
   interim_assistant_messages: true  # Gateway: send natural mid-turn assistant updates as separate messages
+  visible_silence_notice_seconds: 300  # Gateway: one "⏳ Working" bubble per turn that goes this long with no delivered text (0 = off; see messaging guide)
   suppress_warning_notifications: false  # Opt-in: hide automatic warning/diagnostic notices, incl. the silence-marker notice (see messaging guide)
   show_commentary: true   # Codex models: deliver commentary-channel progress narration as visible mid-turn updates
   skin: default           # Built-in or custom CLI skin (see user-guide/features/skins)
