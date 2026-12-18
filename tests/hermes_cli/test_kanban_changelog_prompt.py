@@ -17,6 +17,7 @@ import pytest
 
 import hermes_cli.kanban_db as kb
 import hermes_cli.reviewer_roles as rr
+from hermes_cli.kanban_db import changelog_prompt as cp
 from hermes_cli.kanban_db.changelog_prompt import _normalize_settings
 from hermes_cli.kanban_db_connect import connect as kbc_connect
 
@@ -55,6 +56,23 @@ def seat_off(monkeypatch, tmp_path):
     """Guarantee the feature is inactive even if the developer's real base-home
     config happens to carry a changelog_prompt section."""
     monkeypatch.setattr(rr, "base_home_config_path", lambda: tmp_path / "absent.yaml")
+
+
+@pytest.fixture(autouse=True)
+def _default_ship_probes(monkeypatch):
+    """The ship gate's external reads are seams (card t_ccd8539c): no test ever
+    calls ``gh`` or ``git``. Default polarity keeps the pre-gate fixtures firing
+    — every recorded PR reads as GitHub-MERGED, every recorded sha as an
+    ancestor of the ship branch, nothing below the changelog coverage floor.
+    ``raising=False`` so this fixture also lands on pre-fix bytes: the RED run
+    then fails on behaviour (a card gets filed), not on a missing attribute."""
+    monkeypatch.setattr(
+        cp, "_fetch_pr_ship",
+        lambda url: {"state": "MERGED", "merged_at": "2026-12-15T12:00:00Z", "merge_commit": None},
+        raising=False,
+    )
+    monkeypatch.setattr(cp, "_sha_is_ancestor", lambda sha: True, raising=False)
+    monkeypatch.setattr(cp, "_below_coverage_floor", lambda sha, merged_at: False, raising=False)
 
 
 def _feature_card(conn, title, feature=None):
@@ -327,6 +345,104 @@ def test_closing_the_lead_card_promotes_the_next(conn, seat_on):
     assert statuses[second["id"]] == "ready"
     # Recursion guard holds even while the lane promotes: no third card.
     assert len(_prompt_cards(conn)) == 2
+
+
+# --------------------------------------------------------------- ship gate
+#
+# A feature whose members shipped nothing merged owes no changelog entry
+# (card t_ccd8539c): card t_41f8b29b fired for PR elight/hermes-agent#385,
+# which GitHub reports CLOSED with mergedAt null, and the seat burned a whole
+# lane cycle on a "no entry" verdict. Before filing, _fire requires >=1 shipped
+# changeset — a GitHub-MERGED published_pr (cross-repo allowed) or a recorded
+# merge sha that is an ancestor of the ship branch — and nothing counts if
+# every merged change sits below the changelog coverage floor (already inside
+# a cut elight-stable-* tag, or merged before CHANGELOG-elight.md existed;
+# PE note from t_9afd6461). A zero-ship feature files NO card and NO mesh
+# edge; it books one `changelog_prompt_skipped` event carrying `reason`.
+
+
+def test_merged_published_pr_still_fires(conn, seat_on, monkeypatch):
+    """Gate's green side: GitHub reports the member's published_pr MERGED with
+    a non-null mergedAt -> the changelog card is filed exactly as before."""
+    monkeypatch.setattr(
+        cp, "_fetch_pr_ship",
+        lambda url: {"state": "MERGED", "merged_at": "2026-12-15T17:00:00Z", "merge_commit": SHA_A},
+    )
+    tid = _implement_and_complete(conn, _feature_card(conn, "Feature work", "shipgate"))
+    prompts = _prompt_cards(conn)
+    assert len(prompts) == 1
+    assert prompts[0]["idempotency_key"] == "changelog:shipgate:1"
+    assert "changelog_prompt_skipped" not in _event_kinds(conn, tid)
+
+
+def test_closed_unmerged_and_verdict_only_skips(conn, seat_on, monkeypatch):
+    """The proof case (t_41f8b29b / PR #385): the feature's only PR is CLOSED
+    with mergedAt null and its head is not an ancestor of main; the sibling
+    member is a verdict-only card with no PR at all. No card, no mesh edge,
+    one audit event naming the failed check."""
+    monkeypatch.setattr(cp, "_fetch_pr_ship", lambda url: {
+        "state": "CLOSED", "merged_at": None, "merge_commit": None,
+    })
+    monkeypatch.setattr(cp, "_sha_is_ancestor", lambda sha: False)
+    reviewed = _feature_card(conn, "Roster latency fix (review)", "roster-fix")
+    _approve_review_lane(conn, reviewed, pr=PR_A, merge=None)
+    verdict = _feature_card(conn, "Verdict: no entry owed", "roster-fix")
+    run = kb.claim_task(conn, verdict, claimer="builder:1")
+    assert run is not None
+    assert kb.complete_task(
+        conn, verdict, summary="verdict recorded on the review card; no entry owed",
+        metadata={}, expected_run_id=run.current_run_id,
+    ) is True
+    assert _prompt_cards(conn) == []
+    assert conn.execute("SELECT COUNT(*) FROM task_links").fetchone()[0] == 0
+    kinds = _event_kinds(conn, verdict)
+    assert kinds.count("changelog_prompt_skipped") == 1
+    assert "changelog_prompt_fired" not in kinds
+    payload = _event_payload(conn, verdict, "changelog_prompt_skipped")
+    assert payload is not None
+    assert payload["key"] == "changelog:roster-fix:2"
+    assert payload["members"] == [reviewed, verdict]
+    reason = payload["reason"]
+    assert isinstance(reason, str) and reason and "\n" not in reason
+    assert reason.startswith("no_shipped_changeset")
+
+
+def test_unreadable_pr_still_fires_via_ancestor_merge_sha(conn, seat_on, monkeypatch):
+    """Clause 2 stands alone: GitHub cannot answer for the PR, but a completed
+    run records a merge commit that IS an ancestor of the ship branch (the
+    autouse stub answers ancestor for SHA_A) -> the feature fired."""
+    monkeypatch.setattr(cp, "_fetch_pr_ship", lambda url: None)
+    tid = _implement_and_complete(conn, _feature_card(conn, "Ops-scripts ship", "opsx"),
+                                  pr=PR_A, merge=SHA_A)
+    prompts = _prompt_cards(conn)
+    assert len(prompts) == 1
+    assert _event_payload(conn, tid, "changelog_prompt_fired") is not None
+
+
+def test_merged_below_coverage_floor_skips(conn, seat_on, monkeypatch):
+    """The t_9afd6461 shape: the merged change sits inside an already-cut
+    elight-stable-* release (stub: below floor) -> zero countable ships, so
+    the skip event names the coverage floor instead."""
+    monkeypatch.setattr(cp, "_below_coverage_floor", lambda sha, merged_at: True)
+    tid = _implement_and_complete(conn, _feature_card(conn, "Pre-floor merge", "pre-floor"),
+                                  pr=PR_A, merge=SHA_A)
+    assert _prompt_cards(conn) == []
+    payload = _event_payload(conn, tid, "changelog_prompt_skipped")
+    assert payload is not None
+    assert payload["key"] == "changelog:pre-floor:1"
+    assert payload["members"] == [tid]
+    assert payload["reason"].startswith("coverage_floor")
+
+
+def test_one_ship_above_the_floor_still_fires(conn, seat_on, monkeypatch):
+    """Only ZERO countable ships may skip: member A's merge is pre-floor,
+    member B's merge is not -> the feature fires."""
+    monkeypatch.setattr(cp, "_below_coverage_floor", lambda sha, merged_at: sha == SHA_A)
+    a = _feature_card(conn, "Pre-floor merge", "mixed")
+    b = _feature_card(conn, "Post-floor merge", "mixed")
+    _implement_and_complete(conn, a, pr=PR_A, merge=SHA_A)
+    _approve_review_lane(conn, b, pr=PR_B, merge=SHA_B)
+    assert [row["idempotency_key"] for row in _prompt_cards(conn)] == ["changelog:mixed:2"]
 
 
 # ----------------------------------------------------------------- config
