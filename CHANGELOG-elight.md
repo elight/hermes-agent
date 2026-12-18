@@ -332,6 +332,47 @@ earlier history.
   deliberately not shipped here. (Card `t_e3f92064`; PR
   [#415](https://github.com/elight/hermes-agent/pull/415), merged as
   `44f14d883918eb9d7b290b473db5970162a9e8a9` on 2026-12-14.)
+- **Matrix: a program-sent bare `@handle` pings the person now; the
+  first fix shipped inert because its joined-members fetch hid behind a
+  `hasattr` gate on a name mautrix does not have.** PR #32 (merged
+  2026-11-29 as `cd0ecb58b65fe7796f46a4ce21876fa7b50a0a50`) added the
+  bare-handle resolver: match `@localpart` in outbound text, map it to
+  room members' MXIDs, emit MSC3952 `m.mentions` plus a matrix.to pill.
+  Its only handle-to-MXID source — the room's joined-members fetch —
+  ran behind `hasattr(client, "joined_members")`. The tree pins
+  `mautrix[encryption]==0.21.1`, whose `Client` has
+  `get_joined_members` (returning `dict[UserID, Member]`) and no
+  `joined_members` (probed on the wheel this pin resolves). `hasattr`
+  was false, the fetch skipped with no log line, the handle map stayed
+  empty, and bare mentions went out as plain text — silently. Live QA
+  caught it on the deployed bot: a bare-`@evan` send came back from the
+  homeserver with no `m.mentions`. PR #344 repaired all three dead
+  gates: the outbound resolver and the adapter's cached-member-count
+  refresh route through the new
+  `plugins/platforms/matrix/mautrix_compat.py`; `echo_guard`'s
+  own-message check carries the same lookup inline (that file has
+  no compat-module import). Both prefer the real
+  `get_joined_members` and keep a `joined_members` compat arm; the
+  compat module normalizes every response shape seen in the wild
+  (`dict`, `.joined`, `.members`, plain sequence), falls back to
+  cached state only when the client exposes neither name, and
+  documents that name as never having existed on mautrix. The stub
+  that hid the bug was rewritten to the real surface
+  (`get_joined_members` -> `dict`), and a new client-surface guard
+  scans every direct `client.method(` call in the plugin against the
+  installed mautrix. Re-measured red-then-green against the pinned
+  wheel: 4 of 5 surface tests fail on the pre-fix tree, all 5 pass on
+  main, and the resolver's 16 `test_bare_mention.py` cases pass. All
+  three live legs then passed on the deployed adapter: the homeserver
+  read-back of a bare-`@evan` send carried `m.mentions.user_ids` with
+  matrix.to pills in `body` and `formatted_body` (event
+  `$qcZ06mHhXoLAzc3Z7DHMKHnLMzdc2kqVxgYLqAO243I`, 2026-12-12),
+  Evan confirmed the real device ping the same day, and `` `@evan` ``
+  in a code span plus an unknown handle stayed literal (event
+  `$dEedphOQaLsEF8JmOmwui0mZmw9CFuH4vqEPgL1MSA8`). (Card `t_693d6c4e`;
+  PR
+  [#344](https://github.com/elight/hermes-agent/pull/344), merged as
+  `8cb181f889d5fcf92b8a156d45d9b625d577e39d` on 2026-12-12.)
 
 ### Docs
 
