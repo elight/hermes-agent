@@ -32,7 +32,11 @@ const CASES: Array<[string, Record<string, unknown>, Record<string, unknown> | R
   ['Fast speed', { ...BASE, cwd: '/w', cwd_explicit: false, fast: true }, { profile: 'default', cwd: '/w', service_tier: 'priority' }],
   ['Ultrafast speed', { ...BASE, fast: true, service_tier: 'ultrafast' }, { profile: 'default', service_tier: 'ultrafast' }],
   // KoNit-K P1: a manual model pick ships its provider; the owner's create contract admits both.
-  ['manual model + provider', { ...BASE, model: 'gpt-5', provider: 'openrouter', fast: false }, { profile: 'default', model: 'gpt-5', provider: 'openrouter', service_tier: 'normal' }]
+  ['manual model + provider', { ...BASE, model: 'gpt-5', provider: 'openrouter', fast: false }, { profile: 'default', model: 'gpt-5', provider: 'openrouter', service_tier: 'normal' }],
+  // t_d9e40a18: the shared create params now carry the legacy wire's `idempotency_key` (the
+  // caller's stable create intent) beside the canonical `request_id`; the canonical contract
+  // does not declare it, so `prepareCreate` drops it and the frame is admitted unchanged.
+  ['legacy create key beside the canonical request', { ...BASE, cwd: '/w', cwd_explicit: false, fast: false, idempotency_key: 'intent-1' }, { profile: 'default', cwd: '/w', cwd_explicit: false, service_tier: 'normal' }]
 ]
 
 test.each(CASES)('%s: the Desktop create frame is admitted by the owner contract or refused by name', async (_label, params, expected) => {
@@ -67,6 +71,7 @@ test.each(CASES)('%s: the Desktop create frame is admitted by the owner contract
       await expect(call).resolves.toMatchObject({ session_id: 's' })
       expect(sent.map(frame => frame.method)).toEqual(['session.create'])
       expect(sent[0].params).toMatchObject({ ...expected, source: 'gui', request_id: 'intent' })
+      expect(sent[0].params).not.toHaveProperty('idempotency_key')
     }
   } finally {
     client.close()

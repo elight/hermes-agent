@@ -33975,6 +33975,18 @@
             },
             "title": "Scoped Session Ids",
             "type": "array"
+          },
+          "degraded": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Degraded"
           }
         },
         "required": [

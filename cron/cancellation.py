@@ -17,6 +17,7 @@ from __future__ import annotations
 import contextlib
 import os
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional, Protocol
@@ -30,6 +31,71 @@ from cron.executions import cancellable_execution
 _MARKER_TTL_SECONDS = 24 * 3600
 
 _DEFAULT_REASON = "cancelled on request (hermes cron cancel)"
+
+# The gateway's own stop causes, mirrored from gateway/run.py (_INTERRUPT_REASON_*). A graceful
+# restart (SIGUSR1 drain -> SIGTERM) or shutdown stops the owner of an in-flight run; the run
+# then reports one of these. That is an infrastructure event with a known cause and remedy, not
+# a job failure — cron books it as ``cancelled`` (like an operator cancel: no alert, no incident,
+# no failure streak) instead of a paging ``failed`` that blames the job for the gateway's restart.
+# tests/gateway/test_cron_drain_stop_reason.py pins these against the gateway constants.
+GATEWAY_RESTART_REASON = "Gateway restarting"
+GATEWAY_SHUTDOWN_REASON = "Gateway shutting down"
+
+# Lowercase substrings of every terminal text a gateway stop can leave behind: the two stop
+# causes above, the profile-retire cause, the ``GatewayUnavailableError`` transport text
+# ("Gateway draining: not_ready"), the two interrupted-run settlements, and the gateway's own
+# reaper/drain directive ("cancel requested via gateway" — stamped by the cron.cancel verb when
+# the gateway itself ends an orphaned fire; a real user cancel keeps its marker reason).
+_GATEWAY_STOP_MARKERS = (
+    "gateway restarting",
+    "gateway shutting down",
+    "gateway stopping",
+    "gateway shutdown",
+    "gateway draining",
+    "interrupted by gateway shutdown",
+    "interrupted by shutdown",
+    "cancel requested via gateway",
+)
+
+
+def is_gateway_stop(error: Any) -> bool:
+    """True when an error text is a gateway stop (restart/shutdown/drain), not a job failure.
+
+    Matches terminal ERROR strings only — never agent prose: the caller skips this on
+    agent-declared ``[CRON_FAILURE]`` evidence, where the agent diagnosed something and the
+    run is genuinely failing even if its text happens to quote a restart.
+
+    The EXACT bare label ``"interrupted"`` is the terminal outcome a lost cron fire carries
+    into reconcile: ``gateway/session_cron.operation()`` builds the recover tuple from
+    ``row['outcome']`` when the admission has no ``cron_result``, and such an admission only
+    reaches terminal through ``session_unattended_unknown`` (a fire lost across an owner
+    restart settles interrupted, never replayed) or a raw user Stop — interruptions, neither
+    a job failure. Exact match only: the word inside a real failure text stays a failure."""
+    text = str(error or "").strip().lower()
+    if text == "interrupted":
+        return True
+    return any(marker in text for marker in _GATEWAY_STOP_MARKERS)
+
+
+class ReasonedEvent(threading.Event):
+    """A ``threading.Event`` that remembers WHY it was fired, latching the FIRST cause.
+
+    Gateway stop paths hand cron a plain ``Event`` and bare-``set()`` it, so a run torn down
+    by a restart falls back to the misleading "fire ownership was lost" default — ownership
+    was never lost, the gateway drained. These events carry the cause instead (same rule as
+    managed turns: whoever stops it first owns the cause, so a user Stop that came first is
+    not overwritten by the later gateway cause). ``set(reason)`` keeps ``set()`` compatible
+    with every plain-``Event`` call site.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.reason: Optional[str] = None
+
+    def set(self, reason: Optional[str] = None) -> None:  # type: ignore[override]
+        if reason and self.reason is None:
+            self.reason = reason
+        super().set()
 
 
 def _cancels_dir() -> Path:
