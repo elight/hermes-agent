@@ -333,6 +333,55 @@ earlier history.
   [#415](https://github.com/elight/hermes-agent/pull/415), merged as
   `44f14d883918eb9d7b290b473db5970162a9e8a9` on 2026-12-14.)
 
+- **PR↔card mapping: an open PR no live card owns now pages daily
+  instead of going orphaned in silence.** Nothing checked that every
+  open PR we authored still had a live kanban card behind it; when the
+  owning card closed first, the PR's review, deploy and QA legs lost
+  their owner with no signal. A read-only audit tool now answers it
+  daily: it opens every `~/.hermes/kanban/boards/*/kanban.db` as a
+  `mode=ro` URI (no board write path, no GitHub mutation), fetches
+  `gh search prs --author=@me --state=open`, and reports two defect
+  classes: **flag A** — an open PR no live card (any status except
+  done/archived) references; **flag B** — an open PR only dead cards
+  reference, the card closed while the PR stayed open. A (board, task)
+  JSON cache makes warm runs rescan only what changed (measured
+  2026-12-13 over 15 boards: cold 9.8 s board scan + 4.6 s gh fetch vs
+  warm 0.31–0.55 s, cold and warm flag sets identical: 11 flag A / 13
+  flag B). Reference matching counts `github.com/<owner>/<repo>/pull/<n>`
+  URLs and `<repo>#<n>`; a bare `#<n>` within ~120 chars of a repo name
+  is a weak hit, one with no repo nearby never counts — the skill
+  records number-only matching hiding true flag-B rows under ~17k false
+  links — and one text unit naming 8 or more distinct PR numbers is
+  skipped as a pasted report (the first run proved it: a pasted flag
+  list turned 22 flagged rows into a false 0/0 clean). Exit codes: 1
+  when flag A is non-empty, 2 when the audit itself is broken, flag B
+  alone exits 0 — a human queue, not a broken-pipeline alarm. Shared
+  skill `pr-card-mapping` carries the doctrine that makes the match
+  cheap: `Card: t_<id>` as its own line in the PR body, the full PR URL
+  commented on the card in the same session that opened the PR; the
+  shell door `pr-card-audit` runs the tool from any profile. Wiring on
+  pm: script-only cron job `pr-card-audit-daily`, daily 08:20 ET,
+  delivers to the ALERTS Matrix room — "Exit 1 pages new orphans; exit 2
+  pages a dead audit" (page-once baseline per PR, flag B digest-only);
+  the first scheduled run (2026-12-14) paged 2 new flag-A orphans and
+  re-paged none of the 11 known (recorded on card `t_71278f34`). Two
+  delivery legs of its own: per-board `flag_b_prs` counted dead-card
+  rows instead of distinct PRs (a tuple-vs-list membership guard that
+  can never fire — the line read "5" for 3 stale PRs), fixed with check
+  30 pinning it; and pm's job script wraps its top-level import so a
+  missing or broken shared copy pages as exit 2 with the reason as the
+  first stdout line instead of an empty rc=1 (box-side file by the
+  card's own terms, no PR). Known blind spot: a run summary edited into
+  an already-ended run is invisible to warm scans — the skill
+  prescribes a weekly `--full` pass. (Cards `t_d565a6e0`, `t_86691868`,
+  `t_eac801c5`, `t_71278f34`, `t_a76dd89e`; PRs
+  [elight/hermes-reconciler#84](https://github.com/elight/hermes-reconciler/pull/84),
+  merged as `f6350baa0e7912cece446a5fffa755e7779bff3c` on 2026-12-13;
+  [elight/hermes-reconciler#87](https://github.com/elight/hermes-reconciler/pull/87),
+  merged as `03b21e4c03645bd9fed3203f8c693bebcac264a3` on 2026-12-14; and
+  [elight/hermes-reconciler#86](https://github.com/elight/hermes-reconciler/pull/86),
+  merged as `353cd319fdbb5e99ed3a03f834c418ccc1a7e8b4` on 2026-12-14.)
+
 ### Docs
 
 - **Fork-sync names the upstream release machinery and CI robots dormant: do
