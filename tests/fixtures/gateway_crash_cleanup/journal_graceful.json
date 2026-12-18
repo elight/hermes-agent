@@ -1,0 +1,6 @@
+[
+ {"__REALTIME_TIMESTAMP": "1796103200000000", "SYSLOG_IDENTIFIER": "systemd", "PRIORITY": "6", "_SYSTEMD_USER_UNIT": "hermes-gateway.service", "MESSAGE": "hermes-gateway.service: Deactivated successfully."},
+ {"__REALTIME_TIMESTAMP": "1796103200100000", "SYSLOG_IDENTIFIER": "systemd", "PRIORITY": "5", "_SYSTEMD_USER_UNIT": "hermes-gateway.service", "MESSAGE": "Stopped hermes-gateway.service - Hermes Agent gateway."},
+ {"__REALTIME_TIMESTAMP": "1796103200200000", "SYSLOG_IDENTIFIER": "systemd", "PRIORITY": "5", "_SYSTEMD_USER_UNIT": "hermes-gateway.service", "MESSAGE": "hermes-gateway.service: Scheduled restart job, restart counter is at 1."},
+ {"__REALTIME_TIMESTAMP": "1796103201000000", "SYSLOG_IDENTIFIER": "systemd", "PRIORITY": "6", "_SYSTEMD_USER_UNIT": "hermes-gateway.service", "MESSAGE": "Started hermes-gateway.service - Hermes Agent gateway."}
+]
