@@ -537,7 +537,7 @@ from cron.executions import (
 from cron.scheduler_liveness import ExecutionProgressStamper, _inactivity_watchdog_loop
 from cron.scheduler_bookkeeping import _BoundedCronSessionDB, _classify_delivery_outcome
 from cron.cancellation import (CancelRequest, _CancelEventLike, _CombinedCancelEvent, cancel_reason,
-                               clear_cancel, finish_lost_execution,
+                               clear_cancel, finish_lost_execution, is_gateway_stop,
                                run_job_unless_cancelled as _run_job_unless_cancelled)
 
 # Response marker that suppresses delivery (output is still saved locally for audit).
@@ -1154,8 +1154,12 @@ def mark_running_jobs_interrupted(
             continue
         try:
             with use_cron_store(profile_home):
+                # The cause is gateway shutdown by construction here (t_3bfb7f6a): a run the
+                # gateway itself tore down is booked cancelled, not as a paging failure.
+                _stop_status = (
+                    {"status": "cancelled"} if is_gateway_stop(reason) else {})
                 if mark_job_run(
-                    job_id, False, reason, expected_fire_owner=fire_owner):
+                    job_id, False, reason, expected_fire_owner=fire_owner, **_stop_status):
                     marked.append(job_id)
         except Exception as e:
             logger.warning("Failed to mark job %s interrupted: %s", job_id, e)
@@ -2967,11 +2971,16 @@ def _record_fire_ownership_lost(
     from cron.unreachable_retry import is_retry_run
     job_id = job["id"]
     if fire_owner is not None and heartbeat_fire_claim(job_id, expected_owner=fire_owner):
+        # A transport cancel IS this gateway's own drain/restart stopping the run (t_3bfb7f6a):
+        # book it cancelled like an operator cancel — no failure streak, no paging — keeping the
+        # honest interrupted text on the row.
         mark_job_run(
-            job_id, False, _OWNERSHIP_LOST_INTERRUPTED, expected_fire_owner=fire_owner,
+            job_id, False, _OWNERSHIP_LOST_INTERRUPTED, status="cancelled",
+            expected_fire_owner=fire_owner,
             **({"ladder_rung": True} if is_retry_run(job) else {}),
         )
-        finish_execution(execution_id, success=False, error=_OWNERSHIP_LOST_INTERRUPTED)
+        finish_execution(execution_id, success=False, error=_OWNERSHIP_LOST_INTERRUPTED,
+                         cancelled=True)
     else:
         finish_lost_execution(
             execution_id, "Fire claim ownership lost; stale result was discarded.")
@@ -3109,6 +3118,9 @@ class _RunDelivery:
     incident_acked: bool = False
     failure_incident_id: Optional[str] = None
     side_effect_ownership_lost: bool = False
+    # The run was torn down by a gateway restart/shutdown (t_3bfb7f6a): book ``cancelled``,
+    # no incident, no notice — set in ``_save_compose_deliver`` via ``is_gateway_stop``.
+    restart_interrupted: bool = False
 
 
 def _save_compose_deliver(
@@ -3136,6 +3148,19 @@ def _save_compose_deliver(
             "Interrupted by gateway shutdown before the run finished "
             "(tool subprocess was killed mid-flight)."
         )
+
+    # A gateway restart/shutdown tore this run down (the SIGUSR1-drain class, t_3bfb7f6a):
+    # an infrastructure stop with a known cause and remedy, like an operator cancel. Book it
+    # cancelled with NO incident row and NO failure notice — the run never got the chance to
+    # fail on its own merits. The honest cause text still rides the ledger row. Agent-declared
+    # [CRON_FAILURE] evidence is exempt: that agent diagnosed a real failure that merely
+    # quotes a restart.
+    if not d.success and not d.agent_declared and is_gateway_stop(d.error):
+        d.restart_interrupted = True
+        logger.info(
+            "Job '%s': run torn down by a gateway stop (%s); booking cancelled, no alert",
+            job["id"], d.error)
+        return
 
     (
         deliver_content, d.blocked_config, _silent_alert, d.incident_acked, d.failure_incident_id,
@@ -3212,6 +3237,35 @@ def _save_compose_deliver(
             raise
         d.delivery_error = str(de)
         logger.error("Delivery failed for job %s: %s", job["id"], de)
+
+
+def _mark_crash_run(
+    job: dict, err_text: str, *, contained: bool, gateway_stop: bool,
+    fire_owner: Optional[str], delivery_error: Optional[str], execution_token,
+) -> None:
+    """Fenced ``mark_job_run`` for a fire that raised out of run_job (owner fencing still
+    applies; the interrupted-flag and self-removal guards stay authoritative). A crash whose
+    text is a gateway stop books ``cancelled``, not a paging failure (t_3bfb7f6a)."""
+    try:
+        if (
+            not _consume_interrupted_flag(job["id"], execution_token)
+            and not self_removal_delivery_allowed(job["id"])  # no record left to mark
+        ):
+            mark_kwargs = {"status": "cancelled"} if gateway_stop else {}
+            if fire_owner is not None:
+                mark_kwargs["expected_fire_owner"] = fire_owner
+            if contained:
+                mark_kwargs["delivery_error"] = delivery_error
+            from cron.unreachable_retry import is_retry_run
+            if is_retry_run(job):
+                # A crashed ladder re-run: its occurrence already counted toward repeat.
+                mark_kwargs["ladder_rung"] = True
+            mark_job_run(job["id"], False, err_text, **mark_kwargs)
+    except Exception as record_err:
+        # Never let bookkeeping mask the original interruption. Deliberate catch-all boundary:
+        # log with traceback, do not re-raise (the original fire error is the story).
+        logger.error("Failed to record interrupted run for job %s: %s",
+                     job["id"], record_err, exc_info=True)
 
 
 def _deliver_crash_failure(
@@ -3493,6 +3547,10 @@ def _run_one_job_body(
         _err_text = str(e) or type(e).__name__
         # A config backend outage (a SystemExit by design) fails this fire, never the ticker.
         contained = isinstance(e, (Exception, ConfigBackendUnavailable))
+        # A gateway stop that tore the run down (drain refusal escaping the transport, twin
+        # exec 90ea3cfb) is infrastructure, not the job: no crash notice, no incident, book
+        # cancelled (t_3bfb7f6a). The honest text still rides the ledger row.
+        _gateway_stop = contained and is_gateway_stop(_err_text)
         logger.error(
             "Error processing job %s: %s",
             job["id"],
@@ -3503,33 +3561,20 @@ def _run_one_job_body(
         # send a failure alert on top of the replacement run's; fall through to fenced bookkeeping.
         if (
             contained
+            and not _gateway_stop
             and not delivery_attempted
             and not isinstance(e, _FireClaimLostDuringSideEffect)
             and not _fire_claim_ownership_lost()
         ):
             delivery_error, delivery_outcome = _deliver_crash_failure(
                 job, _err_text, adapters=adapters, loop=loop)
-        try:
-            if (
-                not _consume_interrupted_flag(job["id"], execution_token)
-                and not self_removal_delivery_allowed(job["id"])  # no record left to mark
-            ):
-                mark_kwargs = {}
-                if fire_owner is not None:
-                    mark_kwargs["expected_fire_owner"] = fire_owner
-                if contained:
-                    mark_kwargs["delivery_error"] = delivery_error
-                from cron.unreachable_retry import is_retry_run
-                if is_retry_run(job):
-                    # A crashed ladder re-run: its occurrence already counted toward repeat.
-                    mark_kwargs["ladder_rung"] = True
-                mark_job_run(job["id"], False, _err_text, **mark_kwargs)
-        except Exception as record_err:
-            # Never let bookkeeping mask the original interruption.
-            logger.error("Failed to record interrupted run for job %s: %s", job["id"], record_err)
+        _mark_crash_run(job, _err_text, contained=contained,
+                        gateway_stop=_gateway_stop, fire_owner=fire_owner,
+                        delivery_error=delivery_error, execution_token=execution_token)
         try:
             finish_execution(
-                execution_id, success=False, error=_err_text, delivery_outcome=delivery_outcome)
+                execution_id, success=False, error=_err_text, delivery_outcome=delivery_outcome,
+                cancelled=_gateway_stop)
         except Exception as record_err:
             logger.error("Failed to finish execution record for job %s: %s", job["id"], record_err)
         if not contained:

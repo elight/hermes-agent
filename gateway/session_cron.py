@@ -9,7 +9,6 @@ from dataclasses import asdict, replace
 import json
 import os
 from pathlib import Path
-import threading
 
 from gateway.session_contract import SessionActor, SessionRef
 from gateway.session_persistence import authority_persistence
@@ -233,7 +232,12 @@ async def operation(authority, name, params, actor=None):
         if row['status'] == 'started':
             # The claim commits before execute() registers its event; latching the
             # cancellation on the admission here means that window cannot lose it.
-            _cancellations(authority).setdefault(row['admission_id'], threading.Event()).set()
+            # A ReasonedEvent with an honest cause: this verb is an operator-initiated cancel
+            # (the run's own marker wins for the reason when one exists — see the combined
+            # event in execute()); it never means "fire ownership was lost".
+            from cron.cancellation import ReasonedEvent
+            _cancellations(authority).setdefault(
+                row['admission_id'], ReasonedEvent()).set('cancel requested via gateway')
         return {'ok': True}
     result, flags = None, {}
     if row['status'] == 'terminal':
@@ -306,7 +310,11 @@ async def execute(authority, ref, row, policy):
             'usage': {}}
         return text
     cancellations = _cancellations(authority)
-    cancel = cancellations.setdefault(row['admission_id'], threading.Event())
+    # A ReasonedEvent so a gateway stop (drain/restart/retire, via stop_authority_work) can
+    # stamp WHY it fired the cancellation; the run then aborts with the gateway's cause
+    # instead of the misleading ownership-lost default (t_3bfb7f6a).
+    from cron.cancellation import ReasonedEvent
+    cancel = cancellations.setdefault(row['admission_id'], ReasonedEvent())
     execution_id = scheduler_execution_id(data['cron_job']['id'], row['request_id'])
     # The frozen snapshot predates the fire's ledger row; the run's progress stamps need its id.
     job = dict(data['cron_job'], execution_id=execution_id)
