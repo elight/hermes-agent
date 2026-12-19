@@ -410,7 +410,11 @@ def _fold_op_into_unmatched_locked(victim: str) -> None:
     global _FOLDED_OPS
     _OP_TOTALS.pop(victim, None)
     _FOLDED_OPS += 1
-    for table in (_REQUEST, _STREAM_TTFB, _STREAM_TOTAL, _STREAM_FRAMES):
+    # The tables that key on op (index 2). _TURN_LEG is deliberately NOT swept: its
+    # key is (leg, profile, model, surface) — no op axis — and it folds on its own
+    # combo cap above; sweeping it here would rewrite MODEL labels (t_ab75162e).
+    for table in (_REQUEST, _DISPATCH_WAIT, _STREAM_TTFB, _STREAM_TOTAL,
+                  _STREAM_FRAMES):
         for key in [k for k in table if k[2] == victim]:
             fold_key = key[:2] + (UNMATCHED,) + key[3:]
             src = table.pop(key)
