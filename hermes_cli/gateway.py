@@ -4494,6 +4494,7 @@ def run_gateway(verbose: int = 0, quiet: bool = False, replace: bool = False, fo
     if _gateway_detached_env():
         from hermes_logging import redact_detached_stdio
         redact_detached_stdio()
+    from gateway.boot_event import emit_gateway_start_event
     from gateway.run import start_gateway
     print("┌─────────────────────────────────────────────────────────┐")
     print("│           ☤ Hermes Gateway Starting...                 │")
@@ -4502,12 +4503,11 @@ def run_gateway(verbose: int = 0, quiet: bool = False, replace: bool = False, fo
     print("│  Press Ctrl+C to stop                                   │")
     print("└─────────────────────────────────────────────────────────┘")
     print()
+    emit_gateway_start_event()
 
     # Exit 1 if no platform connects so systemd Restart=always retries transient errors.
     verbosity = None if quiet else verbose
-
-    import atexit as _atexit
-    import traceback as _traceback
+    import atexit as _atexit, traceback as _traceback
     _exit_diag = _make_exit_diag()
     _exit_diag(
         "gateway.start", replace=replace, argv=sys.argv, stdin_is_tty=stdin_is_tty,
