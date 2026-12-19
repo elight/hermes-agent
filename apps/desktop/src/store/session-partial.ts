@@ -117,7 +117,12 @@ function sameRow(a: SessionInfo, b: SessionInfo): boolean {
     return false
   }
 
-  return aKeys.every(key => (a as Record<string, unknown>)[key] === (b as Record<string, unknown>)[key])
+  // `SessionInfo` is an interface (no index signature), so the value view
+  // must go through `unknown`; the casts erase, runtime is unchanged.
+  const aValues = a as unknown as Record<string, unknown>
+  const bValues = b as unknown as Record<string, unknown>
+
+  return aKeys.every(key => aValues[key] === bValues[key])
 }
 
 /** Build the slice patch that applies one resolved partial to the row(s) the

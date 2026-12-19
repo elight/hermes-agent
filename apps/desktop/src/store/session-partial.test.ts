@@ -177,7 +177,7 @@ describe('session.changed partial refresh', () => {
 
     getSession.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise)
 
-    const seenTitles: string[] = []
+    const seenTitles: (string | null)[] = []
     const unsubscribe = $sessions.subscribe(rows => seenTitles.push(...rows.map(r => r.title)))
 
     const drained = consumeSessionChanged('default', 'X', 5)
