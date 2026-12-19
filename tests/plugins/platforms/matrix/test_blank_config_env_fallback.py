@@ -1,6 +1,7 @@
 """A present-but-blank ``matrix:`` key in config.yaml means "unset": the env-var fallback must fire
-exactly as it does when the key is absent (0.21.2 started seeding blank YAML values into
-``config.extra``, which flipped the precedence and silently disabled free-response rooms)."""
+exactly as it does when the key is absent (a Hermes config-loader change started seeding
+blank YAML values into ``config.extra``, which flipped the precedence and silently
+disabled free-response rooms)."""
 
 import pytest
 
