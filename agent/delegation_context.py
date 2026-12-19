@@ -80,11 +80,13 @@ def explicit_board_intent_is_pinned() -> bool:
 
     True for in-process delegate children, descendants carrying
     :data:`DELEGATED_CHILD_ENV_MARKER`, and dispatched workers
-    (``HERMES_KANBAN_TASK`` set). The pins are the "workers physically cannot
-    see other boards" isolation, and :func:`kanban_path_is_fenced` checks the
-    pinned path / fenced root — an explicit board that resolved elsewhere would
-    also escape that fence. Outside these fences an explicit board is the
-    caller's own intent and wins.
+    (``HERMES_KANBAN_TASK`` set). Per ruling ``t_5e200bf8`` (Evan, 2026-11-29)
+    these pins are board *scoping*, not the isolation itself — ``env -u`` strips
+    them — and the actual cross-board enforcement is the CLI gate
+    ``hermes_cli.kanban._cross_board_ruling``: a fenced execution may only
+    COMMENT on a sibling board (through the audited ``add_comment`` path), every
+    other cross-board mutation is refused there. Outside these fences an
+    explicit board is the caller's own intent and wins.
     """
     if _DELEGATED_CHILD_CONTEXT.get():
         return True
