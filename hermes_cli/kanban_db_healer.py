@@ -789,9 +789,10 @@ class _WarnOnceGate:
         self._collect.clear()
 
 
-#: The only gated line today. Both heal_archived_parent sites (the
+#: The archived-parent gated line. Both heal_archived_parent sites (the
 #: archived_parent handler and the group-release sweep) go through it, so
 #: one (board, task, action) state yields exactly one WARNING per change.
+#: (t_5bc7aa98 added a second gate instance below for the latch hand-back.)
 _ARCHIVED_PARENT_GATE = _WarnOnceGate()
 
 
@@ -808,6 +809,33 @@ def _log_archived_parent(board: Optional[str], task_id: str,
     else:
         logger.debug("heal_archived_parent board=%s task=%s action=%s"
                      " repeat=suppressed", *key)
+
+
+#: Gated line #2 (t_5bc7aa98): the latch hand-back at group close. Same
+#: process-memory repeat-suppression contract as _ARCHIVED_PARENT_GATE above.
+_LATCH_HANDBACK_GATE = _WarnOnceGate()
+
+
+def _log_latch_handback(board: Optional[str], task_id: str, reason: str) -> None:
+    """WARNING once per (board, task, hand-back reason); DEBUG on repeats.
+
+    When a group closes while holding members (archived parent, deliberate
+    block, fingerprint drift), each held card's ``paused`` latch keyed to
+    the closing fingerprint is resolved so it cannot outlive the incident
+    and strand the card (the measured t_5bc7aa98 incident: 3 members
+    stranded 25h38m). This line is the audit trail naming the hold reason
+    (``archived_parent`` | ``deliberate`` | ``fingerprint_drift``). The
+    gate exists for the same reason as t_4e83d94a's: a WARNING re-observed
+    every tick would exhaust the log-shipper budget."""
+    key = (board or "default", task_id, f"latch_handback:{reason}")
+    if _LATCH_HANDBACK_GATE.should_announce(key):
+        logger.warning("heal_latch_handback board=%s task=%s"
+                       " action=latch_handback reason=%s",
+                       board or "default", task_id, reason)
+    else:
+        logger.debug("heal_latch_handback board=%s task=%s"
+                     " action=latch_handback reason=%s repeat=suppressed",
+                     board or "default", task_id, reason)
 
 
 def heal_board(
@@ -862,6 +890,7 @@ def heal_board(
     # disabled healer (which observes nothing) never reconciles the gate.
     board_key = board or "default"
     _ARCHIVED_PARENT_GATE.begin_pass(board_key)
+    _LATCH_HANDBACK_GATE.begin_pass(board_key)
     # -- phase 1: classify, cluster, and open shared-failure groups ----------
     # Groups open BEFORE the per-card pass, so a card whose fingerprint just
     # joined a cluster is claimed by the group on the same tick instead of
@@ -879,6 +908,7 @@ def heal_board(
     _auto_release_owner_faults(conn, board=board, cfg=cfg, now=now,
                                dry_run=dry_run, result=result)
     _ARCHIVED_PARENT_GATE.end_pass(board_key)
+    _LATCH_HANDBACK_GATE.end_pass(board_key)
     return result
 
 
@@ -1556,9 +1586,19 @@ def _release_group(
     the release), deliberate block spared, and still carrying the group's
     fingerprint — a card that has since crashed with a different error has
     its own story now and belongs to the per-card ladder.
+
+    Closing the group also resolves the latch of every HELD member whose
+    ``paused`` row is still keyed to this fingerprint (t_5bc7aa98): the
+    row is deleted — a LATCH HAND-BACK, not a release; the card's status
+    is never touched, so archived-parent and deliberate holds stay
+    ``blocked`` and human-owned — and each hand-back is announced once via
+    ``heal_latch_handback``. Without it the paused row outlives the only
+    group that can release it and strands the card forever (the measured
+    island-of-misfit-cards incident: 3 members, 25h38m, human unblock).
     """
     released: list[str] = []
     not_released: list[str] = []
+    hold_reasons: dict[str, str] = {}
     for mid in json.loads(grp["members"] or "[]"):
         mrow = conn.execute(
             "SELECT status, last_failure_error FROM tasks WHERE id = ?",
@@ -1568,6 +1608,7 @@ def _release_group(
             continue  # human already moved it
         if _has_archived_parent(conn, mid):
             not_released.append(mid)
+            hold_reasons[mid] = "archived_parent"
             _log_archived_parent(board, mid)
             continue
         # Deliberate-block guard (re-check at RELEASE time, not merely at
@@ -1577,6 +1618,7 @@ def _release_group(
         # own human unblock.
         if _latest_block_event_kind(conn, mid) != "gave_up":
             not_released.append(mid)
+            hold_reasons[mid] = "deliberate"
             logger.info("heal_deliberate board=%s task=%s action=group_release_skipped",
                         board or "default", mid)
             continue
@@ -1588,11 +1630,26 @@ def _release_group(
             mrow["last_failure_error"], grp["fingerprint"]
         ):
             not_released.append(mid)
+            hold_reasons[mid] = "fingerprint_drift"
             continue
         if not dry_run:
             _release_member(conn, mid)
             _delete_state(conn, mid)
         released.append(mid)
+    # Latch hand-back (t_5bc7aa98): a held member whose ``paused`` row is
+    # keyed to THIS group must not keep it — the closed group is never
+    # consulted again, so the stale latch strands the card. Reads run in
+    # dry runs too; only a real pass deletes and announces (a dry-run
+    # WARNING would both claim a write that did not happen and burn the
+    # once-key the real pass needs).
+    for mid in not_released:
+        hstate = _get_state(conn, mid)
+        if (hstate is None or hstate["phase"] != "paused"
+                or (hstate["fingerprint"] or "") != grp["fingerprint"]):
+            continue
+        if not dry_run:
+            _delete_state(conn, mid)
+            _log_latch_handback(board, mid, hold_reasons.get(mid, "unknown"))
     if not dry_run:
         with _kb.write_txn(conn):
             conn.execute(
