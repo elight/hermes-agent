@@ -313,6 +313,7 @@ Common examples:
 |---------|-------------|
 | `/help` | Show command help |
 | `/model` | Show or change the current model |
+| `/force` | Recovery version of `/model`: the same picker and switch, but it still lists your configured models when provider probing fails, and works while a turn is running on chat platforms |
 | `/tools` | List currently available tools |
 | `/skills browse` | Browse the skills hub and official optional skills |
 | `/bg <prompt>` | Run a prompt in a separate background session |
