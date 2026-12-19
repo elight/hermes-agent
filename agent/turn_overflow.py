@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from agent.conversation_compression import (
     COMPRESSION_RETRY_MESSAGES_STATUS_TEMPLATE, COMPRESSION_RETRY_TOKENS_STATUS_TEMPLATE,
     COMPRESSION_RETRY_TOO_LARGE_STATUS_TEMPLATE, compression_blocked_transiently,
-    compression_skipped_due_to_lock, context_compression_timed_out,
+    compression_skipped_due_to_lock, compression_valve_rearm, context_compression_timed_out,
 )
 from agent.error_classifier import FailoverReason
 from agent.message_sanitization import serialized_messages_bytes
@@ -122,6 +122,20 @@ class _Recovery(OverflowVerdict):
         self.compression_attempts += 1
         cap = self.max_compression_attempts
         if self.compression_attempts <= cap:
+            return None
+        # Anti-deadlock valve (fleet incident 2026-11-29): the provider just refused
+        # this request — that IS provider-confirmed over-threshold pressure. A capped
+        # budget whose only re-arm (a COMPLETED compaction) is itself forbidden by the
+        # cap must throttle, not permanently ban compaction while the context grows.
+        # Once per cooldown window, hand the budget back (this pass counted) and keep
+        # recovering instead of killing a long run behind a dead summarizer route.
+        if compression_valve_rearm(self.agent, over_threshold=True):
+            logger.warning(
+                "Compression budget re-armed by anti-deadlock valve at provider "
+                "overflow (attempts were %s/%s) — one more recovery pass",
+                self.compression_attempts, cap,
+            )
+            self.compression_attempts = 1
             return None
         if payload_too_large:
             return self.fail_turn(
