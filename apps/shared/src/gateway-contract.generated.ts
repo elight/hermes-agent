@@ -863,6 +863,7 @@ export interface ModelOptionProvider {
   plan_usage?: PlanUsage | null
   usage_levels?: Record<string, string> | null
   limit?: ProviderLimit | null
+  breaker?: ModelBreaker | null
   usage?: ProviderUsage | null
   [key: string]: unknown
 }
@@ -889,6 +890,15 @@ export interface ProviderLimit {
   scope: 'account' | 'models'
   resets_at?: string | null
   models?: Record<string, string> | null
+}
+/** ``hermes_cli/inventory.py::_apply_breakers`` — the row's models that are benched right now, keyed by model id (the ``models``-scope shape of :class:`ProviderLimit`). */
+export interface ModelBreaker {
+  models: Record<string, ModelBreakerEntry>
+}
+/** ``hermes_cli/inventory.py::_apply_breakers`` — one model the cross-turn stale-call circuit breaker has opened for (``agent/model_breaker.py``): sessions aborted their calls after consecutive stale kills. The row stays selectable; clients render their own wording (e.g. a "rate limited" suffix) from ``backoff_until`` and may hide such models behind a user setting. State, never a pre-rendered string. */
+export interface ModelBreakerEntry {
+  opened_at: string
+  backoff_until: string
 }
 /** ``hermes_cli/inventory.py::_apply_usage`` — the provider's subscription usage, from cache. Multi-entry credential pools carry ``accounts`` (one row per account; the legacy ``windows`` stays EMPTY there — a provider-wide percentage across different logins would be fabricated). Single-account providers keep the legacy ``windows`` gauge. */
 export interface ProviderUsage {
@@ -2734,6 +2744,7 @@ export interface ProjectsTreeResult {
   projects: ProjectTreeNode[]
   active_id?: string | null
   scoped_session_ids?: string[]
+  degraded?: string | null
 }
 /** ``project_tree._project_node`` — explicit, auto (git root) or the synthetic Home bucket. */
 export interface ProjectTreeNode {
