@@ -67,7 +67,7 @@ def test_scrub_is_a_terminal_prefix_rule_not_a_name_list(tmp_path, monkeypatch):
     list; the name list missed exactly that. The one exception is the administrator-managed
     ``.env``: its names are policy for every profile, not the launch profile's, so they survive."""
     from hermes_cli import env_loader
-    from tools.environments.local import strip_launch_profile_env
+    from terminal_backends.local import strip_launch_profile_env
     root = tmp_path / '.hermes'
     beta = root / 'profiles' / 'beta'
     beta.mkdir(parents=True)

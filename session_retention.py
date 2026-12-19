@@ -5,7 +5,6 @@ A delete or prune verb returns the ids it removed; its caller runs ``after_sessi
 
 from __future__ import annotations
 
-import glob
 import json
 import logging
 import os
@@ -16,6 +15,8 @@ from typing import Any, Optional, Sequence
 
 from hermes_startup_watchdog import report_startup_progress
 from persistence.core.admin import AdminUnsupported, StoreAdmin
+from persistence.core.artifacts import SessionArtifacts
+from persistence.core.identity import SessionId
 from persistence.housekeeping.maintenance import AUTO_PRUNE_STALE_OPEN_SOURCES, PruneCriteria
 
 # caplog tests pin the "hermes_state" logger name.
@@ -64,23 +65,10 @@ def emit_session_deleted(store_home, deleted_ids, *, reason, primary=None, sessi
         logger.warning("on_session_delete dispatch failed", exc_info=True)
 
 
-def remove_session_files(sessions_dir: Optional[Path], session_id: str) -> None:
-    """Remove ``<id>.json``/``.jsonl``, the legacy ``session_<id>.json`` snapshot, and gateway ``request_dump_<id>_*.json``; OSError is swallowed so a filesystem hiccup never blocks a store operation. Every historical writer name is swept because a deleted session's snapshot can carry plaintext secrets."""
-    if sessions_dir is None:
-        return
-    targets = [sessions_dir / f"{session_id}{suffix}" for suffix in (".json", ".jsonl")]
-    targets.append(sessions_dir / f"session_{session_id}.json")
-    try:
-        # glob.escape: a session id carrying ``[`` / ``?`` / ``*`` is a PATTERN otherwise, so the
-        # dump sweep either matches nothing or matches another session's files.
-        targets.extend(sessions_dir.glob(f"request_dump_{glob.escape(session_id)}_*.json"))
-    except OSError:
-        pass
-    for p in targets:
-        try:
-            p.unlink(missing_ok=True)
-        except OSError:
-            pass
+def remove_session_files(sessions_dir: Optional[Path], session_ids: Sequence[str]) -> None:
+    """Remove each id's ``<id>.json``/``.jsonl``, the legacy ``session_<id>.json`` snapshot, and gateway ``request_dump_<id>_*.json``, listing the directory once for the whole batch; OSError is swallowed so a filesystem hiccup never blocks a store operation. Every historical writer name is swept because a deleted session's snapshot can carry plaintext secrets."""
+    if sessions_dir is not None:
+        SessionArtifacts(Path(sessions_dir)).remove_for(SessionId(sid) for sid in session_ids)
 
 
 def collect_retired_spillover(store, store_home) -> None:
@@ -124,8 +112,8 @@ def after_sessions_removed(store, store_home, removed_ids: Sequence[str], *, rea
     """The work a delete or prune runs after its write commits, in order: the plugin hook over *removed_ids*, retired-media collection (also when nothing was removed), then the transcript files of every removed id under *sessions_dir*."""
     emit_session_deleted(store_home, removed_ids, reason=reason, primary=primary, sessions_dir=sessions_dir)
     collect_retired_media(store, store_home)
-    for session_id in removed_ids:
-        remove_session_files(sessions_dir, session_id)
+    if removed_ids:
+        remove_session_files(sessions_dir, removed_ids)
 
 
 def archive_sessions(store, store_home, older_than_days: Optional[float] = None, source: Optional[str] = None, *,
@@ -267,13 +255,14 @@ def run_auto_prune_and_vacuum(
 ) -> dict[str, Any]:
     """Idempotent startup auto-maintenance (never raises): prune inactive sessions, reap stale open state-owned rows, close abandoned open rows, reclaim aged receipts, optional VACUUM.
 
-    Runs at most once per ``min_interval_hours`` (the ``last_auto_prune`` state key). Stale-open reconciliation: cron, kanban, subagent and one-shot CLI rows never set ``ended_at`` when their process dies and prune only deletes ended rows, so after pruning, open rows from ``AUTO_PRUNE_STALE_OPEN_SOURCES`` older than ``retention_days`` are closed (``startup_orphan_reap``); they stay resumable and age from their close. Transcript files of pruned sessions under *sessions_dir* are removed in the same sweep.
+    Runs at most once per ``min_interval_hours`` (the ``last_auto_prune`` state key). Stale-open reconciliation: cron, kanban, subagent and one-shot CLI rows never set ``ended_at`` when their process dies and prune only deletes ended rows, so after pruning, open rows from ``AUTO_PRUNE_STALE_OPEN_SOURCES`` older than ``retention_days`` are closed (``startup_orphan_reap``); they stay resumable and age from their close. Untitled, message-less open rows of the fire-driven subset ``STALE_OPEN_EMPTY_SOURCES`` hold nothing to resume, so they are deleted outright once ``STALE_OPEN_EMPTY_MIN_AGE`` old and equally idle (``reaped_open_empty``) instead of waiting out the sweep. Transcript files of pruned sessions under *sessions_dir* are removed in the same sweep. Messaging and UI sources are never touched here.
 
     Then the ADR-284 arms. ADR-284 leak 3: state-owned sources are not the whole leak — abandoned messaging/UI rows (root store census: 318 open, 117 over two weeks old, ~111 MB) are immortal to closed-only retention, so every source's open rows idle past ``stale_open_close_days`` are closed as ``stale_open_close`` (0 = never; the verb's guards spare pinned rows, live leases/locks, pending worker executions, live gateway schedules and live backend heartbeats; gateway heartbeats are NOT consulted here — a heartbeat proves a live backend, not a live session, and a serve running for months would spare every row forever). ADR-284 leak 2: receipts of terminal worker executions written more than ``receipts_retention_days`` ago are reclaimed (0 = never). Both closed classes stay resumable and age from their close.
 
-    *admin* is the store's physical admin handle, or ``AdminUnsupported`` (or None) when the backend has none. With it, the pass holds the auto-maintenance lock (held elsewhere: skipped) and may VACUUM: only when rows were freed, ``min_vacuum_interval_days`` passed since ``last_vacuum``, the freelist ratio is above ``min_vacuum_freelist_ratio`` (default 25%: below it the rewrite gives little back for its exclusive lock), and no other holder blocks it. The freelist gate is evaluated BEFORE the holder scan (a psutil walk on busy boxes) with the online-reclaim floor of 15%, since incremental reclaim wins between those bounds. Without it, the lock and VACUUM steps are skipped. When holders block a full VACUUM: an ``auto_vacuum=incremental`` file reclaims its tail pages online (no shrink for mid-file pages: they are reused in place); an ``auto_vacuum=none`` file at >=25% free logs a loud reclaim-deferred warning naming ``hermes sessions vacuum`` as the conversion step. Returns ``{"skipped", "pruned", "closed", "stale_closed", "receipts_reclaimed", "vacuumed"}`` plus ``"freelist_ratio"`` when a VACUUM was considered, ``"vacuum_skipped_holders"`` when holders blocked it, ``"reclaim_pages"``/``"reclaim_deferred"`` from the online arm, and ``"error"`` on failure.
+    *admin* is the store's physical admin handle, or ``AdminUnsupported`` (or None) when the backend has none. With it, the pass holds the auto-maintenance lock (held elsewhere: skipped) and may VACUUM: only when rows were freed, ``min_vacuum_interval_days`` passed since ``last_vacuum``, the freelist ratio is above ``min_vacuum_freelist_ratio`` (default 25%: below it the rewrite gives little back for its exclusive lock), and no other holder blocks it. The freelist gate is evaluated BEFORE the holder scan (a psutil walk on busy boxes) with the online-reclaim floor of 15%, since incremental reclaim wins between those bounds. Without it, the lock and VACUUM steps are skipped. When holders block a full VACUUM: an ``auto_vacuum=incremental`` file reclaims its tail pages online (no shrink for mid-file pages: they are reused in place); an ``auto_vacuum=none`` file at >=25% free logs a loud reclaim-deferred warning naming ``hermes sessions vacuum`` as the conversion step. Returns ``{"skipped", "pruned", "reaped_open_empty", "closed", "stale_closed", "receipts_reclaimed", "vacuumed"}`` plus ``"freelist_ratio"`` when a VACUUM was considered, ``"vacuum_skipped_holders"`` when holders blocked it, ``"reclaim_pages"``/``"reclaim_deferred"`` from the online arm, and ``"error"`` on failure.
     """
-    result: dict[str, Any] = {"skipped": False, "pruned": 0, "closed": 0, "stale_closed": 0,
+    result: dict[str, Any] = {"skipped": False, "pruned": 0, "reaped_open_empty": 0,
+                              "closed": 0, "stale_closed": 0,
                               "receipts_reclaimed": 0, "vacuumed": False}
     if retention_days is None or retention_days < 0:
         # A negative retention would build a future cutoff and match every ended
@@ -306,6 +295,24 @@ def run_auto_prune_and_vacuum(
             older_than_days=retention_days, exclude_active_write_guards=True, media_root=media_root)
         after_sessions_removed(store, store_home, outcome.deleted_ids, reason="prune", sessions_dir=sessions_dir)
         result["pruned"] = pruned = outcome.count
+        # Stale open-empty reconciliation before the orphan sweep: an empty row of a fire-driven
+        # source holds nothing to resume, so it is deleted outright (past STALE_OPEN_EMPTY_MIN_AGE,
+        # under the write guards) instead of waiting out the sweep's retention-day window while its
+        # open row keeps weighing on every live-session iteration. Isolated like the VACUUM step:
+        # a failing reap must not starve the sweep or the throttle stamp below it.
+        report_startup_progress(900.0, phase="state_db_auto_open_empty_reap")
+        # The post-delete work (hook, media, transcript files) sits inside the same boundary, and
+        # ``reaped`` is bound before it runs: a failure there keeps the freed rows in the count
+        # (and in the VACUUM consideration) and still lets the sweep and the throttle stamp run.
+        reaped: tuple = ()
+        try:
+            reaped = store.maintenance.prune_stale_open_empty_sessions(media_root=media_root)
+            if reaped:
+                logger.info("state.db auto-maintenance: deleted %d stale open empty session(s)", len(reaped))
+                after_sessions_removed(store, store_home, reaped, reason="prune", sessions_dir=sessions_dir)
+        except Exception as exc:  # health: allow BLE001 -- a failing reap never blocks the sweep
+            logger.warning("state.db stale open-empty reap failed: %s", exc)
+        result["reaped_open_empty"] = reaped_count = len(reaped)
         report_startup_progress(900.0, phase="state_db_auto_sweep")
         closed = store.maintenance.sweep_orphaned_sessions(
             max_idle_seconds=float(retention_days) * 86400.0,
@@ -331,12 +338,12 @@ def run_auto_prune_and_vacuum(
         # freelist ratio passed: it holds an exclusive lock for a full rewrite.
         since_vacuum = _seconds_since(now, store.state_meta.get("last_vacuum"))
         vacuum_due = since_vacuum is None or since_vacuum >= min_vacuum_interval_days * 86400
-        if admin is not None and vacuum and pruned > 0 and vacuum_due:
+        if admin is not None and vacuum and (pruned + reaped_count) > 0 and vacuum_due:
             _reclaim_after_prune(store, admin, result, now=now,
                                  min_vacuum_freelist_ratio=min_vacuum_freelist_ratio)
         # Record even when pruned == 0 so the throttle holds.
         store.state_meta.set("last_auto_prune", str(now))
-        if closed or stale_closed or pruned > 0:
+        if closed or stale_closed or pruned > 0 or reaped_count > 0:
             logger.info("state.db auto-maintenance: closed %d stale open session(s), "
                         "pruned %d session(s) inactive for %d days%s",
                         len(closed) + len(stale_closed), pruned, retention_days,

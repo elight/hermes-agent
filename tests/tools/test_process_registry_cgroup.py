@@ -7,7 +7,7 @@ Incident: four whole-suite test runs started via terminal(background=true) grew 
 """
 import pytest
 
-import tools.process_registry as pr
+import terminal_backends.process_registry as pr
 import tools.process_registry_cgroup as cgroup
 from tools.process_registry_cgroup import ProcessScopeOomMixin
 

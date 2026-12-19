@@ -14,8 +14,8 @@ import time
 
 import pytest
 
-from tools import process_registry as pr
-from tools.process_registry import ProcessRegistry, ProcessSession
+from terminal_backends import process_registry as pr
+from terminal_backends.process_registry import ProcessRegistry, ProcessSession
 from tools.process_registry_run_jobs import (
     KANBAN_JOB_REAP_GRACE_SECONDS,
     kanban_job_max_age_seconds,

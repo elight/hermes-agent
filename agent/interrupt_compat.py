@@ -67,7 +67,7 @@ def request_hard_interrupt(
     kwargs = {}
     if tool_reason is not None and _accepts_keyword(interrupt, "tool_reason"):
         kwargs["tool_reason"] = tool_reason
-    if message is None:
+    if message is None or not _accepts_message(interrupt):
         interrupt(**kwargs)
     elif _accepts_positional(interrupt):
         interrupt(message, **kwargs)

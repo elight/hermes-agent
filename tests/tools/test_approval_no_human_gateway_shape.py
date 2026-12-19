@@ -16,8 +16,8 @@ import time
 
 import pytest
 
-from tools import approval as approval_module
-from tools import approval_gateway_wait as wait_mod
+from approval import gate as approval_module
+from approval import gateway_wait as wait_mod
 
 SESSION = "agent:code-monkey:kanban:t_nohuman"
 
@@ -51,7 +51,7 @@ def kanban_turn(monkeypatch):
     cleared for no-human contexts by ``_presence()``, and the repaired gates must not care.
     """
     from gateway.session_finite import finite_turn_scope
-    from tools.approval_context import reset_current_session_key, set_current_session_key
+    from approval.context import reset_current_session_key, set_current_session_key
     from tools.terminal_tool import set_approval_callback
 
     notified = []
@@ -119,8 +119,8 @@ def test_execute_code_resolves_instantly(kanban_turn):
 @pytest.mark.parametrize("no_human_shape", ["finite", "cron", "webhook"], ids=["finite", "cron", "webhook"])
 def test_gateway_wait_itself_refuses_to_park_a_no_human_session(monkeypatch, caplog, no_human_shape):
     """D1 chokepoint: even a caller that forgot its own guard resolves instantly at the wait."""
-    from tools import approval_context
-    from tools.approval_context import reset_current_session_key, set_current_session_key
+    from approval import context as approval_context
+    from approval.context import reset_current_session_key, set_current_session_key
     from gateway.session_finite import finite_turn_scope
 
     notified = []
@@ -180,7 +180,7 @@ def test_answerable_gateway_sessions_still_prompt_and_wait(monkeypatch, platform
     ``api_server`` with a registered notifier is the documented answer bridge
     (``approval.request`` → ``POST /v1/runs/{id}/approval``), so it must NOT be chokepointed.
     """
-    from tools.approval_context import reset_current_session_key, set_current_session_key
+    from approval.context import reset_current_session_key, set_current_session_key
 
     notified = []
     for name in ("HERMES_SINGLE_QUERY_SESSION", "HERMES_CRON_SESSION"):
@@ -212,7 +212,7 @@ def test_single_query_mode_governs_the_gates_but_never_the_write_guard(
         tmp_path, monkeypatch, kanban_turn, protected_gate_on, mode):
     """D2 + its security exception: ``approvals.single_query_mode`` auto-approves the gates in
     finite sessions but the protected-instruction gate stays fail-closed in BOTH modes."""
-    from tools import approval_context
+    from approval import context as approval_context
     monkeypatch.setattr(approval_context, "_get_single_query_approval_mode", lambda: mode)
 
     cmd = approval_module.check_all_command_guards("git push --force origin topic", "local")
@@ -230,7 +230,7 @@ def test_single_query_mode_governs_the_gates_but_never_the_write_guard(
 def test_no_human_gate_resolutions_fire_no_prompt_hooks(kanban_turn, monkeypatch):
     """House doctrine (test_approval_plugin_hooks: nobody is waiting, so observers hear nothing):
     a mode-resolved gate is not a prompt. The chokepoint lifecycle is covered separately above."""
-    from tools import approval_context
+    from approval import context as approval_context
     hooks = []
     monkeypatch.setattr(approval_context, "_fire_approval_hook", lambda name, **kw: hooks.append(name))
     approval_module.check_all_command_guards("git push --force origin topic", "local")

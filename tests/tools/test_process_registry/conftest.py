@@ -8,7 +8,7 @@ ambient-gateway leak that fix closed.
 
 import pytest
 
-from tools.process_registry import ProcessRegistry
+from terminal_backends.process_registry import ProcessRegistry
 
 @pytest.fixture()
 def registry(monkeypatch):
@@ -46,7 +46,7 @@ def _hermetic_payload_probe(tmp_path, monkeypatch):
     that sibling lives in the guarded home, so home_io_guard turns the
     probe's tolerated OSError miss into a fatal AssertionError. Pin the
     project root to a tempdir on BOTH ``project_root_str`` bindings: the
-    from-import copy on ``tools.environments.local`` and
+    from-import copy on ``terminal_backends.local`` and
     ``hermes_cli._startup_fast`` itself, which the venv probe re-imports per
     call. The probe then misses as on a neutral checkout, falls through to
     ``which hermes``, and the bin-dir sentinel keeps ambient caches from
@@ -56,7 +56,7 @@ def _hermetic_payload_probe(tmp_path, monkeypatch):
     """
     from hermes_cli import _startup_fast
     import pm.paths as _pm_paths
-    import tools.environments.local as _local_env
+    import terminal_backends.local as _local_env
 
     fake_root = tmp_path / "payload-probe-root"
     fake_root.mkdir()

@@ -14,6 +14,7 @@ from agent.conversation_compression_telemetry import (
 )
 from agent.conversation_compression_store import _capture_authoritative_cooldown_under_lease
 from agent.conversation_compression_checkpoint import _checkpoint_blocked
+from agent.conversation_compression_watermark import held_history_predates_commit
 from agent.conversation_compression_feasibility import lazy_compression_feasibility_check
 logger = logging.getLogger("agent.conversation_compression")
 from agent.conversation_compression.attempt_state import (
@@ -148,13 +149,13 @@ def _route_codex_compaction(
 
 
 def _refresh_main_credential(agent: Any) -> None:
-    """Re-resolve a rotating Anthropic OAuth token so the summary call never carries a revoked one."""
-    if getattr(agent, "api_mode", None) != "anthropic_messages":
-        return
+    """Re-resolve a rotating Anthropic OAuth token, then hand the compressor the agent's live key (#138469)."""
     refresh = getattr(agent, "_try_refresh_anthropic_client_credentials", None)
-    if callable(refresh):
+    if getattr(agent, "api_mode", None) == "anthropic_messages" and callable(refresh):
         with _swallow("pre-compression credential refresh failed: %s"):
             refresh()
+    if callable(adopt := getattr(getattr(agent, "context_compressor", None), "adopt_main_credential", None)):
+        adopt(agent)
 
 
 def _announce_compression_start(
@@ -279,15 +280,15 @@ def compress_context(
     except BaseException:
         lease.release()
         raise
-    if not current:
+    # A rotated parent adopts its live child; a contender queued behind a committed compaction holds pre-commit history (#134239).
+    _adopted = current and _adopt_if_parent_rotated(agent, lease, messages, system_message, attempt=attempt, approx_tokens=approx_tokens)
+    if _adopted:
+        return _adopted
+    if not current or (in_place and held_history_predates_commit(
+            lease.sid, messages, verbatim_tail, persistence=lease.store)):
         _emit_aborted_attempt_telemetry(agent, attempt.started_at, "snapshot_stale", attempt.seed)
         lease.release()
         return messages, _existing_system_prompt(agent, system_message)
-    _adopted = _adopt_if_parent_rotated(
-        agent, lease, messages, system_message, attempt=attempt, approx_tokens=approx_tokens,
-    )
-    if _adopted is not None:
-        return _adopted
 
     # Snapshot durable cooldown only once we own the lease. Runs for force=True
     # too but skips the automatic breaker gate: manual compression retries now.

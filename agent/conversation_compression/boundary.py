@@ -6,7 +6,10 @@ import contextlib
 import logging
 from typing import Any, Callable, Optional
 from agent.auxiliary_client import AuxiliaryExplicitCancellation
-from agent.conversation_compression_scaffolding import _message_text
+from agent.conversation_compression_scaffolding import (
+    _message_text, _strip_stale_todo_snapshot, _strip_stale_todo_snapshot_from_row,
+    _todo_snapshot_is_only_content, close_todo_snapshot, strip_stale_todo_snapshot_from_merge_prefix,
+)
 from agent.conversation_compression_telemetry import _emit_aborted_attempt_telemetry
 from agent.model_metadata import estimate_messages_tokens_rough
 from agent.usage_anchor import set_usage_anchor
@@ -28,8 +31,6 @@ from agent.conversation_compression.guards import (
 )
 from agent.conversation_compression.message_fidelity import (
     _is_real_user_message,
-    _strip_stale_todo_snapshot,
-    _todo_snapshot_is_only_content,
     _replace_message_content,
     _pruned_skill_reload_notice,
     _stamp_scoped_twins,
@@ -154,7 +155,7 @@ def _fold_todo_snapshot(agent: Any, compressed: list) -> None:
             if not isinstance(_todo_message, dict) or _todo_message.get("role") != "user":
                 continue
             _todo_content = _todo_message.get("content")
-            _todo_stripped = _strip_stale_todo_snapshot(_todo_content)
+            _todo_stripped = _strip_stale_todo_snapshot_from_row(_todo_message)
             if _todo_stripped == _todo_content:
                 continue
             if _todo_message.get("_todo_snapshot_synthetic") and _todo_snapshot_is_only_content(
@@ -166,6 +167,7 @@ def _fold_todo_snapshot(agent: Any, compressed: list) -> None:
                     # assistant rows, so use the normal replay repair to keep metadata consistent.
                     agent._repair_message_sequence(compressed)
             else:
+                strip_stale_todo_snapshot_from_merge_prefix(_todo_message)
                 _replace_message_content(_todo_message, _todo_stripped)
                 # No longer todo-only scaffolding; other synthetic flags stay authoritative and
                 # _is_real_user_message() recomputes provenance from content + flags.
@@ -181,6 +183,8 @@ def _fold_todo_snapshot(agent: Any, compressed: list) -> None:
         _reload_notice = _pruned_skill_reload_notice(compressed)
         if _reload_notice:
             todo_snapshot = f"{todo_snapshot}\n\n{_reload_notice}"
+        # Closes the block, so the next strip keeps a user turn merged after it (#137652).
+        todo_snapshot = close_todo_snapshot(todo_snapshot)
         # Fold the snapshot into a trailing REAL user msg (no synthetic user/user pair);
         # strip old snapshots first. Scaffolding tails must not absorb it (provenance).
         # Any snapshot merged at an earlier boundary is stripped first so repeated compactions refresh
@@ -418,7 +422,7 @@ def _publish_rotated_compaction(
                  else agent._session_db.get_session_title(agent.session_id))
     new_session_id = mint_session_id()
     from agent.context_compressor import _DB_PERSISTED_MARKER
-    from tools.approval_yolo import with_session_yolo
+    from approval.yolo import with_session_yolo
     child = dict(
         source=_compression_child_source(agent, old_session_id), model=agent.model,
         model_config=with_session_yolo(agent._session_init_model_config, old_session_id),

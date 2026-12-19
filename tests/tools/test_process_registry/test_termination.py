@@ -7,7 +7,7 @@ import sys
 import pytest
 from unittest.mock import MagicMock, patch
 
-from tools.process_registry import ProcessRegistry
+from terminal_backends.process_registry import ProcessRegistry
 from tests.tools.test_process_registry._helpers import _make_session, _wait_until
 
 def _spawn_python_sleep(seconds: float) -> subprocess.Popen:
@@ -146,7 +146,7 @@ class TestKillProcess:
                 side_effect=reader_wins_during_signal,
             )
             saver = patch(
-                "tools.process_registry.save_completed_result", side_effect=record_save
+                "terminal_backends.process_registry.save_completed_result", side_effect=record_save
             )
             with host_guard, term_patch, saver:
                 result = registry.kill_process(s.id)
@@ -185,7 +185,7 @@ class TestTerminateHostPidWindows:
         here — with a faked ``_IS_WINDOWS`` the argv was asserted against a
         binary that could never have run.
         """
-        from tools import process_registry as pr
+        from terminal_backends import process_registry as pr
 
         captured = {}
 
@@ -208,7 +208,7 @@ class TestTerminateHostPidPosix:
     """POSIX branch gives a managed parent its shutdown window first."""
 
     def test_posix_terminates_parent_before_snapshot_descendants(self, monkeypatch):
-        from tools import process_registry as pr
+        from terminal_backends import process_registry as pr
         import psutil
 
         terminate_order = []
@@ -285,7 +285,7 @@ class TestTerminateHostPidPosix:
             parent.wait()
 
     def test_posix_oserror_falls_back_to_os_kill(self, monkeypatch):
-        from tools import process_registry as pr
+        from terminal_backends import process_registry as pr
         import psutil
 
         def boom(pid):

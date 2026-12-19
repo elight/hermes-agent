@@ -471,8 +471,8 @@ def _empty_requested_mcp_toolsets(job: dict, cfg: dict) -> Optional[str]:
     requested = [str(name) for name in (job.get("enabled_toolsets") or [])]
     if not requested:
         return None
-    from hermes_cli.tools_config import enabled_mcp_server_names
-    from toolsets import resolve_toolset
+    from tools.toolsets import enabled_mcp_server_names
+    from tools.toolsets import resolve_toolset
     from tools.mcp.discovery import mcp_server_reconnecting
     missing = [name for name in requested
                if name in enabled_mcp_server_names(cfg) and not resolve_toolset(name)]
@@ -508,6 +508,29 @@ def _empty_requested_mcp_toolsets(job: dict, cfg: dict) -> Optional[str]:
         "the check re-runs on every dispatch and the job resumes once the server reconnects. "
         "If the name is wrong or belongs to another profile, fix the server or remove it from "
         "the job's toolsets.")
+
+
+def prepare_no_agent_delivery(job: dict, job_id: str) -> None:
+    """Get a no_agent job's delivery ready before its script runs.
+
+    Loads the profile ``.env`` so auto-delivery can resolve ``*_HOME_CHANNEL`` (the agent path's
+    per-run dotenv reload never runs for no_agent jobs; existing values win), then dry-runs the
+    destination resolver the way agent preflight does. That dry run discovers plugins and loads the
+    target-resolution code now, on the tree this process booted on: left for after the script, a
+    run spanning an in-place ``hermes update`` imported it from the new tree and the finished run
+    was recorded as ``delivery_failed`` with an ImportError. Its verdict is ignored: no_agent jobs
+    are not gated by preflight.
+    """
+    try:
+        from hermes_cli.env_loader import load_hermes_dotenv
+
+        load_hermes_dotenv(hermes_home=_sched._get_hermes_home())
+    except Exception:
+        logger.debug("Job '%s': no_agent .env reload failed", job_id, exc_info=True)
+    try:
+        _preflight_check_delivery(job)
+    except Exception:
+        logger.debug("Job '%s': no_agent delivery dry run failed", job_id, exc_info=True)
 
 
 def _preflight_job_config(job: dict, cfg: dict) -> Optional[str]:

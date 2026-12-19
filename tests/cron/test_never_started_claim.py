@@ -253,13 +253,13 @@ def test_gateway_stop_phase_settles_never_started_claims(monkeypatch):
     calls = []
     monkeypatch.setattr("cron.scheduler.settle_inflight_unacked_claims",
                         lambda: calls.append(1) or ["watcher-g"])
-    import tools.process_registry as pr
+    import terminal_backends.process_registry as pr
     monkeypatch.setattr(pr.process_registry, "kill_all", lambda **kw: 0)
-    import tools.async_delegation as ad
+    import agent.subagents.background as ad
     monkeypatch.setattr(ad, "interrupt_all", lambda **kw: 0)
-    import tools.terminal_tool_lifecycle as ttl
+    import terminal_backends.lifecycle as ttl
     monkeypatch.setattr(ttl, "cleanup_all_environments", lambda: None)
-    import tools.browser_session_lifecycle as bsl
+    import browser.session_lifecycle as bsl
     monkeypatch.setattr(bsl, "cleanup_all_browsers", lambda: None)
 
     marked = GatewayShutdownMixin._stop_kill_tool_subprocesses("final-cleanup")

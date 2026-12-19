@@ -10,6 +10,16 @@
     "kind": "bare_which"
   },
   {
+    "path": "agent/environment_probe.py",
+    "symbol": "_build_probe_line",
+    "kind": "bare_which"
+  },
+  {
+    "path": "agent/environment_probe.py",
+    "symbol": "_py_out",
+    "kind": "bare_which"
+  },
+  {
     "path": "agent/lsp/cli.py",
     "symbol": "_backend_warnings",
     "kind": "bare_which"

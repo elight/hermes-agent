@@ -42,7 +42,11 @@ from agent.context_compressor_summary import accepts_keyword_argument
 from agent.context_engine import CompactionProgressText, automatic_compaction_status_message, sanitize_memory_context
 from agent.conversation_compression_codex import _compress_context_via_codex_app_server
 from agent.conversation_compression_deadline import resolve_context_compression_timeouts
-from agent.conversation_compression_scaffolding import _SYNTHETIC_USER_FLAGS, _message_text, is_user_role_scaffolding
+from agent.conversation_compression_scaffolding import (
+    _SYNTHETIC_USER_FLAGS, _message_text, is_user_role_scaffolding,
+    _strip_stale_todo_snapshot, _strip_stale_todo_snapshot_from_row, _todo_snapshot_is_only_content,
+    close_todo_snapshot, strip_stale_todo_snapshot_from_merge_prefix,
+)
 from agent.conversation_compression_telemetry import (
     _emit_aborted_attempt_telemetry, _emit_blocked_attempt_telemetry, _emit_bypassed_attempt_telemetry,
     _emit_compression_attempt_telemetry, _record_committed_attempt_effect, _snapshot_compression_effect_input,
@@ -54,7 +58,7 @@ from agent.session_activity import ActivityProvenance, normalize_activity_proven
 from agent.usage_anchor import set_usage_anchor
 from process_identity import holder_namespace_token
 from session_rules.session_ids import new_session_id as mint_session_id
-from agent.conversation_compression_watermark import held_archive_watermark
+from agent.conversation_compression_watermark import held_archive_watermark, held_history_predates_commit
 from agent.conversation_compression_store import (
     _active_watermark, _capture_authoritative_cooldown_under_lease, _parent_deliberately_ended, _read_conversation,
     _reopen_orphaned_parent, _rollback_durable_cooldown, _session_was_rotated_by_compression,
@@ -190,8 +194,6 @@ from agent.conversation_compression.message_fidelity import (
     _message_contains_busy_steer,
     _extract_steer_text_from_message,
     _compressed_has_busy_steer,
-    _strip_stale_todo_snapshot,
-    _todo_snapshot_is_only_content,
     _replace_message_content,
     _PRUNED_SKILL_RELOAD_NOTICE_HEADER,
     _pruned_skill_reload_notice,

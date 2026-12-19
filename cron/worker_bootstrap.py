@@ -12,8 +12,8 @@ between the gateway's exit and the worker's next import (#122290 review), and it
 
 ``pm.environments.activate_dependencies`` is exactly that boot -- the same call
 ``hermes_bootstrap`` makes for every other entry point -- and it leases the generation it
-selects for the life of the process. ``worker_bootstrap()`` runs it at the top of
-``cron/__init__.py`` (the entry executes the package before any submodule) and does nothing
+selects for the life of the process (one built for another Python is skipped, unleased).
+``worker_bootstrap()`` runs it at the top of ``cron/__init__.py`` (the entry executes the package before any submodule) and does nothing
 unless ``_launch_external_cron_worker`` marked this child: the gateway already booted
 through ``hermes_bootstrap``, and every other importer of the cron package is an interpreter
 that owns its own dependencies. The cron package imports are lazy since t_3adfb2f2, so the

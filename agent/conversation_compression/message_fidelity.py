@@ -96,41 +96,6 @@ def _compressed_has_busy_steer(messages: list) -> bool:
     )
 
 
-def _strip_stale_todo_snapshot(content: Any) -> Any:
-    """Remove a previously merged todo-snapshot block from message content.
-    Snapshots are appended to the trailing user turn, so a surviving header is stale; stripping before
-    re-injection prevents accumulation across boundaries."""
-    from tools.todo_tool import TODO_INJECTION_HEADER
-    if isinstance(content, str):
-        idx = content.find(TODO_INJECTION_HEADER)
-        if idx == -1:
-            return content
-        return content[:idx].rstrip()
-    if isinstance(content, list):
-        cleaned = []
-        for part in content:
-            text = str(part.get("text") or "") if isinstance(part, dict) and part.get("type") == "text" else ""
-            idx = text.find(TODO_INJECTION_HEADER) if text else -1
-            if idx == -1:
-                cleaned.append(part)
-            elif stripped := text[:idx].rstrip():
-                cleaned.append({**part, "text": stripped})
-        return cleaned
-    return content
-
-
-def _todo_snapshot_is_only_content(content: Any, stripped: Any) -> bool:
-    """Return whether stripping the snapshot leaves no structured content.
-    Text snapshots trail a string; structured ones occupy their own text part, so only an empty remainder
-    proves the row was scaffolding alone. Text extraction is deliberately not used: image, audio and other
-    non-text parts must survive."""
-    if isinstance(content, str) and isinstance(stripped, str):
-        return not stripped.strip()
-    if isinstance(content, list) and isinstance(stripped, list):
-        return not stripped
-    return False
-
-
 def _replace_message_content(message: dict, content: Any) -> None:
     """Rewrite message content without allowing an old API sidecar to replay."""
     from session_rules.turns import drop_stale_api_content
