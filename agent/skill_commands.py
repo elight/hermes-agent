@@ -834,6 +834,14 @@ def reload_skills() -> dict[str, Any]:
     from tools.skills_tool import clear_skills_cache
     clear_skills_cache()  # the scan reads the shared catalog; an explicit reload must not hit its TTL
     invalidate_plugin_skill_commands()
+    # The published slash-command catalog caches whole built responses per scope; an in-place
+    # SKILL.md edit moves no mtime the response cache's stat signals can see, so the explicit
+    # reload clears those entries too (t_65026a17).
+    try:
+        from tui_gateway.command_discovery import invalidate_command_catalog_cache
+        invalidate_command_catalog_cache()
+    except ImportError:
+        pass
     new_commands = scan_skill_commands()
     effective_commands = _merge_interactive_skill_commands(new_commands, get_plugin_skill_commands())
     after = command_snapshot(effective_commands)
