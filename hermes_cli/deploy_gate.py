@@ -1,6 +1,7 @@
 # house: t_c5701324 — pre-merge deploy gate: no go verdict / no green CI at head = no merge
 # house: t_7c616cfd — no-CI repos satisfy the CI leg only by reviewer attestation at head, never by silence
 # house: t_35134d0b — verdict signers include the card's recorded reviewer, never the card's own actor (Evan 2026-12-14: ops reviews changelog cards)
+# house: t_35f5c36c — no-CI repos: drift leg proves the merge product (git merge-tree) instead of demanding main never moved (Evan ruling 2026-12-18 on t_0b3e437c)
 """Pre-merge gate for the deployer seat (card t_c5701324, docs/ops/deploy-runbook.md).
 
 The board hand-off (reviewer posts ``[<profile>] VERDICT: go`` then reassigns the card to
@@ -47,6 +48,18 @@ this command, which refuses — in writing, with evidence — unless all four ho
    means main moved since review and the merge would ship a product nobody reviewed — refuse
    with ``[gate] main drifted <base>..<tip> since review`` (card t_a4978d29, receipts
    hermes-reconciler#27 and ops-scripts#23). Pure ancestry, no overlap heuristic.
+   EXCEPTION (Evan's ruling 2026-12-18, card t_0b3e437c; implementation t_35f5c36c): for a
+   repo on ``kanban.pr_hold.no_ci_repos`` — where per-PR CI never runs and rule 2 is already
+   the reviewer attestation pinned to the exact head sha — a drifted base is PROVEN, not
+   presumed, instead of refused outright. ``git merge-tree`` computes the real merge product
+   (no working tree is touched); the merge passes only when all three hold: (a) it merges
+   with no conflicts; (b) the change the product lands versus the fresh base tip covers
+   EXACTLY the reviewed PR's own files — if new main commits touch a file the PR also
+   touches, refuse and force a re-fold, same as the ancestry rule; (c) those files in the
+   product are byte-for-byte the blobs of the attested head the reviewer signed off on.
+   A CI repo keeps the ancestry rule byte-for-byte; the no-CI list resolves through the
+   same ``pr_pipeline.is_no_ci_repo`` seam the CI leg uses, so the drift leg routes
+   identically from any HERMES_HOME (see t_92a20bb1's base-home reader).
 
 Usage (any machine that can reach GitHub and the board's sqlite file)::
 
@@ -151,17 +164,46 @@ _NOT_GO_REASON = "the card's latest verdict is {verdict!r}, not go: the reviewer
 
 
 @dataclass(frozen=True)
+class MergeProductVerdict:
+    """One merge-product proof answer (card t_35f5c36c, Evan's ruling on t_0b3e437c).
+
+    File lists are sorted tuples of repo-relative paths. ``clean`` is git's own
+    three-way answer from ``merge-tree --write-tree``; ``product_tree`` is the oid of
+    the tree that merge wrote — the exact tree a merge would ship. ``pr_files`` are
+    the files the reviewed PR changes versus the reviewed base; ``main_moved_files``
+    the files the new main commits change over that same base; ``landed_files`` what
+    the product tree changes versus the fresh base tip; ``mismatched_files`` the
+    PR-owned paths whose object differs between the reviewed head and the product
+    tree (the byte-for-byte leg). ``conflict_detail`` quotes merge-tree's own report
+    when ``clean`` is False. Built by ``MainDriftProbe._merge_product``; tests pass a
+    stand-in.
+    """
+
+    clean: bool = True
+    product_tree: str = ""
+    conflict_detail: str = ""
+    pr_files: tuple[str, ...] = ()
+    main_moved_files: tuple[str, ...] = ()
+    landed_files: tuple[str, ...] = ()
+    mismatched_files: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class DriftVerdict:
     """One main-drift probe answer.
 
     ``main_tip`` is the freshly fetched tip of the PR's base branch;
     ``reviewed_base`` is ``merge-base(main_tip, pr_head)`` — the last main content the
     branch already contains, i.e. the base the reviewed bytes were reviewed against.
+    ``merge`` is the merge-product proof, present exactly when the caller asked for it
+    (``probe(merge_product=True)``) AND the ancestry leg did not already pass — a
+    drifted no-CI merge is decided by that proof, never by the bare non-ancestry fact.
     """
 
     ancestor: bool
     main_tip: str
     reviewed_base: str
+    merge: MergeProductVerdict | None = None
 
 
 # house: t_a4978d29 — merge-time main-drift probe: refuse to merge a base+head product
@@ -183,12 +225,17 @@ class MainDriftProbe:
         self._dir = repo_dir
         self._run = run
 
-    def probe(self, *, repo: str, pr_number: int, base_ref: str, head: str) -> DriftVerdict:
+    def probe(self, *, repo: str, pr_number: int, base_ref: str, head: str,
+              merge_product: bool = False) -> DriftVerdict:
         """Is the freshly fetched ``origin/<base_ref>`` tip an ancestor of ``head``?
 
         ``head`` is the sha GitHub just reported; if ``refs/pull/<n>/head`` disagrees,
         the branch moved mid-run and no read-based verdict about the reviewed head holds
         — that is ``PipelineError`` (cannot decide, rerun), never a guess.
+        ``merge_product=True`` additionally answers the merge-product question (card
+        t_35f5c36c) whenever the ancestry leg did NOT pass — the drifted no-CI merge is
+        decided by that proof. An ancestor already equals the reviewed bytes, so the
+        proof is not computed and the evidence stays byte-identical to the ancestry leg.
         """
         if not base_ref or not _BASE_REF_OK.match(base_ref) or ".." in base_ref:
             raise pr_pipeline.PipelineError(
@@ -222,9 +269,81 @@ class MainDriftProbe:
                 f"merge-base of {main_tip[:10]} and {fetched_head[:10]} answered "
                 f"{reviewed_base!r}: unrelated histories cannot be merge-gated"
             )
+        merge: MergeProductVerdict | None = None
+        if merge_product and ancestor.returncode != 0:
+            merge = self._merge_product(main_tip=main_tip, reviewed_base=reviewed_base,
+                                        reviewed_head=fetched_head)
         return DriftVerdict(
-            ancestor=ancestor.returncode == 0, main_tip=main_tip, reviewed_base=reviewed_base
+            ancestor=ancestor.returncode == 0, main_tip=main_tip,
+            reviewed_base=reviewed_base, merge=merge,
         )
+
+    def _merge_product(self, *, main_tip: str, reviewed_base: str,
+                       reviewed_head: str) -> MergeProductVerdict:
+        """What merging the reviewed head onto the fresh base tip would actually land
+        (card t_35f5c36c, Evan's ruling on t_0b3e437c). ``git merge-tree --write-tree``
+        performs the real three-way merge in the object store: no working tree and no
+        index are touched; the only writes are the resulting unreachable tree objects,
+        which gc reclaims. The facts gathered here feed the pure pass/refuse decision
+        in :func:`_no_ci_merge_product_verdict`; any git that cannot answer raises
+        ``PipelineError`` (undecided), never a guessed pass. A git too old for
+        ``--write-tree`` exits non-zero here and lands on undecided — a proof that
+        cannot run gates nothing, same doctrine as the fetch leg.
+        """
+        proc = self._git("merge-tree", "--write-tree", main_tip, reviewed_head,
+                         ok_rc=(0, 1))
+        head_, _, rest = proc.stdout.partition("\n")
+        tree = head_.strip()
+        if not _HEAD_SHA_OK.match(tree):
+            raise pr_pipeline.PipelineError(
+                f"git merge-tree --write-tree answered {tree!r} where the product tree "
+                f"oid belongs: cannot prove the merge product for {main_tip[:10]} x "
+                f"{reviewed_head[:10]} — rerun the gate"
+            )
+        pr_files = self._name_only_paths(reviewed_base, reviewed_head)
+        return MergeProductVerdict(
+            clean=proc.returncode == 0,
+            product_tree=tree,
+            conflict_detail=rest.strip()[:300],
+            pr_files=pr_files,
+            main_moved_files=self._name_only_paths(reviewed_base, main_tip),
+            landed_files=self._name_only_paths(main_tip, tree),
+            mismatched_files=self._blob_mismatches(reviewed_head, tree, pr_files),
+        )
+
+    def _name_only_paths(self, base: str, tip: str) -> tuple[str, ...]:
+        """Repo-relative paths the diff between two revs touches. ``-z`` keeps any
+        path byte-exact (no quoting to undo); ``--no-renames`` reports a rename as
+        delete+add so a rename on main still appears under its OLD path — otherwise
+        the overlap check could miss main touching a file the PR also edits."""
+        proc = self._git("diff", "--name-only", "-z", "--no-renames", base, tip)
+        return tuple(sorted(p for p in proc.stdout.split("\0") if p))
+
+    def _blob_mismatches(self, reviewed_head: str, product_tree: str,
+                         paths: tuple[str, ...]) -> tuple[str, ...]:
+        """Paths whose object differs between the reviewed head and the product tree —
+        the byte-for-byte leg, read as one ``ls-tree`` per side rather than one rev-parse
+        per file. A path absent on both sides (the PR deleted it and main never touched
+        it) matches; anything else is drift inside the reviewed scope."""
+        if not paths:
+            return ()
+        at_head = self._ls_tree_paths(reviewed_head, paths)
+        at_product = self._ls_tree_paths(product_tree, paths)
+        return tuple(sorted(p for p in paths if at_head.get(p) != at_product.get(p)))
+
+    def _ls_tree_paths(self, rev: str, paths: tuple[str, ...]) -> dict[str, str]:
+        """``path -> "<type> <oid>"`` for the listed paths inside ``rev`` (blob for
+        files, commit for gitlinks — either identity change counts as a difference).
+        ``:(literal)`` pathspecs keep odd filenames out of glob semantics."""
+        proc = self._git("-c", "core.quotePath=false", "ls-tree", "-r", rev, "--",
+                         *(f":(literal){p}" for p in paths))
+        found: dict[str, str] = {}
+        for line in proc.stdout.splitlines():
+            meta, sep, path = line.partition("\t")
+            bits = meta.split(" ")
+            if sep and path and len(bits) == 3:
+                found[path] = f"{bits[1]} {bits[2]}"
+        return found
 
     def _assert_checkout_of(self, repo: str) -> None:
         """The probe must run over a clone of the PR's repo — the wrong origin would
@@ -426,7 +545,10 @@ def evaluate(
     silently skips the drift probe would be the hole this closed. ``no_ci``
     marks the repo as listed in ``kanban.pr_hold.no_ci_repos`` (t_7c616cfd):
     the CI leg is then satisfied ONLY by a reviewer attestation at head, never
-    by the silence that replaced CI. ``extra_profiles`` adds signer profiles to
+    by the silence that replaced CI, and the drift leg proves the merge product
+    on a drifted base instead of refusing it outright (t_35f5c36c, Evan's ruling
+    on t_0b3e437c; every refusal cites card t_0b3e437c). ``extra_profiles`` adds
+    signer profiles to
     the verdict lane beside ``profile`` — main() fills it with the card's recorded
     reviewer once it clears the admissibility guard, and ``signer_notes`` carries
     that guard's rejection lines when it did not (card t_35134d0b); empty
@@ -497,7 +619,8 @@ def evaluate(
                 + " — Evan's standing rule: never merge without green CI on the final head"
             )
 
-    _check_main_drift(report, pr=pr, repo=repo, pr_number=pr_number, probe=drift)
+    _check_main_drift(report, pr=pr, repo=repo, pr_number=pr_number, probe=drift,
+                      no_ci=no_ci)
     if report.undecided:
         return report
 
@@ -506,18 +629,22 @@ def evaluate(
 
 
 def _check_main_drift(report: Report, *, pr: dict, repo: str, pr_number: int,
-                      probe: Any) -> None:
+                      probe: Any, no_ci: bool = False) -> None:
     """Append the merge-time main-drift verdict (rule 4; card t_a4978d29).
 
-    Fresh ancestry of the fetched base tip to the PR head is the only pass condition:
-    only then does GitHub's merge product equal the reviewed bytes. A probe that cannot
-    answer marks the report undecided — the caller returns early — because a drift check
-    that skips on trouble gates nothing, exactly the doctrine this whole gate exists.
+    Fresh ancestry of the fetched base tip to the PR head is the pass condition on a
+    CI repo: only then does GitHub's merge product equal the reviewed bytes. On a repo
+    from ``kanban.pr_hold.no_ci_repos`` a drifted base goes to the merge-product proof
+    instead of an outright refusal (Evan's ruling 2026-12-18 on t_0b3e437c; see
+    :func:`_no_ci_merge_product_verdict`). A probe that cannot answer marks the report
+    undecided — the caller returns early — because a drift check that skips on trouble
+    gates nothing, exactly the doctrine this whole gate exists.
     """
     base_ref = str((pr.get("base") or {}).get("ref") or "")
     head = str((pr.get("head") or {}).get("sha") or "")
     try:
-        verdict = probe.probe(repo=repo, pr_number=pr_number, base_ref=base_ref, head=head)
+        verdict = probe.probe(repo=repo, pr_number=pr_number, base_ref=base_ref,
+                              head=head, merge_product=no_ci)
     except pr_pipeline.PipelineError as exc:
         report.undecided = True
         report.reasons.append(f"cannot probe main drift for {repo}#{pr_number}: {exc}")
@@ -531,13 +658,93 @@ def _check_main_drift(report: Report, *, pr: dict, repo: str, pr_number: int,
     report.evidence.append(
         f"main drifted {verdict.reviewed_base}..{verdict.main_tip} since review"
     )
-    report.reasons.append(
-        f"origin/{base_ref} moved {verdict.reviewed_base}..{verdict.main_tip} past the "
-        f"reviewed base, so the merge product is a base+head re-merge nobody reviewed "
-        f"(receipts: hermes-reconciler#27, ops-scripts#23): fold current origin/"
-        f"{base_ref} into the branch, get CI green at the new head, and get a fresh "
-        f"review — pure ancestry, an overlap between the ranges never rescues a stale base"
-    )
+    if not no_ci:
+        report.reasons.append(
+            f"origin/{base_ref} moved {verdict.reviewed_base}..{verdict.main_tip} past the "
+            f"reviewed base, so the merge product is a base+head re-merge nobody reviewed "
+            f"(receipts: hermes-reconciler#27, ops-scripts#23): fold current origin/"
+            f"{base_ref} into the branch, get CI green at the new head, and get a fresh "
+            f"review — pure ancestry, an overlap between the ranges never rescues a stale base"
+        )
+        return
+    merge = verdict.merge
+    if merge is None:
+        report.undecided = True
+        report.reasons.append(
+            f"cannot prove the merge product for {repo}#{pr_number}: the drift probe "
+            f"returned no merge-product verdict for a drifted no-CI base — fail closed, "
+            f"rerun the gate (card t_0b3e437c)"
+        )
+        return
+    evidence, reasons = _no_ci_merge_product_verdict(
+        merge, base_ref=base_ref, head=head, main_tip=verdict.main_tip,
+        reviewed_base=verdict.reviewed_base)
+    report.evidence.extend(evidence)
+    report.reasons.extend(reasons)
+
+
+# house: t_35f5c36c — the drifted-base decision on no-CI repos (ledger:
+# .upstream/divergence.yaml): prove the merge product, never presume the merge product
+def _no_ci_merge_product_verdict(merge: MergeProductVerdict, *, base_ref: str, head: str,
+                                 main_tip: str, reviewed_base: str,
+                                 ) -> tuple[list[str], list[str]]:
+    """The drifted-base decision on a ``kanban.pr_hold.no_ci_repos`` repo
+    (``(evidence, reasons)``, card t_35f5c36c carrying out Evan's 2026-12-18 ruling
+    on t_0b3e437c).
+
+    Four facts must all hold for the merge to ship what was reviewed: git merges the
+    head onto the fresh base tip cleanly; no new main commit touches a file the PR
+    owns (overlap still forces the fold + fresh review — the re-fold rule is NOT
+    relaxed); versus the fresh tip the product changes exactly the PR's file set; and
+    every landed object equals the attested head's object byte-for-byte. The CI leg of
+    this gate already pins WHICH bytes the reviewer approved (attestation naming the
+    head sha); this leg proves nothing else rides into the merge. All four hold: one
+    evidence line, no reason. Any fails: reasons cite the exact files and the remedy.
+    Every refusal names card t_0b3e437c so ops can trace the rule to its ruling.
+    """
+    overlap = sorted(set(merge.pr_files) & set(merge.main_moved_files))
+    unexpected = sorted(set(merge.landed_files) - set(merge.pr_files))
+    missing = sorted(set(merge.pr_files) - set(merge.landed_files))
+    reasons: list[str] = []
+    if not merge.clean:
+        reasons.append(
+            f"the reviewed head {head[:10]} does not merge cleanly into origin/"
+            f"{base_ref} tip {main_tip[:10]}: git merge-tree reports conflicts "
+            f"({merge.conflict_detail or 'no detail'}): fold current origin/{base_ref} "
+            f"into the branch, resolve, and get a fresh review — a hand-resolved "
+            f"product is bytes nobody reviewed (card t_0b3e437c)"
+        )
+    if overlap:
+        reasons.append(
+            f"origin/{base_ref} moved {reviewed_base}..{main_tip} and the new main "
+            f"commits touch PR-owned files ({', '.join(overlap)}): the no-CI merge-"
+            f"product exemption covers only drift that cannot alter the PR's files — "
+            f"fold current origin/{base_ref} into the branch and get a fresh review "
+            f"(card t_0b3e437c)"
+        )
+    if unexpected or missing:
+        reasons.append(
+            f"the merge product of {main_tip[:10]} x {head[:10]} does not land exactly "
+            f"the reviewed PR's files (unexpected: {', '.join(unexpected) or 'none'}; "
+            f"absent: {', '.join(missing) or 'none'}): what GitHub would merge is not "
+            f"what the reviewer signed off on — refuse (card t_0b3e437c)"
+        )
+    if merge.mismatched_files:
+        reasons.append(
+            f"the merge product does not carry the reviewed bytes for "
+            f"{', '.join(merge.mismatched_files)}: landed objects differ from reviewed "
+            f"head {head[:10]} — refuse (card t_0b3e437c)"
+        )
+    if reasons:
+        return [], reasons
+    return ([
+        f"no-CI merge-product proof: git merge-tree {main_tip[:10]} x {head[:10]} "
+        f"merges clean (product tree {merge.product_tree[:10]}); versus the origin/"
+        f"{base_ref} tip the product lands exactly the {len(merge.pr_files)} reviewed "
+        f"file(s), every landed object byte-identical to head {head[:10]} — main moved "
+        f"{reviewed_base}..{main_tip} with zero overlap onto the PR's files, so the "
+        f"reviewed PR on current main is what ships (card t_0b3e437c)"
+    ], [])
 
 
 def _finalize(report: Report) -> Report:
@@ -697,7 +904,9 @@ def main(argv: list[str] | None = None, *, gh: Any = None,
                     "(or, for a repo on kanban.pr_hold.no_ci_repos, the reviewer "
                     "attestation at head), the PR body carries a concrete ## Rollback "
                     "plan, and origin's base branch is still an ancestor of the PR head "
-                    "(no unreviewed merge product).",
+                    "(or, on a kanban.pr_hold.no_ci_repos repo, the drifted base's merge "
+                    "product is proven clean, file-exact, and byte-identical to the "
+                    "reviewed head — card t_0b3e437c).",
     )
     parser.add_argument("--repo", help="owner/name (default: resolve from CI env or origin)")
     parser.add_argument("--pr", type=int, required=True, help="pull request number to merge")
