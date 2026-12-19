@@ -96,7 +96,12 @@ class FakeGitHub:
 
 
 class FakeDrift:
-    """``MainDriftProbe`` stand-in: a canned ``DriftVerdict``, or PipelineError."""
+    """``MainDriftProbe`` stand-in: a canned ``DriftVerdict``, or PipelineError.
+
+    Accepts (and ignores) ``merge_product`` — the merge-product proof has its own
+    stand-ins in tests/hermes_cli/test_deploy_gate_merge_product.py; this seam stays
+    the verdict/ancestry lane only.
+    """
 
     def __init__(self, *, verdict=None, boom=None):
         self._verdict = verdict if verdict is not None else deploy_gate.DriftVerdict(
@@ -104,7 +109,7 @@ class FakeDrift:
         self._boom = boom
         self.calls = []
 
-    def probe(self, *, repo, pr_number, base_ref, head):
+    def probe(self, *, repo, pr_number, base_ref, head, merge_product=False):
         self.calls.append({"repo": repo, "pr_number": pr_number,
                            "base_ref": base_ref, "head": head})
         if self._boom:

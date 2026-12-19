@@ -286,3 +286,8 @@ entries:
     intent: verdict signers = decider-seat default PLUS the card's recorded reviewer; decider-only signing stalled ops-reviewed cards (t_5f739470 ~15 h)
     area: deploy-gates
     date: 2026-12-18
+  - path: hermes_cli/deploy_gate.py
+    card: t_35f5c36c
+    intent: drifted base on no_ci_repos repos proves the merge product (merge-tree clean + file-exact landing + byte-identical to attested head) instead of refusing on any main movement; CI repos keep the ancestry leg byte-identical (Evan ruling on t_0b3e437c)
+    area: deploy-gates
+    date: 2026-12-19
