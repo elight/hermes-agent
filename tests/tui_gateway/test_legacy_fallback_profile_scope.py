@@ -54,3 +54,25 @@ def test_profile_bound_ticket_reads_only_its_own_profile(homes, monkeypatch):
     assert call(launch, 'session.most_recent')['result']['session_id'] == 'launch-sid'
     assert {row['id'] for row in call(launch, 'session.active_list')['result']['sessions']} == {
         'live-launch', 'live-bee'}
+
+
+def test_own_profile_read_active_list_hides_internal_sources(homes, monkeypatch):
+    """The ticket-scoped ``session.active_list`` arm applies the same INTERNAL_LISTING_SOURCES
+    deny-list as the direct handler: a kanban/tool/oneshot row bound to the ticket's own home is
+    hidden (its id resolves in no store and only fed the companion's 404 sweep), the home's chat
+    row still reads."""
+    from gateway.runtime_bootstrap import _PURPOSE_CAPABILITIES
+    from tui_gateway.ws_legacy_fallback import dispatch_legacy
+    server, _launch, bee = homes
+    for sid, source in (('live-bee-chat', 'tui'), ('live-bee-kanban', 'kanban'),
+                        ('live-bee-tool', 'tool'), ('live-bee-oneshot', 'oneshot')):
+        monkeypatch.setitem(server._sessions, sid, {
+            'session_key': sid, 'history': [], 'history_lock': threading.Lock(),
+            'profile_home': str(bee), 'source': source, 'created_at': 1, 'last_active': 1})
+    actor = types.SimpleNamespace(capabilities=frozenset(_PURPOSE_CAPABILITIES['interactive']),
+                                  profile_id=str(bee))
+    transport = types.SimpleNamespace(write=lambda frame: True)
+    reply = dispatch_legacy(server, {'jsonrpc': '2.0', 'id': 1, 'method': 'session.active_list',
+                                     'params': {}}, transport, actor)
+    assert reply is not None and 'result' in reply  # the arm answers inline, never through the transport
+    assert [row['id'] for row in reply['result']['sessions']] == ['live-bee-chat']

@@ -17537,6 +17537,36 @@ def test_session_active_list_excludes_finalized_sessions(monkeypatch):
     assert [row["id"] for row in session_rows] == ["sid-live"]
 
 
+def test_session_active_list_excludes_internal_sources(monkeypatch):
+    """The legacy serve list hides the internal population the authority hides (t_da1b711f).
+
+    ``compute_host`` registers gateway-delegated compute sessions into ``_sessions`` with their
+    source stamped (kanban workers, tool integrations, one-shot runs). Their ids are kept in no
+    profile store, so publishing them on ``session.active_list`` handed the Vory companion ids to
+    re-probe across every store forever (the ``GET /api/sessions/{id}`` 404 sweep). Chat rows —
+    tagged or untagged — must keep appearing; normalization matches ``_denied_source``."""
+    previous_sessions = dict(server._sessions)
+    server._sessions.clear()
+    monkeypatch.setattr(server, "_get_db", lambda: None)
+    for sid, source in (("sid-kanban", "kanban"), ("sid-tool", " Tool "), ("sid-oneshot", "oneshot"),
+                        ("sid-chat", "tui"), ("sid-untagged", None)):
+        session = _session(agent=types.SimpleNamespace(model="model-x"), history=[],
+                           created_at=1.0, last_active=2.0)
+        session.update({"session_key": "lookup-" + sid})
+        if source is not None:
+            session["source"] = source
+        server._sessions[sid] = session
+    try:
+        resp = server.handle_request(
+            {"id": "1", "method": "session.active_list", "params": {}}
+        )
+    finally:
+        server._sessions.clear()
+        server._sessions.update(previous_sessions)
+
+    assert [row["id"] for row in resp["result"]["sessions"]] == ["sid-chat", "sid-untagged"]
+
+
 def test_session_activate_returns_inflight_stream_before_completion(monkeypatch):
     """Switching into a still-running live session must hydrate partial output.
 
