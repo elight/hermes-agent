@@ -548,7 +548,8 @@ class TestSpillover:
         import tools.tool_result_storage as trs
 
         monkeypatch.setattr(hermes_cli.config, "load_config_readonly", dict)
-        assert trs._spillover_retention_hours() == 90 * 24
+        # A bare config reads the fleet default (30 d, the config_defaults sessions.retention_days).
+        assert trs._spillover_retention_hours() == 30 * 24
 
         def _boom():
             raise RuntimeError("config unreadable")
