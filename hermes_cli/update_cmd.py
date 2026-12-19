@@ -1511,14 +1511,18 @@ def _resolve_update_options(args, gateway_mode: bool) -> _UpdateOptions:
     # by its own restart. The pending-restart marker is kept for catch-up.
     no_gateway_restart = bool(getattr(args, "no_gateway_restart", False))
 
-    # Interactive terminals always stash-and-ask; only non-interactive updates consult
-    # updates.non_interactive_local_changes (refuse | stash | discard). The default REFUSES: a
-    # dirty install checkout is a hot-patch that belongs in the clone that is the source of
-    # truth for the repo, and the old autostash hid it by ferrying it onto the new build. An
+    # Someone reachable gets asked: a terminal asks on the terminal, and --gateway asks through
+    # the gateway (the /update chat command spawns this mode and forwards prompts to the human
+    # who ran it, t_b28d7cd5). Only updates with nobody to ask -- no TTY and no gateway prompt
+    # (cron, desktop, agent launches) or an explicit --yes -- consult
+    # updates.non_interactive_local_changes (refuse | stash | discard). The default REFUSES
+    # because the old autostash HID a dirty install checkout's hot-patch by ferrying it onto
+    # the new build; that reasoning is about hiding, not moving. A gateway prompt is the opposite
+    # of hiding, and the stash path parks every edit in a named, printed stash either way. An
     # explicit --keep-stash is consent to the stash path and outranks the policy.
     discard_local_changes = False
     refuse_local_changes = False
-    if gateway_mode or assume_yes or not (sys.stdin.isatty() and sys.stdout.isatty()):
+    if assume_yes or (not gateway_mode and not (sys.stdin.isatty() and sys.stdout.isatty())):
         # A config read failure must never change the safe default: refuse stands unless
         # the config explicitly chose stash or discard.
         _mode = "refuse"
