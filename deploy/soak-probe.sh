@@ -6,7 +6,10 @@
 # copy in ~/.hermes/bin/, refreshed on every deploy). Prints
 # exactly ONE line:
 #
-#   soak: idle                       no SOAK.json — nothing pinned, exit 0
+#   soak: idle idle_days=N           no SOAK.json — nothing pinned, exit 0
+#                                   (N = idle probes already in SOAK.log
+#                                   since the last PASS/FAIL; idle is logged
+#                                   too — an unpinned slot stays visible)
 #   soak: PASS ref=... kind=... ...  every check held
 #   soak: FAIL ref=... ... reasons=[...]   exit 1 (the cron entry books a
 #                                          failed run; SOAK.log carries the
@@ -49,7 +52,20 @@ export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNT
 
 NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
-[ -f "$SOAK_FILE" ] || { echo "soak: idle"; exit 0; }
+# Idle is a verdict too: it joins SOAK.log with the same UTC stamp as
+# PASS/FAIL (no silent gap in the audit trail) and carries the consecutive
+# idle count so an unpinned slot is visible in one glance. The count is the
+# run of idle lines already at the tail of SOAK.log - each probe appends
+# exactly one line, so that run is the number of idle probes since the last
+# PASS/FAIL. SOAK.json stays untouched: a deploy owns that file.
+[ -f "$SOAK_FILE" ] || {
+  IDLE_DAYS="$(awk '/soak: idle/{n++; next} {n=0} END{print n+0}' "$SOAK_LOG" 2>/dev/null)"
+  [ -n "$IDLE_DAYS" ] || IDLE_DAYS=0
+  LINE="soak: idle idle_days=$IDLE_DAYS"
+  echo "$LINE"
+  printf '%s %s\n' "$NOW" "$LINE" >> "$SOAK_LOG" || true
+  exit 0
+}
 
 for tool in jq git curl systemctl journalctl; do
   command -v "$tool" >/dev/null || { echo "$NOW soak: FAIL reasons=[missing tool: $tool]" | tee -a "$SOAK_LOG" >&2; exit 1; }
