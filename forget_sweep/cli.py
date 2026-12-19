@@ -19,6 +19,7 @@ from forget_sweep.proof import (
     ProofReport,
     STATUS_GONE,
     STATUS_SKIPPED,
+    STATUS_UNVERIFIED,
     StoreResult,
     byte_grep,
     unreadable_paths,
@@ -229,24 +230,35 @@ def _byte_gate(
     skipped: bool,
     label_note: str = "",
 ) -> None:
-    """Raw-byte absence gate over a store's files: SQL-clean + bytes-clean or not gone."""
+    """Raw-byte absence gate over a store's files: SQL-clean + bytes-clean or not gone.
+
+    Vacuity guard (t_38e5e21d): zero readable files proves NOTHING. A wrong pgdata
+    path once printed BYTES=clean over "0 PGDATA files". Nothing-to-read reports as
+    not-run + UNVERIFIED — mirroring store_files' "root missing (not swept)" policy —
+    and never as a clean.
+    """
     if skipped:
         return
     existing = [f for f in files if Path(f).exists()]
-    unreadable = unreadable_paths(existing)
-    hits = byte_grep(existing, matcher.terms[0])
-    for extra in matcher.terms[1:]:
-        hits.extend(byte_grep(existing, extra))
-    # WAL/side files legitimately absent after checkpoint — missing is not unreadable.
-    result.byte_absence = not hits and not unreadable
-    if hits:
-        result.unverified.append(f"raw-byte gate: {len(hits)} hit(s): {hits[:5]}")
-    if unreadable:
-        result.unverified.append(f"raw-byte gate: unreadable {unreadable}")
-    if label_note:
-        result.notes.append(f"byte-gate scope: {label_note}, {len(existing)} files")
+    scope = f" ({label_note})" if label_note else ""
+    if not existing:
+        result.unverified.append(f"raw-byte gate: no files to read{scope} (not swept)")
+        result.notes.append(f"byte-gate scope: 0 files{scope}")
+    else:
+        unreadable = unreadable_paths(existing)
+        hits = byte_grep(existing, matcher.terms[0])
+        for extra in matcher.terms[1:]:
+            hits.extend(byte_grep(existing, extra))
+        # WAL/side files legitimately absent after checkpoint — missing is not unreadable.
+        result.byte_absence = not hits and not unreadable
+        if hits:
+            result.unverified.append(f"raw-byte gate: {len(hits)} hit(s): {hits[:5]}")
+        if unreadable:
+            result.unverified.append(f"raw-byte gate: unreadable {unreadable}")
+        if label_note:
+            result.notes.append(f"byte-gate scope: {label_note}, {len(existing)} files")
     if result.status == STATUS_GONE and not result.byte_absence:
-        result.status = "unverified"
+        result.status = STATUS_UNVERIFIED
 
 
 def _run_curator_check(args: argparse.Namespace) -> int:

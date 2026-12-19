@@ -101,15 +101,25 @@ def _user_tables(conn: sqlite3.Connection) -> list[str]:
     ]
 
 
-def _like_params(matcher: TermMatcher) -> tuple[str, list[str]]:
-    # LIKE with ESCAPE so %, _ in a term stay literal; LIKE is case-insensitive for
-    # ASCII which matches the decoded-text matcher's case-insensitive policy.
-    clauses, params = [], []
+def _escaped_patterns(matcher: TermMatcher) -> list[str]:
+    """One LIKE pattern per term: %, _ and \\ escaped so they stay literal
+    (paired with the ESCAPE clause below). LIKE is case-insensitive for ASCII
+    which matches the decoded-text matcher's case-insensitive policy."""
+    patterns = []
     for term in matcher.terms:
         esc = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        clauses.append("LIKE ? ESCAPE '\\'")
-        params.append(f"%{esc}%")
-    return " OR ".join(clauses), params
+        patterns.append(f"%{esc}%")
+    return patterns
+
+
+def _like_group(column: str, patterns: list[str]) -> str:
+    """One parenthesised OR group pairing *column* with EVERY term.
+
+    The column must repeat inside every LIKE: a shared ``"col" LIKE ? OR LIKE ?``
+    is an SQLite syntax error from the second term on (t_38e5e21d — ``--alias``
+    died with ``near "?": syntax error`` on every SQLite store).
+    Bind order: the group's placeholders are satisfied by ``patterns`` in order."""
+    return "(" + " OR ".join(f'"{column}" LIKE ? ESCAPE \'\\\'' for _ in patterns) + ")"
 
 
 def scan_hits(
@@ -121,10 +131,10 @@ def scan_hits(
         cols = _text_columns(conn, table)
         if not cols:
             continue
-        where, params = _like_params(matcher)
-        clause = " OR ".join(f'"{c}" {where}' for c in cols)
+        patterns = _escaped_patterns(matcher)
+        clause = " OR ".join(_like_group(c, patterns) for c in cols)
         out[table] = conn.execute(
-            f'SELECT COUNT(*) FROM "{table}" WHERE {clause}', params * len(cols)
+            f'SELECT COUNT(*) FROM "{table}" WHERE {clause}', patterns * len(cols)
         ).fetchone()[0]
     return out
 
@@ -153,10 +163,10 @@ def sweep_sqlite(
             cols = _text_columns(conn, table)
             if not cols:
                 continue
-            where, params = _like_params(matcher)
-            clause = " OR ".join(f'"{c}" {where}' for c in cols)
+            patterns = _escaped_patterns(matcher)
+            clause = " OR ".join(_like_group(c, patterns) for c in cols)
             cur = conn.execute(
-                f'DELETE FROM "{table}" WHERE {clause}', params * len(cols)
+                f'DELETE FROM "{table}" WHERE {clause}', patterns * len(cols)
             )
             outcome.scanned_tables.append(table)
             if cur.rowcount:
