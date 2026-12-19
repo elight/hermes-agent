@@ -2194,6 +2194,16 @@ DEFAULT_CONFIG = {
         # Seconds before a local session with no viewer is ended (resumable) once its turn settles; 0 = never; after a
         # restart also >= 6h idle. Unset: dashboard.ws_orphan_reap_grace_s: 0 / startup_orphan_sweep: false opt out.
         "orphan_end_grace_s": 300.0,
+        # ADR-284 leak 3: idle days after which an OPEN session row nobody owns is closed (resumable,
+        # end_reason stale_open_close) by the auto-maintenance pass. Abandoned open rows are immortal
+        # to closed-only retention (root store census: 318 open, ~111 MB older than two weeks). Guards
+        # spare pinned rows, live leases/locks, pending worker executions and live /loop /heartbeat
+        # /goal schedules. 0 = never close.
+        "stale_open_close_days": 14,
+        # ADR-284 leak 2: days after which stored receipts of TERMINAL worker executions are reclaimed
+        # (live executions keep their replay rows). The receipts table had no age at all before this
+        # knob's column landed; pre-upgrade rows age from the upgrade. 0 = never.
+        "receipts_retention_days": 7,
     },
     # First-touch onboarding hints (agent/onboarding.py), each latched under `seen` once shown.
     "onboarding": {

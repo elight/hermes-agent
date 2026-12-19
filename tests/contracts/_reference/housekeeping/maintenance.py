@@ -26,6 +26,7 @@ from persistence.housekeeping.maintenance import (
     IMPORT_MAX_SESSIONS,
     ORPHAN_REAP_END_REASON,
     SESSION_PROJECTION_FIELDS,
+    STALE_OPEN_CLOSE_END_REASON,
     ForeignImportResult,
     ForeignOrigin,
     ForeignTurn,
@@ -252,7 +253,7 @@ class InMemoryMaintenance:
     def _times_match(record: SessionRecord, last_active: float, c: PruneCriteria) -> bool:
         if c.last_active_before is not None and not (
             last_active < c.last_active_before
-            and (record.end_reason != ORPHAN_REAP_END_REASON or (record.ended_at is not None and record.ended_at < c.last_active_before))
+            and (record.end_reason not in (ORPHAN_REAP_END_REASON, STALE_OPEN_CLOSE_END_REASON) or (record.ended_at is not None and record.ended_at < c.last_active_before))
         ):
             return False
         return not (
@@ -432,6 +433,67 @@ class InMemoryMaintenance:
         for row in victims:
             row.update(ended_at=stamp, end_reason=ORPHAN_REAP_END_REASON)
         return tuple(SessionId(row["session_id"]) for row in victims)
+
+    # ── stale-open close and receipt aging (ADR-284) ──────────────────────
+
+    @staticmethod
+    def _schedule_live(meta: Mapping[str, str], session_id: str) -> bool:
+        """A gateway schedule (``/loop``, ``/heartbeat``, ``/goal``) the gateway will still act on:
+        malformed JSON or no ``status`` field counts as active, mirroring the SQL liveness read."""
+        for key in (f"loop:{session_id}", f"heartbeat:{session_id}", f"goal:{session_id}"):
+            raw = meta.get(key)
+            if raw is None:
+                continue
+            try:
+                parsed = json.loads(raw)
+            except (TypeError, ValueError):
+                return True
+            status = parsed.get("status", "active") if isinstance(parsed, dict) else "active"
+            if status is None or status == "active":
+                return True
+        return False
+
+    def close_stale_open_sessions(self, *, max_idle_seconds: float, sources: Optional[tuple[str, ...]] = None, exclude_ids: tuple[str, ...] = (), exclude_pinned: bool = True, heartbeat_staleness_seconds: Optional[float] = None, heartbeat_ownership_grace_seconds: Optional[float] = None, respect_gateway_heartbeats: bool = True) -> tuple[SessionId, ...]:
+        wanted = None if sources is None else {source for source in sources if source}
+        if max_idle_seconds <= 0 or (wanted is not None and not wanted):
+            return ()
+        staleness = heartbeat_staleness_seconds if heartbeat_staleness_seconds and heartbeat_staleness_seconds > 0 else max_idle_seconds * 2
+        grace = heartbeat_ownership_grace_seconds if heartbeat_ownership_grace_seconds is not None and heartbeat_ownership_grace_seconds >= 0 else staleness
+        now = time.time()
+        cutoff = now - max_idle_seconds
+        tail = self._pinned_tail() if exclude_pinned else set()
+        excluded = {str(sid) for sid in exclude_ids if sid}
+        workers = authority_state(self._backend, self._scope).snapshot["workers"]
+        meta = state_meta_table(self._backend, self._scope)
+        victims = [
+            row for sid, row in self._rows().items()
+            if row["ended_at"] is None and (wanted is None or row["source"] in wanted)
+            and not (exclude_pinned and (row.get("pinned") or sid in tail))
+            and row["started_at"].timestamp() < cutoff and self._recency(row) < cutoff
+            and not (respect_gateway_heartbeats and self._owned_by_live_backend(row["started_at"].timestamp(), now - staleness, grace))
+            and sid not in excluded and not self._guarded(sid)
+            # ADR-284 leak 3 guards: pending work and live schedules spare the row.
+            and not any(w["session_id"] == sid and w["status"] != "terminal" for w in workers.values())
+            and not self._schedule_live(meta, sid)
+        ]
+        stamp = datetime.fromtimestamp(now, UTC)
+        for row in victims:
+            row.update(ended_at=stamp, end_reason=STALE_OPEN_CLOSE_END_REASON)
+        return tuple(SessionId(row["session_id"]) for row in victims)
+
+    def reclaim_aged_receipts(self, *, retention_days: float) -> int:
+        if not retention_days or retention_days <= 0:
+            return 0
+        cutoff = time.time() - retention_days * _DAY
+        state = authority_state(self._backend, self._scope)
+        with state.transaction() as staged:
+            terminal = {eid for eid, row in staged.authority["workers"].items() if row["status"] == "terminal"}
+            # Terminal only (a live execution's receipts are its replay fence); an unknown age never deletes.
+            aged = [key for key, receipt in staged.authority["receipts"].items()
+                    if key[0] in terminal and receipt.get("created_at") and receipt["created_at"] <= cutoff]
+            for key in aged:
+                del staged.authority["receipts"][key]
+        return len(aged)
 
     # ── idle archive ──────────────────────────────────────────────────────
 

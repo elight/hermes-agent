@@ -263,14 +263,18 @@ def run_auto_prune_and_vacuum(
     store, admin: StoreAdmin | AdminUnsupported | None, *, store_home, media_root: str, retention_days: int = 30, min_interval_hours: int = 24, vacuum: bool = True,
     sessions_dir: Optional[Path] = None, min_vacuum_interval_days: int = 30,
     min_vacuum_freelist_ratio: float = AUTO_VACUUM_MIN_FREELIST_RATIO,
+    stale_open_close_days: float = 14, receipts_retention_days: float = 7,
 ) -> dict[str, Any]:
-    """Idempotent startup auto-maintenance (never raises): prune inactive sessions, reap stale open state-owned rows, optional VACUUM.
+    """Idempotent startup auto-maintenance (never raises): prune inactive sessions, reap stale open state-owned rows, close abandoned open rows, reclaim aged receipts, optional VACUUM.
 
-    Runs at most once per ``min_interval_hours`` (the ``last_auto_prune`` state key). Stale-open reconciliation: cron, kanban, subagent and one-shot CLI rows never set ``ended_at`` when their process dies and prune only deletes ended rows, so after pruning, open rows from ``AUTO_PRUNE_STALE_OPEN_SOURCES`` older than ``retention_days`` are closed (``startup_orphan_reap``); they stay resumable and age from their close. Transcript files of pruned sessions under *sessions_dir* are removed in the same sweep. Messaging and UI sources are never touched here.
+    Runs at most once per ``min_interval_hours`` (the ``last_auto_prune`` state key). Stale-open reconciliation: cron, kanban, subagent and one-shot CLI rows never set ``ended_at`` when their process dies and prune only deletes ended rows, so after pruning, open rows from ``AUTO_PRUNE_STALE_OPEN_SOURCES`` older than ``retention_days`` are closed (``startup_orphan_reap``); they stay resumable and age from their close. Transcript files of pruned sessions under *sessions_dir* are removed in the same sweep.
 
-    *admin* is the store's physical admin handle, or ``AdminUnsupported`` (or None) when the backend has none. With it, the pass holds the auto-maintenance lock (held elsewhere: skipped) and may VACUUM: only when rows were freed, ``min_vacuum_interval_days`` passed since ``last_vacuum``, the freelist ratio is above ``min_vacuum_freelist_ratio`` (default 25%: below it the rewrite gives little back for its exclusive lock), and no other holder blocks it. The freelist gate is evaluated BEFORE the holder scan (a psutil walk on busy boxes) with the online-reclaim floor of 15%, since incremental reclaim wins between those bounds. Without it, the lock and VACUUM steps are skipped. When holders block a full VACUUM: an ``auto_vacuum=incremental`` file reclaims its tail pages online (no shrink for mid-file pages: they are reused in place); an ``auto_vacuum=none`` file at >=25% free logs a loud reclaim-deferred warning naming ``hermes sessions vacuum`` as the conversion step. Returns ``{"skipped", "pruned", "closed", "vacuumed"}`` plus ``"freelist_ratio"`` when a VACUUM was considered, ``"vacuum_skipped_holders"`` when holders blocked it, ``"reclaim_pages"``/``"reclaim_deferred"`` from the online arm, and ``"error"`` on failure.
+    Then the ADR-284 arms. ADR-284 leak 3: state-owned sources are not the whole leak — abandoned messaging/UI rows (root store census: 318 open, 117 over two weeks old, ~111 MB) are immortal to closed-only retention, so every source's open rows idle past ``stale_open_close_days`` are closed as ``stale_open_close`` (0 = never; the verb's guards spare pinned rows, live leases/locks, pending worker executions, live gateway schedules and live backend heartbeats; gateway heartbeats are NOT consulted here — a heartbeat proves a live backend, not a live session, and a serve running for months would spare every row forever). ADR-284 leak 2: receipts of terminal worker executions written more than ``receipts_retention_days`` ago are reclaimed (0 = never). Both closed classes stay resumable and age from their close.
+
+    *admin* is the store's physical admin handle, or ``AdminUnsupported`` (or None) when the backend has none. With it, the pass holds the auto-maintenance lock (held elsewhere: skipped) and may VACUUM: only when rows were freed, ``min_vacuum_interval_days`` passed since ``last_vacuum``, the freelist ratio is above ``min_vacuum_freelist_ratio`` (default 25%: below it the rewrite gives little back for its exclusive lock), and no other holder blocks it. The freelist gate is evaluated BEFORE the holder scan (a psutil walk on busy boxes) with the online-reclaim floor of 15%, since incremental reclaim wins between those bounds. Without it, the lock and VACUUM steps are skipped. When holders block a full VACUUM: an ``auto_vacuum=incremental`` file reclaims its tail pages online (no shrink for mid-file pages: they are reused in place); an ``auto_vacuum=none`` file at >=25% free logs a loud reclaim-deferred warning naming ``hermes sessions vacuum`` as the conversion step. Returns ``{"skipped", "pruned", "closed", "stale_closed", "receipts_reclaimed", "vacuumed"}`` plus ``"freelist_ratio"`` when a VACUUM was considered, ``"vacuum_skipped_holders"`` when holders blocked it, ``"reclaim_pages"``/``"reclaim_deferred"`` from the online arm, and ``"error"`` on failure.
     """
-    result: dict[str, Any] = {"skipped": False, "pruned": 0, "closed": 0, "vacuumed": False}
+    result: dict[str, Any] = {"skipped": False, "pruned": 0, "closed": 0, "stale_closed": 0,
+                              "receipts_reclaimed": 0, "vacuumed": False}
     if retention_days is None or retention_days < 0:
         # A negative retention would build a future cutoff and match every ended
         # session; auto_prune=false is the disable switch, not a negative bound.
@@ -309,6 +313,20 @@ def run_auto_prune_and_vacuum(
             respect_gateway_heartbeats=False,  # state-owned lifecycles, not gateway heartbeats
         )
         result["closed"] = len(closed)
+        report_startup_progress(900.0, phase="state_db_auto_close")
+        # ADR-284 leak 3: the state-owned sweep above is not enough — abandoned messaging/UI rows
+        # are immortal to closed-only retention. Every source's open rows idle past the knob close
+        # with their own reason; the verb spares pinned rows, live leases/locks, pending worker
+        # executions and live gateway schedules. Gateway heartbeats are deliberately NOT consulted:
+        # a heartbeat proves a live backend, not a live session.
+        stale_closed = store.maintenance.close_stale_open_sessions(
+            max_idle_seconds=float(stale_open_close_days) * 86400.0,
+            exclude_pinned=True, respect_gateway_heartbeats=False,
+        )
+        result["stale_closed"] = len(stale_closed)
+        # ADR-284 leak 2: aged receipts of terminal executions (live executions keep their replay rows).
+        result["receipts_reclaimed"] = store.maintenance.reclaim_aged_receipts(
+            retention_days=receipts_retention_days)
         # VACUUM only if rows were freed, the time throttle passed AND the
         # freelist ratio passed: it holds an exclusive lock for a full rewrite.
         since_vacuum = _seconds_since(now, store.state_meta.get("last_vacuum"))
@@ -318,10 +336,11 @@ def run_auto_prune_and_vacuum(
                                  min_vacuum_freelist_ratio=min_vacuum_freelist_ratio)
         # Record even when pruned == 0 so the throttle holds.
         store.state_meta.set("last_auto_prune", str(now))
-        if closed or pruned > 0:
+        if closed or stale_closed or pruned > 0:
             logger.info("state.db auto-maintenance: closed %d stale open session(s), "
                         "pruned %d session(s) inactive for %d days%s",
-                        len(closed), pruned, retention_days, " + VACUUM" if result["vacuumed"] else "")
+                        len(closed) + len(stale_closed), pruned, retention_days,
+                        " + VACUUM" if result["vacuumed"] else "")
     except Exception as exc:  # health: allow BLE001 -- maintenance never blocks startup; the error rides in the result
         # Maintenance must never block startup.
         logger.warning("state.db auto-maintenance failed: %s", exc)
@@ -353,7 +372,9 @@ def run_housekeeping_from_config(store, sess_cfg: dict[str, Any], *, scope, stor
             retention_days=int(sess_cfg.get("retention_days", 30)),
             min_interval_hours=int(sess_cfg.get("min_interval_hours", 24)),
             min_vacuum_interval_days=int(sess_cfg.get("min_vacuum_interval_days", 30)),
-            vacuum=bool(sess_cfg.get("vacuum_after_prune", True)), sessions_dir=sessions_dir)
+            vacuum=bool(sess_cfg.get("vacuum_after_prune", True)), sessions_dir=sessions_dir,
+            stale_open_close_days=float(sess_cfg.get("stale_open_close_days", 14)),
+            receipts_retention_days=float(sess_cfg.get("receipts_retention_days", 7)))
     if budget:
         out["budget"] = run_session_budget(
             store, admin, max_bytes=int(budget),

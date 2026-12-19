@@ -222,7 +222,7 @@ def _prune(store, scope, admin, **kwargs):
 def test_run_auto_prune_refuses_a_negative_retention(backend, scope_a, caplog):
     admin = _Admin()
     caplog.set_level(logging.DEBUG, logger="hermes_state")
-    assert _prune(backend.open(scope_a), scope_a, admin, retention_days=-1) == {"skipped": True, "pruned": 0, "closed": 0, "vacuumed": False}
+    assert _prune(backend.open(scope_a), scope_a, admin, retention_days=-1) == {"skipped": True, "pruned": 0, "closed": 0, "stale_closed": 0, "receipts_reclaimed": 0, "vacuumed": False}
     assert _messages(caplog) == [("WARNING", "state.db auto-maintenance skipped: sessions.retention_days=-1 is outside the allowed range "
                                              "(a whole number of days >= 0); set sessions.auto_prune: false to disable pruning")]
     # CONTRACT: refused before the maintenance lock is touched.
@@ -237,8 +237,8 @@ def test_run_auto_prune_prunes_closes_and_vacuums(backend, scope_a, sessions_dir
     admin = _Admin(ratio=0.0)
     caplog.set_level(logging.DEBUG, logger="hermes_state")
     result = _prune(store, scope_a, admin, retention_days=90, sessions_dir=sessions_dir, min_vacuum_freelist_ratio=-1.0)
-    assert result == {"skipped": False, "pruned": 2, "closed": 1, "vacuumed": True, "freelist_ratio": 0.0}
-    assert _messages(caplog) == [("INFO", "state.db auto-maintenance: closed 1 stale open session(s), pruned 2 session(s) inactive for 90 days + VACUUM")]
+    assert result == {"skipped": False, "pruned": 2, "closed": 1, "stale_closed": 1, "receipts_reclaimed": 0, "vacuumed": True, "freelist_ratio": 0.0}
+    assert _messages(caplog) == [("INFO", "state.db auto-maintenance: closed 2 stale open session(s), pruned 2 session(s) inactive for 90 days + VACUUM")]
     files = ["request_dump_s-old1_1.json", "s-old1.json", "s-old1.jsonl", "session_s-old1.json"]
     # CONTRACT: the prune's post-commit work in order, the transcript files last.
     assert events == [
@@ -248,14 +248,17 @@ def test_run_auto_prune_prunes_closes_and_vacuums(backend, scope_a, sessions_dir
     ]
     assert _files(sessions_dir) == []
     rows = {sid: store.sessions.get(SessionId(sid)) for sid in ("s-old1", "s-old2", "s-open-cli", "s-open-tui", "s-recent")}
-    # CONTRACT: the stale open CLI row is closed as an orphan; the UI row is left open; the recent row is untouched.
+    # CONTRACT: the stale open CLI row is closed as an orphan; the 100-day idle UI row is now closed too,
+    # as a stale-open close; the recent row is untouched.
     assert {sid: (row.ended_at is not None, row.end_reason) if row else None for sid, row in rows.items()} == {
-        "s-old1": None, "s-old2": None, "s-open-cli": (True, "startup_orphan_reap"), "s-open-tui": (False, None), "s-recent": (True, "done")}
+        "s-old1": None, "s-old2": None, "s-open-cli": (True, "startup_orphan_reap"), "s-open-tui": (True, "stale_open_close"), "s-recent": (True, "done")}
+    # CONTRACT: the stale-open close carries its own reason and its own result count; the reap keeps his.
+    assert (result["closed"], result["stale_closed"]) == (1, 1)
     assert {key: store.state_meta.get(key) is not None for key in ("last_auto_prune", "last_vacuum")} == {"last_auto_prune": True, "last_vacuum": True}
     assert admin.calls == ["acquire", "freelist_ratio", "vacuum_blockers", "vacuum", ("release", "lock-1")]
     # CONTRACT: a second pass inside the interval is skipped, still under the lock.
     admin.calls.clear()
-    assert _prune(store, scope_a, admin, retention_days=90, sessions_dir=sessions_dir) == {"skipped": True, "pruned": 0, "closed": 0, "vacuumed": False}
+    assert _prune(store, scope_a, admin, retention_days=90, sessions_dir=sessions_dir) == {"skipped": True, "pruned": 0, "closed": 0, "stale_closed": 0, "receipts_reclaimed": 0, "vacuumed": False}
     assert admin.calls == ["acquire", ("release", "lock-1")]
 
 
@@ -264,7 +267,7 @@ def test_run_auto_prune_without_pruned_rows_never_considers_vacuum(backend, scop
     _seed(store, _payload("s-young", NOW, NOW, "done"))
     admin = _Admin()
     caplog.set_level(logging.DEBUG, logger="hermes_state")
-    assert _prune(store, scope_a, admin, retention_days=90) == {"skipped": False, "pruned": 0, "closed": 0, "vacuumed": False}
+    assert _prune(store, scope_a, admin, retention_days=90) == {"skipped": False, "pruned": 0, "closed": 0, "stale_closed": 0, "receipts_reclaimed": 0, "vacuumed": False}
     assert _messages(caplog, debug=True) == []
     assert events == [["collect", []]]
     assert admin.calls == ["acquire", ("release", "lock-1")]
@@ -281,7 +284,7 @@ def test_run_auto_prune_skips_vacuum(backend, scope_a, events, caplog, admin, ex
     _seed(store, _payload("s-o", NOW - 100 * DAY, NOW - 100 * DAY, "done"))
     caplog.set_level(logging.DEBUG, logger="hermes_state")
     ratio = {"min_vacuum_freelist_ratio": -1.0} if admin.blockers else {}
-    assert _prune(store, scope_a, admin, retention_days=90, **ratio) == {"skipped": False, "pruned": 1, "closed": 0, "vacuumed": False, **expected}
+    assert _prune(store, scope_a, admin, retention_days=90, **ratio) == {"skipped": False, "pruned": 1, "closed": 0, "stale_closed": 0, "receipts_reclaimed": 0, "vacuumed": False, **expected}
     assert _messages(caplog, debug=True) == [("DEBUG", debug_line),
                                              ("INFO", "state.db auto-maintenance: closed 0 stale open session(s), pruned 1 session(s) inactive for 90 days")]
     assert "vacuum" not in admin.calls
@@ -292,7 +295,7 @@ def test_run_auto_prune_skips_while_the_lock_is_held(backend, scope_a, events):
     store = backend.open(scope_a)
     _seed(store, _payload("s-o", NOW - 100 * DAY, NOW - 100 * DAY, "done"))
     admin = _Admin(lock=None)
-    assert _prune(store, scope_a, admin, retention_days=90) == {"skipped": True, "pruned": 0, "closed": 0, "vacuumed": False}
+    assert _prune(store, scope_a, admin, retention_days=90) == {"skipped": True, "pruned": 0, "closed": 0, "stale_closed": 0, "receipts_reclaimed": 0, "vacuumed": False}
     # CONTRACT: nothing ran and nothing is released.
     assert admin.calls == ["acquire"]
     assert store.sessions.get(SessionId("s-o")) is not None
@@ -308,7 +311,7 @@ def test_run_auto_prune_reports_a_failing_prune_and_releases_the_lock(backend, s
 
     monkeypatch.setattr(store.maintenance, "prune_sessions", boom)
     caplog.set_level(logging.DEBUG, logger="hermes_state")
-    assert _prune(store, scope_a, admin, retention_days=90) == {"skipped": False, "pruned": 0, "closed": 0, "vacuumed": False, "error": "prune boom"}
+    assert _prune(store, scope_a, admin, retention_days=90) == {"skipped": False, "pruned": 0, "closed": 0, "stale_closed": 0, "receipts_reclaimed": 0, "vacuumed": False, "error": "prune boom"}
     assert _messages(caplog) == [("WARNING", "state.db auto-maintenance failed: prune boom")]
     assert store.state_meta.get("last_auto_prune") is None
     assert admin.calls == ["acquire", ("release", "lock-1")]
@@ -319,7 +322,7 @@ def test_run_auto_prune_survives_a_failing_vacuum(backend, scope_a, events, capl
     _seed(store, _payload("s-o", NOW - 100 * DAY, NOW - 100 * DAY, "done"))
     caplog.set_level(logging.DEBUG, logger="hermes_state")
     result = _prune(store, scope_a, _Admin(vacuum_error=RuntimeError("vac boom")), retention_days=90, min_vacuum_freelist_ratio=-1.0)
-    assert result == {"skipped": False, "pruned": 1, "closed": 0, "vacuumed": False, "freelist_ratio": 0.0}
+    assert result == {"skipped": False, "pruned": 1, "closed": 0, "stale_closed": 0, "receipts_reclaimed": 0, "vacuumed": False, "freelist_ratio": 0.0}
     assert _messages(caplog) == [("WARNING", "state.db VACUUM failed: vac boom"),
                                  ("INFO", "state.db auto-maintenance: closed 0 stale open session(s), pruned 1 session(s) inactive for 90 days")]
     assert {key: store.state_meta.get(key) is not None for key in ("last_auto_prune", "last_vacuum")} == {"last_auto_prune": True, "last_vacuum": False}
@@ -354,7 +357,7 @@ def test_holder_blocked_vacuum_reclaims_online_on_an_incremental_store(backend, 
     result = _prune(store, scope_a, admin, retention_days=90)
     # CONTRACT: the sibling holder still refuses the full VACUUM, but the incremental path releases the tail
     # pages ONLINE — no holder gate, no maintenance window — and the pass reports how many.
-    assert result == {"skipped": False, "pruned": 1, "closed": 0, "vacuumed": False, "freelist_ratio": 0.3,
+    assert result == {"skipped": False, "pruned": 1, "closed": 0, "stale_closed": 0, "receipts_reclaimed": 0, "vacuumed": False, "freelist_ratio": 0.3,
                       "vacuum_skipped_holders": 1, "reclaim_pages": 7}
     assert admin.calls == ["acquire", "freelist_ratio", "vacuum_blockers", "auto_vacuum_mode",
                            "incremental_reclaim", ("release", "lock-1")]
@@ -408,7 +411,7 @@ def test_run_auto_prune_without_a_physical_admin_skips_lock_and_vacuum(backend, 
     _seed(store, _payload("s-o", NOW - 100 * DAY, NOW - 100 * DAY, "done"))
     # A backend without a physical admin prunes and closes; the lock and VACUUM steps do not exist there.
     assert _prune(store, scope_a, None, retention_days=90, min_vacuum_freelist_ratio=-1.0) == {
-        "skipped": False, "pruned": 1, "closed": 0, "vacuumed": False}
+        "skipped": False, "pruned": 1, "closed": 0, "stale_closed": 0, "receipts_reclaimed": 0, "vacuumed": False}
     assert store.state_meta.get("last_vacuum") is None
     assert store.state_meta.get("last_auto_prune") is not None
 
@@ -468,3 +471,23 @@ def test_collect_retired_spillover_unlinks_unreferenced_archives(backend, scope_
     # CONTRACT: the referenced archive stays on disk, the other goes, and both candidates are dropped.
     assert state() == {"files": ["kept.txt"], "candidates": []}
     assert scanned == [spill, spill]
+
+
+def test_run_auto_prune_closes_stale_open_rows_of_any_source(backend, scope_a):
+    store = backend.open(scope_a)
+    _seed(store, _payload("s-chat", NOW - 20 * DAY, source="matrix"),
+          _payload("s-chat-2", NOW - 20 * DAY, source="matrix"),
+          _payload("s-chat-fresh", NOW, source="matrix"))
+    result = _prune(store, scope_a, None, retention_days=90)
+    # CONTRACT: idle messaging rows close as stale_open_close (resumable); the fresh row stays open.
+    assert result == {"skipped": False, "pruned": 0, "closed": 0, "stale_closed": 2, "receipts_reclaimed": 0, "vacuumed": False}
+    assert {store.sessions.get(SessionId(sid)).end_reason for sid in ("s-chat", "s-chat-2")} == {"stale_open_close"}
+    assert store.sessions.get(SessionId("s-chat-fresh")).ended_at is None
+
+
+def test_stale_open_close_knob_zero_never_closes(backend, scope_a):
+    store = backend.open(scope_a)
+    _seed(store, _payload("s-chat-off", NOW - 20 * DAY, source="matrix"))
+    assert _prune(store, scope_a, None, retention_days=90, stale_open_close_days=0) == {
+        "skipped": False, "pruned": 0, "closed": 0, "stale_closed": 0, "receipts_reclaimed": 0, "vacuumed": False}
+    assert store.sessions.get(SessionId("s-chat-off")).ended_at is None
