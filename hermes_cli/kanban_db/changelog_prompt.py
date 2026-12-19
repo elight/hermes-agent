@@ -11,8 +11,22 @@ Grouping (Evan's rules, 2026-12-09): a feature's cards share the ``feature``
 tag from card t_50207eb5; a card with NO feature is a feature of one card.
 A member counts as closed only at ``done``/``archived``, so a sibling still
 in ``review`` (or anywhere else open) keeps the feature — and the prompt —
-waiting. No merged PR recorded anywhere in the group means nothing shipped
-(RCA/docs-style work), so no changelog entry is asked for.
+waiting.
+
+Ship gate (card t_ccd8539c): a closed feature fires only when at least one
+member SHIPPED. A member ships when its recorded ``published_pr`` reports
+GitHub ``state == MERGED`` with a non-null ``mergedAt`` (any repo counts —
+entries ride ops-scripts and hermes-reconciler PRs too), or a completed run
+records a merge commit sha (metadata, or the summary next to merge wording)
+that is an ancestor of the ship branch. Merged changes already inside a cut
+``elight-stable-*`` tag or merged before ``CHANGELOG-elight.md`` existed sit
+below the changelog's coverage floor and do not count (PE note from
+t_9afd6461). Nothing countable files NO card and NO serialisation edge: it
+books one ``changelog_prompt_skipped`` event whose ``reason`` names the failed
+check (the idempotency dedup books the same event kind with ``duplicate_key``).
+The GitHub/git reads are fail-soft — unreadable evidence is not shipped
+evidence — so a zero-ship feature (RCA/docs-style work, or a closed-unmerged
+PR) owes no entry and leaves an audit trail instead of a card.
 
 Fires once per completion: the idempotency key is
 ``changelog:<feature-slug>:<generation>`` (generation = closed members when
@@ -46,7 +60,11 @@ package would deadlock the cycle — same discipline as ``deployer_seat``).
 from __future__ import annotations
 
 import logging
+import re
 import sqlite3
+import subprocess
+from datetime import datetime
+from pathlib import Path
 from typing import Any, Optional
 
 from hermes_cli.kanban_db.microhelpers import _json_dict, _row_get
@@ -129,18 +147,19 @@ def _merge_commit(meta: dict) -> Optional[str]:
 
 
 def _pr_facts(conn: sqlite3.Connection, member_ids: list[str]) -> dict[str, dict]:
-    """``{task_id: {pr_url, merge_commit}}`` from each member's completed runs.
+    """``{task_id: {pr_url, merge_commit, summary}}`` from each member's
+    completed runs.
 
     Newest completed run wins per field. This is the board's own record; the
-    ``pr-merged`` contract is what proves the merge happened — a run's
-    metadata is only where the worker/seat wrote it.
+    ship gate (:func:`_shipped_changesets`) turns it into a verdict — a run's
+    metadata is only where the worker/seat wrote it, never proof it merged.
     """
     facts: dict[str, dict[str, Optional[str]]] = {
-        tid: {"pr_url": None, "merge_commit": None} for tid in member_ids
+        tid: {"pr_url": None, "merge_commit": None, "summary": None} for tid in member_ids
     }
     marks = ",".join("?" * len(member_ids))
     rows = conn.execute(
-        f"SELECT task_id, metadata FROM task_runs "
+        f"SELECT task_id, summary, metadata FROM task_runs "
         f"WHERE outcome = 'completed' AND task_id IN ({marks}) ORDER BY id DESC",
         tuple(member_ids),
     ).fetchall()
@@ -151,7 +170,205 @@ def _pr_facts(conn: sqlite3.Connection, member_ids: list[str]) -> dict[str, dict
             fact["pr_url"] = _pr_url(meta)
         if fact["merge_commit"] is None:
             fact["merge_commit"] = _merge_commit(meta)
+        if fact["summary"] is None:
+            summary = _row_get(row, "summary")
+            fact["summary"] = summary if isinstance(summary, str) else None
     return facts
+
+
+# ---------------------------------------------------------------- ship gate
+#
+# Card t_ccd8539c: a recorded PR URL is not a shipped changeset. The gate
+# reads GitHub and the ship repo's own history — the three module-level
+# functions _fetch_pr_ship / _sha_is_ancestor / _below_coverage_floor are the
+# test seams (tests stub them; no test shells out to gh or git).
+
+
+_SHA_SHAPE = re.compile(r"[0-9a-f]{7,40}")
+_MERGE_CONTEXT = re.compile(r"\b(?:merg\w*|land\w*|ship\w*)\b", re.IGNORECASE)
+_SUMMARY_SHA = re.compile(r"(?<![0-9a-f])([0-9a-f]{7,40})(?![0-9a-f])")
+# Ship-branch refs in trust order; the deployed checkout may carry only some.
+_SHIP_REFS = ("refs/remotes/origin/main", "refs/heads/main", "HEAD")
+_CHANGELOG_FILE = "CHANGELOG-elight.md"
+_STABLE_TAG_PREFIX = "elight-stable-"
+
+
+def _ship_repo() -> Path:
+    """The checkout this code runs from — the deploy line, whose history
+    decides ancestry (clause 2) and the changelog coverage floor."""
+    return Path(__file__).resolve().parents[2]
+
+
+def _git(repo: Path, *args: str) -> Optional[str]:
+    """Run git in ``repo``; stdout on success, ``None`` on any nonzero exit
+    (unknown sha, missing ref, missing git). Fail-soft like the whole seam."""
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(repo), *args], stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=20, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return result.stdout if result.returncode == 0 else None
+
+
+def _fetch_pr_ship(pr_url: str) -> Optional[dict]:
+    """GitHub's own merge facts for a PR URL — ``{state, merged_at,
+    merge_commit}`` — or ``None`` when gh cannot answer (no login, repo
+    unreadable, API down). Cross-repo by construction: owner/repo come from
+    the URL and the query is the same ``pr-merged`` acceptance seam reads.
+    An unread PR is never counted as shipped."""
+    from hermes_cli import kanban_pr_acceptance as _kpa
+
+    match = _kpa._PR.fullmatch(pr_url.strip())
+    if match is None:
+        return None
+    owner, name = match[1].split("/", 1)
+    try:
+        data = _kpa._api("graphql", query=_kpa._pr_merged_query(owner, name, int(match[2])))
+        pr = ((data.get("data") or {}).get("repository") or {}).get("pullRequest")
+        if not isinstance(pr, dict):
+            return None
+        return {"state": pr.get("state"), "merged_at": pr.get("mergedAt"),
+                "merge_commit": (pr.get("mergeCommit") or {}).get("oid")}
+    except Exception as exc:  # health: allow BLE001 -- best-effort read; unread never means shipped
+        logger.warning("changelog_prompt: GitHub merge read failed for %s (%s)",
+                       pr_url, type(exc).__name__)
+        return None
+
+
+def _sha_is_ancestor(sha: str) -> bool:
+    """Ship clause 2: the recorded sha is an ancestor of the ship branch.
+    Unknown objects and cross-repo shas answer False — only proven ships
+    count (the card this gate replaced fired on a CLOSED PR's head)."""
+    repo = _ship_repo()
+    for ref in _SHIP_REFS:
+        if _git(repo, "merge-base", "--is-ancestor", sha, ref) is not None:
+            return True
+    return False
+
+
+def _changelog_floor_ts(repo: Path) -> Optional[int]:
+    """Commit-time of ``CHANGELOG-elight.md``'s first commit; None unknown."""
+    out = _git(repo, "log", "--reverse", "--format=%ct", "--", _CHANGELOG_FILE)
+    tokens = (out or "").split()
+    if not tokens:
+        return None
+    try:
+        return int(tokens[0])
+    except ValueError:
+        return None
+
+
+def _iso_epoch(value: object) -> Optional[int]:
+    if not isinstance(value, str):
+        return None
+    try:
+        return int(datetime.fromisoformat(value.strip()).timestamp())
+    except ValueError:
+        return None
+
+
+def _below_coverage_floor(sha: Optional[str], merged_at: Optional[str]) -> bool:
+    """PE coverage floor (note from t_9afd6461, 2026-12-16): a merged change
+    already contained in a cut ``elight-stable-*`` tag, or merged before
+    ``CHANGELOG-elight.md`` existed, owes zero entries — the changelog never
+    covered that release window. Only PROVEN below skips: a sha this checkout
+    cannot resolve (a cross-repo merge into ops-scripts or hermes-reconciler)
+    is never "below", so cross-repo ships always count."""
+    if not sha or not _SHA_SHAPE.fullmatch(sha):
+        return False
+    repo = _ship_repo()
+    if _git(repo, "cat-file", "-e", f"{sha}^{{commit}}") is None:
+        return False
+    tags = _git(repo, "tag", "--contains", sha) or ""
+    if any(line.startswith(_STABLE_TAG_PREFIX) for line in tags.splitlines()):
+        return True
+    floor = _changelog_floor_ts(repo)
+    if floor is None:
+        return False
+    epoch = _iso_epoch(merged_at)
+    if epoch is None:
+        shown = (_git(repo, "show", "-s", "--format=%ct", sha) or "").strip()
+        try:
+            epoch = int(shown) if shown else None
+        except ValueError:
+            epoch = None
+    return epoch is not None and epoch < floor
+
+
+def _summary_merge_shas(summary: Optional[str]) -> list[str]:
+    """Shas a completed summary wrote next to merge/land/ship wording — the
+    board's own record of "merged as <sha>" when metadata stayed empty.
+    Only lines that talk about merging qualify, so a bare hex token in
+    unrelated prose never enters the candidate set."""
+    if not summary:
+        return []
+    shas: list[str] = []
+    for line in summary.splitlines():
+        if not _MERGE_CONTEXT.search(line):
+            continue
+        for sha in _SUMMARY_SHA.findall(line.lower()):
+            if sha not in shas:
+                shas.append(sha)
+    return shas[:4]
+
+
+def _ship_candidates(fact: dict) -> list[str]:
+    """Merge-sha candidates for one member: the explicit ``merge_commit``
+    metadata first, then summary-recorded shas."""
+    raw: list[str] = []
+    if fact.get("merge_commit"):
+        raw.append(str(fact["merge_commit"]))
+    raw.extend(_summary_merge_shas(fact.get("summary")))
+    shas: list[str] = []
+    for value in raw:
+        sha = value.strip().lower()
+        if _SHA_SHAPE.fullmatch(sha) and sha not in shas:
+            shas.append(sha)
+    return shas[:4]
+
+
+def _shipped_changesets(facts: dict[str, dict]) -> tuple[list[dict], bool]:
+    """Per-member ship proof. Returns ``(ships, saw_evidence)``: each ship is
+    ``{member, via, pr_url, sha, merged_at}``, and ``saw_evidence`` says any
+    member recorded a PR or sha at all (so the skip reason can name the check
+    that failed). GitHub-MERGED wins; else any ancestor-of-ship-branch sha
+    counts (a merged-but-cross-repo PR still fires via clause 2 when its
+    merge sha lives in this checkout, and via clause 1 otherwise)."""
+    ships: list[dict] = []
+    saw_evidence = False
+    for tid, fact in facts.items():
+        candidates = _ship_candidates(fact)
+        if fact["pr_url"] or candidates:
+            saw_evidence = True
+        ship = None
+        if fact["pr_url"]:
+            state = _fetch_pr_ship(fact["pr_url"])
+            if state is not None and state.get("state") == "MERGED" and state.get("merged_at"):
+                ship = {"member": tid, "via": "merged_pr", "pr_url": fact["pr_url"],
+                        "sha": state.get("merge_commit") or (candidates[0] if candidates else None),
+                        "merged_at": state["merged_at"]}
+        if ship is None:
+            for sha in candidates:
+                if _sha_is_ancestor(sha):
+                    ship = {"member": tid, "via": "ancestor_merge_sha",
+                            "pr_url": None, "sha": sha, "merged_at": None}
+                    break
+        if ship is not None:
+            ships.append(ship)
+    return ships, saw_evidence
+
+
+def _skip_reason(ships: list[dict], saw_evidence: bool) -> str:
+    """One line naming the check that failed, for the audit event."""
+    if ships:
+        return ("coverage_floor: every merged change is already inside a cut "
+                "elight-stable-* tag or predates CHANGELOG-elight.md's first commit")
+    if not saw_evidence:
+        return "no_shipped_changeset: no member records a published PR or merge commit"
+    return ("no_shipped_changeset: no member's PR reports MERGED on GitHub and no "
+            "recorded merge sha is an ancestor of the ship branch")
 
 
 def _group_members(conn: sqlite3.Connection, card: sqlite3.Row) -> list[sqlite3.Row]:
@@ -241,10 +458,25 @@ def _fire(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
         return None  # feature still open: a sibling card is not done/archived yet
     member_ids = [row["id"] for row in members]
     facts = _pr_facts(conn, member_ids)
-    if not any(fact["pr_url"] for fact in facts.values()):
-        return None  # nothing shipped: no PR in the group, nothing for the changelog
     slug = card["feature"] or card["id"]
     key = f"changelog:{slug}:{len(members)}"
+    # Ship gate (card t_ccd8539c): file only when a member shipped something
+    # countable. The proof-case firing (t_41f8b29b over closed-unmerged PR
+    # #385) burned a seat worker and pushed every real entry back through the
+    # serialisation mesh, so a zero-ship feature files NO card and NO mesh
+    # edge — it books the audit event and stops. Fail-soft like the rest of
+    # the seam: the event write is a normal transaction, and the wrapper in
+    # maybe_fire_changelog_prompt keeps any surprise off the completion.
+    ships, saw_evidence = _shipped_changesets(facts)
+    countable = [s for s in ships if not _below_coverage_floor(s["sha"], s["merged_at"])]
+    if not countable:
+        with _kb.write_txn(conn):
+            _kb._append_event(
+                conn, task_id, _EVENT_SKIPPED,
+                {"feature": card["feature"], "key": key, "prompt_card": None,
+                 "members": member_ids, "reason": _skip_reason(ships, saw_evidence)},
+            )
+        return None
     # Pre-check only decides WHICH audit event to book; the authoritative
     # dedup lives inside create_task (non-archived key match returns the
     # existing card instead of a duplicate).
@@ -264,12 +496,16 @@ def _fire(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
         idempotency_key=key,
         creator_task_id=card["id"],
     )
+    event_payload = {"feature": card["feature"], "key": key,
+                     "prompt_card": prompt_id, "members": member_ids}
+    if existing is not None:
+        event_payload["reason"] = ("duplicate_key: a non-archived prompt card for "
+                                   "this idempotency key already exists")
     with _kb.write_txn(conn):
         _kb._append_event(
             conn, task_id,
             _EVENT_SKIPPED if existing is not None else _EVENT_FIRED,
-            {"feature": card["feature"], "key": key, "prompt_card": prompt_id,
-             "members": member_ids},
+            event_payload,
         )
     # Serialise the lane (card t_ad761505): an older prompt card still open
     # means an older entry is still in flight for the same file. link_tasks

@@ -108,13 +108,27 @@ On boards that opt in, the completion that closes the LAST open card of a
 `principal-engineer`) asking for a single changelog entry: the feature slug, every
 card of the group, and each card's `metadata.published_pr` and merge commit. A card
 with no feature tag is a feature of one card. A group member counts as closed only
-at `done`/`archived`, so a sibling still in review keeps the prompt waiting; a group
-with no PR recorded anywhere shipped no code (RCA/docs-style work) and earns no
-entry. The prompt card is filed with idempotency key `changelog:<slug>:<generation>`
+at `done`/`archived`, so a sibling still in review keeps the prompt waiting. The
+prompt card is filed with idempotency key `changelog:<slug>:<generation>`
 (generation = closed members when the group closed), so reopening a member and
 re-completing it reuses the existing prompt card instead of filing a second one;
 adding a new card to the feature raises the generation and asks again. Prompt cards
 are created by `changelog-orchestrator` and never trigger another prompt themselves.
+
+Before filing, the prompt requires **at least one shipped changeset** across the
+group (card t_ccd8539c): a member counts as shipped when its recorded
+`published_pr` reports GitHub `MERGED` with a non-null `mergedAt` (any repository —
+cross-repo merges into `elight/ops-scripts` or `elight/hermes-reconciler` count
+too), or a completed run records a merge commit that is an ancestor of the ship
+branch. A merged change already inside a cut `elight-stable-*` tag, or merged
+before `CHANGELOG-elight.md` existed, sits below the changelog's coverage floor and
+does not count. A feature with nothing countable — no PR recorded (RCA/docs-style
+work), only closed-unmerged PRs, or only pre-floor merges — files **no card and no
+serialisation edge**; it books one `changelog_prompt_skipped` event carrying the
+idempotency `key`, the `members`, and a one-line `reason` naming the check that
+failed (`no_shipped_changeset: …` or `coverage_floor: …`), so the fire that did not
+happen stays auditable. Skipping is silent to humans by design, and the
+GitHub/git reads are fail-soft: unreadable evidence is never treated as shipped.
 
 ```yaml
 kanban:
