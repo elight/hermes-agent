@@ -119,7 +119,7 @@ def _like_group(column: str, patterns: list[str]) -> str:
     is an SQLite syntax error from the second term on (t_38e5e21d — ``--alias``
     died with ``near "?": syntax error`` on every SQLite store).
     Bind order: the group's placeholders are satisfied by ``patterns`` in order."""
-    return "(" + " OR ".join(f'"{column}" LIKE ? ESCAPE \'\\\'' for _ in patterns) + ")"
+    return "(" + " OR ".join(f"\"{column}\" LIKE ? ESCAPE '\\'" for _ in patterns) + ")"
 
 
 def scan_hits(

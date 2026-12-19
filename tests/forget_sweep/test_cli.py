@@ -267,6 +267,8 @@ def test_cli_snapshot_assertion_failure_blocks_pass(
     assert rc == 2
     assert "SNAPSHOT ASSERTION (separate, not a store): FAIL" in out
     assert "NOT CLEAN" in out
+
+
 # ------------------------------------------------- pgdata byte gate (t_38e5e21d)
 
 
@@ -369,4 +371,3 @@ def test_cli_pgdata_populated_clean_still_passes(tmp_path: Path, monkeypatch, ca
     assert rc == 0, out
     assert row["status"] == "gone" and row["byte_absence"] is True, row
     assert any("2 PGDATA files" in n for n in row["notes"]), row
-
