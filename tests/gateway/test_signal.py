@@ -1521,7 +1521,8 @@ def _quiet_adapter(monkeypatch, clock):
 
 
 class TestSignalHealthMonitorIdleBackoff:
-    """Idle-but-healthy SSE: announce once per episode, then back off."""
+    """Idle-but-healthy SSE: announce once per episode, then back off. A FAILED
+    health check is the exception to the quiet: it stays WARNING and reconnects."""
 
     @pytest.mark.asyncio
     async def test_first_idle_notice_is_warning_then_backs_off(self, monkeypatch, caplog):
@@ -1576,3 +1577,70 @@ class TestSignalHealthMonitorIdleBackoff:
         # ...without the old per-120 s WARNING spam: one warning per episode is the
         # contract (2 here; 60 under the old loop).
         assert len(_idle_warnings(caplog)) <= 4, len(_idle_warnings(caplog))
+
+    # -- failed-health-check legs: WARNING is the contract (t_979beb66) --------
+    # The idle announcements above are the STEADY STATE; these two lines are the
+    # opposite: the only log records that say the daemon is unreachable. Nothing
+    # else in the suite pins them, so a drive-by demotion WARNING -> INFO would
+    # hide a dead daemon inside the quiet idle chatter and CI would stay green
+    # (measured at a03873de: mutant with both lines at INFO -> 56 passed).
+    # Pin level + behaviour, never source text.
+
+    @staticmethod
+    def _doomed_stream():
+        """An unconsumed SSE response: if the monitor force-reconnects, it closes
+        this and drops it, which is observable without touching the logger."""
+        sse = MagicMock()
+        sse.is_stream_consumed = False
+        sse.aclose = AsyncMock()
+        return sse
+
+    @pytest.mark.asyncio
+    async def test_probe_exception_stays_warning_and_forces_reconnect(self, monkeypatch, caplog):
+        """Probe RAISES (daemon down/unreachable): WARNING + forced reconnect."""
+        caplog.set_level(logging.DEBUG)
+        clock, real_sleep = _freeze_clock(monkeypatch)
+        adapter = _quiet_adapter(monkeypatch, clock)
+        adapter.client = AsyncMock()  # re-type: this leg's probe raises (daemon down)
+        adapter.client.get = AsyncMock(side_effect=OSError("connection refused"))
+        sse = self._doomed_stream()
+        adapter._sse_response = sse
+
+        task = _start_monitor(adapter)
+        for _ in range(6):  # 30 s x 6: crosses the 120 s stale threshold, probes twice
+            await real_sleep(0)
+        await _stop_monitor(task)
+
+        errors = [r for r in caplog.records if "health check error" in r.getMessage()]
+        assert errors, [r.getMessage() for r in caplog.records]
+        assert errors[0].levelno == logging.WARNING, errors[0]
+        assert "forcing reconnect" in errors[0].getMessage()
+        # Behaviour, not only text: the stuck stream was closed and dropped.
+        assert sse.aclose.called, "probe error must force the SSE stream closed"
+        assert adapter._sse_response is None
+
+    @pytest.mark.asyncio
+    async def test_probe_non_200_stays_warning_with_status_and_forces_reconnect(
+        self, monkeypatch, caplog,
+    ):
+        """Probe answers NON-200: WARNING carrying the status code + reconnect."""
+        caplog.set_level(logging.DEBUG)
+        clock, real_sleep = _freeze_clock(monkeypatch)
+        adapter = _quiet_adapter(monkeypatch, clock)
+        adapter.client = AsyncMock()  # re-type: this leg's probe answers 503
+        adapter.client.get = AsyncMock(return_value=MagicMock(status_code=503))
+        sse = self._doomed_stream()
+        adapter._sse_response = sse
+
+        task = _start_monitor(adapter)
+        for _ in range(6):
+            await real_sleep(0)
+        await _stop_monitor(task)
+
+        failed = [r for r in caplog.records if "health check failed" in r.getMessage()]
+        assert failed, [r.getMessage() for r in caplog.records]
+        assert failed[0].levelno == logging.WARNING, failed[0]
+        assert "503" in failed[0].getMessage(), failed[0]
+        # Behaviour, not only text: the stuck stream was closed and dropped.
+        assert sse.aclose.called, "non-200 health check must force the SSE stream closed"
+        assert adapter._sse_response is None
