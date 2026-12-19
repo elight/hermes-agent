@@ -171,14 +171,25 @@ def test_ladder_reruns_do_not_spend_extra_repeat_budget(tmp_cron_home, monkeypat
             assert get_job(job_id)["repeat"]["completed"] == 1, "a dead-worker rung must not count"
             return
         if rung_tail == "ownership_lost" and held:
-            # A rung cancelled at the transport (dashboard drain) is recorded as interrupted.
+            # A rung cancelled at the transport is the gateway's own drain stopping it: it books
+            # cancelled — non-paging, no failure streak — with the honest interrupted text on
+            # the ledger row, never a failed last_error on the job (t_3bfb7f6a).
             import threading
             cancelled = threading.Event()
             cancelled.set()
+            booked = []
+            monkeypatch.setattr(sched, "finish_execution",
+                                lambda *_a, **_kw: booked.append(_kw) or None)
             monkeypatch.setattr(sched, "run_job", lambda *_a, **_kw: (True, "out", "done", None))
+            streak_before = int(get_job(job_id).get("failure_streak") or 0)
             assert sched._run_one_job_body(run, transport_cancel=cancelled) is True
             j = get_job(job_id)
-            assert j["last_error"] == sched._OWNERSHIP_LOST_INTERRUPTED
+            assert j["last_status"] == "cancelled", j["last_status"]
+            assert j["last_error"] is None and int(j.get("failure_streak") or 0) == streak_before, \
+                "a gateway stop is not the job's failure and must not bump its streak"
+            assert booked and booked[-1].get("cancelled") is True, "the ledger row reads cancelled"
+            assert booked[-1]["error"] == sched._OWNERSHIP_LOST_INTERRUPTED, \
+                "the honest cause rides the ledger row"
             assert j["repeat"]["completed"] == 1, "an interrupted rung must not count"
             return
         run["_model_unreachable"] = True
