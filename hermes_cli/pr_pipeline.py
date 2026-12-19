@@ -1,5 +1,6 @@
 # house: t_c5701324 — shared PR-pipeline mechanics; the CI gate and deploy gate must not drift
 # house: t_7c616cfd — reviewer attestation (attestation_at_head) is the no-CI repos' green; readers must not drift
+# house: t_92a20bb1 — kanban.pr_hold ship policy resolves at the BASE home (pr_hold_block); seat reads re-lane the same PR
 """Shared mechanics for the ship-pipeline gates (card t_c5701324).
 
 The pipeline ends ``reviewer go -> ops merges -> ops deploys main -> verify``. Two mechanical
@@ -218,22 +219,51 @@ def attestation_match(body: str | None, head_sha: str) -> bool:
     return any(head.startswith(tok.lower()) for tok in _SHA_TOKEN_RE.findall(text))
 
 
+def pr_hold_block() -> dict:
+    """``kanban.pr_hold`` resolved at the BASE-home ``config.yaml`` (t_92a20bb1).
+
+    The block is board-wide ship policy — which repos left per-PR CI, the hold
+    clocks, the reviewer seat — so it is read where the board's truth lives,
+    exactly like the seat table in ``reviewer_roles``: via
+    ``hermes_constants.get_default_hermes_root()``, never via
+    ``load_config()``, which answers with the ACTIVE profile's config. A gate
+    fired from a profile seat saw the empty no-CI list while the base home
+    listed the repo, and re-laned the same PR head (measured on the PR #427
+    deploy leg, 2026-12-15). One authority, no per-seat merges: a seat that
+    could widen the list re-opens the seat-divergence door in the unsafe
+    direction (attestation lane the board never granted).
+
+    A late, forgiving read — this module stays import-cheap for the CI step
+    and the dispatcher alike. Missing or malformed answers the empty dict:
+    consumers then use their documented defaults, and the CI leg stays
+    fail-closed for every repo that is not explicitly listed.
+    """
+    from hermes_cli.reviewer_roles import base_home_config_path
+
+    path = base_home_config_path()
+    try:
+        from hermes_cli.config_backend import read_config_doc_readonly
+        doc = read_config_doc_readonly(path)
+    except FileNotFoundError:
+        return {}
+    except Exception:  # health: allow BLE001 -- a missing or broken config must never break a gate read
+        return {}
+    if not isinstance(doc, dict):
+        return {}
+    kanban = doc.get("kanban")
+    block = kanban.get("pr_hold") if isinstance(kanban, dict) else None
+    return block if isinstance(block, dict) else {}
+
+
 def no_ci_repos() -> frozenset:
     """``kanban.pr_hold.no_ci_repos``: repos that left per-PR CI (t_7c616cfd).
 
-    A late, forgiving config read — this module stays import-cheap for the CI
-    step and the dispatcher alike. Missing or malformed answers the empty set:
-    the global fail-closed posture ("silence is never green") stays intact for
-    every repo that is not explicitly listed.
+    Read from the base home via :func:`pr_hold_block` (t_92a20bb1): the no-CI
+    lane is board policy, not a per-seat knob. Missing or malformed answers the
+    empty set: the global fail-closed posture ("silence is never green") stays
+    intact for every repo that is not explicitly listed.
     """
-    block: object = {}
-    try:
-        from hermes_cli.config import load_config
-        kanban = (load_config() or {}).get("kanban") or {}
-        block = kanban.get("pr_hold") or {}
-    except Exception:  # health: allow BLE001 -- a missing or broken config must never break a gate read
-        block = {}
-    raw = block.get("no_ci_repos") if isinstance(block, dict) else None
+    raw = pr_hold_block().get("no_ci_repos")
     if not isinstance(raw, list):
         return frozenset()
     return frozenset(
@@ -691,6 +721,7 @@ __all__ = [
     "commit_sha",
     "is_no_ci_repo",
     "no_ci_repos",
+    "pr_hold_block",
     "resolve_repo",
     "rollback_section",
     "summarize_pull",

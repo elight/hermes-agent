@@ -1,5 +1,6 @@
 # house: t_08f15124 — a card held by active_pr must never sit in ready silently
 # house: t_7c616cfd — no-CI repos route on the reviewer attestation at head; unattested still holds
+# house: t_92a20bb1 — hold settings resolve at the BASE home via pr_hold_block; the seat home must not steer the board clock
 """PR-hold resolution: the dispatcher-side companion of the ``active_pr`` respawn guard.
 
 The guard (``kanban_db_respawn_guard.check_respawn_guard`` step 4) is a pure DB
@@ -99,17 +100,13 @@ class _Settings:
 
 
 def _settings() -> _Settings:
-    """``kanban.pr_hold`` read per tick (mtime-cached config load), like
-    ``review_dispatch_enabled`` — garbage in the block falls back to defaults
-    rather than throwing the dispatcher's tick."""
-    block: Any = {}
-    try:
-        from hermes_cli.config import load_config
-        block = ((load_config() or {}).get("kanban") or {}).get("pr_hold") or {}
-    except Exception:  # health: allow BLE001 — config failure keeps the safe defaults
-        block = {}
-    if not isinstance(block, dict):
-        block = {}
+    """``kanban.pr_hold`` read per tick from the BASE home via
+    ``pr_pipeline.pr_hold_block()`` (t_92a20bb1) — the hold clocks and the
+    reviewer seat are board ship policy, so a gateway launched from a profile
+    seat must not steer them away from what the base home says, exactly like
+    the no-CI list. Garbage in the block falls back to defaults rather than
+    throwing the dispatcher's tick."""
+    block = _pp.pr_hold_block()
 
     def seconds(key: str, default: int) -> int:
         try:

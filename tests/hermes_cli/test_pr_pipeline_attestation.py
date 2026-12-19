@@ -199,17 +199,18 @@ def test_attestation_comments_paged_newest_first() -> None:
 @pytest.fixture()
 def _no_real_config(monkeypatch):
     """Pin the config read: no_ci_repos must answer from the monkeypatched block
-    only, never a developer's real ~/.hermes/config.yaml."""
-    import hermes_cli.config as cfgmod
+    only, never a developer's real base-home config.yaml. t_92a20bb1 moved the
+    read to the base home, so the seam is the config document reader itself."""
+    import hermes_cli.config_backend as backend
 
-    monkeypatch.setattr(cfgmod, "load_config", lambda *a, **k: {})
+    monkeypatch.setattr(backend, "read_config_doc_readonly", lambda path: {})
 
 
 def _set_cfg(monkeypatch, block):
-    import hermes_cli.config as cfgmod
+    import hermes_cli.config_backend as backend
 
-    monkeypatch.setattr(cfgmod, "load_config",
-                        lambda *a, **k: {"kanban": {"pr_hold": block}})
+    monkeypatch.setattr(backend, "read_config_doc_readonly",
+                        lambda path: {"kanban": {"pr_hold": block}})
 
 
 def test_no_ci_repos_default_empty(_no_real_config) -> None:
