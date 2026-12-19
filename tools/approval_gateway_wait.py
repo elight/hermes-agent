@@ -193,6 +193,30 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict, *,
         "pattern_keys": list(approval_data.get("pattern_keys", [primary_key])),
         "session_key": session_key, "surface": surface,
     }
+
+    # The single chokepoint for no-human sessions (t_9f1b9c35): a kanban worker turn is BOTH
+    # finite (nobody can answer in a card) AND gateway-present with the notifier the generic
+    # TurnRunner registers for every turn, so reaching any of the branches below parks the
+    # turn for the full approvals.timeout on a prompt nobody can answer. Resolve instantly
+    # instead — never enqueue, notify or poll — shaped like the notify_failed path (callers
+    # already map it to BLOCKED) plus a distinct ``no_human`` marker, and fire the observer
+    # lifecycle mirroring that path so the refusal is visible to plugins. An api_server turn
+    # with a registered bridge still waits: its client answers via POST /v1/runs/{id}/approval.
+    no_human = _ctx.no_human_answer_reason(has_notify=notify_cb is not None)
+    if no_human:
+        from tools.human_input_hooks import human_input_request
+        request_id = uuid.uuid4().hex
+        logger.warning(
+            "Approval cannot reach a human (request_id=%s, session=%s, surface=%s, reason=%s) "
+            "— resolving without prompting; no prompt was sent.",
+            request_id, session_key, surface, no_human)
+        with human_input_request("approval", prompt=payload["command"],
+                                 session_key=session_key) as human:
+            _ctx._fire_approval_hook("pre_approval_request", **payload)
+            _ctx._fire_approval_hook("post_approval_response", **payload, choice="no_human")
+            human.outcome = "no_human"
+        return {"resolved": False, "choice": None, "notify_failed": True, "no_human": True}
+
     from tools.approval_notify_lease import current
     owner = current(session_key)
     keys = list(approval_data.get("pattern_keys") or [])
