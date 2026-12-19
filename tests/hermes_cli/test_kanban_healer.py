@@ -133,13 +133,14 @@ def conn(healer_home: Path):
 
 @pytest.fixture(autouse=True)
 def _fresh_healer_log_gates() -> None:
-    """The repeat-suppression gate (t_4e83d94a) is module-level and would
-    otherwise leak WARNING memory across tests. Clean slate per test. The
-    getattr chain keeps this file runnable against pre-fix sources, which
-    is how the RED leg of the dedup fix is proven."""
-    reset = getattr(getattr(heal, "_ARCHIVED_PARENT_GATE", None), "reset", None)
-    if reset is not None:
-        reset()
+    """The repeat-suppression gates (t_4e83d94a, t_5bc7aa98) are module-level
+    and would otherwise leak WARNING memory across tests. Clean slate per
+    test. The getattr chain keeps this file runnable against pre-fix
+    sources, which is how the RED leg of the dedup fix is proven."""
+    for gate_name in ("_ARCHIVED_PARENT_GATE", "_LATCH_HANDBACK_GATE"):
+        reset = getattr(getattr(heal, gate_name, None), "reset", None)
+        if reset is not None:
+            reset()
 
 
 def _close_run_releasing_claim(conn, task_id: str, outcome: str, **kw):
@@ -1564,6 +1565,87 @@ def test_archived_parent_state_change_warns_again(conn, caplog) -> None:
 
     child_row = kb.get_task(conn, child)
     assert child_row is not None and child_row.status == "blocked"  # never touched
+
+
+def test_group_close_hands_back_held_member_latches(conn, caplog) -> None:
+    """t_5bc7aa98 measured incident (board island-of-misfit-cards, 2026-12-10):
+    members ride an open shared-failure group (their state rows go
+    ``paused`` at the group fingerprint); the parent archives WHILE the
+    incident is open; completing the incident card then holds every member
+    into ``not_released`` (Evan's archived-parent rule) but stamps
+    ``released_at`` anyway. With the group closed no future pass ever
+    reaches the paused rows: 25h38m stranded until a human unblocked them.
+
+    Required behaviour: the close is a LATCH HAND-BACK for held members —
+    their state rows are deleted and each hand-back announced once at
+    WARNING — while the cards STAY blocked (archived-parent cards are
+    human-owned by design). Pre-fix RED leg: the state rows survive."""
+    cfg = heal.HealerConfig(shared_failure_threshold=2)
+    parent = new_task(conn, title="shared parent")
+    ids = [new_task(conn, title=f"archived-parent victim {i}", parents=[parent])
+           for i in range(2)]
+    # The parent completes BEFORE the incident (production dispatch: the
+    # members were running workers), so both children are ready to park.
+    kb.add_comment(conn, parent, "ops", "fixture parent\n\ndeliverable: none")
+    assert kb.complete_task(conn, parent, summary="parent done")
+    kb.recompute_ready(conn)
+    for tid in ids:
+        row = kb.get_task(conn, tid)
+        assert row is not None and row.status == "ready"
+        crash_park(conn, tid, ERR_SYSTEMD_SCOPE)
+    t0 = 1_700_000_000
+
+    res = heal.heal_board(conn, board=_BOARD, now=t0, config=cfg)
+    assert len(res.groups_opened) == 1
+    pid = res.groups_opened[0]["problem_task_id"]
+    assert sorted(res.groups_opened[0]["members"]) == sorted(ids)
+    for tid in ids:  # premise: both members paused at the group fingerprint
+        st = heal._get_state(conn, tid)
+        assert st is not None and st["phase"] == "paused"
+        assert st["fingerprint"] == kbd._error_fingerprint(ERR_SYSTEMD_SCOPE)
+
+    # The shared parent archives WHILE the incident is open — the measured
+    # ordering (parent archived 11h36m before the close pass).
+    assert kb.archive_task(conn, parent)
+    assert kb.complete_task(conn, pid, summary="host back up")
+
+    # A DRY-RUN close pass reports the holds but writes nothing: no stamp,
+    # no latch touched, no hand-back WARNING (the once-key must stay armed
+    # for the real pass).
+    with caplog.at_level(logging.WARNING, logger="hermes.kanban.healer"):
+        heal.heal_board(conn, board=_BOARD, now=t0 + 1800, config=cfg,
+                        dry_run=True)
+    grp = conn.execute(
+        "SELECT released_at FROM healer_groups WHERE fingerprint = ?",
+        (kbd._error_fingerprint(ERR_SYSTEMD_SCOPE),),
+    ).fetchone()
+    assert grp is not None and grp["released_at"] is None
+    for tid in ids:
+        st = heal._get_state(conn, tid)
+        assert st is not None and st["phase"] == "paused"
+    assert not [ln for ln in log_lines(caplog)
+                if ln.startswith("heal_latch_handback ")]
+
+    # Human closes the incident; the REAL close pass holds both members
+    # (archived parent) and must hand their latches back, not strand them.
+    with caplog.at_level(logging.WARNING, logger="hermes.kanban.healer"):
+        res = heal.heal_board(conn, board=_BOARD, now=t0 + 3600, config=cfg)
+
+    grp = conn.execute(
+        "SELECT released_at FROM healer_groups WHERE fingerprint = ?",
+        (kbd._error_fingerprint(ERR_SYSTEMD_SCOPE),),
+    ).fetchone()
+    assert grp is not None and grp["released_at"] is not None
+    rel = res.groups_released[0]
+    assert rel["members"] == [] and sorted(rel["held"]) == sorted(ids)
+    for tid in ids:
+        assert kb.get_task(conn, tid).status == "blocked"  # hand-back, not release
+        assert heal._get_state(conn, tid) is None, (
+            "paused latch survived the group close — card stranded forever")
+        warns = [ln for ln in log_lines(caplog)
+                 if ln.startswith("heal_latch_handback ") and "task=" + tid in ln]
+        assert len(warns) == 1, f"expected one hand-back WARNING for {tid}"
+        assert "reason=archived_parent" in warns[0]
 
 
 # ---------------------------------------------------------------------------
