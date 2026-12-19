@@ -4272,11 +4272,15 @@ def _housekeeping_state_db_maintenance(launch: Optional[tuple[Path, Path]] = Non
     dir (:func:`_launch_sessions_dir`) so its override still governs its own profile."""
     from hermes_cli.config import load_config as _load_full_config
     _sess_cfg = (_load_full_config().get("sessions") or {})
-    if not (_sess_cfg.get("auto_archive", False) or _sess_cfg.get("auto_prune", False)):
+    # auto_prune is ON by default (bounded history is the fleet-safe posture); an explicit
+    # auto_prune: false opts out. The byte budget is an independent gate: it runs whenever
+    # sessions.max_bytes is set, archive-first, and refuses deletion without an archive dir.
+    _budget_bytes = _sess_cfg.get("max_bytes")
+    if not (_sess_cfg.get("auto_archive", False) or _sess_cfg.get("auto_prune", True) or _budget_bytes):
         return
     from gateway.session_ingress_media import native_inputs_root
-    from persistence_assembly import open_persistence, open_store_admin, profile_scope
-    from session_retention import run_auto_archive, run_auto_prune_and_vacuum
+    from persistence_assembly import open_persistence, profile_scope
+    from session_retention import run_auto_archive, run_housekeeping_from_config
     scope = profile_scope()
     store = open_persistence(scope, eager=True)
     try:
@@ -4284,15 +4288,9 @@ def _housekeeping_state_db_maintenance(launch: Optional[tuple[Path, Path]] = Non
             run_auto_archive(
                 store, idle_days=float(_sess_cfg.get("auto_archive_days", 3)),
                 min_interval_hours=int(_sess_cfg.get("min_interval_hours", 24)))
-        if _sess_cfg.get("auto_prune", False):
-            run_auto_prune_and_vacuum(
-                store, open_store_admin(scope, read_only=False), store_home=scope.profile_dir,
-                media_root=str(native_inputs_root()),
-                retention_days=int(_sess_cfg.get("retention_days", 90)),
-                min_interval_hours=int(_sess_cfg.get("min_interval_hours", 24)),
-                min_vacuum_interval_days=int(_sess_cfg.get("min_vacuum_interval_days", 30)),
-                vacuum=bool(_sess_cfg.get("vacuum_after_prune", True)),
-                sessions_dir=_profile_sessions_dir(launch))
+        run_housekeeping_from_config(
+            store, _sess_cfg, scope=scope, store_home=scope.profile_dir,
+            media_root=str(native_inputs_root()), sessions_dir=_profile_sessions_dir(launch))
     finally:
         store.close()
 

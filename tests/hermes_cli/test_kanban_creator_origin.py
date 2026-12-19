@@ -27,6 +27,12 @@ def test_creator_origin_survives_without_dependency_parent(tmp_path, monkeypatch
             parser = argparse.ArgumentParser()
             build_parser(parser.add_subparsers())
             monkeypatch.setenv("HERMES_KANBAN_TASK", owner)
+            # Real dispatchers pin the board DB too (kanban_db_dispatch worker
+            # env); the cross-board ruling gate (t_5e200bf8, PR #72 round-2)
+            # fail-closes ANY fenced mutation whose own-board identity is
+            # unknowable — the env-stripped-worker shape — so the realistic
+            # worker shape includes HERMES_KANBAN_DB.
+            monkeypatch.setenv("HERMES_KANBAN_DB", str(kb.kanban_db_path()))
             assert kanban_command(parser.parse_args(["kanban", "create", "child", "--json"])) == 0
             tid = json.loads(capsys.readouterr().out)["id"]
         assert kb.get_task(conn, tid).session_id == "durable"
