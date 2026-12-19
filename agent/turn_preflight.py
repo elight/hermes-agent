@@ -317,33 +317,22 @@ def compress_after_tool_results(
         messages, active_system_prompt = agent._compress_context(
             messages, system_message, approx_tokens=_real_tokens, task_id=effective_task_id, trigger="post_tool",
         )
-        if messages is _post_tool_input and compression_skipped_due_to_lock(agent):
-            # Lock-skip no-op is a temporary defer, not evidence about compressibility:
-            # refund so a lock-loser loop doesn't burn the budget toward exhausted.
-            # #69870 lock-skip / #97488 transient-block: this pass no-oped for a TEMPORARY reason (another
-            # path holds the compression lock, or a timed cooldown/backoff guard is active). That is a
-            # temporary DEFER, not evidence about compressibility — refund the attempt (it must not burn the
-            # shared overflow-recovery budget toward compression_exhausted → gateway auto-reset,
-            # #9893/#35809) and leave the insufficient-progress blocker unarmed. Proceed with the current
-            # request: if it truly does not fit, the provider's 413/overflow handler returns the soft
-            # compression_deferred result with that stronger signal.
-            # #69870 lock-skip: the provider proved the request does not fit, but this compression pass
-            # no-oped only because another path holds the session's compression lock. Temporary defer, not
-            # exhaustion — refund the attempt and end the turn softly so the gateway does NOT auto-reset the
-            # session (#9893/#35809).
-            # #97488 transient-block: compression no-oped because a timed guard (host-timeout cooldown /
-            # structural backoff) is active — a temporary defer, not evidence of incompressibility. Never
-            # classify it as compression_exhausted (gateway auto-reset).
-            # bypass_cooldown=True,  # #100661 provider-proven overflow
-            # #97488: timed transient guard — defer, never exhaustion (gateway auto-reset).
-            # #69870 lock-skip: the provider proved the request does not fit, but this compression pass
-            # no-oped only because another path holds the session's compression lock. Temporary defer, not
-            # exhaustion — refund the attempt and end the turn softly so the gateway does NOT auto-reset the
-            # session (#9893/#35809).
-            # #97488 transient-block: a timed guard (host-timeout cooldown / structural backoff) no-oped
-            # this pass — defer softly, never compression_exhausted (which would auto-reset the session).
-            # #69870 lock-skip: this pass no-oped because another path holds the session's compression lock
-            # — a temporary defer, not evidence about compressibility.
+        if messages is _post_tool_input and (
+            compression_skipped_due_to_lock(agent) or compression_blocked_transiently(agent)
+        ):
+            # This pass no-oped for a TEMPORARY reason, not as a verdict about
+            # compressibility: #69870 lock-skip (a sibling holds the session's
+            # compression lock), or #97488 transient-block — timed cooldown,
+            # structural backoff, or a dead summary tool (summary_tool_unavailable:*
+            # published by _candidate_rejected; fleet incident 2026-11-29 burned the
+            # whole budget here while this gate checked lock only, contradicting the
+            # contract #97488's own comment states and the preflight gate implements). Refund
+            # the attempt: a defer must not burn the shared overflow-recovery budget
+            # toward compression_exhausted → gateway auto-reset (#9893/#35809).
+            # Proceed with the current request; if it truly does not fit, the
+            # provider's 413/overflow path returns the soft compression_deferred
+            # result with that stronger signal. A genuinely unchanged transcript
+            # still burns one attempt: evidence about content stays evidence.
             compression_attempts -= 1
         else:
             conversation_history = conversation_history_after_compression(

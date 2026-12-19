@@ -18,7 +18,12 @@ def turn_exit_code(
     credentials_terminal: bool = False, owner_wire_loss: bool = False,
     transient_reasons=TRANSIENT_PROVIDER_REASONS, terminal_reasons=TERMINAL_PROVIDER_REASONS,
 ) -> int:
-    """Preserve completion, interruption and retryable/terminal provider outcomes."""
+    """Preserve completion, interruption and retryable/terminal provider outcomes.
+
+    A Kanban worker whose turn ended with the session's context exhausted exits
+    ``KANBAN_COMPRESSION_EXHAUSTED_EXIT_CODE``, which the dispatcher books as a park with a
+    hand-off comment rather than a crash (t_f93d5df2).
+    """
     if not isinstance(result, dict):
         if owner_wire_loss and kanban_worker:
             # Only this leg can see it, and that is the point: the flag comes from an exception
@@ -45,6 +50,15 @@ def turn_exit_code(
         if reason in terminal_reasons:
             from hermes_cli.kanban_db import KANBAN_TERMINAL_PROVIDER_EXIT_CODE
             return KANBAN_TERMINAL_PROVIDER_EXIT_CODE
+        if result.get("compression_exhausted"):
+            # The session reached its context cap with nothing left to compress (the #98722 typed
+            # bit, set by ``agent.turn_overflow``/``turn_truncation``). A retry replays the same
+            # transcript into the same wall, so the dispatcher parks the card with a hand-off
+            # instead of spending an attempt (t_f93d5df2). Ordered AFTER the provider walls on
+            # purpose: a throttled or misconfigured turn is still worth re-running, and this leg
+            # only ever replaces an exit 1 that retried and lost the context anyway.
+            from hermes_cli.worker_exit_codes import KANBAN_COMPRESSION_EXHAUSTED_EXIT_CODE
+            return KANBAN_COMPRESSION_EXHAUSTED_EXIT_CODE
     return 1
 
 
