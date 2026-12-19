@@ -260,6 +260,49 @@ def test_scan_hits_two_terms_pairs_every_column_with_every_term(tmp_path: Path):
     conn.close()
 
 
+def test_scan_hits_two_terms_binds_each_column_repeated_not_transposed(
+    tmp_path: Path,
+):
+    """Bind-order discriminator for the col x term census (t_75bc1b9f).
+
+    The fixture above counts 3 rows under BOTH the correct bind order and a
+    transposed one, so it cannot catch a col/term swap. Here each term lands
+    in a different column on some rows. scan_hits builds the clause groups in
+    column order — (a,t1),(a,t2),(b,t1),(b,t2) — and binds them with
+    ``patterns * len(cols)`` = [t1,t2,t1,t2] (repeat), so every column sees
+    every term: row 1 hits a~t1, row 2 hits b~t2, row 3 hits b~t1 -> 3.
+    A transposed bind ([t1,t1,t2,t2]: interleave instead of repeat) pairs
+    column a with 't1' ONLY and column b with 't2' ONLY, missing row 3's
+    't1z' in column b -> 2. assert == 3 is the discriminator."""
+    db = tmp_path / "bind_order.db"
+    conn = sqlite3.connect(db)
+    conn.executescript(
+        "CREATE TABLE t(a TEXT, b TEXT);"
+        "INSERT INTO t VALUES ('t1x',''), ('','t2y'), ('','t1z');"
+    )
+    conn.commit()
+    assert scan_hits(conn, TermMatcher(("t1", "t2")), ["t"]) == {"t": 3}
+    conn.close()
+
+
+def test_scan_hits_treats_like_wildcards_in_terms_literally(tmp_path: Path):
+    """Pin the ESCAPE clause of _like_group: '%' inside a term stays literal.
+
+    Term '0% o' must match the literal text '50% off' and must NOT match
+    '100 off'. If the escaping in _escaped_patterns (or the ESCAPE literal)
+    regressed, the pattern would degrade to the wildcard '%0% o%' — which
+    '100 off' also satisfies (a '0' followed later by ' o') — and the count
+    would rise to 2."""
+    db = tmp_path / "escape_literal.db"
+    conn = sqlite3.connect(db)
+    conn.executescript(
+        "CREATE TABLE t(a TEXT);INSERT INTO t VALUES ('50% off'), ('100 off');"
+    )
+    conn.commit()
+    assert scan_hits(conn, TermMatcher(("0% o",)), ["t"]) == {"t": 1}
+    conn.close()
+
+
 def test_sessions_sweep_two_terms_alias_term_kills_second_session(tmp_path: Path):
     """Single-term only kills s-aurora; the alias term 'tuna melt' must also take
     s-clean through messages.content. Pre-fix the 2-term SQL raised and the whole
@@ -270,7 +313,9 @@ def test_sessions_sweep_two_terms_alias_term_kills_second_session(tmp_path: Path
         db, TermMatcher((TOPIC, "tuna melt")), use_repo_delete=False
     )
     assert res.status == "gone" and res.sql_absence, res.to_dict()
-    assert res.deleted.get("state.messages", 0) == 3, "the 'tuna melt' message must die too"
+    assert res.deleted.get("state.messages", 0) == 3, (
+        "the 'tuna melt' message must die too"
+    )
     assert res.deleted.get("state.sessions.shells") == 2
     conn = sqlite3.connect(db)
     assert conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 0
