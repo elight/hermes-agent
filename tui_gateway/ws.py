@@ -128,7 +128,20 @@ _WS_ANSWER_METHODS = frozenset({"clarify.lock"})
 # ping latency at sub-ms RTT). Keep this table as the ONLY routing list for heartbeats: the next
 # alias is one row here, and a second `if` in the read loop is how the two drift apart. ``ping``'s
 # payload mirrors the registered handler in tui_gateway/methods_voice.py.
+# Only a BARE probe (no params) skips the lane: a frame with params — one naming a profile, which a
+# shared socket holds while hot-serve builds it (`_hold_for_profile_start`) — is not the liveness
+# shape Vory/desktop send, and the lane owns its hold, sibling-route and refusal semantics (t_2080a16b).
 _WS_READER_HEARTBEAT_RESULTS: dict[str, dict] = {"gateway.ping": {"ok": True}, "ping": {"pong": True}}
+
+
+def _is_bare_heartbeat(req: Any) -> bool:
+    """Whether *req* is the probe shape the reader answers without a lane: a heartbeat method with
+    no params at all. A frame with params — e.g. ``ping`` naming a profile the socket must hold for
+    (``_hold_for_profile_start``) — is not a bare liveness probe and belongs on the lane (t_2080a16b)."""
+    return (isinstance(req, dict) and req.get("method") in _WS_READER_HEARTBEAT_RESULTS
+            and not req.get("params"))
+
+
 # Server-side dead-peer backstop for the legs PROTOCOL keepalives cannot prove dead. Three layers of
 # liveness exist and the outer two lied on 2026-12-06: the KERNEL leg stayed ESTAB for hours
 # (SO_KEEPALIVE/_disable_nagle, and kernel TCP_USER_TIMEOUT from #178, only speak to the kernel —
@@ -862,7 +875,7 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
                 await _reply(_error(-32700, "parse error", None), "send_failed_after_parse_error",
                              "ws parse-error reply send failed peer=%s", peer)
                 continue
-            if isinstance(req, dict) and req.get("method") in _WS_READER_HEARTBEAT_RESULTS:
+            if _is_bare_heartbeat(req):
                 transport.note_inbound(ping=True)  # any heartbeat shape stamps + arms the idle watchdog
                 req_id = req.get("id")
                 await _reply({"jsonrpc": "2.0", "result": dict(_WS_READER_HEARTBEAT_RESULTS[req["method"]]),
