@@ -11,6 +11,8 @@ import json
 import os
 from pathlib import Path
 
+import pytest
+
 from forget_sweep.cli import main
 from forget_sweep.proof import byte_grep
 
@@ -265,3 +267,106 @@ def test_cli_snapshot_assertion_failure_blocks_pass(
     assert rc == 2
     assert "SNAPSHOT ASSERTION (separate, not a store): FAIL" in out
     assert "NOT CLEAN" in out
+# ------------------------------------------------- pgdata byte gate (t_38e5e21d)
+
+
+def _fake_hindsight_gone(monkeypatch) -> None:
+    """Store-3 SQL sweep is not the subject here (test_pg_integration covers the
+    live PG path); fake it as SQL-clean so the raw-byte gate alone decides the
+    row — exactly the situation the 2026-12-09 demo hit with a wrong pgdata."""
+    import forget_sweep.store_hindsight as sh
+    from forget_sweep.proof import STATUS_GONE, StoreResult
+
+    def fake_sweep(target, matcher, *, dry_run=False):
+        res = StoreResult(store="3.hindsight", status=STATUS_GONE)
+        res.sql_absence = True
+        res.deleted["pg.memory_units"] = 2
+        return res
+
+    monkeypatch.setattr(sh, "sweep_hindsight_store", fake_sweep)
+
+
+def _cfg_with_pgdata(tmp_path: Path, home: Path, pgdata: Path) -> Path:
+    cfg = json.loads(_cfg(tmp_path, home, snapshots=False, wiki=True).read_text())
+    cfg["hindsight"] = {
+        "psql_bin": "/bin/true",  # never executed: sweep_hindsight_store is faked
+        "db": "hindsight",
+        "user": "hindsight",
+        "pgdata": str(pgdata),
+    }
+    path = tmp_path / "cfg-hs.json"
+    path.write_text(json.dumps(cfg))
+    return path
+
+
+@pytest.mark.parametrize("kind", ["empty", "missing"], ids=("empty-dir", "missing-dir"))
+def test_cli_pgdata_without_files_is_unverified_not_clean(
+    tmp_path: Path, monkeypatch, capsys, kind: str
+):
+    """Defect 2 regression: a configured pgdata path whose files we cannot read
+    (wrong mount, typo'd/rotated path) proves NOTHING. The pre-fix run printed
+    'byte-gate scope: 0 PGDATA files, 0 files', BYTES=clean, status gone, rc=0."""
+    home = _plant_home(tmp_path)
+    pgdata = tmp_path / "pgdata"
+    if kind == "empty":
+        pgdata.mkdir()  # configured, but zero files inside
+    cfg = _cfg_with_pgdata(tmp_path, home, pgdata)
+    _fake_hindsight_gone(monkeypatch)
+
+    proof = tmp_path / "proof.json"
+    rc = main(
+        [
+            "sweep",
+            "--topic",
+            TOPIC,
+            "--config",
+            str(cfg),
+            "--proof-out",
+            str(proof),
+            "--no-repo-delete",
+            "--allow-skip",
+        ]
+    )
+    out = capsys.readouterr().out
+    report = json.loads(proof.read_text())
+    row = {s["store"]: s for s in report["stores"]}["3.hindsight"]
+    assert row["byte_absence"] is None, f"0 files must NOT claim byte-clean: {row}"
+    assert row["status"] == "unverified", out
+    assert any("not swept" in u for u in row["unverified"]), row
+    assert rc == 2 and "NOT CLEAN" in out, (
+        "an unverified byte gate is a blocker, --allow-skip does not excuse it"
+    )
+
+
+def test_cli_pgdata_populated_clean_still_passes(tmp_path: Path, monkeypatch, capsys):
+    """Over-correction guard: a REAL populated PGDATA with no topic bytes still
+    byte-gates clean and the row stays gone."""
+    home = _plant_home(tmp_path)
+    pgdata = tmp_path / "pgdata"
+    (pgdata / "base").mkdir(parents=True)
+    (pgdata / "PG_VERSION").write_text("17\n")
+    (pgdata / "base" / "1").write_bytes(b"\x00\x01postgres-ish\n")
+    cfg = _cfg_with_pgdata(tmp_path, home, pgdata)
+    _fake_hindsight_gone(monkeypatch)
+
+    proof = tmp_path / "proof.json"
+    rc = main(
+        [
+            "sweep",
+            "--topic",
+            TOPIC,
+            "--config",
+            str(cfg),
+            "--proof-out",
+            str(proof),
+            "--no-repo-delete",
+            "--allow-skip",
+        ]
+    )
+    out = capsys.readouterr().out
+    report = json.loads(proof.read_text())
+    row = {s["store"]: s for s in report["stores"]}["3.hindsight"]
+    assert rc == 0, out
+    assert row["status"] == "gone" and row["byte_absence"] is True, row
+    assert any("2 PGDATA files" in n for n in row["notes"]), row
+

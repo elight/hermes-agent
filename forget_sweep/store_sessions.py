@@ -29,6 +29,8 @@ from forget_sweep.proof import (
 from forget_sweep.sqlite_sweep import (
     SqliteSweepPlan,
     SqliteSweepOutcome,
+    _escaped_patterns,
+    _like_group,
     compact_sqlite,
     sweep_sqlite,
 )
@@ -49,16 +51,14 @@ def _matching_session_ids(conn: sqlite3.Connection, matcher: TermMatcher) -> lis
         live_cols = [c for c in cols if c in have]
         if not live_cols or "id" not in have and table == "sessions":
             continue
-        from forget_sweep.sqlite_sweep import _like_params
-
-        where, params = _like_params(matcher)
-        clause = " OR ".join(f'"{c}" {where}' for c in live_cols)
+        patterns = _escaped_patterns(matcher)
+        clause = " OR ".join(_like_group(c, patterns) for c in live_cols)
         id_col = "id" if table == "sessions" else "session_id"
         if id_col not in have:
             continue
         for (sid,) in conn.execute(
             f'SELECT DISTINCT "{id_col}" FROM "{table}" WHERE {clause}',
-            params * len(live_cols),
+            patterns * len(live_cols),
         ):
             if sid:
                 ids.add(str(sid))

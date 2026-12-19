@@ -12,6 +12,7 @@ import pytest
 
 from forget_sweep.matcher import TermMatcher
 from forget_sweep.proof import byte_grep
+from forget_sweep.sqlite_sweep import scan_hits
 from forget_sweep.store_files import sweep_files_store
 from forget_sweep.store_hindsight import PgTarget, sweep_hindsight_store
 from forget_sweep.store_lcmx import sweep_lcm_store
@@ -233,6 +234,66 @@ def test_lcm_sweep_keeps_clean_store_untouched(tmp_path: Path):
         == 1
     )
     conn.close()
+
+
+# ------------------------------------------------ multi-term sweeps (t_38e5e21d)
+
+
+def test_scan_hits_two_terms_pairs_every_column_with_every_term(tmp_path: Path):
+    """Defect 1 regression: with >=2 terms the OR clause must pair EVERY column
+    with EVERY term. The shared ``col LIKE ? OR LIKE ?`` shape threw
+    ``sqlite3.OperationalError: near "?": syntax error`` and made ``--alias``
+    unusable on the SQLite stores (receipt-cli-sweep-aliased.txt, rows 1-2).
+    Census semantics: a row is a hit when ANY column matches ANY term."""
+    db = tmp_path / "pair.db"
+    conn = sqlite3.connect(db)
+    conn.executescript(
+        "CREATE TABLE t(a TEXT, b TEXT);"
+        "INSERT INTO t VALUES ('bait only',''), ('','the needle here'),"
+        "               ('bait and needle',''), ('neither one','');"
+    )
+    conn.commit()
+    assert scan_hits(conn, TermMatcher(("bait",)), ["t"]) == {"t": 2}
+    assert scan_hits(conn, TermMatcher(("needle",)), ["t"]) == {"t": 2}
+    # 2-term census: rows 1+3 match 'bait', rows 2+3 match 'needle' -> 3 distinct
+    assert scan_hits(conn, TermMatcher(("bait", "needle")), ["t"]) == {"t": 3}
+    conn.close()
+
+
+def test_sessions_sweep_two_terms_alias_term_kills_second_session(tmp_path: Path):
+    """Single-term only kills s-aurora; the alias term 'tuna melt' must also take
+    s-clean through messages.content. Pre-fix the 2-term SQL raised and the whole
+    store reported failed ('schema unreadable: near "?": syntax error')."""
+    db = tmp_path / "state.db"
+    _mk_state_db(db)
+    res = sweep_sessions_store(
+        db, TermMatcher((TOPIC, "tuna melt")), use_repo_delete=False
+    )
+    assert res.status == "gone" and res.sql_absence, res.to_dict()
+    assert res.deleted.get("state.messages", 0) == 3, "the 'tuna melt' message must die too"
+    assert res.deleted.get("state.sessions.shells") == 2
+    conn = sqlite3.connect(db)
+    assert conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 0
+    conn.close()
+    assert not byte_grep([db, Path(str(db) + "-wal")], "tuna melt")
+
+
+def test_lcm_sweep_two_terms_alias_term_kills_lunch_nodes(tmp_path: Path):
+    """Single-term leaves node 2 ('lunch plans') alive; with 'lunch' as an alias
+    term the whole tree dies — and the generic per-table pass must complete with
+    NO 'delete/scan failed' entries (the pre-fix signature on all four tables)."""
+    db = tmp_path / "lcm.db"
+    _mk_lcm_db(db)
+    res, files = sweep_lcm_store(db, TermMatcher((TOPIC, "lunch")))
+    assert res.status == "gone" and res.sql_absence, res.to_dict()
+    assert not [u for u in res.unverified if "delete/scan failed" in u], res.to_dict()
+    conn = sqlite3.connect(db)
+    assert conn.execute("SELECT COUNT(*) FROM summary_nodes").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM lcm_rollups").fetchone()[0] == 0
+    conn.close()
+    assert not byte_grep(files, "lunch")
 
 
 # ------------------------------------------------------------- hindsight
