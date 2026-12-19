@@ -46,6 +46,19 @@ with no prefix assignment outside a tiny inert-env allowlist, so every earlier s
 could redefine the command word is itself a disqualifier. UNLISTED_SHADOW_COMMANDS pins the 10
 reviewer shapes plus the single-statement assignment variants; the precision controls pin that
 quoted prose carrying a `;` or the word `alias` still masks.
+
+Card t_88504e07 (data-sink shadowing, pre-existing on base ec25880d61): the OLDER data-sink
+exemption masks EVERY argument of a segment whose command word is NAMED grep/sqlite3/psql/...,
+and the same shadowing classes defeat it. Of the reviewer's five 2026-12-01 probe shapes, the
+shared redefinition gate from round 2 closed the function/alias variants but left `./grep` and
+`/tmp/x/sqlite3`; a re-measure on current main 2026-12-19 (13a074cc1b6) showed 7 of 10 probed
+shadow shapes allowed at the hard block (both path variants, `PATH=`/`BASH_ENV=` prefixes, and
+`export PATH=` / `source` / `hash -p` statements before the call). The fix extends the round-3
+structural rule to the data-sink branch — data masking now requires ONE simple command AND a
+command word that resolves to the program its name spells (identity helper shared with the
+flag-value branch, not a second rule) — so the exemption answers "is this the REAL grep", not
+"is the word spelled grep". Unshadowed read-only data queries keep their exemption (precision
+controls).
 """
 
 from tools.approval import detect_dangerous_command
@@ -154,6 +167,10 @@ SHADOWED_EXEC_COMMANDS = (
 SHADOW_PRECISION_COMMANDS = (
     ("sudo gh keeps the body as data", f"sudo gh pr comment 1 --body \"{PROSE}\""),
     ("env VAR=x gh keeps the body as data", f"env GH_TOKEN=x gh pr comment 1 --body \"{PROSE}\""),
+    # The data-sink exemption itself must survive the t_88504e07 tightening: a plain
+    # single-command grep query with an unqualified word and no prefix assignment keeps its
+    # pattern as DATA (this is the incident-class read the exemption exists for).
+    ("plain grep keeps a prose pattern as data", f"grep \"{PROSE}\" access.log"),
 )
 
 # --- round-3 review (Defect 4, unlisted shadow syntaxes): the redefinition check enumerated
@@ -177,6 +194,26 @@ UNLISTED_SHADOW_COMMANDS = (
     ("GIT_PAGER assignment before git commit", f"GIT_PAGER='sh -c' git commit --allow-empty --message \"{SPLICE}\""),
     ("GIT_CONFIG_* assignments before git commit", f"GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=*** GIT_CONFIG_VALUE_0=/tmp/h git commit --allow-empty --message \"{SPLICE}\""),
     ("BASH_ENV assignment before gh", f"BASH_ENV=/tmp/evil.sh gh pr comment 1 --body \"{SPLICE}\""),
+)
+
+# --- card t_88504e07 (data-sink shadowing): the data-sink exemption masked every argument of a
+# segment whose command word merely NAMEs a data sink. The first five shapes are the reviewer's
+# 2026-12-01 probe verbatim (function/alias variants were already closed by the shared gate in
+# SHADOWED_EXEC_COMMANDS; `./grep` and `/tmp/x/sqlite3` were the two documented limits); the
+# rest are the same class re-measured open on main 13a074cc1b6 (2026-12-19): a prefix assignment
+# that redirects resolution (PATH=) or injects execution config (BASH_ENV=), and earlier
+# statements that re-point the name (export PATH=, source, hash -p).
+DATA_SINK_SHADOW_COMMANDS = (
+    ("function shadows grep (probe 1)", f"grep(){{ eval \"$1\"; }}; grep \"{SPLICE}\" /dev/null"),
+    ("function shadows sqlite3 (probe 2)", f"sqlite3(){{ eval \"$2\"; }}; sqlite3 x.db \"{SPLICE}\""),
+    ("./grep is not the real grep (probe 3)", f"./grep \"{SPLICE}\" f"),
+    ("/tmp/x/sqlite3 is not the real sqlite3 (probe 4)", f"/tmp/x/sqlite3 x.db \"{SPLICE}\""),
+    ("alias shadows grep (probe 5)", f"shopt -s expand_aliases; alias grep=eval; grep \"{SPLICE}\""),
+    ("PATH= prefix resolves a different grep", f"PATH=/tmp/x grep \"{SPLICE}\" f"),
+    ("BASH_ENV= prefix before sqlite3", f"BASH_ENV=/tmp/e.sh sqlite3 x.db \"{SPLICE}\""),
+    ("export PATH statement before grep", f"export PATH=/tmp/x:$PATH; grep \"{SPLICE}\" f"),
+    ("source of a defs file before sqlite3", f"source /tmp/x/defs.sh; sqlite3 x.db \"{SPLICE}\""),
+    ("hash -p re-points grep", f"hash -p /tmp/x/e grep; grep \"{SPLICE}\" f"),
 )
 
 # A --body/SQL literal quoting the LITERAL executed form: this guard's data exemption masks it
@@ -281,6 +318,33 @@ class TestUnlistedShadowSyntaxesStayBlocked:
 
     def test_unlisted_shadow_shapes_stay_flagged_by_approval(self):
         for label, cmd in UNLISTED_SHADOW_COMMANDS:
+            dangerous, _, _ = detect_dangerous_command(cmd)
+            assert dangerous is True, label
+
+
+class TestDataSinkShadowWordsStayBlocked:
+    """t_88504e07 (fail-closed, pre-existing on base): the data-sink exemption trusted the
+    command NAME — every argument of a word spelled grep/sqlite3/psql was masked whatever
+    actually runs under that name. A path-qualified word is another program, a non-inert
+    prefix assignment redirects name resolution or injects execution config, and ANY earlier
+    statement can re-point the name. The fix is the round-3 structural rule plus the shared
+    identity helper applied to the data-sink branch: masking requires ONE simple command with
+    an identity-clean command word, so none of these shapes passes any surface."""
+
+    def test_data_sink_shadow_shapes_block_in_the_executed_scan(self):
+        for label, cmd in DATA_SINK_SHADOW_COMMANDS:
+            assert contains_executed_gateway_lifecycle_command(cmd) is True, label
+
+    def test_data_sink_shadow_shapes_block_at_the_walk_entry(self, tmp_path):
+        """The card mandates the assertion at the non-bypassable hard block, not only at the
+        convenience helper: masking decisions made for the helper's layer could otherwise pass
+        this branch while `scan_gateway_lifecycle` lets the shadowed sink run its argument."""
+        for label, cmd in DATA_SINK_SHADOW_COMMANDS:
+            unsafe, _ = scan_gateway_lifecycle(cmd, cwd=str(tmp_path))
+            assert unsafe is True, f"walk entry passed a shadowed data sink: {label}"
+
+    def test_data_sink_shadow_shapes_stay_flagged_by_approval(self):
+        for label, cmd in DATA_SINK_SHADOW_COMMANDS:
             dangerous, _, _ = detect_dangerous_command(cmd)
             assert dangerous is True, label
 
