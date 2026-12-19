@@ -216,6 +216,41 @@ def test_checkout_inside_a_guarded_root_is_not_hermes_state():
         guard.check(PROJECT_ROOT.parent / "config.yaml")
 
 
+def test_payload_manifest_probe_beside_the_checkout_may_be_read(tmp_path, monkeypatch):
+    """The default-install layout puts the payload manifest BESIDE the checkout
+    (pm.environments._payload_manifest probes root.parent/"manifest.json" whenever
+    hermes_bootstrap is imported, and by design reads an absent or foreign file as
+    "not a payload"). Refusing that probe turns a designed missing-file no-op into an
+    uncaught AssertionError — only the exact file, exempt for reads whose realpath is
+    itself; writes, symlinks planted at that name, and every other sibling stay refused."""
+    from tests import home_io_guard
+
+    home = tmp_path / ".hermes"
+    (home / "hermes-agent").mkdir(parents=True)
+    monkeypatch.setattr(home_io_guard, "_PAYLOAD_MANIFEST_PROBE",
+                        os.path.normcase(str(home / "manifest.json")))
+    guard = home_io_guard.HomeIOGuard(lambda: [home])
+    guard.check(home / "manifest.json")  # absent: the probe must fall through to ENOENT
+    (home / "manifest.json").write_text("{}", encoding="utf-8")
+    guard.check(home / "manifest.json")  # a real manifest beside the tree is readable too
+    with pytest.raises(AssertionError, match="REAL hermes home"):
+        guard.check(home / "manifest.json", destructive=True)
+    planted = home / "manifest.json"
+    planted.unlink()
+    try:
+        planted.symlink_to(home / "auth.json")
+        with pytest.raises(AssertionError, match="REAL hermes home"):
+            guard.check(planted)
+    except OSError:  # Windows without Developer Mode cannot create symlinks
+        pass
+    finally:
+        planted.unlink(missing_ok=True)
+    with pytest.raises(AssertionError, match="REAL hermes home"):
+        guard.check(home / "manifest.jsonx")
+    with pytest.raises(AssertionError, match="REAL hermes home"):
+        guard.check(home / "config.yaml")
+
+
 @pytest.mark.parametrize("kind", ["environments", "test-environment"])
 def test_pm_generation_dir_around_the_running_venv_is_the_interpreter(tmp_path, kind):
     """scripts/run_tests.sh runs ``<home>/installs/<key>/<kind>/<gen>/venv`` with HOME pointed at the
