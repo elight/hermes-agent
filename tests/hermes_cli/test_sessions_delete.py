@@ -178,3 +178,94 @@ def test_archive_without_flag_reports_open_skips(monkeypatch, capsys):
     assert filters["criteria"].include_open is False
     assert "2 matching sessions still open" in out
     assert "--include-open" in out
+
+
+# ---------------------------------------------------------------- bulk --from-file (t_2f3b2431)
+# The single-id path costs a process boot per invocation (~26 s/session on a loaded box; 1698
+# sessions measured ~12 h) while `delete_many` takes 1698 ids in one transaction in ~40 s with the
+# same lease guards. `--from-file` exposes the bulk primitive to scripts and cron wrappers.
+
+def _bulk_store(monkeypatch, rows, *, deleted, guarded):
+    """Fake store whose delete_many records the exact ids it received (post-resolution)."""
+    captured = {}
+
+    class FakeSessions:
+        def resolve_id(self, session_id):
+            return session_id if session_id in rows else None
+
+        def delete_many(self, ids, *, skip_guarded, media_root, include_compression_chain=False):
+            from persistence.conversation.sessions import DeleteManyOutcome
+            ids = list(ids)
+            captured["ids"] = ids
+            captured["skip_guarded"] = skip_guarded
+            removed = tuple(i for i in ids if i in deleted)
+            return DeleteManyOutcome(deleted=len(removed),
+                                     skipped_guarded=tuple(i for i in ids if i in guarded),
+                                     removed_ids=removed)
+
+    store = _FakeStore(sessions=FakeSessions())
+    store.close = lambda: captured.__setitem__("closed", True)
+    _use_store(monkeypatch, store)
+    return captured
+
+
+def test_delete_from_file_deletes_every_resolved_id_in_one_call(tmp_path, monkeypatch, capsys):
+    """CONTRACT: `--from-file` resolves ghosts, calls delete_many ONCE (never a per-id boot loop),
+    reports deleted / skipped / unresolved counts, and closes the store."""
+    import hermes_cli.main as main_mod
+
+    captured = _bulk_store(monkeypatch, {"s1", "s2", "s3"},
+                           deleted={"s1", "s2"}, guarded={"s3"})
+    idfile = tmp_path / "ids.txt"
+    idfile.write_text("s1\n\ns2\n  s3  \nno-such-session\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["hermes", "sessions", "delete", "--from-file", str(idfile), "--yes"])
+    main_mod.main()
+
+    out = capsys.readouterr().out
+    assert captured["ids"] == ["s1", "s2", "s3"]
+    assert captured["skip_guarded"] is True
+    assert captured["closed"] is True
+    assert "Deleted 2" in out
+    assert "1 session held by a live lease" in out
+    assert "1 id not found" in out
+
+
+def test_delete_from_file_stdin_dash(tmp_path, monkeypatch, capsys):
+    """`--from-file -` reads ids from stdin so a pipeline can drive a bulk delete."""
+    import io
+
+    import hermes_cli.main as main_mod
+
+    captured = _bulk_store(monkeypatch, {"s1"}, deleted={"s1"}, guarded=set())
+    monkeypatch.setattr(sys, "stdin", io.StringIO("s1\n"))
+    monkeypatch.setattr(sys, "argv", ["hermes", "sessions", "delete", "--from-file", "-", "--yes"])
+    main_mod.main()
+    assert captured["ids"] == ["s1"]
+
+
+def test_delete_from_file_yes_required_when_stdin_closed(tmp_path, monkeypatch, capsys):
+    """Bulk delete on a non-interactive stdin without --yes changes NOTHING and exits nonzero —
+    'nothing happened' is never success."""
+    import hermes_cli.main as main_mod
+
+    captured = _bulk_store(monkeypatch, {"s1"}, deleted={"s1"}, guarded=set())
+    monkeypatch.setattr("builtins.input", lambda _p="": (_ for _ in ()).throw(EOFError()))
+    idfile = tmp_path / "ids.txt"
+    idfile.write_text("s1\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["hermes", "sessions", "delete", "--from-file", str(idfile)])
+    with pytest.raises(SystemExit) as exited:
+        main_mod.main()
+    assert exited.value.code == 1
+    assert "ids" not in captured
+
+
+def test_delete_requires_an_id_or_a_file(tmp_path, monkeypatch, capsys):
+    """Bare `sessions delete` with neither an id nor --from-file is a usage error, not a silent no."""
+    import hermes_cli.main as main_mod
+
+    captured = _bulk_store(monkeypatch, set(), deleted=set(), guarded=set())
+    monkeypatch.setattr(sys, "argv", ["hermes", "sessions", "delete", "--yes"])
+    with pytest.raises(SystemExit) as exited:
+        main_mod.main()
+    assert exited.value.code == 2
+    assert "ids" not in captured

@@ -325,6 +325,84 @@ def test_run_auto_prune_survives_a_failing_vacuum(backend, scope_a, events, capl
     assert {key: store.state_meta.get(key) is not None for key in ("last_auto_prune", "last_vacuum")} == {"last_auto_prune": True, "last_vacuum": False}
 
 
+# ── online reclaim when VACUUM is holder-blocked ─────────────────────────────
+
+
+class _ReclaimAdmin(_Admin):
+    """``_Admin`` plus the online-reclaim arm: reports the file's ``mode`` and frees ``reclaim_pages`` pages."""
+
+    def __init__(self, *, mode=None, reclaim_pages=7, reclaim_error=None, **kwargs):
+        super().__init__(**kwargs)
+        self.mode, self.reclaim_pages, self.reclaim_error = mode, reclaim_pages, reclaim_error
+
+    def auto_vacuum_mode(self):
+        self.calls.append("auto_vacuum_mode")
+        return self.mode
+
+    def incremental_reclaim(self):
+        self.calls.append("incremental_reclaim")
+        if self.reclaim_error:
+            raise self.reclaim_error
+        return self.reclaim_pages
+
+
+def test_holder_blocked_vacuum_reclaims_online_on_an_incremental_store(backend, scope_a, events, caplog):
+    store = backend.open(scope_a)
+    _seed(store, _payload("s-o", NOW - 100 * DAY, NOW - 100 * DAY, "done"))
+    admin = _ReclaimAdmin(mode="incremental", ratio=0.3, blockers=[(4242, "state.db-wal")])
+    caplog.set_level(logging.DEBUG, logger="hermes_state")
+    result = _prune(store, scope_a, admin, retention_days=90)
+    # CONTRACT: the sibling holder still refuses the full VACUUM, but the incremental path releases the tail
+    # pages ONLINE — no holder gate, no maintenance window — and the pass reports how many.
+    assert result == {"skipped": False, "pruned": 1, "closed": 0, "vacuumed": False, "freelist_ratio": 0.3,
+                      "vacuum_skipped_holders": 1, "reclaim_pages": 7}
+    assert admin.calls == ["acquire", "freelist_ratio", "vacuum_blockers", "auto_vacuum_mode",
+                           "incremental_reclaim", ("release", "lock-1")]
+    messages = _messages(caplog, debug=True)
+    assert ("DEBUG", "state.db auto-maintenance: skipping VACUUM, 1 other process(es) hold the store or a WAL "
+                     "sidecar (4242:state.db-wal)") in messages
+    assert any("reclaimed 7 free page" in message for _level, message in messages)
+
+
+def test_holder_blocked_incremental_reclaim_respects_the_floor(backend, scope_a, events, caplog):
+    store = backend.open(scope_a)
+    _seed(store, _payload("s-o", NOW - 100 * DAY, NOW - 100 * DAY, "done"))
+    admin = _ReclaimAdmin(mode="incremental", ratio=0.05, blockers=[(4242, "state.db-wal")])
+    caplog.set_level(logging.DEBUG, logger="hermes_state")
+    result = _prune(store, scope_a, admin, retention_days=90)
+    # CONTRACT: too few free pages to bother — the write transaction is not run.
+    assert "reclaim_pages" not in result
+    assert "incremental_reclaim" not in admin.calls
+
+
+def test_holder_blocked_vacuum_defers_loudly_on_a_none_store(backend, scope_a, events, caplog):
+    store = backend.open(scope_a)
+    _seed(store, _payload("s-o", NOW - 100 * DAY, NOW - 100 * DAY, "done"))
+    admin = _ReclaimAdmin(mode="none", ratio=0.3, blockers=[(4242, "state.db-wal")])
+    caplog.set_level(logging.DEBUG, logger="hermes_state")
+    result = _prune(store, scope_a, admin, retention_days=90)
+    # CONTRACT: a store that cannot reclaim online and cannot VACUUM says so at WARNING with the operator fix —
+    # the silent-debug-only behaviour let unbounded growth run unnoticed on multiplexed boxes.
+    assert result["reclaim_deferred"] is True
+    assert "incremental_reclaim" not in admin.calls
+    warning = [message for level, message in _messages(caplog) if level == "WARNING"]
+    assert len(warning) == 1
+    assert "reclaim DEFERRED" in warning[0] and "hermes sessions vacuum" in warning[0] and "30.0%" in warning[0]
+
+
+def test_a_failing_reclaim_never_spoils_the_prune(backend, scope_a, events, caplog):
+    store = backend.open(scope_a)
+    _seed(store, _payload("s-o", NOW - 100 * DAY, NOW - 100 * DAY, "done"))
+    admin = _ReclaimAdmin(mode="incremental", ratio=0.3, blockers=[(4242, "state.db-wal")],
+                          reclaim_error=RuntimeError("reclaim boom"))
+    caplog.set_level(logging.DEBUG, logger="hermes_state")
+    result = _prune(store, scope_a, admin, retention_days=90)
+    # CONTRACT: a reclaim hiccup is logged; the prune still stands and is stamped.
+    assert "reclaim_pages" not in result and "error" not in result
+    assert store.state_meta.get("last_auto_prune") is not None
+    assert any("reclaim" in message and level == "WARNING" for level, message in _messages(caplog))
+
+
 def test_run_auto_prune_without_a_physical_admin_skips_lock_and_vacuum(backend, scope_a, events):
     store = backend.open(scope_a)
     _seed(store, _payload("s-o", NOW - 100 * DAY, NOW - 100 * DAY, "done"))

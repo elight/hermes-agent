@@ -6,6 +6,7 @@ A delete or prune verb returns the ids it removed; its caller runs ``after_sessi
 from __future__ import annotations
 
 import glob
+import json
 import logging
 import os
 import time
@@ -22,6 +23,12 @@ logger = logging.getLogger("hermes_state")
 
 #: The automatic VACUUM runs only when more than this fraction of the store's pages is free.
 AUTO_VACUUM_MIN_FREELIST_RATIO = 0.25
+#: Online (incremental) reclaim is nearly free — it moves only tail pages and never retires a WAL
+#: generation — so it runs at a lower freelist fraction than the full rewrite.
+ONLINE_RECLAIM_MIN_FREELIST_RATIO = 0.15
+#: A mode-0 (pre-incremental) file blocked from its one-time conversion VACUUM alerts the operator
+#: from this fraction up: below it the stranding costs little; above it growth outruns reuse.
+RECLAIM_DEFER_ALERT_RATIO = 0.25
 
 
 def emit_session_deleted(store_home, deleted_ids, *, reason, primary=None, sessions_dir=None):
@@ -173,8 +180,87 @@ def _seconds_since(now: float, raw) -> Optional[float]:
         return None
 
 
+def _reclaim_after_prune(store, admin: StoreAdmin, result: dict[str, Any], *, now: float,
+                         min_vacuum_freelist_ratio: float) -> None:
+    """VACUUM / online-reclaim decision tree for a prune that freed rows (mutates *result*).
+
+    The exclusive full rewrite is automatic only while no other holder exists. While holders
+    exist: an INCREMENTAL file hands its tail pages back online; a mode-none file at
+    ``RECLAIM_DEFER_ALERT_RATIO`` or above warns loudly (one-time conversion via
+    ``hermes sessions vacuum``). Reclaim/VACUUM failures never spoil the prune result.
+    """
+    result["freelist_ratio"] = ratio = admin.freelist_ratio()
+    # The ratio gate runs BEFORE the holder scan: on a 30+ process box the holder scan is
+    # a full psutil walk. Skip only when NEITHER arm has anything to win: a full VACUUM
+    # needs the ratio above its (injectable) threshold, and online reclaim needs the
+    # 15% floor — between the floors an INCREMENTAL file can still hand tail pages back.
+    if ratio is not None and ratio <= min_vacuum_freelist_ratio and ratio < ONLINE_RECLAIM_MIN_FREELIST_RATIO:
+        logger.debug("state.db auto-maintenance: skipping VACUUM, only "
+                     "%.1f%% of pages reclaimable (threshold %.0f%%)",
+                     ratio * 100.0, min_vacuum_freelist_ratio * 100.0)
+    else:
+        # VACUUM retires the store generation another writer still holds, which every agent
+        # then refuses turns in: automatic maintenance only ever SKIPS while a holder exists.
+        holders = admin.vacuum_blockers()
+        if holders:
+            result["vacuum_skipped_holders"] = len(holders)
+            logger.debug(
+                "state.db auto-maintenance: skipping VACUUM, %d other process(es) hold the "
+                "store or a WAL sidecar (%s)",
+                len(holders), ", ".join(f"{pid}:{target}" for pid, target in holders[:3]))
+            # Online reclaim arm. A full VACUUM needs the store to ourselves, but an INCREMENTAL
+            # file can hand its tail pages back RIGHT NOW: PRAGMA incremental_vacuum only moves
+            # pages at/after the trusted-page mark, holds the write lock per page batch, and —
+            # unlike the full rewrite — never issues the TRUNCATE checkpoint that retires the WAL
+            # generation sibling writers hold. This is what makes shrinkage possible on a live
+            # multiplexed gateway, where the holder gate above otherwise means VACUUM never runs.
+            if ratio is not None and ratio >= ONLINE_RECLAIM_MIN_FREELIST_RATIO:
+                mode = admin.auto_vacuum_mode()
+                if mode == "incremental":
+                    try:
+                        reclaimed = admin.incremental_reclaim()
+                    except Exception as exc:  # health: allow BLE001 -- a reclaim hiccup leaves the prune result standing
+                        reclaimed = None
+                        logger.warning("Incremental reclaim on state.db failed: %s (pages stay reserved for "
+                                       "in-place reuse: growth stops, size does not shrink)", exc)
+                    if reclaimed is None and "reclaim_pages" not in result:
+                        logger.warning("Incremental reclaim on state.db reported no progress; pages stay "
+                                       "reserved for in-place reuse")
+                    elif reclaimed is not None and reclaimed > 0:
+                        result["reclaim_pages"] = reclaimed
+                        logger.info("state.db online reclaim: reclaimed %d free page(s) while %d process(es) "
+                                    "hold the store", reclaimed, len(holders))
+                elif ratio >= RECLAIM_DEFER_ALERT_RATIO:
+                    # auto_vacuum=none (a file born before conversion): stranding until the one-time
+                    # full-VACUUM conversion, and holders block that conversion. Silent unbounded
+                    # growth is the worst outcome — say so, loudly, with the operator's next step.
+                    result["reclaim_deferred"] = True
+                    logger.warning(
+                        "state.db reclaim DEFERRED: %.1f%% of pages are free but the file is "
+                        "auto_vacuum=none and %d process(es) hold the store, so VACUUM cannot run. "
+                        "Pages are reused in place: growth will stop, size will not shrink. "
+                        "Schedule a quiet window for `hermes sessions vacuum` — it converts the file "
+                        "to incremental auto-vacuum once, and online reclaim works from then on.",
+                        ratio * 100.0, len(holders))
+        else:
+            if ratio is not None and ratio <= min_vacuum_freelist_ratio:
+                logger.debug("state.db auto-maintenance: skipping VACUUM, only "
+                             "%.1f%% of pages reclaimable (threshold %.0f%%)",
+                             ratio * 100.0, min_vacuum_freelist_ratio * 100.0)
+            else:
+                try:
+                    # VACUUM rewrites every page with ~zero CPU: renew the lease here so
+                    # a multi-minute rewrite on a large store never outlives the clamp.
+                    report_startup_progress(900.0, phase="state_db_auto_vacuum")
+                    admin.vacuum()
+                    result["vacuumed"] = True
+                    store.state_meta.set("last_vacuum", str(now))
+                except Exception as exc:  # health: allow BLE001 -- a failed VACUUM leaves the prune result standing
+                    logger.warning("state.db VACUUM failed: %s", exc)
+
+
 def run_auto_prune_and_vacuum(
-    store, admin: StoreAdmin | AdminUnsupported | None, *, store_home, media_root: str, retention_days: int = 90, min_interval_hours: int = 24, vacuum: bool = True,
+    store, admin: StoreAdmin | AdminUnsupported | None, *, store_home, media_root: str, retention_days: int = 30, min_interval_hours: int = 24, vacuum: bool = True,
     sessions_dir: Optional[Path] = None, min_vacuum_interval_days: int = 30,
     min_vacuum_freelist_ratio: float = AUTO_VACUUM_MIN_FREELIST_RATIO,
 ) -> dict[str, Any]:
@@ -182,7 +268,7 @@ def run_auto_prune_and_vacuum(
 
     Runs at most once per ``min_interval_hours`` (the ``last_auto_prune`` state key). Stale-open reconciliation: cron, kanban, subagent and one-shot CLI rows never set ``ended_at`` when their process dies and prune only deletes ended rows, so after pruning, open rows from ``AUTO_PRUNE_STALE_OPEN_SOURCES`` older than ``retention_days`` are closed (``startup_orphan_reap``); they stay resumable and age from their close. Transcript files of pruned sessions under *sessions_dir* are removed in the same sweep. Messaging and UI sources are never touched here.
 
-    *admin* is the store's physical admin handle, or ``AdminUnsupported`` (or None) when the backend has none. With it, the pass holds the auto-maintenance lock (held elsewhere: skipped) and may VACUUM: only when rows were freed, ``min_vacuum_interval_days`` passed since ``last_vacuum``, no other holder blocks it and the freelist ratio is above ``min_vacuum_freelist_ratio``. Without it, the lock and VACUUM steps are skipped. Returns ``{"skipped", "pruned", "closed", "vacuumed"}`` plus ``"freelist_ratio"`` when a VACUUM was considered, ``"vacuum_skipped_holders"`` when holders blocked it and ``"error"`` on failure.
+    *admin* is the store's physical admin handle, or ``AdminUnsupported`` (or None) when the backend has none. With it, the pass holds the auto-maintenance lock (held elsewhere: skipped) and may VACUUM: only when rows were freed, ``min_vacuum_interval_days`` passed since ``last_vacuum``, the freelist ratio is above ``min_vacuum_freelist_ratio`` (default 25%: below it the rewrite gives little back for its exclusive lock), and no other holder blocks it. The freelist gate is evaluated BEFORE the holder scan (a psutil walk on busy boxes) with the online-reclaim floor of 15%, since incremental reclaim wins between those bounds. Without it, the lock and VACUUM steps are skipped. When holders block a full VACUUM: an ``auto_vacuum=incremental`` file reclaims its tail pages online (no shrink for mid-file pages: they are reused in place); an ``auto_vacuum=none`` file at >=25% free logs a loud reclaim-deferred warning naming ``hermes sessions vacuum`` as the conversion step. Returns ``{"skipped", "pruned", "closed", "vacuumed"}`` plus ``"freelist_ratio"`` when a VACUUM was considered, ``"vacuum_skipped_holders"`` when holders blocked it, ``"reclaim_pages"``/``"reclaim_deferred"`` from the online arm, and ``"error"`` on failure.
     """
     result: dict[str, Any] = {"skipped": False, "pruned": 0, "closed": 0, "vacuumed": False}
     if retention_days is None or retention_days < 0:
@@ -228,30 +314,8 @@ def run_auto_prune_and_vacuum(
         since_vacuum = _seconds_since(now, store.state_meta.get("last_vacuum"))
         vacuum_due = since_vacuum is None or since_vacuum >= min_vacuum_interval_days * 86400
         if admin is not None and vacuum and pruned > 0 and vacuum_due:
-            result["freelist_ratio"] = ratio = admin.freelist_ratio()
-            # VACUUM retires the store generation another writer still holds, which every agent
-            # then refuses turns in: automatic maintenance only ever SKIPS while a holder exists.
-            holders = admin.vacuum_blockers()
-            if holders:
-                result["vacuum_skipped_holders"] = len(holders)
-                logger.debug(
-                    "state.db auto-maintenance: skipping VACUUM, %d other process(es) hold the "
-                    "store or a WAL sidecar (%s)",
-                    len(holders), ", ".join(f"{pid}:{target}" for pid, target in holders[:3]))
-            elif ratio is None or ratio > min_vacuum_freelist_ratio:
-                try:
-                    # VACUUM rewrites every page with ~zero CPU: renew the lease here so
-                    # a multi-minute rewrite on a large store never outlives the clamp.
-                    report_startup_progress(900.0, phase="state_db_auto_vacuum")
-                    admin.vacuum()
-                    result["vacuumed"] = True
-                    store.state_meta.set("last_vacuum", str(now))
-                except Exception as exc:  # health: allow BLE001 -- a failed VACUUM leaves the prune result standing
-                    logger.warning("state.db VACUUM failed: %s", exc)
-            else:
-                logger.debug("state.db auto-maintenance: skipping VACUUM, only "
-                             "%.1f%% of pages reclaimable (threshold %.0f%%)",
-                             ratio * 100.0, min_vacuum_freelist_ratio * 100.0)
+            _reclaim_after_prune(store, admin, result, now=now,
+                                 min_vacuum_freelist_ratio=min_vacuum_freelist_ratio)
         # Record even when pruned == 0 so the throttle holds.
         store.state_meta.set("last_auto_prune", str(now))
         if closed or pruned > 0:
@@ -265,4 +329,130 @@ def run_auto_prune_and_vacuum(
     finally:
         if maintenance_lock is not None:
             admin.release_auto_maintenance_lock(maintenance_lock)
+    return result
+
+
+def run_housekeeping_from_config(store, sess_cfg: dict[str, Any], *, scope, store_home,
+                                 media_root: str, sessions_dir: Optional[Path] = None) -> dict[str, Any]:
+    """Config-gated sessions housekeeping, shared by the gateway tick and any caller holding an open store.
+
+    Age-based prune (+VACUUM/online reclaim) first, then the byte budget -- prune may already
+    bring the store under ``max_bytes``, and if it does not, only the oldest closed sessions
+    past the grace window are budget candidates. ``auto_prune`` defaults ON (bounded history
+    is the fleet-safe posture); the budget runs whenever ``max_bytes`` is set, archive-first.
+    The physical admin handle is opened only when one of the two passes needs it.
+    """
+    from persistence_assembly import open_store_admin  # local: matches the gateway's lazy-import style
+    auto_prune = bool(sess_cfg.get("auto_prune", True))
+    budget = sess_cfg.get("max_bytes")
+    admin = open_store_admin(scope, read_only=False) if (auto_prune or budget) else None
+    out: dict[str, Any] = {}
+    if auto_prune:
+        out["prune"] = run_auto_prune_and_vacuum(
+            store, admin, store_home=store_home, media_root=media_root,
+            retention_days=int(sess_cfg.get("retention_days", 30)),
+            min_interval_hours=int(sess_cfg.get("min_interval_hours", 24)),
+            min_vacuum_interval_days=int(sess_cfg.get("min_vacuum_interval_days", 30)),
+            vacuum=bool(sess_cfg.get("vacuum_after_prune", True)), sessions_dir=sessions_dir)
+    if budget:
+        out["budget"] = run_session_budget(
+            store, admin, max_bytes=int(budget),
+            archive_dir=sess_cfg.get("budget_archive_dir"),
+            grace_days=int(sess_cfg.get("budget_grace_days", 14)),
+            store_home=store_home, media_root=media_root, sessions_dir=sessions_dir)
+    return out
+
+
+def run_session_budget(
+    store, admin: StoreAdmin | AdminUnsupported | None, *, max_bytes: Optional[int], archive_dir,
+    grace_days: int = 14, store_home, media_root: str, sessions_dir: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Per-profile byte budget for ``state.db`` (never raises): over ``max_bytes``, export-verify-delete the oldest closed sessions.
+
+    Retention bounds age; this bounds SIZE. On a busy fleet a single active writer measured ~55 MB/h, so a
+    store can blow through any age window between prune passes. When ``admin.logical_size_bytes()`` exceeds
+    *max_bytes*, the OLDEST closed sessions that are also older than *grace_days* are exported as JSONL to
+    *archive_dir* (one ``{"session": {...}}`` line per session, the same dict shape ``hermes sessions
+    export`` writes), the archive is re-read and verified to carry every exported id, and only then do the
+    rows go — through the lease-guarded bulk delete (``delete_many(skip_guarded=True)``: active-lease and
+    compression-locked lineages are kept). Pinned rows are never candidates. No *archive_dir* means NO
+    deletion: an unbounded store beats an unrecoverable one, and that refusal is logged at WARNING. After a
+    real delete an online (incremental) reclaim runs when the file supports it — the shrink path a live
+    multiplexed gateway has, since full VACUUM stays holder-blocked. Deletion cascades a root's lineage
+    children (the bulk-delete contract); children younger than the grace window go with their root.
+
+    Runs inside the housekeeping tick (the caller serialises it with the prune pass); takes no lock of its
+    own. Returns ``{"over_budget", "deleted", "skipped_guarded"}`` plus ``"exported_to"``, ``"reclaim_pages"``
+    when they happened and ``"error"`` on failure.
+    """
+    result: dict[str, Any] = {"over_budget": False, "deleted": 0}
+    if max_bytes is None or max_bytes <= 0 or isinstance(admin, AdminUnsupported) or admin is None:
+        return result
+    try:
+        size = admin.logical_size_bytes()
+        if size is None or size <= max_bytes:
+            return result
+        result["over_budget"] = True
+        if archive_dir is None or not str(archive_dir).strip():
+            logger.warning(
+                "state.db is over its byte budget (%.1f MB > %.1f MB) but sessions.budget_archive_dir is not "
+                "set: NOTHING deleted. Set an archive directory (NAS preferred) to let the budget pass free "
+                "space, or raise sessions.max_bytes.",
+                size / 1e6, max_bytes / 1e6)
+            return result
+        from hermes_cli.session_export import to_legacy_export_dict  # local: keeps this module importable at bootstrap
+
+        archive_dir = Path(archive_dir)
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        candidates = store.maintenance.list_prune_candidates(older_than_days=float(grace_days))
+        ids = [row.session_id for row in candidates]
+        if not ids:
+            logger.info("state.db over byte budget (%.1f MB) but nothing older than the %d-day grace window "
+                        "is eligible; nothing deleted", size / 1e6, grace_days)
+            return result
+        exports = []
+        for session_id in ids:
+            export = store.maintenance.export_session(session_id)
+            if export is not None:
+                exports.append(to_legacy_export_dict(export))
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        archive_path = archive_dir / f"session-budget-{stamp}.jsonl"
+        with open(archive_path, "w", encoding="utf-8") as handle:
+            handle.writelines(json.dumps({"session": payload}, ensure_ascii=False) + "\n"
+                              for payload in exports)
+        # Verify before deleting: every exported id must be present in the archive file we just wrote.
+        # An archive we cannot read back is no archive; a delete behind it is data loss.
+        archived_ids: set = set()
+        with open(archive_path, encoding="utf-8") as handle:
+            for line in handle:
+                line = line.strip()
+                if line:
+                    archived_ids.add(str(json.loads(line)["session"].get("id")))
+        missing = [str(sid) for sid in ids if str(sid) not in archived_ids]
+        if missing:
+            logger.warning("state.db budget archive %s failed verification (%d id(s) missing after write): "
+                           "delete aborted, nothing removed", archive_path, len(missing))
+            result["error"] = f"budget archive failed verification: {len(missing)} id(s) missing"
+            return result
+        outcome = store.sessions.delete_many(ids, skip_guarded=True, media_root=media_root)
+        after_sessions_removed(store, store_home, outcome.removed_ids, reason="budget", sessions_dir=sessions_dir)
+        result["deleted"] = outcome.deleted
+        result["skipped_guarded"] = len(outcome.skipped_guarded)
+        result["exported_to"] = str(archive_path)
+        logger.info("state.db byte budget: over %.1f MB — archived %d and deleted %d closed session(s) older "
+                    "than %d days to %s%s", max_bytes / 1e6, len(exports), outcome.deleted, grace_days,
+                    archive_path, f" ({len(outcome.skipped_guarded)} kept by a live lease)"
+                    if outcome.skipped_guarded else "")
+        if outcome.deleted > 0 and admin.auto_vacuum_mode() == "incremental":
+            try:
+                reclaimed = admin.incremental_reclaim()
+            except Exception as reclaim_exc:  # health: allow BLE001 -- a reclaim hiccup leaves the delete standing
+                reclaimed = None
+                logger.warning("Incremental reclaim after the byte-budget delete failed: %s", reclaim_exc)
+            if reclaimed:
+                result["reclaim_pages"] = reclaimed
+                logger.info("state.db byte budget: reclaimed %d page(s) online", reclaimed)
+    except Exception as exc:  # health: allow BLE001 -- maintenance never blocks startup; the error rides in the result
+        logger.warning("state.db byte budget pass failed: %s", exc)
+        result["error"] = str(exc)
     return result
