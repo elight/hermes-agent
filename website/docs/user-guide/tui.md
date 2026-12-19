@@ -128,6 +128,7 @@ All slash commands work unchanged. A few are TUI-owned — they produce richer o
 | `/rewind` | Transcript browsing (no prime step): **←/→** pick an earlier prompt, **Enter** puts it in the composer to edit and resend (everything from it on is removed when you send), **f** forks a new session from just before it, **Esc** goes back. Also `Esc`, `Esc` on an empty composer |
 | `/resume` | Session switcher — list open TUI sessions, switch between them, close them, or start another one |
 | `/model` | Modal model picker grouped by provider, with cost hints |
+| `/force` | Recovery version of `/model`: same picker and switch, but it still lists your configured models when provider probing fails instead of showing nothing |
 | `/skin` | Live preview — theme change applies as you browse |
 | `/verbose details` | Toggle verbose tool-call details (global or per-section) |
 | `/usage` | Rich token / cost / context panel |
