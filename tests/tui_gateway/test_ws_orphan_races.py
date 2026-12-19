@@ -2,12 +2,54 @@
 
 from contextlib import nullcontext
 import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
 from tui_gateway import server
+
+
+def _threading_timer_shim(timer_factory):
+    """The ``threading`` namespace with ONLY ``Timer`` swapped for ``timer_factory``;
+    every other attribute stays the real thing.
+
+    Install this on the ``tui_gateway.server`` module — never on the SHARED
+    ``threading`` module (t_b38f0229 recipe, t_121ee3f4 leg for the Timer
+    family): ``setattr(server.threading, "Timer", fake)`` wrote the shared
+    module, so any unrelated Timer created elsewhere while the window was
+    open got the fake too. The reap bodies resolve ``threading`` through
+    ``server``'s globals (``method_ctx.bind_module`` rebinds the RPC bodies),
+    so the namespace shim covers exactly the spawns the old hijack did.
+    """
+    return SimpleNamespace(**{**vars(threading), "Timer": timer_factory})
+
+
+def _time_shim(**swaps):
+    """The ``time`` namespace with only the named attributes swapped; every
+    other attribute stays the real thing.
+
+    Install this on ``tui_gateway.server`` — never on the SHARED ``time``
+    module (t_121ee3f4, same family as ``_threading_timer_shim``):
+    ``setattr(server.time, "monotonic", fake)`` wrote the shared module, so
+    every unrelated sleeper/clock-reader (background pollers, test helpers)
+    got the fake for the window's duration. The reap bodies resolve ``time``
+    through ``server``'s globals, so the namespace shim covers exactly the
+    call sites the old hijack did.
+    """
+    return SimpleNamespace(**{**vars(time), **swaps})
+
+
+@pytest.fixture(autouse=True)
+def _telemetry_off(monkeypatch):
+    """Hermetic telemetry knob: the deployed gateway env exports
+    HERMES_PERF_TELEMETRY=1 and every kanban worker shell inherits it, so
+    "offline" must be a fixture guarantee, not runner luck (t_b38f0229 pin).
+    """
+    import perf_telemetry
+
+    monkeypatch.setattr(perf_telemetry, "ENABLED", False)
 
 
 @pytest.mark.parametrize("phase", ["before_callback", "before_continuation", "before_initial_timer", "cold_resume_claim"])
@@ -30,7 +72,7 @@ def test_obsolete_orphan_cannot_replace_new_detachment(monkeypatch, phase):
                    agent=SimpleNamespace(get_activity_summary=lambda: {"seconds_since_activity": 0}))
     monkeypatch.setattr(server, "_sessions", {sid: session})
     monkeypatch.setattr(server, "_pending_ws_reaps", {})
-    monkeypatch.setattr(server.threading, "Timer", Timer)
+    monkeypatch.setattr(server, "threading", _threading_timer_shim(Timer))
     monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 20)
     monkeypatch.setattr(server, "_WS_ORPHAN_ACTIVITY_STALE_S", 600)
     monkeypatch.setattr(server, "_session_has_active_delegations", lambda *a: False)
@@ -119,7 +161,7 @@ def test_orphan_interrupt_claim_clears_when_session_leaves_detached_state(monkey
     session = dict(transport=server._detached_ws_transport, running=True)
     monkeypatch.setattr(server, "_sessions", {sid: session})
     monkeypatch.setattr(server, "_pending_ws_reaps", {})
-    monkeypatch.setattr(server.threading, "Timer", Timer)
+    monkeypatch.setattr(server, "threading", _threading_timer_shim(Timer))
     monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 20)
     monkeypatch.setattr(server, "_WS_ORPHAN_ACTIVITY_STALE_S", 0)
     monkeypatch.setattr(server, "_session_has_active_delegations", lambda *a: False)
@@ -239,7 +281,7 @@ def test_late_rpc_from_closed_socket_keeps_orphan_reap_armed(monkeypatch, path, 
     transport = Socket()
     monkeypatch.setattr(server, "_sessions", {sid: session})
     monkeypatch.setattr(server, "_pending_ws_reaps", {sid: Mock()})
-    monkeypatch.setattr(server.threading, "Timer", Timer)
+    monkeypatch.setattr(server, "threading", _threading_timer_shim(Timer))
     monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 20)
     monkeypatch.setattr(server, "current_transport", lambda: transport)
     monkeypatch.setattr(server, "_resolve_model", lambda: "test")
@@ -311,9 +353,12 @@ def test_ws_orphan_reap_rearms_after_system_sleep(monkeypatch):
     session = dict(transport=server._detached_ws_transport, running=False)
     monkeypatch.setattr(server, "_sessions", {sid: session})
     monkeypatch.setattr(server, "_pending_ws_reaps", {})
-    monkeypatch.setattr(server.threading, "Timer", Timer)
-    monkeypatch.setattr(server.time, "monotonic", lambda: clocks["monotonic"])
-    monkeypatch.setattr(server.time, "time", lambda: clocks["wall"])
+    monkeypatch.setattr(server, "threading", _threading_timer_shim(Timer))
+    monkeypatch.setattr(
+        server,
+        "time",
+        _time_shim(monotonic=lambda: clocks["monotonic"], time=lambda: clocks["wall"]),
+    )
     monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 20)
     monkeypatch.setattr(server, "_pop_session_by_id", lambda s: reaped.append(s) or session)
 
@@ -364,9 +409,12 @@ def test_ws_orphan_reap_rearm_spares_post_wake_reconnect(monkeypatch):
     session = dict(transport=server._detached_ws_transport, running=False)
     monkeypatch.setattr(server, "_sessions", {sid: session})
     monkeypatch.setattr(server, "_pending_ws_reaps", {})
-    monkeypatch.setattr(server.threading, "Timer", Timer)
-    monkeypatch.setattr(server.time, "monotonic", lambda: clocks["monotonic"])
-    monkeypatch.setattr(server.time, "time", lambda: clocks["wall"])
+    monkeypatch.setattr(server, "threading", _threading_timer_shim(Timer))
+    monkeypatch.setattr(
+        server,
+        "time",
+        _time_shim(monotonic=lambda: clocks["monotonic"], time=lambda: clocks["wall"]),
+    )
     monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 20)
     monkeypatch.setattr(server, "_pop_session_by_id", lambda s: reaped.append(s) or session)
 

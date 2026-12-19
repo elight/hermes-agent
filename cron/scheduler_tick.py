@@ -51,6 +51,23 @@ def tick(verbose=True, adapters=None, loop=None, sync=True, *, can_dispatch=None
                               headless=headless)
 
 
+def _cpu_pressure_level() -> str:
+    """Host load ``ok``/``elevated``/``critical``/``unknown`` (load1 per core),
+    from :mod:`gateway.cpu_status` (t_bf3a5f0f).
+
+    Module-level function = the cron-test seam: patch
+    ``cron.scheduler_tick._cpu_pressure_level`` to script a tick. Fail-open:
+    an unreadable /proc answers ``unknown`` and the tick proceeds — dispatch
+    must never die because a probe did (memory-guard doctrine). Ops knob:
+    ``HERMES_CPU_GUARD_ELEVATED``/``HERMES_CPU_GUARD_CRITICAL`` (99 = off).
+    """
+    try:
+        from gateway.cpu_status import classify_load
+    except ImportError:
+        return "unknown"
+    return classify_load()
+
+
 def _acquire_tick_lock_or_degrade(_sched):
     """The tick lock fd, or None when this tick must not run: another ticker holds the lock, or
     the store cannot be written (read-only/full/denied: the lock file cannot even be created), in
@@ -97,6 +114,37 @@ def _pre_dispatch_housekeeping(_sched, headless: bool) -> None:
     _sched._maybe_reap_dead_owners()
 
 
+def _cpu_hold_critical(_sched, pressure: str) -> bool:
+    """True when critical host load must hold this whole tick (t_bf3a5f0f).
+
+    The 2026-12-09 voice-path incident was a worker-scope launch convoy (34
+    scopes/10 min -> load1 82 on 28 cores); cron owned 70% of it. The hold
+    runs BEFORE the next_run advance — exactly the drain-hold shape: recurring
+    jobs stay due (the at-most-once advance hasn't run), one-shots keep their
+    grace because ``note_held`` stamps the hold file. Fail-open: only an exact
+    ``critical`` holds; ``unknown``/unreadable /proc never stops a tick.
+    """
+    if pressure != "critical":
+        return False
+    from cron.dispatch_hold import note_held
+    note_held()
+    _sched.logger.info(
+        "Cron tick held: host CPU load is critical (due jobs stay due; "
+        "disable with HERMES_CPU_GUARD_CRITICAL=99)")
+    return True
+
+
+def _cpu_clamp_max_workers(_sched, pressure: str, max_workers):
+    """Elevated load serializes this tick's pool to 1 (the convoy fired three
+    workers in the SAME second); an explicit config at/below 1 wins untouched
+    (min semantics). Never widens."""
+    if pressure == "elevated" and (max_workers is None or max_workers > 1):
+        _sched.logger.info(
+            "Cron dispatch: host CPU load elevated; running due jobs one at a time")
+        return 1
+    return max_workers
+
+
 def _tick_admitted(
     verbose: bool = True, adapters=None, loop=None, sync: bool = True, *, can_dispatch=None,
     headless: bool = False):
@@ -128,6 +176,11 @@ def _tick_admitted(
 
         if can_dispatch is not None and not can_dispatch():
             _sched.logger.debug("Cron dispatch paused while gateway drains existing work")
+            return 0
+
+        # Host CPU-load guard (t_bf3a5f0f): see _cpu_hold_critical / _cpu_clamp_max_workers.
+        _cpu_pressure = _cpu_pressure_level()
+        if _cpu_hold_critical(_sched, _cpu_pressure):
             return 0
 
         _pre_dispatch_housekeeping(_sched, headless)
@@ -173,7 +226,8 @@ def _tick_admitted(
             _sched._sweep_mcp_orphans()
             return 0
 
-        _max_workers = _sched._resolve_max_parallel_workers()
+        _max_workers = _cpu_clamp_max_workers(
+            _sched, _cpu_pressure, _sched._resolve_max_parallel_workers())
         if verbose:
             _sched.logger.info(
                 "Running %d job(s) in parallel (max_workers=%s)",

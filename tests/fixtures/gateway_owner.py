@@ -45,6 +45,7 @@ class GatewayOwner:
         self.store = SessionStore(home / "sessions", GatewayConfig())
         self.persistence = self.store.persistence
         self.lives, self.clients = [], []
+        self._closed = False
         self.authority = self._run(self._boot(str(home)))
 
     def _run(self, coro):
@@ -72,12 +73,55 @@ class GatewayOwner:
         self.clients.append(GatewaySessionStore(GatewayConnection(connect=self._dial)))
         return self.clients[-1]
 
+    async def _drain(self):
+        """Cancel leftover tasks, then release the loop's async-generators and default executor.
+
+        ``asyncio.to_thread`` workers (the ``asyncio_*`` threads) park on the default
+        executor's queue forever once the loop stops: only ``shutdown_default_executor``
+        reclaims them (t_dd537189). Cancelling pending tasks first keeps their graphs —
+        and the sqlite handles they hold — from keeping the loop alive.
+        """
+        tasks = [task for task in asyncio.all_tasks(self.loop) if task is not asyncio.current_task()]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        await self.loop.shutdown_asyncgens()
+        await self.loop.shutdown_default_executor()
+
+    def _quiesce(self):
+        """Stop and close the loop however far teardown got; partial teardown must still reclaim.
+
+        Stopping without closing left the loop (and every object its tasks reference)
+        alive for the whole process; and ``loop.close()`` alone never reaps the default
+        executor's workers. Drain first, but never let a failing drain skip the stop/close.
+        """
+        if self.thread.is_alive():
+            # Skipped when the loop thread already died: a coroutine cannot be
+            # scheduled onto a dead loop, so attempting the drain would only
+            # burn the full 30 s _run timeout before the stop/close below.
+            try:
+                self._run(self._drain())
+            except Exception:
+                pass  # wedged: the stop/close below still runs
+        try:
+            if self.thread.is_alive():
+                self.loop.call_soon_threadsafe(self.loop.stop)
+                self.thread.join(5)
+        finally:
+            if not self.thread.is_alive():
+                self.loop.close()
+
     def close(self):
-        for client in self.clients:
-            client.connection.close()
-            client.close_reader()
-        for life in self.lives:
-            self._run(life.connection.close())
-        self.store.close_all_db_handles()
-        self.loop.call_soon_threadsafe(self.loop.stop)
-        self.thread.join(5)
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            for client in self.clients:
+                client.connection.close()
+                client.close_reader()
+            for life in self.lives:
+                self._run(life.connection.close())
+            self.store.close_all_db_handles()
+        finally:
+            self._quiesce()

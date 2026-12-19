@@ -617,3 +617,283 @@ def test_legacy_fallback_never_writes_an_authority_owned_session(monkeypatch, tm
         row = session_row(db, "owned")
         assert row is not None and not row.get("archived") and row["runtime_revision"] == revision
         assert "owned" in authority.sessions
+
+
+# ── honest clock: the request timer starts at frame receive (card t_9d1433b7) ──
+#
+# The measured blindness this pins: the 55 s session.resume of 2026-12-13 00:21 EST reported
+# q_avg=48 ms because the timer started inside _dispatch_one — AFTER the frame had already sat
+# in the socket's serial lane. Every record's ms must cover lane wait + handler + reply write.
+
+
+def _perf_records(monkeypatch):
+    """Capture every perf_telemetry.emit call as a kwargs dict. Capturing at ``emit`` sees
+    the record whether or not the raw-log knob is on (Decision 7: emit is the single funnel
+    for the always-on metrics half)."""
+    import perf_telemetry
+
+    records = []
+    monkeypatch.setattr(perf_telemetry, "emit", lambda **kwargs: records.append(kwargs))
+    return records
+
+
+def test_perf_record_ms_covers_the_serial_lane_wait(monkeypatch):
+    """A handler deliberately slowed on the serial lane must show that wait INSIDE the next
+    request record's ms. At base the stamp is taken at dispatch entry, so r2 reports ~0 ms
+    despite 0.35 s queued — the exact telemetry lie this card exterminates."""
+    ws, inbound, sent, log, release = _slow_dispatch_harness(monkeypatch)
+    records = _perf_records(monkeypatch)
+    ids = lambda: [f.get("id") for f in sent if "id" in f]
+
+    async def scenario():
+        task = asyncio.create_task(ws_mod.handle_ws(ws))
+        try:
+            inbound.put_nowait(_rpc("r1", "slow"))
+            assert await _wait_for(lambda: "dispatch:slow" in log)
+            inbound.put_nowait(_rpc("r2", "fast"))
+            # The queue wait IS the behaviour under test: hold the lane a bounded beat,
+            # then release. r2's handler itself costs ~0 ms, so any measured duration is wait.
+            await asyncio.sleep(0.35)  # health: allow HX013 -- the queue wait IS the behaviour under test
+        finally:
+            release.set()
+        assert await _wait_for(lambda: {"r1", "r2"} <= set(ids()))
+        inbound.put_nowait(None)
+        await asyncio.wait_for(task, 5)
+
+    asyncio.run(scenario())
+    # The ws close now emits TWO records per timed op: the duration (kind=request, the
+    # default) and the lane-wait split (kind=dispatch-wait, card t_10431cf3). Read the
+    # duration half from request-kind records only.
+    by_op = {r["op"]: r for r in records if r.get("kind", "request") == "request"}
+    assert by_op["fast"]["ms"] >= 300, f"serial-lane wait missing from ms: {by_op}"
+    assert by_op["slow"]["ms"] >= 350, by_op
+    # emit() takes kind="request" as its DEFAULT (finish_ws passes none), so read it tolerantly.
+    assert by_op["fast"].get("kind", "request") == "request" and by_op["fast"]["status"] == "ok"
+    # The sibling wait record names the same queueing from the other side: fast queued
+    # (wait >= ~300 ms) while slow, dispatched instantly, did not (wait < 50 ms).
+    waits = {r["op"]: r for r in records if r.get("kind") == "dispatch-wait"}
+    assert waits["fast"]["ms"] >= 300 and waits["slow"]["ms"] < 50, waits
+
+
+def test_perf_pool_record_covers_the_serial_lane_wait_and_carries_the_receive_stamp(monkeypatch):
+    """Pool-lane records (reply written later by a worker, finish_pool closing at the write)
+    must report from the SAME receive stamp: it rides the dispatch context (to_thread and the
+    pool's copy_context), so ms covers serial-lane wait + pool queue + handler + write —
+    _t_submit stays the fallback for contexts that never inherited a binding."""
+    import time
+
+    import perf_telemetry
+
+    monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 0)
+    monkeypatch.setattr(server, "_close_sessions_for_transport", lambda transport, end_reason: (0, 0))
+    records = _perf_records(monkeypatch)
+    sent, log, release = [], [], threading.Event()
+    seen = {}
+
+    def inline_blocker(rid, params):
+        # Runs on the serial lane (inline lane of the REAL dispatch): hold it until released,
+        # and record what the dispatch context carries for THIS request.
+        seen["inline_ctx_stamp"] = perf_telemetry.receive_t0()
+        log.append("dispatch:block")
+        release.wait(5)
+        log.append("done:block")
+        return {"jsonrpc": "2.0", "id": rid, "result": {}}
+
+    def pool_probe(rid, params):
+        # Runs on the RPC pool; its reply is written by this worker (dispatch returned None).
+        stamp = perf_telemetry.receive_t0()
+        seen["pool_ctx_stamp"] = stamp
+        seen["wait_seen_s"] = None if stamp is None else time.monotonic() - stamp
+        return {"jsonrpc": "2.0", "id": rid, "result": {}}
+
+    monkeypatch.setitem(server._methods, "perf.lane_blocker", inline_blocker)
+    monkeypatch.setitem(server._methods, "perf.pool_probe", pool_probe)
+    monkeypatch.setattr(server, "_LONG_HANDLERS", server._LONG_HANDLERS | {"perf.pool_probe"})
+    inbound: asyncio.Queue = asyncio.Queue()
+
+    class FakeWS:
+        async def accept(self):
+            pass
+
+        async def send_text(self, line):
+            sent.append(json.loads(line))
+
+        async def receive_text(self):
+            frame = await inbound.get()
+            if frame is None:
+                raise ws_mod._WebSocketDisconnect()
+            return json.dumps(frame)
+
+        async def close(self):
+            pass
+
+    ids = lambda: [f.get("id") for f in sent if "id" in f]
+
+    async def scenario():
+        task = asyncio.create_task(ws_mod.handle_ws(FakeWS()))
+        try:
+            inbound.put_nowait(_rpc("r1", "perf.lane_blocker"))
+            assert await _wait_for(lambda: "dispatch:block" in log)
+            inbound.put_nowait(_rpc("r2", "perf.pool_probe"))
+            # r2 now sits in the serial lane behind r1; the wait IS the behaviour under test.
+            await asyncio.sleep(0.35)  # health: allow HX013 -- the queue wait IS the behaviour under test
+        finally:
+            release.set()
+        assert await _wait_for(lambda: {"r1", "r2"} <= set(ids()))
+        inbound.put_nowait(None)
+        await asyncio.wait_for(task, 5)
+
+    asyncio.run(scenario())
+    # The receive stamp rode BOTH carrier threads (to_thread for the inline leg, the pool's
+    # copy_context for the worker): each handler saw a stamp taken before it started running.
+    assert seen["inline_ctx_stamp"] is not None, "dispatch context carried no receive stamp (inline)"
+    assert seen["pool_ctx_stamp"] is not None, "dispatch context carried no receive stamp (pool)"
+    assert seen["wait_seen_s"] >= 0.30, f"pool worker saw a post-wait stamp: {seen}"
+    pool = next(r for r in records if r["op"] == "perf.pool_probe"
+                and r.get("kind", "request") == "request")  # skip the sibling wait record
+    assert pool["ms"] >= 300, f"pool record missing the serial-lane wait: {records}"
+    assert pool.get("kind", "request") == "request" and pool["status"] == "ok"
+
+
+# ── request id end to end (card t_9b6e840a) ─────────────────────────────────
+#
+# Evan's ask: "A uuid request-id that follows the a request end to end that will let
+# us time individual calls by marrying up the request-ids… places like method entry
+# and method exit." The server mints rid (uuid4 hex, first 8) at dispatch entry,
+# writes ONE kind=enter line, and every completion record that dispatch's context
+# closes — inline lane, pool worker's late reply — carries the same rid. The rid
+# lives in the LINE (emit() reads the ContextVar; there is no rid kwarg), so these
+# tests capture the formatted telemetry lines, not emit kwargs.
+
+
+@pytest.fixture
+def perf_line_sink(monkeypatch):
+    """Capture formatted perf-telemetry lines while the knob is on (no file install).
+
+    Raw lines are the only honest witness: rid is joined into the record inside
+    ``emit()`` from the ContextVar, so an emit-kwargs capture would never see it.
+    """
+    import logging
+
+    import perf_telemetry
+
+    monkeypatch.setattr(perf_telemetry, "ENABLED", True)
+    monkeypatch.setattr(perf_telemetry, "_installed", True)  # the sink stands in for the file
+
+    class _Sink(logging.Handler):
+        def __init__(self):
+            super().__init__(level=logging.INFO)
+            self.formatter = perf_telemetry.TelemetryLogfmtFormatter()
+            self.lines = []
+
+        def emit(self, record):
+            self.lines.append(self.formatter.format(record))
+
+    sink = _Sink()
+    logger = logging.getLogger(perf_telemetry.TELEMETRY_LOGGER_NAME)
+    old_level = logger.level
+    logger.setLevel(logging.INFO)
+    logger.addHandler(sink)
+    try:
+        yield sink
+    finally:
+        logger.removeHandler(sink)
+        logger.setLevel(old_level)
+
+
+def _enter_lines(sink, op):
+    return [ln for ln in sink.lines if "kind=enter" in ln and f"op={op} " in ln + " "]
+
+
+def _rid_field(line):
+    import re
+
+    match = re.search(r"\brid=([0-9a-f]{8})(?:\s|$)", line)
+    return match.group(1) if match else None
+
+
+def test_inline_ws_exchange_pairs_entry_and_completion_by_rid(monkeypatch, perf_line_sink):
+    """One inline request produces exactly the pair: entry (no ms) and the completion
+    record (kind=request, status=ok), same rid — the marry-up in one grep."""
+    ws, inbound, sent, _log, release = _slow_dispatch_harness(monkeypatch)
+    sink = perf_line_sink
+
+    async def scenario():
+        task = asyncio.create_task(ws_mod.handle_ws(ws))
+        try:
+            inbound.put_nowait(_rpc("r1", "fast"))
+            assert await _wait_for(lambda: any(f.get("id") == "r1" for f in sent))
+        finally:
+            release.set()
+        inbound.put_nowait(None)
+        await asyncio.wait_for(task, 5)
+
+    asyncio.run(scenario())
+    entries = _enter_lines(sink, "fast")
+    done = [ln for ln in sink.lines
+            if "kind=request" in ln and "op=fast " in ln + " "]
+    assert len(entries) == 1 and len(done) == 1, sink.lines
+    rid = _rid_field(entries[0])
+    assert rid is not None and _rid_field(done[0]) == rid, sink.lines
+    assert "ms=" not in entries[0] and "status=ok" in done[0], sink.lines
+
+
+def test_pool_ws_reply_pairs_with_its_entry_line_by_rid_across_threads(monkeypatch, perf_line_sink):
+    """The 55 s-resume class of exchange: a pool handler writes its reply on a worker
+    thread minutes later. The rid must ride the pool's copy_context (same carrier as
+    the t_9d1433b7 receive stamp) so the LATE completion record answers to the entry
+    line minted on the event loop."""
+    import perf_telemetry
+
+    monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 0)
+    monkeypatch.setattr(server, "_close_sessions_for_transport",
+                        lambda transport, end_reason: (0, 0))
+    sink = perf_line_sink
+    seen: dict = {}
+    sent: list = []
+    release = threading.Event()
+
+    def pool_probe(rid, params):
+        # Runs on the RPC pool thread: the rid bound at dispatch entry must be live here.
+        seen["worker_rid"] = perf_telemetry.current_rid()
+        return {"jsonrpc": "2.0", "id": rid, "result": {}}
+
+    monkeypatch.setitem(server._methods, "perf.rid_probe", pool_probe)
+    monkeypatch.setattr(server, "_LONG_HANDLERS", server._LONG_HANDLERS | {"perf.rid_probe"})
+    inbound: asyncio.Queue = asyncio.Queue()
+
+    class FakeWS:
+        async def accept(self):
+            pass
+
+        async def send_text(self, line):
+            sent.append(json.loads(line))
+
+        async def receive_text(self):
+            frame = await inbound.get()
+            if frame is None:
+                raise ws_mod._WebSocketDisconnect()
+            return json.dumps(frame)
+
+        async def close(self):
+            pass
+
+    async def scenario():
+        task = asyncio.create_task(ws_mod.handle_ws(FakeWS()))
+        try:
+            inbound.put_nowait(_rpc("r1", "perf.rid_probe"))
+            assert await _wait_for(lambda: any(f.get("id") == "r1" for f in sent), timeout=5)
+        finally:
+            release.set()
+        inbound.put_nowait(None)
+        await asyncio.wait_for(task, 5)
+
+    asyncio.run(scenario())
+    entries = _enter_lines(sink, "perf.rid_probe")
+    done = [ln for ln in sink.lines
+            if "kind=request" in ln and "op=perf.rid_probe " in ln + " "]
+    assert len(entries) == 1 and len(done) == 1, sink.lines
+    rid = _rid_field(entries[0])
+    assert rid is not None, sink.lines
+    assert seen["worker_rid"] == rid, (seen, entries[0])
+    assert _rid_field(done[0]) == rid, (done, entries[0])

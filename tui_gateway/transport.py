@@ -99,6 +99,8 @@ class StdioTransport:
     """Writes JSON frames to a stream (usually ``sys.stdout``) resolved via a callable, so runtime
     monkey-patches of the stream keep working."""
 
+    perf_proto = "stdio"  # ADR-293 record tag: responses written on this transport are stdio exchanges
+
     __slots__ = ("_lock", "_stream_getter")
 
     def __init__(self, stream_getter: Callable[[], Any], lock: threading.Lock) -> None:
@@ -158,6 +160,9 @@ class FanoutTransport:
     # while the 4 MB budget was 2% used.
     _MAX_PENDING_FRAMES = 16384
     _MAX_PENDING_BYTES = 4 * 1024 * 1024
+    # ADR-293 mirror trap: a response written through a fanout reaches N peers — record ONCE and
+    # note the peer count (perf_telemetry._peers_of reads perf_proto + _peers together).
+    perf_proto = "fanout"
 
     def __init__(self, *transports: Transport) -> None:
         self._lock = threading.Lock()

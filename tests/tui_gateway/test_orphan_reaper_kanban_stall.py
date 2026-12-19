@@ -15,6 +15,7 @@ Pinned here:
   not the lifecycle.
 """
 
+import threading
 import time
 from types import SimpleNamespace
 
@@ -24,12 +25,39 @@ from agent import loop_stall
 from tui_gateway import server
 
 
+def _threading_timer_shim(timer_factory):
+    """The ``threading`` namespace with ONLY ``Timer`` swapped for ``timer_factory``;
+    every other attribute stays the real thing.
+
+    Install this on the ``tui_gateway.server`` module — never on the SHARED
+    ``threading`` module (t_b38f0229 recipe, t_121ee3f4 leg for the Timer
+    family): ``setattr(server.threading, "Timer", fake)`` wrote the shared
+    module, so any unrelated Timer created elsewhere while the window was
+    open got the fake too. The reaper's re-arm spawns resolve ``threading``
+    through ``server``'s globals (``method_ctx.bind_module`` rebinds the RPC
+    bodies), so the namespace shim covers exactly the spawns the old hijack
+    did.
+    """
+    return SimpleNamespace(**{**vars(threading), "Timer": timer_factory})
+
+
+@pytest.fixture(autouse=True)
+def _telemetry_off(monkeypatch):
+    """Hermetic telemetry knob: the deployed gateway env exports
+    HERMES_PERF_TELEMETRY=1 and every kanban worker shell inherits it, so
+    "offline" must be a fixture guarantee, not runner luck (t_b38f0229 pin).
+    """
+    import perf_telemetry
+
+    monkeypatch.setattr(perf_telemetry, "ENABLED", False)
+
+
 class _Timers:
     """Captures the reaper's re-arm schedule instead of sleeping."""
 
     def __init__(self, monkeypatch):
         self.calls = []
-        monkeypatch.setattr(server.threading, "Timer", self._Timer)
+        monkeypatch.setattr(server, "threading", _threading_timer_shim(self._Timer))
 
     class _Timer:
         def __init__(self, delay, callback):

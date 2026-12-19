@@ -32,7 +32,9 @@ def _session(key: str = SESSION_KEY) -> dict:
 def _create_subscribed_task(*, chat_id: str = SESSION_KEY, platform: str = "tui"):
     conn = kbc.connect()
     try:
-        tid = kb.create_task(conn, title="notify tui", assignee="worker")
+        # Fixture cards here get completed for their status events only; the
+        # deliverable gate is told so with its own sentinel (t_8723b1b9).
+        tid = kb.create_task(conn, title="notify tui", assignee="worker", body="deliverable: none")
         kbn.add_notify_sub(conn, task_id=tid, platform=platform, chat_id=chat_id)
         return tid
     finally:

@@ -99,6 +99,13 @@ def _patch_update_deps(monkeypatch, tmp_path, run_side_effect):
     monkeypatch.setattr(update_custody, "run",
                         lambda argv, *, inherit_lock=False, **kw: run_side_effect(list(argv), **kw))
     monkeypatch.setattr(hermes_main, "PROJECT_ROOT", tmp_path)
+    # Faked root != venv owner, so cmd_update's launcher retarget would re-exec
+    # pytest's argv onto a live CLI (SystemExit before the flow under test).
+    # Retarget has its own suite: tests/hermes_cli/test_update_owning_install.py.
+    monkeypatch.setattr(
+        "hermes_cli.update_owning_install.retarget_to_owning_install",
+        lambda _root: None,
+    )
     monkeypatch.setattr(update_cmd, "_prepare_updated_checkout", lambda *a, **k: None)
     (tmp_path / ".git").mkdir()
     monkeypatch.setattr(hermes_main, "_resolve_update_branch", lambda args: "main")
@@ -788,6 +795,12 @@ def _checkout_with_carried_commit(monkeypatch, tmp_path):
     git("commit", "-qm", "carried hotfix")
     head = git("rev-parse", "HEAD")
     monkeypatch.setattr(hermes_main, "PROJECT_ROOT", repo)
+    # See the retarget stub above: faked root must not trigger the launcher
+    # re-exec (tests/hermes_cli/test_update_owning_install.py owns that seam).
+    monkeypatch.setattr(
+        "hermes_cli.update_owning_install.retarget_to_owning_install",
+        lambda _root: None,
+    )
     _patch_marker_sha(monkeypatch, head)
     return expected, head
 

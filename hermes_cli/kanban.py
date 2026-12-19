@@ -26,7 +26,7 @@ from hermes_cli import kanban_workflow
 from hermes_cli.kanban_output import (
     _ATTACHMENT_FIELDS, _RUNS_RUN_FIELDS, _SHOW_RUN_FIELDS, _bulk_apply, _err,
     _fmt_counts, _fmt_task_line, _fmt_ts, _json_out, _obj_dict, _print_json,
-    _task_to_dict,
+    _print_tag_fields, _task_to_dict,
 )
 from hermes_cli.kanban_boards import _dispatch_boards
 from hermes_cli.kanban_ops import (
@@ -148,13 +148,31 @@ def kanban_command(args: argparse.Namespace) -> int:
                   "Run 'hermes kanban --help' for the full list of actions.", file=sys.stderr)
         return 0
 
+    # Cross-board ruling gate (t_5e200bf8, Evan 2026-11-29) runs FIRST: when a
+    # fenced execution points a mutation at a sibling board, the refusal must
+    # name the ruling — not the older same-board child denial it would otherwise
+    # trip. The single sanctioned write (cross-board COMMENT) bypasses the
+    # child-context fast-fail below and resolves onto the board --board NAMES.
+    ruling = _cross_board_ruling(args)
+    if ruling == _XBOARD_REFUSE:
+        label = (f"boards {getattr(args, 'boards_action', None) or 'list'}"
+                 if action == "boards" else str(action))
+        return _err(
+            f"kanban: cross-board {label} refused for a fenced execution (ruling "
+            "t_5e200bf8): a dispatched/delegated worker may only COMMENT on another "
+            "board; route this mutation through the orchestrator/gateway lane"
+        )
+
     # Fast-fail for UX only; the durable trust boundary is in kanban_db, since children can
     # import DB mutators directly. The lineage is deliberately NOT narrowed to
     # delegate_task children: a dispatcher-spawned Kanban worker's shell inherits the
     # same scrubbed marker (delegation_context.scrub_kanban_env), because shells are
     # the agent's own tool surface and must not out-rank the worker session's
     # run-scoped identity. A worker resolves its card with its OWN kanban_* tools.
-    if _is_delegated_child_cli_mutation(args):
+    # The sanctioned cross-board COMMENT (ruling t_5e200bf8) is the one exception:
+    # a ruling-blessed write through the audited path; every same-board denial
+    # stays bit-identical to before.
+    if ruling != _XBOARD_ALLOW and _is_delegated_child_cli_mutation(args):
         return _err(
             "kanban: this context is fenced from Kanban mutations via the CLI "
             "(delegate_task child or Kanban-worker lineage — the board identity "
@@ -184,7 +202,13 @@ def kanban_command(args: argparse.Namespace) -> int:
         if normed != kb.DEFAULT_BOARD and not kb.board_exists(normed):
             return _err(f"kanban: board {normed!r} does not exist. "
                         f"Create it with `hermes kanban boards create {normed}`.")
-        board_scope = kb.scoped_current_board(normed)
+        if ruling == _XBOARD_ALLOW:
+            # Sanctioned cross-board comment: the write targets the board the
+            # flag NAMES (scope suppresses the re-pin), under the DB-layer
+            # exemption for this single audited verb (ruling t_5e200bf8).
+            board_scope = _sanctioned_comment_scope(normed)
+        else:
+            board_scope = kb.scoped_current_board(normed)
 
     with board_scope:
         # `repair` dispatches BEFORE auto-init: on a corrupt DB init_db() itself raises
@@ -228,6 +252,135 @@ _DELEGATED_CHILD_DENIED_BOARD_ACTIONS: frozenset[str] = frozenset({
     "create", "new", "rm", "remove", "delete", "switch", "use", "rename",
     "set-default-workdir", "import",
 })
+
+# --- Cross-board ruling gate (t_5e200bf8 — Evan via vory, 2026-11-29) ---------
+#
+# A fenced execution (dispatcher worker via ``HERMES_KANBAN_TASK``, or a
+# delegated child/descendant via the marker — exactly the population
+# ``agent.delegation_context.explicit_board_intent_is_pinned`` recognizes) may
+# perform EXACTLY ONE cross-board write: an audited comment through
+# ``hermes kanban --board <other> comment <task> ...``. Everything else that
+# would mutate a sibling board refuses here, naming the ruling and the
+# orchestrator/gateway lane. Unfenced callers (orchestrator, gateway, operator
+# shell) are untouched. Reads keep resolving to the worker's pinned board —
+# this gate does not widen read scope. Enforcement lives in the CLI because the
+# env pins are advisory: ``env -u`` strips them, so the gate keys on the fence
+# predicate, never on pin presence — and when the strips leave own-board
+# identity unknowable (no ``HERMES_KANBAN_DB``), the gate FAILS CLOSED: every
+# mutation counts as foreign, whether or not ``--board`` named a target
+# (review rounds 1 AND 2 on PR #72 — the second round caught the gate trusting
+# the ambient current pointer for no-flag mutations).
+
+_XBOARD_ALLOW = "allow-comment"
+_XBOARD_REFUSE = "refuse"
+
+# Verbs that only read board state; the ruling changes nothing for them.
+_XBOARD_READ_ONLY_ACTIONS: frozenset[str] = frozenset({
+    "list", "ls", "show", "stats", "runs", "log", "context", "attachments",
+    "assignees", "notify-list", "diagnostics", "diag", "tail", "watch",
+})
+
+
+def _own_board_db_path() -> Optional[Path]:
+    """The DB path of the FENCED execution's own board, or ``None`` when that
+    identity is unknowable (``HERMES_KANBAN_DB`` pin absent).
+
+    Deliberately NOT a fallback to ``kanban_db_path()``: without the pin that
+    resolver follows the ambient ``<root>/kanban/current`` pointer, which an
+    operator's ``boards switch`` moves underneath the worker. Deriving own-board
+    identity from state the fenced caller can (indirectly) steer is fail-open —
+    a worker that ``env -u``'d the pins could make any target look like its own
+    board (review rounds 1 and 2 on PR #72). A security gate fails closed when
+    its identity input is missing: ``None`` callers treat every mutation as
+    foreign, whether or not ``--board`` named a target.
+    """
+    pin = os.environ.get("HERMES_KANBAN_DB", "").strip()
+    if not pin:
+        return None
+    return Path(pin).expanduser().resolve()
+
+
+def _targets_foreign_board(args: argparse.Namespace) -> bool:
+    """True when ``--board <slug>`` names a board whose DB differs from this
+    execution's own — and, failing closed, whenever the own-board identity is
+    unknown (DB pin absent): an unverifiable target counts as foreign, so
+    ``env -u`` of the pins cannot turn a refused mutation into an allowed one.
+    Unset/invalid slugs are not cross-board intent (existing resolution and
+    per-handler validation handle those unchanged)."""
+    raw = getattr(args, "board", None)
+    if not raw:
+        return False
+    try:
+        normed = kb._normalize_board_slug(raw)
+    except ValueError:
+        return False
+    if normed is None:
+        return False
+    own = _own_board_db_path()
+    if own is None:
+        return True
+    return kb.board_db_path_unpinned(normed) != own
+
+
+def _cross_board_ruling(args: argparse.Namespace) -> str:
+    """Classify ``args`` against the cross-board ruling.
+
+    Returns ``_XBOARD_ALLOW`` (sanctioned comment onto a foreign board),
+    ``_XBOARD_REFUSE`` (mutation aimed at a foreign board, or any mutation
+    whose target cannot be verified as own board), or ``""`` (ruling not
+    engaged: unfenced execution, read, or same-board target).
+    """
+    from agent.delegation_context import explicit_board_intent_is_pinned
+
+    if not explicit_board_intent_is_pinned():
+        return ""
+    action = getattr(args, "kanban_action", None)
+    if action == "boards":
+        # The boards surface mutates board metadata / the current-board pointer
+        # directly; --board is ignored there, so the target is the slug arg.
+        sub = getattr(args, "boards_action", None) or "list"
+        if sub not in _DELEGATED_CHILD_DENIED_BOARD_ACTIONS:
+            return ""
+        if sub == "import":
+            # Target slug comes from the archive (or --as): unknowable here,
+            # and importing is a cross-board mutation — refuse fail-closed.
+            return _XBOARD_REFUSE
+        slug = getattr(args, "slug", None)
+        try:
+            normed = kb._normalize_board_slug(slug) if slug else None
+        except ValueError:
+            return ""  # malformed slug: let the boards handler print its error
+        if normed is None:
+            return ""
+        own = _own_board_db_path()
+        # Fail closed: with no DB pin the boards mutation cannot be verified as
+        # same-board, so it targets "a board other than the worker's pinned
+        # one" as far as this gate can tell (ruling t_5e200bf8, round 1).
+        if own is None:
+            return _XBOARD_REFUSE
+        return "" if kb.board_db_path_unpinned(normed) == own else _XBOARD_REFUSE
+    if action in _XBOARD_READ_ONLY_ACTIONS:
+        return ""
+    if action == "comment":
+        return _XBOARD_ALLOW if _targets_foreign_board(args) else ""
+    # Round-2 review (PR #72): fail-closed covers the NO-flag shape too. With no
+    # ``--board``, the mutation resolves through the ambient
+    # ``<root>/kanban/current`` pointer — state the fenced caller does not own.
+    # When the DB pin is stripped, the target cannot be verified as own board,
+    # so refuse whether or not the flag was passed (before this leg a
+    # pin-stripped TASK-fenced worker's bare `create` landed on the ambient
+    # current board: the child fast-fail keys on the marker, not TASK).
+    if _own_board_db_path() is None:
+        return _XBOARD_REFUSE
+    return _XBOARD_REFUSE if _targets_foreign_board(args) else ""
+
+
+@contextlib.contextmanager
+def _sanctioned_comment_scope(slug: str):
+    """Route writes to board ``slug`` AND open the DB-layer exemption, for the
+    single ruling-sanctioned cross-board comment (t_5e200bf8)."""
+    with kb.sanctioned_cross_board_comment(), kb.scoped_current_board(slug):
+        yield
 
 
 def _is_delegated_child_cli_mutation(args: argparse.Namespace) -> bool:
@@ -384,6 +537,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
             goal_mode=bool(getattr(args, "goal_mode", False)),
             goal_max_turns=getattr(args, "goal_max_turns", None),
             completion_contract=getattr(args, "completion_contract", None),
+            feature=getattr(args, "feature", None),
             initial_status=getattr(args, "initial_status", "running"),
             creator_task_id=(os.environ.get("HERMES_KANBAN_TASK")
                              if is_dispatcher_owned_worker_context() else None),
@@ -436,6 +590,7 @@ def _cmd_list(args: argparse.Namespace) -> int:
         tasks = kb.list_tasks(
             conn, assignee=assignee, status=args.status, tenant=args.tenant, session_id=args.session,
             include_archived=args.archived, order_by=getattr(args, "sort", None),
+            feature=getattr(args, "feature", None),
             workflow_template_id=args.workflow_template_id, current_step_key=args.current_step_key,
         )
     if _json_out(args, [_task_to_dict(t) for t in tasks]):
@@ -516,8 +671,7 @@ def _cmd_show(args: argparse.Namespace) -> int:
     print(f"Task {task.id}: {task.title}")
     field("status", task.status)
     field("assignee", task.assignee or "-")
-    if task.tenant:
-        field("tenant", task.tenant)
+    _print_tag_fields(task, field)
     field("workspace", f"{task.workspace_kind}" + (f" @ {task.workspace_path}" if task.workspace_path else ""))
     if task.branch_name:
         field("branch", task.branch_name)
@@ -721,6 +875,11 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
     # dead config for the embedded dispatcher; kanban.max_in_flight_per_profile
     # is only read by the kanban-one-card plugin).
     caps = _dispatch_cap_lines(home_cfg)
+    # t_efa01e15: shared-workspace scan junk and silent "unknown" deferrals.
+    # A month of workspaces kept forever hid in WARNING lines nobody reads;
+    # the hygiene report makes it a named, per-board signal on this command.
+    from hermes_cli import kanban_db_workspace as kbw
+    hygiene = kbw.board_db_hygiene_report()
 
     if getattr(args, "json", False):
         # Per-task rows unchanged; the home-scope allowlist rides as a trailing row
@@ -728,11 +887,14 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
         _print_json([{"task_id": tid, **meta.get(tid, {}), "diagnostics": [d.to_dict() for d in dl]}
                      for tid, dl in diags_by_task.items()]
                     + [{"task_id": None, "dispatch_profiles": allowlist,
-                        "dispatch_caps": caps, "diagnostics": []}])
+                        "dispatch_caps": caps, "workspace_recycling": hygiene,
+                        "diagnostics": []}])
         return 0
 
     print(f"kanban.dispatch_profiles: {allowlist}")
     for line in caps:
+        print(line)
+    for line in kbw.render_hygiene_lines(hygiene):
         print(line)
     if not diags_by_task:
         print("No active diagnostics on this board.")
@@ -1173,10 +1335,27 @@ def _cmd_archive(args: argparse.Namespace) -> int:
         return _err("at least one task_id is required")
     with kbc.connect_closing() as conn:
         if purge_ids:
-            return _bulk_apply(purge_ids, lambda tid: kb.delete_archived_task(conn, tid), lambda tid: f"Deleted {tid}",
+            return _bulk_apply(purge_ids,
+                               lambda tid: kb.delete_archived_task(conn, tid, actor=_profile_author(), via="cli"),
+                               lambda tid: f"Deleted {tid}",
                                lambda tid: f"cannot delete {tid} (must already be archived)")
         return _bulk_apply(ids, lambda tid: kb.archive_task(conn, tid),
                            lambda tid: f"Archived {tid}", lambda tid: f"cannot archive {tid}")
+
+
+def _cmd_deletions(args: argparse.Namespace) -> int:
+    """Show the durable hard-delete audit log (one line per purged card)."""
+    with kbc.connect_closing() as conn:
+        rows = kb.list_task_deletions(conn, limit=args.limit)
+    if _json_out(args, rows):
+        return 0
+    if not rows:
+        print("no hard-deletions recorded on this board")
+        return 0
+    for r in rows:
+        print(f"{_fmt_ts(r['created_at'])}  {r['task_id']}  via={r['via']:<9s} "
+              f"actor={r['actor'] or '?':<16s} [{r['status']}]  {r['title'] or ''}")
+    return 0
 
 
 def _cmd_stats(args: argparse.Namespace) -> int:
@@ -1397,6 +1576,7 @@ _HANDLERS = {
     "request-review": _cmd_request_review, "request-changes": _cmd_request_changes,
     "reopen-review": _cmd_reopen_review, "promote": _cmd_promote,
     "archive": _cmd_archive, "tail": _cmd_tail, "dispatch": _cmd_dispatch,
+    "deletions": _cmd_deletions,
     "daemon": _cmd_daemon,
     "heal": _cmd_heal, "watch": _cmd_watch, "stats": _cmd_stats,
     "log": _cmd_log, "runs": _cmd_runs, "heartbeat": _cmd_heartbeat,

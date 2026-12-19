@@ -26,6 +26,12 @@ class _SessionStore:
     def _save(self):
         self.save_calls += 1
 
+    def _save_entries(self):
+        # t_29986836 moved routing persistence to an off-lock snapshot save;
+        # the product now calls this instead of _save on the compression sync
+        # path. The fake counts it identically so save_calls assertions hold.
+        self._save()
+
     def _record_gateway_session_peer(self, session_id, session_key, source):
         # #55300 records the child's gateway peer metadata after a compression
         # split; the fake tracks the call so tests can assert it fired.
@@ -140,6 +146,12 @@ def _install_compression_failure_agent(monkeypatch, agent_cls=_CompressionThenFa
 
 
 def _run_compression_failure_turn(runner, source, *, run_generation=None):
+    # The turn pipeline polls its executor worker every 5.0s
+    # (gateway/run_turn.py _run_agent_await_turn_worker), so a completed turn
+    # legitimately lands between 0 and ~6s after dispatch. The old 2s budget
+    # sat inside one poll interval: red on CI (pipeline 647 "contention") and
+    # red on any box. 30s bounds the test while staying far under the
+    # per-file runner timeout.
     return asyncio.run(
         asyncio.wait_for(
             runner._run_agent(
@@ -151,7 +163,7 @@ def _run_compression_failure_turn(runner, source, *, run_generation=None):
                 session_key=SESSION_KEY,
                 run_generation=run_generation,
             ),
-            timeout=2,
+            timeout=30,
         )
     )
 

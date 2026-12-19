@@ -22,9 +22,56 @@ import sys
 import threading
 import time
 
+import turn_legs
+
 logger = logging.getLogger(__name__)
 
 MAX_FRAME = 4 * 1024 * 1024
+# t_38098310: a one-turn worker spends most of its life booting, and until now nothing said
+# where. The legs below are recorded as the worker walks them, so the one line written before
+# the ``ready`` frame can name the cost of each step. Bounded: one line per turn.
+_BOOT_LEGS: dict = {}
+
+
+@contextlib.contextmanager
+def boot_leg(name, metric=None):
+    """Time one pre-ready step into ``_BOOT_LEGS``; never changes what the step does.
+
+    The same number is reported as a turn-build leg (t_e4c49984) under ``metric``, so a cold
+    boot is a bar on the perf dashboard and not only a line in ``managed-worker.log``. A
+    one-turn worker has no collector identity, so the value rides the ``ready`` frame
+    (``turn_legs.drain``) and the owner records it.
+    """
+    started = time.perf_counter()
+    try:
+        yield
+    finally:
+        seconds = time.perf_counter() - started
+        _BOOT_LEGS[name] = seconds
+        if metric:
+            turn_legs.observe(metric, seconds)
+
+
+def boot_report():
+    """Log spawn -> ``ready`` wall time and the measured legs inside it.
+
+    Process birth (not module import) anchors the number, so the interpreter start and
+    ``hermes_bootstrap``'s dependency selection are inside it: that is what a user waits on
+    after pressing send. ``other`` is the wall those legs do not explain (interpreter,
+    bootstrap, the owner's hello/frame round trip, agent construction). Best-effort — a boot
+    report must never be why a turn fails.
+    """
+    try:
+        import psutil
+        from hermes_cli.process_identity import worker_birth
+        age = time.time() - float(worker_birth(psutil.Process()))
+        legs = " ".join(f"{name}={secs:.2f}s" for name, secs in sorted(_BOOT_LEGS.items()))
+        logger.info("worker boot: spawn->ready %.2fs other=%.2fs %s",
+                    age, age - sum(_BOOT_LEGS.values()), legs)
+    except Exception:
+        logger.debug("worker boot timing unavailable", exc_info=True)
+
+
 BOOTSTRAP_FIELDS = {'version', 'home', 'scope', 'policy', 'api_key', 'text', 'route', 'user_id', 'chat_id',
                     'turn_author', 'safe_mode', 'ignore_user_config'}
 # The bounded run_conversation fields a turn receipt keeps (outcome, exit reason, tokens, cost,
@@ -428,8 +475,10 @@ def execute(frame, channel):
     from gateway.session_policy import restore_policy, policy_scope, register_worker_hooks
     policy = restore_policy(frame['policy'])
     register_worker_hooks(policy)
-    discover_profile_mcp(policy)
-    from run_agent import AIAgent
+    with boot_leg("mcp", metric="mcp_discovery"):
+        discover_profile_mcp(policy)
+    with boot_leg("runtime", metric="imports"):
+        from run_agent import AIAgent
     from tools.approval import register_gateway_notify, unregister_gateway_notify
     from tools.approval_context import set_current_session_key
     set_current_session_key(frame['route'])
@@ -470,7 +519,10 @@ def execute(frame, channel):
             if controls.stopped.is_set():
                 from agent.interrupt_compat import request_hard_interrupt
                 request_hard_interrupt(agent)
-            channel.send('ready', pid=os.getpid())
+            boot_report()
+            # The boot legs ride the ready frame (turn_legs: a worker is not a collector
+            # writer, its owner records on its behalf). Exact-key contract on the owner side.
+            channel.send('ready', pid=os.getpid(), legs=turn_legs.drain())
             history = store.get_messages_as_conversation(scope['session_id'])
             from gateway.session_kanban import run_worker_turns
             if 'attachments_v1' in frame:
@@ -498,6 +550,9 @@ def execute(frame, channel):
             store.flush_token_counts()
             if result.get('final_response') is None and (result.get('interrupted') or result.get('failed')):
                 result['final_response'] = ''
+            # In-turn legs (context_build, memory_recall, ...) ship beside the result: the
+            # owner holds the profile/model/surface this worker's frames were never allowed to name.
+            channel.send('legs', legs=turn_legs.drain())
             channel.send('result', result=result_frame(result))
             if not controls.finish.wait(30):
                 raise ValueError('managed_finish_timeout')

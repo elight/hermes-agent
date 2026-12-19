@@ -158,3 +158,47 @@ async def test_cli_surface_counts_kanban_skills_like_main_cli_without_leaking(tm
     tui = (await call('session.create', request_id='tui', source='tui', cwd=str(repo)))['info']
     assert tui['skills']['devops'] == ['arxiv'], tui['skills']
     assert [s['name'] for s in find_all_skills()] == ['arxiv']
+
+
+@pytest.mark.asyncio
+async def test_resume_omit_inventory_skips_the_banner_inventory(tmp_path, monkeypatch, repo):
+    """The Kanban dispatcher discards the ``kanban.run`` reply, so its resume must not pay the
+    banner inventory (tool-registry recompute + skills scan) — only a human viewer reads it, and
+    the recompute parked the dispatch RPC for seconds on dispatcher waves."""
+    from gateway import run
+    from gateway.config import GatewayConfig
+    from gateway.session import SessionStore
+    from gateway.session_authority import initialize_session_authority
+    from gateway.session_contract import SessionRef
+    from gateway.session_controls import AuthorityConnection
+    from hermes_cli import banner
+
+    home = tmp_path / 'home'
+    skill = home / 'skills' / 'research' / 'arxiv'
+    skill.mkdir(parents=True)
+    (skill / 'SKILL.md').write_text('---\nname: arxiv\ndescription: Search papers.\n---\nBody.\n')
+    (home / 'config.yaml').write_text(
+        'model: {default: gpt-5.4, provider: custom, base_url: "http://127.0.0.1:9/v1"}\n'
+        'platform_toolsets: {cli: [file, terminal]}\n')
+    monkeypatch.setenv('HERMES_HOME', str(home))
+    monkeypatch.setattr(run, '_hermes_home', home)
+    monkeypatch.setattr(banner, '_available_skills_cache', None)
+    store = SessionStore(tmp_path / 'sessions', GatewayConfig())
+    runner = SimpleNamespace(session_store=store, _session_db=store.persistence, adapters={}, _draining=False,
+                             _cached_agent_for=lambda route: None)
+    runner._adapter_for_source = lambda source: runner.adapters.get(source.platform)
+    authority = await initialize_session_authority(runner, profile_id=str(home), instance_id='first')
+    connection = AuthorityConnection(authority, object(), {'user_id': 'human'})
+
+    async def call(method, **params):
+        reply = await connection.dispatch({'id': 1, 'method': method, 'params': params})
+        assert 'result' in reply, reply
+        return reply['result']
+
+    sid = (await call('session.create', request_id='inv', source='tui', cwd=str(repo)))['session_id']
+    ref = SessionRef(str(home), sid)
+    full = await connection.resume(ref, {})
+    assert 'skills' in full['info'] and 'tools' in full['info'], full['info']
+    omitted = await connection.resume(ref, {'omit_inventory': True})
+    assert omitted['session_id'] == sid
+    assert 'skills' not in omitted['info'] and 'tools' not in omitted['info'], omitted['info']

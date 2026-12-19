@@ -25,6 +25,9 @@ gateway-to-gateway methods (``groups.peer.*``, replication, promote/demote) stay
 from __future__ import annotations
 
 import logging
+import time
+
+from tui_gateway._env import env_float
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +49,12 @@ _TRANSIENT_STATES = frozenset({"starting", "draining"})
 #: How long one call waits for a starting or restarting gateway before refusing (retryable).
 READY_WAIT_S = 20.0
 _READY_POLL_S = 0.25
+#: A LIST is a client poll, not a user's write: a starting owner must not tie up an RPC pool
+#: worker for a full boot (2026-12-15 convoy: 15-22 polls/min x 20 s waits held half of serve's
+#: 8-worker pool through every gateway restart, and session.resume paid minutes as collateral).
+#: The short budget expires into the SAME retryable refusal; the client's next poll rides the
+#: ready gateway. Writes keep the full :data:`READY_WAIT_S`, because a local write there is lost.
+LIST_READY_WAIT_S = env_float("HERMES_GROUPS_LIST_READY_WAIT_S", 2.0)
 
 
 class _OwnerBusy(Exception):
@@ -75,14 +84,14 @@ def _discover(home):
     return discover_gateway_endpoint(home, timeout=5)
 
 
-def owner_endpoint(home):
+def owner_endpoint(home, *, wait_s: float = READY_WAIT_S):
     """The ready gateway's endpoint for ``home``, or ``None`` when none serves it (run locally).
 
-    A gateway that is starting or restarting is waited for (bounded by :data:`READY_WAIT_S`); one
-    that is present but unreachable (slow identify, conflict) raises :class:`_OwnerBusy`. Either way
-    nothing is written to the standalone store while a gateway may import from it."""
-    import time
-    deadline = time.monotonic() + READY_WAIT_S
+    A gateway that is starting or restarting is waited for (bounded by ``wait_s``, default
+    :data:`READY_WAIT_S`); one that is present but unreachable (slow identify, conflict) raises
+    :class:`_OwnerBusy`. Either way nothing is written to the standalone store while a gateway
+    may import from it."""
+    deadline = time.monotonic() + wait_s
     while True:
         discovery = _discover(home)
         if discovery.state == "ready" and discovery.endpoint is not None:
@@ -189,10 +198,14 @@ def _list(server, rid, home, params: dict) -> dict | None:
     rooms already handed to the root gateway."""
     from gateway.hosted_rooms import MAX_ROOM_LIST_LIMIT, default_db_path
     from gateway.hosted_rooms_gateway_import import handed_room_ids
-    endpoint = owner_endpoint(home)
+    started = time.monotonic()
+    endpoint = owner_endpoint(home, wait_s=LIST_READY_WAIT_S)
     root = _root_home()
     handed = handed_room_ids(default_db_path()) if default_db_path().is_file() else set()
-    root_endpoint = owner_endpoint(root) if handed and home.resolve() != root.resolve() else None
+    # Both discovery legs together stay inside the poll's short budget: the root leg gets what
+    # the profile leg's wait left, so one list can never serialise two full waits on the pool.
+    root_endpoint = (owner_endpoint(root, wait_s=max(0.0, LIST_READY_WAIT_S - (time.monotonic() - started)))
+                     if handed and home.resolve() != root.resolve() else None)
     if endpoint is None and root_endpoint is None:
         return None  # the local listing (gateway-less) is the whole list
     if endpoint is None:

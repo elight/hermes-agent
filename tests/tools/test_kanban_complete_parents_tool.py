@@ -29,7 +29,7 @@ def running_child_with_parent(monkeypatch, tmp_path):
     kb.init_db()
     conn = kbc.connect()
     try:
-        parent_id = kb.create_task(conn, title="parent gate", assignee="op")
+        parent_id = kb.create_task(conn, title="parent gate", assignee="op", body="deliverable: none")
         assert kb.complete_task(conn, parent_id, result="parent shipped")
         child_id = kb.create_task(
             conn, title="child work", assignee="test-worker", parents=[parent_id])

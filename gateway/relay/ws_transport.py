@@ -24,6 +24,7 @@ from gateway.platforms.event import MessageEvent, MessageType, clean_attachment_
 from gateway.session import SessionSource
 from gateway.relay.descriptor import CapabilityDescriptor
 from gateway.relay.transport import InboundHandler
+import perf_telemetry
 
 logger = logging.getLogger(__name__)
 
@@ -697,14 +698,20 @@ class WebSocketRelayTransport:
             if bot_id:
                 frame["botId"] = bot_id
         frame_sent = False
+        _t_perf = perf_telemetry.now()  # ADR-293: send stamp → future settle; no field work if off
         try:
             await self._send(frame)
             frame_sent = True
-            return await asyncio.wait_for(fut, timeout=self._outbound_timeout_s)
+            result = await asyncio.wait_for(fut, timeout=self._outbound_timeout_s)
+            perf_telemetry.finish_relay(
+                _t_perf, self, action,
+                "ok" if isinstance(result, dict) and result.get("success", True) else "error")
+            return result
         except TimeoutError:
             # AMBIGUOUS by contract: the frame reached the wire and only the ack is
             # missing — the connector may have applied it. The fail-fast paths
             # above never sent anything (definite non-delivery) and stay unmarked.
+            perf_telemetry.finish_relay(_t_perf, self, action, "timeout")
             return {"success": False, "error": "relay outbound timed out", "ambiguous": True}
         except Exception as exc:
             # The socket can die between the liveness guard and the write, so _send
@@ -713,6 +720,7 @@ class WebSocketRelayTransport:
             # FUTURE (disconnect failing pending mid-flight) = frame sent, outcome
             # unknown -> ambiguous. CancelledError still propagates (BaseException).
             logger.debug("relay outbound send failed", exc_info=True)
+            perf_telemetry.finish_relay(_t_perf, self, action, "error")
             result: dict[str, Any] = {"success": False, "error": f"relay send failed: {exc}"}
             if frame_sent:
                 result["ambiguous"] = True

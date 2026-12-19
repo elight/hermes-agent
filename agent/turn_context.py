@@ -39,6 +39,7 @@ from agent.model_metadata import (
 from agent.image_token_cost import bind_image_token_cost
 from agent.usage_anchor import anchored_context_tokens, restore_usage_anchor
 from agent.turn_author import parse_turn_author
+import turn_legs
 
 logger = logging.getLogger(__name__)
 
@@ -1062,6 +1063,7 @@ def _previous_user_message_text(conversation_history: Optional[list[Any]]) -> st
     return ""
 
 
+@turn_legs.legged("memory_recall")
 def _memory_turn_start_and_prefetch(
     agent: Any, original_user_message: Any, turn_author: Optional[dict[str, Any]], previous_message: str,
 ) -> str:
@@ -1202,6 +1204,7 @@ def _persist_turn_start(
     )
 
 
+@turn_legs.legged("context_build")
 def build_turn_context(
     agent, user_message: Any, system_message: Optional[str],
     conversation_history: Optional[list[dict[str, Any]]], task_id: Optional[str], stream_callback,

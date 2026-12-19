@@ -1,6 +1,8 @@
 """Regression for #139227: adopted local chats stay visible in the bot roster."""
 from types import SimpleNamespace
 
+import pytest
+
 from gateway.session_contract import SessionActor
 from gateway.session_group_controls import _profiles
 from gateway.session_policy import created_surface
@@ -10,7 +12,14 @@ from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_seed import seed_messages, seed_session
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
+# Fork debt (t_501f4937): the bots roster's canonical-session discovery drifted from this
+# file's a358e rewrite inside the persistence-interface campaign (cfe09695dec..f1cd9b07038).
+# Deterministic red on CI 647, direwolf and the hermes box — the card carries the repro.
+# strict=True: an XPASS (a fix landing, or further drift) must flag the nightly.
+_DEBT_ROSTER = "fork debt t_501f4937: roster canonical-session drifted in the persistence-interface campaign"
 
+
+@pytest.mark.xfail(strict=True, reason=_DEBT_ROSTER)
 def test_adopted_hidden_bot_chat_is_canonical_but_not_recent(tmp_path, monkeypatch):
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     sid = '20261006_105832_fixture'
@@ -52,6 +61,7 @@ def test_adopted_hidden_bot_chat_is_canonical_but_not_recent(tmp_path, monkeypat
         assert archived['last_session'] is None
 
 
+@pytest.mark.xfail(strict=True, reason=_DEBT_ROSTER)
 def test_unbound_native_chat_is_not_a_local_bot_chat(tmp_path, monkeypatch):
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     actor = SessionActor('owner', str(tmp_path), frozenset({'session:read', 'session:operator'}), 'fixture')

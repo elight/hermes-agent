@@ -102,7 +102,7 @@ __all__ = [
 
 #: Accidental end reasons recovery treats as resumable; an intentional reset may overwrite them.
 RECOVERABLE_END_REASONS: frozenset[str] = frozenset(
-    {"agent_close", "ws_orphan_reap", "superseded_by_resume", "startup_orphan_reap"}
+    {"agent_close", "ws_orphan_reap", "superseded_by_resume", "startup_orphan_reap", "stale_open_close"}
 )
 
 #: End stamps written by automatic cleanup; a writer that proves liveness may clear them.
@@ -1094,6 +1094,10 @@ class SessionRepository(Protocol):
 
     def get(self, session_id: SessionId) -> Optional[SessionRecord]:
         """The row, after queued usage is flushed; on a thread running an asyncio event loop the read does not wait for the usage writer and sees the committed totals."""
+        ...
+
+    def get_many(self, session_ids: Sequence[SessionId]) -> dict[SessionId, SessionRecord]:
+        """``{id: row}`` in one read for lineage-walk readers (batched ``get`` minus the usage flush and prompt joins, whose readers keep ``get``); ids with no row are absent."""
         ...
 
     def owns_session(self, session_id: SessionId) -> bool:

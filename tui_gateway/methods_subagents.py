@@ -102,21 +102,53 @@ def _route_namespaces(profile_home):
     return {own, "main"} if sole else {own}
 
 
-def _stored_owner(db, owner_ids, namespaces):
-    """The conversation in ``db`` (the storage handle on the requested profile's state.db) that owns a piece of
-    work; "" when none
-    is ours. A stored id (child lineage, process ``parent_session_id``) is authoritative: present here or
-    not ours. Only a process without one falls back to its route key, fenced to this profile's namespaces,
-    since an identical route (a legacy ``agent:main`` key, the same DM in two profiles) can sit in another
-    profile's store."""
-    stored_id, route = owner_ids
-    if stored_id:
-        return stored_id if db.sessions.get(stored_id) is not None else ""
+def _route_owner(db, route, namespaces):
+    """The conversation in ``db`` (the storage handle on the requested profile's state.db) a process's
+    ROUTE key recovers; "" when none is ours. Fenced to this profile's namespaces, since an identical
+    route (a legacy ``agent:main`` key, the same DM in two profiles) can sit in another profile's store."""
     parts = route.split(":")
     if len(parts) < 3 or parts[0] != "agent" or parts[1] not in namespaces:
         return ""
-    found = db.routing.latest_session_for_peer(source=parts[2], session_key=route)
+    found = db.routing.latest_session_for_peer(source=parts[2], session_key= route)
     return str(found.session.session_id) if found is not None and found.session.session_id else ""
+
+
+# Distinct owner ids per batched membership read: one poll rarely holds more; the bound keeps a
+# pathological live list inside SQLite's bind-variable budget.
+_OWNER_READ_CHUNK = 1000
+
+
+def _present_stored_ids(db, stored_ids):
+    """The subset of ``stored_ids`` with a row in ``db``, in one batched read per chunk. A stored id
+    (child lineage, process ``parent_session_id``) is authoritative: present here or not ours.
+
+    Batched on purpose: every connected client polls ``subagent.roster`` every tick, and the per-owner
+    ``sessions.get`` this replaces cost one store acquisition (+ delta drain + full-row decode) EACH,
+    scaling one poll with ALL live work fleet-wide — the swarm p95 of 4.5 s (t_984868ae). ``get_many``
+    is the lineage-walk reader: one read, no prompt join, no token-delta flush; membership is all the
+    roster needs."""
+    ids = sorted(set(stored_ids))
+    present = set()
+    for i in range(0, len(ids), _OWNER_READ_CHUNK):
+        present.update(db.sessions.get_many(ids[i:i + _OWNER_READ_CHUNK]))
+    return present
+
+
+def _resolve_owner_sids(db, owners, namespaces):
+    """``(kind, session_id)`` per live-work owner (``""`` when its conversation is not in this profile's
+    store). Deduped stored ids resolve through ONE batched read per chunk; deduped route keys through
+    one peer-recovery lookup each — the live list repeats an owner for every child/process it runs, so
+    per-poll store work scales with distinct conversations, not with live work."""
+    present = _present_stored_ids(db, (stored for _kind, (stored, _route) in owners if stored))
+    route_sid = {route: _route_owner(db, route, namespaces)
+                 for route in {r for _kind, (stored, r) in owners if not stored and r}}
+    resolved = []
+    for kind, (stored_id, route) in owners:
+        if stored_id:
+            resolved.append((kind, stored_id if stored_id in present else ""))
+        else:
+            resolved.append((kind, route_sid.get(route, "")))
+    return resolved
 
 
 @method("subagent.roster")
@@ -140,8 +172,8 @@ def _(rid, params):
     with _profile_db(scope) as db:
         if db is None:
             return _ok(rid, {"sessions": []})
-        for kind, owner_ids in owners:
-            if sid := _stored_owner(db, owner_ids, namespaces):
+        for kind, sid in _resolve_owner_sids(db, owners, namespaces):
+            if sid:
                 counts.setdefault(sid, {"subagents": 0, "background": 0})[kind] += 1
     return _ok(rid, {"sessions": [{"session_id": sid, **c} for sid, c in counts.items()]})
 

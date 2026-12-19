@@ -7,6 +7,17 @@ from types import SimpleNamespace
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def _telemetry_off(monkeypatch):
+    """Hermetic telemetry knob: the deployed gateway env exports
+    HERMES_PERF_TELEMETRY=1 and every kanban worker shell inherits it, so
+    "offline" must be a fixture guarantee, not runner luck (t_b38f0229 pin).
+    """
+    import perf_telemetry
+
+    monkeypatch.setattr(perf_telemetry, "ENABLED", False)
+
+
 class TestInactivityWatchdogLoop:
     """The daemon-thread inactivity helper must not depend on the caller thread."""
 
@@ -147,25 +158,37 @@ def test_sleep_before_watchdog_thread_starts(monkeypatch):
             interrupted_at.append(clock.mono - 1000.0)
             finish.set()
 
-    original_start, original_wait = threading.Thread.start, threading.Event.wait
+    class _WorkerStart(threading.Thread):
+        """The watchdog worker must not get its timeslice before the agent recorded
+        activity: start blocks until it has, then jumps the wall clock 15 minutes."""
 
-    def start(thread):
-        if thread.name.startswith("cron-inactivity-"):
-            assert started.wait(5), "worker did not start"
-            clock.wall += 900
-        return original_start(thread)
+        def start(self):
+            if self.name.startswith("cron-inactivity-"):
+                assert started.wait(5), "worker did not start"
+                clock.wall += 900
+            return super().start()
 
-    def wait(event, timeout=None):
-        if threading.current_thread().name.startswith("cron-inactivity-") and timeout == 5.0:
-            clock.wall += timeout
-            clock.mono += timeout
-            return event.is_set()
-        return original_wait(event, timeout)
+    class _FastPollEvent(threading.Event):
+        """The watchdog thread's 5.0s poll is a clock jump, not a real kernel wait."""
+
+        def wait(self, timeout=None):
+            if threading.current_thread().name.startswith("cron-inactivity-") and timeout == 5.0:
+                clock.wall += timeout
+                clock.mono += timeout
+                return self.is_set()
+            return super().wait(timeout)
 
     for module in (activity_tracking, session_activity, scheduler):
         monkeypatch.setattr(module, "time", timer)
-    monkeypatch.setattr(threading.Thread, "start", start)
-    monkeypatch.setattr(threading.Event, "wait", wait)
+    # Namespace shim on cron.scheduler (t_b38f0229 recipe, class-method leg by t_98b913c8):
+    # the watchdog thread (scheduler.py:2020) and its stop Event (:2000) are both built
+    # through the scheduler's threading reference, and _inactivity_watchdog_loop polls THAT
+    # instance with poll_s=5.0. The old hijack held Thread.start and Event.wait on the
+    # shared classes for the whole watchdog run — every unrelated thread/event in the
+    # process (telemetry, the executor pool, helper waits) ran the fakes' predicates.
+    monkeypatch.setattr(scheduler, "threading",
+                        SimpleNamespace(**{**vars(threading),
+                                           "Thread": _WorkerStart, "Event": _FastPollEvent}))
     monkeypatch.setattr(scheduler, "_cron_inactivity_seconds", lambda: 600.0)
     try:
         with pytest.raises(TimeoutError):

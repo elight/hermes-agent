@@ -654,6 +654,7 @@ def _host_guard_verdict(entry: dict) -> str | None:
             env=_bare_replay_env(str(entry["home"])),
             capture_output=True,
             text=True,
+            encoding="utf-8",
             timeout=30,
             check=False,  # a non-zero probe child is a verdict-shaped fact, not an exception
         )

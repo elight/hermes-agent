@@ -36,13 +36,23 @@ async def test_mutation_rpc_fences_retries_and_competing_viewers(tmp_path):
             assert session_row(db, 's')['runtime_revision'] == revision
             competing = {**request, 'params': {**request['params'], 'request_id': 'rename-2',
                                                 'payload': {'title': 'Stale title'}}}
-            conflict = await owner.dispatch(competing)
-            assert conflict['error']['message'] == 'revision_conflict', conflict
-            assert session_row(db, 's')['title'] == 'Owned title'
+            # t_4b7c3a01: a competing viewer's stale sidebar edit commits last-write-wins…
+            committed = await owner.dispatch(competing)
+            assert committed['result']['title'] == 'Stale title', committed
+            assert session_row(db, 's')['title'] == 'Stale title'
+            # …and the whole exempt family commits over the bumped revision…
             archived = await owner.dispatch({**request, 'params': {**request['params'],
                 'request_id': 'archive-1', 'expected_revision': revision,
                 'operation': 'archive', 'payload': {'archived': True}}})
             assert archived['result']['archived'] is True, archived
+            # …while the fence stays armed for operations that can lose a write: a delete built
+            # on the superseded revision refuses (the store's revision fence runs in prepare,
+            # ahead of any live guard).
+            stale_delete = await owner.dispatch({**request, 'params': {
+                'session_id': 's', 'request_id': 'delete-stale', 'expected_revision': revision,
+                'expected_generation': session_row(db, 's')['runtime_generation'],
+                'operation': 'delete', 'payload': {}}})
+            assert stale_delete['error']['message'] == 'revision_conflict', stale_delete
             runner._draining = True
             stopped = await owner.dispatch(request)
             assert stopped['error']['message'] == 'runtime_draining', stopped

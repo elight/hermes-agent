@@ -41,16 +41,16 @@ def test_mutation_receipt_fences_replay_revision_and_epoch(backend, store, opera
     assert get_session(holder, 's')['runtime_revision'] == 1
     with pytest.raises(AuthorityRefusal, match='admission_conflict'):
         mutate(holder, **{**args, 'expected_revision': 1})
-    with pytest.raises(AuthorityRefusal, match='revision_conflict'):
-        mutate(holder, **{**args, 'request_id': 'other'})
+    # t_4b7c3a01: a metadata edit commits over a superseded revision (card t_4b7c3a01) —
+    # rename/archive/sidebar are absolute-value writes whose idempotency is the receipt.
+    assert mutate(holder, **{**args, 'request_id': 'other'})['revision'] == 2
     peer = StoreHolder(store.store_path)
     try:
-        with pytest.raises(AuthorityRefusal, match='revision_conflict'):
-            mutate(peer, **{**args, 'request_id': 'peer'})
-        later = mutate(peer, **{**args, 'request_id': 'peer', 'expected_revision': 1})
-        assert later['revision'] == 2
+        assert mutate(peer, **{**args, 'request_id': 'peer'})['revision'] == 3
+        later = mutate(peer, **{**args, 'request_id': 'later', 'expected_revision': 3})
+        assert later['revision'] == 4
         assert mutate(holder, **args) == result
-        assert get_session(holder, 's')['runtime_revision'] == 2
+        assert get_session(holder, 's')['runtime_revision'] == 4
     finally:
         peer.close()
     new_epoch = begin_runtime_epoch(holder, instance_id='replacement')

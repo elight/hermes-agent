@@ -1,10 +1,11 @@
 """Cron external worker: the PM dependency boot its own entry point never gets.
 
-``sys.executable -m cron.scheduler --external-worker-file ...``
-(``cron/scheduler.py::_launch_external_cron_worker``) is a full Hermes entry point that
-reaches ``hermes_bootstrap`` only from its ``__main__``, and it imports Hermes packages the moment it
-starts. ``cron/scheduler_worker_env.py`` restores the committed generation's
-``site-packages`` on its ``PYTHONPATH`` so those imports resolve, but a pinned path is not a
+``sys.executable -m cron.worker_main --external-worker-file ...``
+(``cron/scheduler_external_launch.py::_launch_external_cron_worker``; the legacy
+``-m cron.scheduler`` branch in ``cron/scheduler.py::__main__`` stays alive for the deploy
+window) is a full Hermes entry point that reaches ``hermes_bootstrap`` only from its
+``__main__``. ``cron/scheduler_worker_env.py`` restores the committed generation's
+``site-packages`` on its ``PYTHONPATH`` so imports resolve, but a pinned path is not a
 boot: the worker holds no lease on the generation, so the PM collector may remove it
 between the gateway's exit and the worker's next import (#122290 review), and its
 ``sys.path`` never ran the generation's ``.pth`` files.
@@ -12,11 +13,13 @@ between the gateway's exit and the worker's next import (#122290 review), and it
 ``pm.environments.activate_dependencies`` is exactly that boot -- the same call
 ``hermes_bootstrap`` makes for every other entry point -- and it leases the generation it
 selects for the life of the process. ``worker_bootstrap()`` runs it at the top of
-``cron/__init__.py`` -- ``-m cron.scheduler`` executes the package before the module, and the
-package's first import (``cron.jobs`` -> ``hermes_yaml`` -> ``ruamel``) is already a
-dependency -- and does nothing unless ``_launch_external_cron_worker`` marked this child: the
-gateway already booted through ``hermes_bootstrap``, and every other importer of
-``cron.scheduler`` is an interpreter that owns its own dependencies.
+``cron/__init__.py`` (the entry executes the package before any submodule) and does nothing
+unless ``_launch_external_cron_worker`` marked this child: the gateway already booted
+through ``hermes_bootstrap``, and every other importer of the cron package is an interpreter
+that owns its own dependencies. The cron package imports are lazy since t_3adfb2f2, so the
+first dependency import (``cron.jobs`` -> ``hermes_yaml`` -> ``ruamel``) lands later in the
+worker's life — the lease taken here covers the whole process either way, and the call must
+still run before any third-party import, which package-init ordering guarantees.
 
 A genuine activation failure propagates: continuing on the inherited, unleased path lets the
 collector delete the generation under a live worker. The worker then exits before its ownership
@@ -59,7 +62,7 @@ def worker_bootstrap() -> None:
 def finish_worker_boot() -> None:
     """Run ``hermes_bootstrap`` before the worker reads its payload; may relaunch the worker.
 
-    Not from ``worker_bootstrap()``: while ``-m cron.scheduler`` executes ``cron/__init__.py``,
+    Not from ``worker_bootstrap()``: while ``-m cron.worker_main`` executes ``cron/__init__.py``,
     ``sys.argv[0]`` is still ``-m`` and ``__main__`` has no spec, so the relaunch command could
     not name the module to re-run. In ``__main__`` both are set.
     """

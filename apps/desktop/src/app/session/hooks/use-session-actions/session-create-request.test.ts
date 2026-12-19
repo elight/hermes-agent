@@ -24,6 +24,14 @@ const V0213_REJECTION = rejection('cwd_explicit') // v0.21.3 wording, no out-of-
 const params = { cols: 96, cwd: '/work/repo', cwd_explicit: true, profile: 'default', source: 'desktop' }
 const route = { connectionId: 'cloud', profile: 'default' }
 
+// `createGatewaySession` mints the wire's `idempotency_key` for every create: the create
+// intent (`request_id`) when the caller has one, else this invocation's own. Tests that
+// compare the exact sent params match the key by shape, not by a random value.
+const keyed = (sent: Record<string, unknown>) => ({ ...sent, idempotency_key: expect.any(String) })
+// Vitest leaves a bare `vi.fn()` mock's call tuples untyped; name the params they carry.
+const sentParams = (requestGateway: { mock: { calls: Array<Array<unknown>> } }) =>
+  requestGateway.mock.calls.map((call: Array<unknown>) => call[1] as Record<string, unknown>)
+
 describe('createGatewaySession', () => {
   beforeEach(() => requestGatewayForAgent.mockReset())
 
@@ -37,16 +45,16 @@ describe('createGatewaySession', () => {
       'cloud',
       'default',
       'session.create',
-      withoutFlag,
+      keyed(withoutFlag),
       undefined,
       undefined,
       { spawnPriority: 'foreground' }
     )
-    expect(requestGatewayForAgent.mock.calls[0][3]).toEqual(params)
+    expect(requestGatewayForAgent.mock.calls[0][3]).toMatchObject(params)
 
     const requestGateway = vi.fn().mockRejectedValueOnce(V0213_REJECTION).mockResolvedValueOnce({ session_id: 's2' })
     await expect(createGatewaySession(null, params, requestGateway)).resolves.toEqual({ session_id: 's2' })
-    expect(requestGateway.mock.calls.map(call => call[1])).toEqual([params, withoutFlag])
+    expect(sentParams(requestGateway)).toEqual([keyed(params), keyed(withoutFlag)])
   })
 
   it('drops service_tier (fast kept) for a pre-Ultrafast backend, one rejected field at a time', async () => {
@@ -60,7 +68,47 @@ describe('createGatewaySession', () => {
       .mockResolvedValueOnce({ session_id: 's3' })
 
     await expect(createGatewaySession(null, tiered, requestGateway)).resolves.toEqual({ session_id: 's3' })
-    expect(requestGateway.mock.calls.map(call => call[1])).toEqual([tiered, { ...legacy, cwd_explicit: true }, legacy])
+    expect(sentParams(requestGateway)).toEqual([
+      keyed(tiered),
+      keyed({ ...legacy, cwd_explicit: true }),
+      keyed(legacy)
+    ])
+  })
+
+  it('sends the create intent verbatim as the legacy idempotency_key on a timed-out retry', async () => {
+    // Acceptance (t_d9e40a18): a create whose response was lost re-sends ONE logical
+    // create — the same `request_id` intent carries the same key both times, so the
+    // owner's #65410 dedupe returns the original draft instead of minting a duplicate.
+    const intent = { cols: 96, cwd: '/work/repo', request_id: 'intent-7', source: 'desktop' }
+    const requestGateway = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('request timed out after 30s: session.create'))
+      .mockResolvedValueOnce({ session_id: 's1', stored_session_id: 'st1' })
+
+    await expect(createGatewaySession(null, intent, requestGateway)).rejects.toThrow('request timed out')
+    await expect(createGatewaySession(null, intent, requestGateway)).resolves.toEqual({ session_id: 's1', stored_session_id: 'st1' })
+    expect(sentParams(requestGateway).map((call: Record<string, unknown>) => call.idempotency_key)).toEqual(['intent-7', 'intent-7'])
+    expect(sentParams(requestGateway).map((call: Record<string, unknown>) => call.request_id)).toEqual(['intent-7', 'intent-7'])
+  })
+
+  it('mints a create key for an invocation with no caller intent', async () => {
+    const requestGateway = vi.fn().mockResolvedValueOnce({ session_id: 's4' })
+
+    await expect(createGatewaySession(null, { cols: 96, source: 'desktop' }, requestGateway)).resolves.toEqual({ session_id: 's4' })
+    expect(requestGateway.mock.calls[0][1].idempotency_key).toEqual(expect.any(String))
+  })
+
+  it('drops idempotency_key for a pre-#65410 backend, keeping the create working', async () => {
+    const intent = { cols: 96, cwd: '/work/repo', request_id: 'intent-9', source: 'desktop' }
+    const requestGateway = vi
+      .fn()
+      .mockRejectedValueOnce(rejection('idempotency_key', OUT_OF_SYNC))
+      .mockResolvedValueOnce({ session_id: 's5' })
+
+    await expect(createGatewaySession(null, intent, requestGateway)).resolves.toEqual({ session_id: 's5' })
+    const [first, second] = sentParams(requestGateway)
+    expect(first.idempotency_key).toBe('intent-9')
+    expect(second).not.toHaveProperty('idempotency_key')
   })
 
   it('never resends on any other failure, even one that mentions the field', async () => {

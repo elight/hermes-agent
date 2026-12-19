@@ -18,6 +18,7 @@ from agent.managed_worker import ACTIVITY_FRAME, accept_result, activity_interva
 from gateway.session_worker_reservation import owner_worker_subject, reserve_admission_worker
 from hermes_cli.owner_wire_loss import OWNER_WIRE_LOSS_REASONS
 from persistence.core.errors import AuthorityRefusal
+import turn_legs
 
 # The interpreter only imports psutil before it introduces itself; a child silent this long
 # is wedged (loader/stdio stall), not slow.
@@ -268,6 +269,12 @@ class ManagedWorker:
         self.stderr_drain = spawn_context_thread(drain_worker_stderr, name='managed-stderr-drain',
                                                  args=(self.process.stderr, path, self.process.pid, lambda: self.secrets))
         self.stderr_drain.start()
+
+    def prime(self, frame):
+        """Pre-seed an already-received frame (a warm spare's hello, consumed by the pool at
+        warm time): the first ``next_frame`` returns it without touching the pipe or the
+        reader thread. Cold workers are never primed."""
+        self._frames.append(frame)
 
     def control(self, frame):
         if self.closed.is_set():
@@ -565,6 +572,66 @@ def _compression_ancestors(store, session_id):
     return ancestors[::-1]
 
 
+def ready_frame_legs(frame, pid) -> dict | None:
+    """The boot legs a ``ready`` frame carries, or None when this is not a valid ``ready``.
+
+    The worker-to-owner frame grammar is exact-key on purpose: an unexpected key means the
+    child and the owner disagree about the wire, and guessing would run a turn nobody
+    authorises. ``t_e4c49984`` widens ``ready`` by exactly one key (``legs``, the numbers a
+    one-turn worker cannot write to the collector itself); nothing else is admitted, and an
+    old worker that sends no ``legs`` still reads as ready.
+    """
+    if not isinstance(frame, dict) or frame.get('type') != 'ready':
+        return None
+    if frame.get('pid') != pid or not set(frame) <= {'type', 'pid', 'legs'}:
+        return None
+    legs = frame.get('legs', {})
+    return legs if isinstance(legs, dict) else {}
+
+
+def _owner_profile_label(authority) -> str:
+    """The profile this turn's worker runs FOR, read from the authority's own home.
+
+    Never ``os.environ`` and never the launch profile: one gateway multiplexes profiles, so an
+    ambient read would label every routed turn with whoever started the daemon
+    (gateway/AGENTS.md § Profile scope). ``""`` lets ``turn_legs`` fold it to ``unknown``
+    instead of inventing an owner.
+    """
+    from hermes_constants import profile_name_for_home
+    return profile_name_for_home(authority.profile_id) or ""
+
+
+def _consume_legs_frame(frame, pid, spawn_t0, profile, model, platform) -> bool:
+    """Book the turn-leg frames a worker sends (t_e4c49984). True = the frame is fully handled.
+
+    Owns both leg-carrying shapes: ``ready`` (boot legs, and the spawn→ready measurement the
+    owner alone can take) and ``legs`` (in-turn legs, shipped when they complete). Kept out of
+    ``execute_managed`` so the frame loop stays at its complexity cap; the exact-key grammar
+    lives in :func:`ready_frame_legs` and refuses everything the wire does not define.
+    """
+    ready_legs = ready_frame_legs(frame, pid)
+    if ready_legs is not None:
+        turn_legs.observe("worker_spawn", time.monotonic() - spawn_t0)
+        turn_legs.ingest(ready_legs, profile=profile, model=model, surface=platform)
+        return True
+    if frame.get('type') == 'legs' and set(frame) == {'type', 'legs'}:
+        turn_legs.ingest(frame['legs'], profile=profile, model=model, surface=platform)
+        return True
+    return False
+
+
+def _note_first_delta(box) -> None:
+    """Observe ``first_token_wait`` exactly once, at the first text delta (t_e4c49984).
+
+    The one-element list is the once-per-turn latch, kept out of ``execute_managed``'s own
+    state (complexity cap): it starts as ``[monotonic t0]`` and this helper empties it on
+    use, so every later delta costs one call that does nothing.
+    """
+    if box and box[0] is not None:
+        turn_legs.observe("first_token_wait", time.monotonic() - box[0])
+        box[0] = None
+
+
 def _mark_spawning(authority, ref, row):
     """Mark the generation pre-worker: until the worker registers, a gateway stop has nothing to
     signal, so it latches for this generation instead (#134889 GW-22). Set before ``@`` expansion,
@@ -622,20 +689,60 @@ async def _settle_lost(authority, row, scope, recording):
         await tracked_write(authority, partial(lose_admission_worker, authority, row, scope))
 
 
-async def _spawn_registered_worker(authority, ref, row):
-    """Spawn the turn's child and register it for Stops: ``(worker, process)``, or None when the spawn was cancelled (the
-    interrupted result is already recorded). The generation stays marked spawning until registration."""
+async def _spawn_registered_worker(authority, ref, row, policy=None):
+    """Spawn the turn's child and register it for Stops: ``(worker, process, spare)``, or None
+    when the spawn was cancelled (the interrupted result is already recorded). The generation
+    stays marked spawning until registration. ``spare`` is a consumed warm spare from
+    ``gateway.session_worker_pool`` (already hello'd and config-verified) or None (cold boot)."""
     spawning = _mark_spawning(authority, ref, row)
     generation = row.get('generation')
+    from gateway.session_worker_pool import take_warm_spare
+    spare = take_warm_spare(authority, policy)
+    if spare is not None:
+        try:
+            # One handle per process, per stderr pipe: the pool created the handle and started
+            # the bounded log drain at warm time (an undrained idle pipe can fill and stall the
+            # child mid-import); a spare warmed without an absolute home attaches its drain
+            # here, exactly as the cold spawn does right after Popen.
+            worker = spare.worker or ManagedWorker(spare.process)
+            if spare.worker is None and spare.log_path is not None:
+                worker.drain_stderr(spare.log_path)
+            worker.prime(spare.hello)  # the pool read this hello off the pipe at warm time
+            workers = getattr(authority, '_managed_workers', None)
+            if workers is None:
+                workers = authority._managed_workers = {}
+            workers[ref.session_id] = worker
+            worker.stop_cause = _latched_stop_cause(authority, ref.session_id, generation)
+            spawning.pop(ref.session_id, None)
+            return worker, spare.process, spare
+        except BaseException:
+            from gateway.session_worker_pool import current_pool
+            pool = current_pool()
+            if pool is not None:  # registration failed before the session took the pipe: the
+                pool._retire(spare, 'take registration failed')  # spare dies, cold path retries
+            spawning.pop(ref.session_id, None)
+            raise
     try:
-        env = await asyncio.to_thread(_worker_env, authority)
+        from tools.process_registry_cgroup import op_daemon_guard_env
+        # None on single-profile gateways (inherit the process env); the guard copies
+        # the environ first when it is asked to add its key, so inheritance survives.
+        env = op_daemon_guard_env(await asyncio.to_thread(_worker_env, authority))
         cwd = (await asyncio.to_thread(Path(__file__).resolve)).parents[1]
-        from gateway.session_worker_spawn import acquire_process
+        from gateway.session_worker_spawn import (acquire_process, register_scoped_process,
+                                                  scoped_session_command)
         from gateway.session_managed_worker_log import worker_log_path
         log_path = worker_log_path(authority.profile_id)
-        process = await acquire_process(subprocess.Popen, [sys.executable, '-m', 'agent.managed_worker'],
+        # t_7ecb3de3: cold session workers take the same scoped path as warm spares
+        # (see session_worker_pool._warm_spawn): the session's sidecar tree lands in
+        # the session scope's cgroup, weighted, not in the gateway service's. Identity
+        # verification already tolerates the systemd-run trampoline (hello.ancestors
+        # descend from the handle; _signal_worker signals the verified interpreter),
+        # which is how kanban workers have run for months.
+        argv, unit = scoped_session_command([sys.executable, '-m', 'agent.managed_worker'], "s")
+        process = await acquire_process(subprocess.Popen, argv,
             cwd=cwd, stdin=subprocess.PIPE, env=env, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL if log_path is None else subprocess.PIPE, **WORKER_POPEN)
+        register_scoped_process(unit, process)
     except asyncio.CancelledError:
         # acquire_process owns late-child cleanup; no bootstrap or reservation was sent.
         spawning.pop(ref.session_id, None)
@@ -653,7 +760,9 @@ async def _spawn_registered_worker(authority, ref, row):
     workers[ref.session_id] = worker
     spawning.pop(ref.session_id, None)
     worker.stop_cause = _latched_stop_cause(authority, ref.session_id, generation)
-    return worker, process
+    from gateway.session_worker_pool import note_cold_spawn
+    note_cold_spawn(authority)  # took the cold path: warm the pool for the next session
+    return worker, process, None
 
 
 async def admit_managed(authority, ref, row, policy):
@@ -727,10 +836,10 @@ async def execute_managed(authority, ref, row, policy):
         return refusal
     if _stopped_before_spawn(authority, ref, row):
         return ''
-    spawned = await _spawn_registered_worker(authority, ref, row)
+    spawned = await _spawn_registered_worker(authority, ref, row, policy)
     if spawned is None:
         return ''
-    worker, process = spawned
+    worker, process, _spare = spawned
     workers = authority._managed_workers
     # A Stop acknowledged during the env/spawn awaits found no worker and was latched for this
     # generation; consume it in the same step that makes the worker reachable to interrupt_managed.
@@ -739,7 +848,9 @@ async def execute_managed(authority, ref, row, policy):
     scope = None
     try:
         # The interpreter behind the handle introduces itself first; the owner verifies that
-        # identity (alive, same birth, descends from the handle) before reserving for it.
+        # identity (alive, same birth, descends from the handle) before reserving for it. A
+        # warm spare's hello was already consumed at warm time and re-primed at take (see
+        # _spawn_registered_worker), so the first next_frame returns it from the queue.
         hello = await worker.next_frame(HELLO_SECONDS, ack=0)
         if worker.stop.is_set():
             # Stopped before the child could receive controls: hello raced the latch; never bootstrap.
@@ -755,6 +866,14 @@ async def execute_managed(authority, ref, row, policy):
         worker.secrets.extend(v for v in (frame['api_key'], scope['secret']) if isinstance(v, str) and v)
         await asyncio.to_thread(worker.send, frame)
         worker.writer.start()
+        # Turn-build legs (t_e4c49984): the owner is the only party that knows which profile,
+        # model and surface this worker is building a turn for, and it is the only one of the
+        # pair with a metrics identity, so it books its own legs and the child's alike.
+        turn_legs.bind_turn(profile=_owner_profile_label(authority), model=policy.model,
+                            surface=policy.platform)
+        _spawn_t0 = time.monotonic()
+        # One-element latch: emptied on the first text delta (see _note_first_delta).
+        _first_delta = [time.monotonic()]
         while True:
             frame = await worker.next_frame(None, ack=STOP_ACK_SECONDS)
             # The claim's execution stamp, not a ledger read per frame (publish_execution fences the same way).
@@ -769,9 +888,13 @@ async def execute_managed(authority, ref, row, policy):
                 # dispatcher books the card as infrastructure instead of charging it a failure.
                 raise AuthorityRefusal(worker_error)
             kind = frame.get('type')
-            if kind == 'ready' and set(frame) == {'type', 'pid'} and frame['pid'] == scope['pid']:
+            if _consume_legs_frame(frame, scope['pid'], _spawn_t0, _owner_profile_label(authority),
+                                   policy.model, policy.platform):
                 continue
             if kind == 'delta' and set(frame) == {'type', 'text'} and isinstance(frame['text'], str):
+                # The user's "it has started thinking" moment, measured where they actually
+                # wait for it: the owner's wire, not the child's callback.
+                _note_first_delta(_first_delta)
                 authority.publish_execution(ref.session_id, row['generation'], 'message.delta', {'text': frame['text']})
                 continue
             if publish_worker_tool_event(authority, ref.session_id, row['generation'], frame):

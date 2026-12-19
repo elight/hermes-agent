@@ -10,7 +10,7 @@ import json
 import time
 from functools import partial
 
-from persistence.authority.runtime import COMPACTED_TARGET_DETAIL, ClaimHistory, SessionGone, mutation_receipt_key, parse_mutation
+from persistence.authority.runtime import COMPACTED_TARGET_DETAIL, ClaimHistory, METADATA_OPERATIONS, SessionGone, mutation_receipt_key, parse_mutation
 from persistence.core.errors import AuthorityRefusal
 from session_rules.legacy_local import bindings_agree
 from session_rules.turns import typed_prompt_content
@@ -66,7 +66,13 @@ def mutate_runtime_session(holder, *, epoch: int, principal_id: str, session_id:
         if session is None and operation != 'import':
             raise AuthorityRefusal('not_found')
         revision = session['runtime_revision'] if session else 0
-        if revision != expected_revision:
+        if revision != expected_revision and operation not in METADATA_OPERATIONS:
+            # The metadata edits (rename/archive/sidebar) commit whatever the revision is: every
+            # payload is an absolute value with no lost-update hazard, while a live session's
+            # worker receipts bump the revision continuously — fencing a pin against a snapshot
+            # read seconds earlier made it a coin flip (card t_4b7c3a01). The exact-retry replay
+            # above still gives these edits idempotency (its digest covers expected_revision),
+            # and their commits still bump the revision every other fence reads here.
             raise AuthorityRefusal('revision_conflict')
         if expected_generation is not None and (session is None or session['runtime_generation'] != expected_generation):
             raise AuthorityRefusal('stale_generation')
