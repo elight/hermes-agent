@@ -1,5 +1,5 @@
 name: "🔧 Setup / Installation Help"
-description: Having trouble installing or configuring Hermes? Ask here.
+description: "Write this in plain English a newcomer can follow: the first sentence says what this is and why it matters; explain every project-specific name in a short clause; spell out abbreviations; keep numbers and paths exact. Having trouble installing or configuring Hermes? Ask here."
 title: "[Setup]: "
 labels: ["setup"]
 body:
