@@ -1306,6 +1306,14 @@ def _run_data_migrations(holder: StoreHolder, cursor: sqlite3.Cursor, current_ve
                 "AND p.source = 'subagent' AND p.end_reason = 'compression')"
             )
     _advance_message_uid_backfill(holder, cursor)
+    if current_version < 34:
+        # v34: ADR-284 reclaim ages. Terminal admissions and receipts written before this release
+        # carry no timestamp; they age from the upgrade instant, so the horizon reclaims can never
+        # delete anything that had not already passed its retry horizon.
+        stamp = time.time()
+        cursor.execute("UPDATE session_admissions SET settled_at = ? "
+                       "WHERE status = 'terminal' AND settled_at IS NULL", (stamp,))
+        cursor.execute("UPDATE worker_receipts SET created_at = ? WHERE created_at = 0", (stamp,))
     fts_migrations_complete = True
     if current_version < 30 and fts5_available:
         # v29: cron sessions leave the trigram substring index (they stay in the word index);
