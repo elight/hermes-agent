@@ -648,7 +648,7 @@ def prepare_launch(project_root: Path, argv: list[str]) -> Path | None:
             return None
         # The marker alone first (a process the live update spawned runs under its claim and
         # inherits no checkout lock); install_root still names the checkout whose held lock
-        # keeps a dead update's marker (R6: refused as held, never reclaimed).
+        # keeps a dead update's marker refused as held (R6: only ``_reclaim_dead`` ever reclaims).
         lock = UpdateLock(install_root=root, checkout_first=False)
         if not lock.acquire():
             raise RuntimeError("an update is still running; wait for it to exit, then relaunch Hermes")
