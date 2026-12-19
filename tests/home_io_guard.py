@@ -71,6 +71,19 @@ def _contains(path: str, prefix: str) -> bool:
     return prefix.startswith(path) if path == os.sep else prefix.startswith(path + os.sep)
 
 
+def _exempts_payload_manifest_probe(absolute: str, destructive: bool) -> bool:
+    """True for a non-destructive read of the payload manifest beside a default-install
+    checkout (see ``_PAYLOAD_MANIFEST_PROBE``). The open must reach the filesystem so a
+    missing manifest fails as the missing-file OSError the probe handles — a refusal here
+    would surface as an AssertionError the probe does not catch. Reads of the exact file
+    only: writes stay refused (destructive opens never exempt), and a symlink planted at
+    that name resolves elsewhere and stays refused.
+    """
+    if destructive or absolute != _PAYLOAD_MANIFEST_PROBE:
+        return False
+    return _normcase(os.path.realpath(absolute)) == absolute
+
+
 class HomeIOGuard:
     def __init__(self, roots, installed_apps=lambda: ()):
         self.roots = roots
@@ -81,24 +94,31 @@ class HomeIOGuard:
         self.checking = threading.local()
         self.directories: dict[int, Path] = {}
 
+    def _anchored_candidate(self, candidate: str, dir_fd) -> str:
+        """The path to check: *candidate* with a leading ``~`` expanded and a relative path
+        anchored on its tracked dir_fd.
+
+        A test may have patched Path.expanduser to fail; the guard must not
+        turn that into its own crash — the unexpanded path is checked instead.
+        """
+        if candidate.startswith("~"):
+            try:
+                candidate = os.fspath(Path(candidate).expanduser())
+            except Exception:
+                pass
+        if dir_fd is not None and not os.path.isabs(candidate):
+            parent = self.directories.get(dir_fd)
+            if parent is None:
+                raise AssertionError("TEST BUG: untracked dir_fd in guarded filesystem I/O")
+            candidate = os.path.join(os.fspath(parent), candidate)
+        return candidate
+
     def check(self, value, *, dir_fd=None, metadata=False, destructive=False):
         if value is None or isinstance(value, int) or getattr(self.checking, "active", False):
             return
         self.checking.active = True
         try:
-            candidate = os.fsdecode(value)
-            if candidate.startswith("~"):
-                # A test may have patched Path.expanduser to fail; the guard must not
-                # turn that into its own crash — the unexpanded path is checked instead.
-                try:
-                    candidate = os.fspath(Path(candidate).expanduser())
-                except Exception:
-                    pass
-            if dir_fd is not None and not os.path.isabs(candidate):
-                parent = self.directories.get(dir_fd)
-                if parent is None:
-                    raise AssertionError("TEST BUG: untracked dir_fd in guarded filesystem I/O")
-                candidate = os.path.join(os.fspath(parent), candidate)
+            candidate = self._anchored_candidate(os.fsdecode(value), dir_fd)
             absolute = _normcase(os.path.abspath(candidate))
             # /proc/<pid>/fd/N is descriptor inspection (deleted-WAL holder scans stat the magic
             # link to compare inode identity); resolving it names whatever file that fd holds,
@@ -127,14 +147,9 @@ class HomeIOGuard:
             for prefix in _INTERPRETER_PREFIX_STRS:
                 if _within(absolute, prefix) or (metadata and _contains(absolute, prefix)):
                     return
-            # The payload-manifest probe beside a default-install checkout (see
-            # _PAYLOAD_MANIFEST_PROBE): the open must reach the filesystem so a missing
-            # manifest fails as the missing-file OSError the probe handles — a refusal
-            # here would surface as an AssertionError the probe does not catch. Reads of
-            # the exact file only: writes stay refused (destructive opens never exempt),
-            # and a symlink planted at that name resolves elsewhere and stays refused.
-            if (not destructive and absolute == _PAYLOAD_MANIFEST_PROBE
-                    and _normcase(os.path.realpath(absolute)) == absolute):
+            # The payload-manifest probe beside a default-install checkout: see
+            # _exempts_payload_manifest_probe for the exact exemption contract.
+            if _exempts_payload_manifest_probe(absolute, destructive):
                 return
             # Check the lexical path first: resolving must not probe a protected
             # tree merely to decide that the original path was forbidden.
