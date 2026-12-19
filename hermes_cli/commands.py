@@ -185,6 +185,11 @@ COMMAND_REGISTRY: list[CommandDef] = [
                args_hint="[model|reset] [--provider name] [--reasoning level] [--global|--session] [--refresh] | --runtime [auto|codex_app_server]",
                folded_hints=(("model-runtime", "--runtime [auto|codex_app_server]"),),
                busy_policy="reject", busy_handler="model", desktop="hidden"),
+    # Recovery twin of /model (t_79075937): the picker fails open to the configured/curated set
+    # when inventory probing dies, and the gateway dispatches it mid-run — a dead model is the
+    # exact state where the stuck turn holds the session and /model's busy-reject locks you out.
+    CommandDef("force", "Pick or set a model, even when the picker can't probe (recovery)", "Configuration",
+               args_hint="[model]", busy_policy="dispatch", desktop="hidden"),
     CommandDef("personality", "Set a predefined personality", "Configuration",
                args_hint="[name]", argument_mode="options"),
     CommandDef("statusbar", "Toggle the context/model status bar", "Configuration",

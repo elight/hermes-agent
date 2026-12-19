@@ -80,6 +80,82 @@ const modelValueForConfigSet = (arg: string) => {
   return trimmed
 }
 
+// Body of /model, shared with /force (the recovery twin, t_79075937). Ink's model switch is a
+// session-scoped `config.set` that the gateway QUEUES mid-turn and applies at the next turn start
+// (it never busy-rejects), so the recovery command needs no separate client path; the canonical
+// control verb stays 'model' — the gateway control is the same switch.
+const runModelCommand = (arg: string, ctx: SlashRunCtx, cmd: string) => {
+  // No busy guard here (unlike session switching). A model change is a
+  // session-scoped config.set: idle it switches immediately; mid-turn the
+  // gateway QUEUES it and applies it at the next turn start (returning
+  // deferred:true) instead of rejecting. Either way the pick sticks without
+  // interrupting the stream or waiting on the swap.
+  if (!arg.trim()) {
+    return patchOverlayState({ modelPicker: true })
+  }
+
+  // `/model --runtime [auto|codex_app_server]`: the backend's /model handler runs it.
+  if (/^--runtime(\s|$)/i.test(arg.trim())) {
+    return void ctx.gateway.gw
+      .request<SlashExecResponse>('slash.exec', { command: cmd.slice(1), session_id: ctx.sid })
+      .then(ctx.guarded<SlashExecResponse>(r => ctx.transcript.sys(r.output || '(no output)')))
+      .catch(ctx.guardedErr)
+  }
+
+  if (arg.trim() === '--refresh') {
+    return patchOverlayState({ modelPicker: { refresh: true } })
+  }
+
+  if (ctx.gateway.gw.isCanonical) {
+    return runCanonicalSessionControl('model', arg, ctx)
+  }
+
+  const switchModel = (confirmExpensiveModel = false) =>
+    ctx.gateway
+      .rpc<ConfigSetResponse>('config.set', {
+        confirm_expensive_model: confirmExpensiveModel,
+        key: 'model',
+        session_id: ctx.sid,
+        value: modelValueForConfigSet(arg)
+      })
+      .then(
+        ctx.guarded<ConfigSetResponse>(r => {
+          if (r.confirm_required) {
+            patchOverlayState({
+              confirm: {
+                cancelLabel: t('slashCmd.session.model.cancel'),
+                confirmLabel: t('slashCmd.session.model.switchAnyway'),
+                danger: true,
+                detail: r.confirm_message || r.warning || t('slashCmd.session.model.expensiveDetail'),
+                onConfirm: () => switchModel(true),
+                title: t('slashCmd.session.model.expensiveTitle')
+              }
+            })
+
+            return
+          }
+
+          if (!r.value) {
+            return ctx.transcript.sys(t('slashCmd.session.model.invalidResponse'))
+          }
+
+          ctx.transcript.sys(
+            r.deferred
+              ? t('slashCmd.session.model.switchedDeferred', r.value)
+              : t('slashCmd.session.model.switched', r.value)
+          )
+          ctx.local.maybeWarn(r)
+
+          patchUiState(state => ({
+            ...state,
+            info: state.info ? { ...state.info, model: r.value! } : { model: r.value!, skills: {}, tools: {} }
+          }))
+        })
+      )
+
+  switchModel()
+}
+
 const reasoningConfigPayload = (arg: string, sid: string) => {
   const parts = arg.trim().split(/\s+/).filter(Boolean)
   let scope = ''
@@ -162,77 +238,13 @@ export const sessionCommands: SlashCommand[] = [
   {
     help: 'change or show model',
     name: 'model',
-    run: (arg, ctx, cmd) => {
-      // No busy guard here (unlike session switching). A model change is a
-      // session-scoped config.set: idle it switches immediately; mid-turn the
-      // gateway QUEUES it and applies it at the next turn start (returning
-      // deferred:true) instead of rejecting. Either way the pick sticks without
-      // interrupting the stream or waiting on the swap.
-      if (!arg.trim()) {
-        return patchOverlayState({ modelPicker: true })
-      }
+    run: runModelCommand
+  },
 
-      // `/model --runtime [auto|codex_app_server]`: the backend's /model handler runs it.
-      if (/^--runtime(\s|$)/i.test(arg.trim())) {
-        return void ctx.gateway.gw
-          .request<SlashExecResponse>('slash.exec', { command: cmd.slice(1), session_id: ctx.sid })
-          .then(ctx.guarded<SlashExecResponse>(r => ctx.transcript.sys(r.output || '(no output)')))
-          .catch(ctx.guardedErr)
-      }
-
-      if (arg.trim() === '--refresh') {
-        return patchOverlayState({ modelPicker: { refresh: true } })
-      }
-
-      if (ctx.gateway.gw.isCanonical) {
-        return runCanonicalSessionControl('model', arg, ctx)
-      }
-
-      const switchModel = (confirmExpensiveModel = false) =>
-        ctx.gateway
-          .rpc<ConfigSetResponse>('config.set', {
-            confirm_expensive_model: confirmExpensiveModel,
-            key: 'model',
-            session_id: ctx.sid,
-            value: modelValueForConfigSet(arg)
-          })
-          .then(
-            ctx.guarded<ConfigSetResponse>(r => {
-              if (r.confirm_required) {
-                patchOverlayState({
-                  confirm: {
-                    cancelLabel: t('slashCmd.session.model.cancel'),
-                    confirmLabel: t('slashCmd.session.model.switchAnyway'),
-                    danger: true,
-                    detail: r.confirm_message || r.warning || t('slashCmd.session.model.expensiveDetail'),
-                    onConfirm: () => switchModel(true),
-                    title: t('slashCmd.session.model.expensiveTitle')
-                  }
-                })
-
-                return
-              }
-
-              if (!r.value) {
-                return ctx.transcript.sys(t('slashCmd.session.model.invalidResponse'))
-              }
-
-              ctx.transcript.sys(
-                r.deferred
-                  ? t('slashCmd.session.model.switchedDeferred', r.value)
-                  : t('slashCmd.session.model.switched', r.value)
-              )
-              ctx.local.maybeWarn(r)
-
-              patchUiState(state => ({
-                ...state,
-                info: state.info ? { ...state.info, model: r.value! } : { model: r.value!, skills: {}, tools: {} }
-              }))
-            })
-          )
-
-      switchModel()
-    }
+  {
+    help: 'pick or set a model, even when the picker cannot probe (recovery)',
+    name: 'force',
+    run: runModelCommand
   },
 
   {

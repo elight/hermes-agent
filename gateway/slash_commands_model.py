@@ -466,9 +466,13 @@ class GatewayModelCommandsMixin:
                 persist_global=ctx.persist_global and global_error is None)
         return reply + ("\n" + t("gateway.model.local_next_turn") if live is not None else "")
 
-    async def _send_model_picker(self, event: MessageEvent, source, adapter, session_key: str, listing_kwargs: dict, on_model_selected) -> bool:
+    async def _send_model_picker(self, event: MessageEvent, source, adapter, session_key: str, listing_kwargs: dict, on_model_selected,
+                                 recovery_rows=None) -> bool:
         """Send the interactive /model picker; False when nothing was sent (text fallback). *source*
-        is session-key-normalized so the picker's thread metadata lands where the next turn reads."""
+        is session-key-normalized so the picker's thread metadata lands where the next turn reads.
+        ``recovery_rows`` (the ``/force`` path): a zero-arg callable producing the configured-set
+        fallback listing, consulted when probing yields nothing, so the recovery picker still
+        renders buttons (t_79075937)."""
         from hermes_cli.model_switch_providers import list_picker_providers
         # Uncapped: each adapter bounds its own rendering (Telegram pages, Discord 75, Slack 100) and
         # shows "N more" past it; a shared cap below those hid every model past #50 (#129260).
@@ -476,6 +480,8 @@ class GatewayModelCommandsMixin:
             providers = await asyncio.to_thread(list_picker_providers, include_moa=True, **listing_kwargs)
         except Exception:
             providers = []
+        if not providers and recovery_rows is not None:
+            providers = await asyncio.to_thread(recovery_rows)
         if not providers:
             return False
         from gateway.approval_actor import opener_authority
@@ -514,9 +520,11 @@ class GatewayModelCommandsMixin:
         return ""
 
     async def _model_listing_reply(
-        self, event: MessageEvent, ctx: _ModelSwitchContext, profile_home
+        self, event: MessageEvent, ctx: _ModelSwitchContext, profile_home, *, fail_open: bool = False
     ) -> Optional[str]:
-        """``/model`` with no args: interactive picker where supported, else the text list."""
+        """``/model`` with no args: interactive picker where supported, else the text list.
+        ``fail_open`` (``/force``): when probing lists nothing, fall back to the CONFIGURED set
+        (config providers + curated lists) instead of an empty picker / model-less text reply."""
         from hermes_cli.model_switch import list_authenticated_providers
         from hermes_cli.providers import get_label
 
@@ -525,6 +533,19 @@ class GatewayModelCommandsMixin:
         display_provider = ctx.current_provider
         if str(ctx.route_provider or "").strip().lower() in ("", "auto"):
             display_provider = await self._resolve_display_provider(profile_home) or display_provider
+
+        def _recovery_rows() -> list:
+            """Config-only listing for the ``/force`` recovery path: never probes, never raises."""
+            try:
+                from hermes_cli.inventory import ConfigContext, _configured_recovery_rows
+                return _configured_recovery_rows(ConfigContext(
+                    current_provider=display_provider, current_model=ctx.current_model or "",
+                    current_base_url=ctx.current_base_url or "",
+                    user_providers=ctx.user_provs or {}, custom_providers=ctx.custom_provs or [],
+                    excluded_providers=ctx.excluded_provs or []))
+            except Exception:  # health: allow BLE001 -- recovery listing boundary: config unreadable degrades to the text usage reply, never raises mid-reply
+                return []
+
         listing_kwargs = dict(
             current_provider=display_provider, current_base_url=ctx.current_base_url,
             current_model=ctx.current_model, user_providers=ctx.user_provs,
@@ -550,7 +571,9 @@ class GatewayModelCommandsMixin:
                 with _profile_runtime_scope(profile_home):
                     return await _picker_switch(model_id, provider_slug)
 
-            if await self._send_model_picker(event, ctx.source, adapter, ctx.session_key, listing_kwargs, _on_model_selected):
+            if await self._send_model_picker(event, ctx.source, adapter, ctx.session_key, listing_kwargs,
+                                             _on_model_selected,
+                                             recovery_rows=_recovery_rows if fail_open else None):
                 return None  # Picker sent — adapter handles the response
 
         lines = [t("gateway.model.current_label", model=ctx.current_model or t("gateway.shared.unknown_value"),
@@ -559,7 +582,9 @@ class GatewayModelCommandsMixin:
             providers = await asyncio.to_thread(list_authenticated_providers, max_models=_TEXT_LISTING_MODELS, **listing_kwargs)
             lines.extend(_model_provider_listing_lines(providers))
         except Exception:
-            pass
+            if fail_open:
+                # /force recovery: a probe failure still lists the configured set (t_79075937).
+                lines.extend(_model_provider_listing_lines(_recovery_rows()))
         lines.append(t("gateway.model.usage_switch_model"))
         lines.append(t("gateway.model.usage_switch_provider"))
         lines.append(t("gateway.model.usage_persist"))
@@ -601,6 +626,16 @@ class GatewayModelCommandsMixin:
             event=event, command="model", title=warning.title, message=message, handler=_on_cost_confirm,
         )
 
+    async def _handle_force_command(self, event: MessageEvent) -> Optional[str]:
+        """Handle /force — the recovery twin of /model (t_79075937). Dispatched MID-RUN
+        (``busy_policy="dispatch"`` + ``run_busy._PLAIN_COMMANDS``): a dead model is exactly the
+        state where the stuck turn holds the session and /model's busy-reject locks the user out
+        of the one command that fixes it. Same single-owner parser, same picker + switch
+        machinery (``_perform_model_switch`` / ``_commit_model_switch(picker=True)``); the listing
+        fails open to the configured/curated set when inventory probing fails."""
+        async with self._model_switch_lock():
+            return await self._handle_model_command_locked(event, fail_open=True)
+
     async def _handle_model_command(self, event: MessageEvent) -> Optional[str]:
         """Handle /model command — switch model. Taken under the switch lock BEFORE the first await so
         concurrent commands commit in issue order (see ``_model_switch_lock``)."""
@@ -613,7 +648,7 @@ class GatewayModelCommandsMixin:
         async with self._model_switch_lock():
             return await self._handle_model_command_locked(event)
 
-    async def _handle_model_command_locked(self, event: MessageEvent) -> Optional[str]:
+    async def _handle_model_command_locked(self, event: MessageEvent, *, fail_open: bool = False) -> Optional[str]:
         from gateway.run import _hermes_home
         from hermes_cli.model_switch import parse_model_switch_args, resolve_persist_behavior
 
@@ -668,7 +703,7 @@ class GatewayModelCommandsMixin:
             ctx.apply_override({"model": _ch_model, **(_ch_route or ({"provider": _ch_forced} if _ch_forced else {}))})
         ctx.apply_override(self._session_model_overrides.get(session_key, {}))
         if not request.target and not request.explicit_provider:
-            return await self._model_listing_reply(event, ctx, profile_home)
+            return await self._model_listing_reply(event, ctx, profile_home, fail_open=fail_open)
         result, error = await self._perform_model_switch(ctx, request.target, request.explicit_provider, source)
         if error is not None:
             return error

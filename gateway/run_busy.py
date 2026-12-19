@@ -1073,6 +1073,9 @@ class GatewayBusySessionMixin:
         "status", "context", "restart", "approve", "deny", "pause", "discard", "agents", "bg", "btw",
         "kanban", "busy", "yolo", "verbose", "footer", "mute", "help",
         "profile", "login", "update", "version", "autoprune",
+        # /force: the /model recovery twin, dispatchable mid-run (busy_policy="dispatch") — a dead
+        # model is the state where the busy-reject on /model would lock the user out (t_79075937).
+        "force",
     )
     # Dispatched only on the idle path (busy dispatch has its own allowlist).
     _IDLE_COMMANDS = (

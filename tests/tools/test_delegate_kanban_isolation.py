@@ -254,7 +254,10 @@ def test_delegate_child_kanban_cli_cannot_delete_parent_board(
         env.cleanup()
 
     assert result["returncode"] == 1
-    assert "fenced from Kanban mutations" in result["output"]
+    # Cross-board deletions are refused by the cross-board ruling gate
+    # (t_5e200bf8), which names the ruling; the broader child/lineage-context
+    # denial still covers same-board mutations.
+    assert "t_5e200bf8" in result["output"] or "fenced from Kanban mutations" in result["output"]
     assert kb.board_exists("victim")
     assert kb.board_dir("victim").is_dir()
 
