@@ -679,6 +679,48 @@ class MaintenanceAdmin(AdminFile):
         values = self._page_pragmas(("page_count", "freelist_count"), "Could not read freelist ratio: %s")
         return None if values is None else (values[1] / values[0] if values[0] > 0 else 0.0)
 
+    def auto_vacuum_mode(self) -> Optional[str]:
+        """The file's on-disk auto-vacuum header mode; None = unreadable. The FILE-side half of the reclaim
+        decision: the ``database.auto_vacuum`` setting shapes files born from here on, while an existing file
+        converts only when a full :meth:`vacuum` rewrites its header."""
+        values = self._page_pragmas(("auto_vacuum",), "Could not read auto_vacuum mode: %s")
+        return None if values is None else {0: "none", 1: "full", 2: "incremental"}.get(values[0], "none")
+
+    def incremental_reclaim(self, max_pages: Optional[int] = None) -> Optional[int]:
+        """Release up to ``max_pages`` free pages at the END of the file (all of them when None); the pages
+        actually freed, or None when the file cannot do this or the attempt failed — never raises.
+
+        The online sibling of :meth:`vacuum`: ``PRAGMA incremental_vacuum`` deletes whole free pages at the
+        tail in one write transaction. It never rewrites the file and never TRUNCATE-checkpoints, so it does
+        not retire the WAL generation a sibling connection holds and needs no holder gate — the reclaim an
+        auto-maintenance pass CAN run on a multiplexed gateway. The price of that safety: free pages stranded
+        mid-file stay on the freelist (reused in place, never given back), so the file high-water-marks at the
+        first large mid-file gap. A ``none`` file is left byte-identical (the conversion is a one-time full
+        :meth:`vacuum`); an attempt that fails is logged and reported as None."""
+        with self._writer("incremental_reclaim") as holder:
+            with holder._lock:
+                holder._raise_if_db_replaced()
+                if holder._conn is None:
+                    holder._reopen_after_close_locked(context="write")
+                conn = holder._conn
+                if conn is None:
+                    return None
+                try:
+                    if int(conn.execute("PRAGMA auto_vacuum").fetchone()[0]) != 2:
+                        return None
+                    before = int(conn.execute("PRAGMA page_count").fetchone()[0])
+                    pragma = ("PRAGMA incremental_vacuum" if max_pages is None
+                              else f"PRAGMA incremental_vacuum({int(max_pages)})")
+                    conn.execute(pragma)
+                    freed = before - int(conn.execute("PRAGMA page_count").fetchone()[0])
+                except sqlite3.Error as exc:  # health: allow BLE001 -- reclaim is opportunistic; the caller's pass stands
+                    logger.warning("Incremental reclaim on %s failed: %s", self.db_path, exc)
+                    return None
+                # PASSIVE only: a TRUNCATE here would retire the WAL generation for a sibling — the hazard
+                # :meth:`vacuum_blockers` exists for. Without this the shrink may sit in -wal; PASSIVE never waits.
+                _try_checkpoint(holder, "PASSIVE", "WAL checkpoint (PASSIVE) after incremental reclaim failed: %s")
+                return max(freed, 0)
+
     def vacuum_blockers(self) -> tuple[tuple[int, str], ...]:
         """Every holder that makes VACUUM unsafe: VACUUM plus the TRUNCATE checkpoint retire the WAL generation a
         sibling writer still holds. The foreign scan skips this pid, so it is paired with the in-process arm: under

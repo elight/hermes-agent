@@ -891,19 +891,16 @@ def _mask_data_flag_values(segment: list[str]) -> list[str]:
     return masked
 
 
-def _segment_stores_flag_values_as_data(segment: list[str]) -> bool:
-    """True when the segment's EXECUTED command is on the data-CLI allowlist AND the allowlist
-    can actually be trusted for that word. The command word is resolved with
-    ``_executed_command_index`` (env assignments and wrappers like ``sudo``/``env``/``nohup``
-    peeled) so a wrapper cannot hide an ``eval``/``sh -c`` that would re-execute the flag value;
-    the discriminating operand must sit immediately after the command word. Two identity checks
-    close the remaining shadowing: a path-qualified word (``/tmp/x/gh``, ``./gh``) is a
-    different program than the allowlisted CLI, and any prefix assignment whose name is not on
-    ``_DATA_FLAG_VALUE_ENV_ASSIGNMENTS`` (deny by default) can redirect name resolution or
-    inject execution config, so it refuses masking regardless of which name it spells."""
-    index = _executed_command_index(segment)
-    if index is None:
-        return False
+def _data_word_is_the_program_it_names(segment: list[str], index: int) -> bool:
+    """Whether the command word at *index* resolves to the program its spelled name denotes.
+
+    Shared identity rule for BOTH data-masking branches (prose flag values AND data sinks,
+    kanban t_88504e07): an argument is data only under the REAL binary. A path-qualified word
+    (``/tmp/x/gh``, ``./grep``) is a different program than the name the branch recognizes,
+    and any prefix assignment whose name is not on ``_DATA_FLAG_VALUE_ENV_ASSIGNMENTS`` (deny
+    by default) can redirect name resolution (``PATH=``) or inject execution config
+    (``BASH_ENV=``, ``GIT_PAGER=``, ``GIT_CONFIG_*`` -> ``core.hooksPath``) — it disqualifies
+    masking regardless of which name the command word spells."""
     if "/" in segment[index]:
         return False
     for token in segment[:index]:
@@ -912,6 +909,22 @@ def _segment_stores_flag_values_as_data(segment: list[str]) -> bool:
             and token.partition("=")[0] not in _DATA_FLAG_VALUE_ENV_ASSIGNMENTS
         ):
             return False
+    return True
+
+
+def _segment_stores_flag_values_as_data(segment: list[str]) -> bool:
+    """True when the segment's EXECUTED command is on the data-CLI allowlist AND the allowlist
+    can actually be trusted for that word. The command word is resolved with
+    ``_executed_command_index`` (env assignments and wrappers like ``sudo``/``env``/``nohup``
+    peeled) so a wrapper cannot hide an ``eval``/``sh -c`` that would re-execute the flag value;
+    the discriminating operand must sit immediately after the command word. The shared identity
+    rule ``_data_word_is_the_program_it_names`` closes the remaining shadowing (path-qualified
+    word, non-inert prefix assignment)."""
+    index = _executed_command_index(segment)
+    if index is None:
+        return False
+    if not _data_word_is_the_program_it_names(segment, index):
+        return False
     command = _executable_name(segment[index]).lower()
     following = segment[index + 1 : index + 2]
     operand = following[0].lower() if following and not following[0].startswith("-") else ""
@@ -927,25 +940,30 @@ def _mask_data_arguments(text: str) -> str:
     ``--message``) mask the same way — but ONLY under a command word on the
     ``_DATA_FLAG_VALUE_COMMANDS`` allowlist, because ``eval``/``bash -c``/``ssh``/``watch`` and
     friends execute the very same argv. A match that survives is a real command. Strictly
-    fail-closed: flag-value masking additionally requires the ENTIRE text to be one simple
-    command (``_is_single_simple_command``: no unquoted connective, subshell, or newline, so no
-    earlier statement can shadow the allowlisted word) with no prefix assignment outside the
-    inert-env allowlist (``_segment_stores_flag_values_as_data``), and no shell function/alias
-    redefinition anywhere (``_text_redefines_shell_commands``, the shared predicate for the
-    data-sink branch). Everything keeps its plain verdict when skipped: segments piped into a
-    shell/interpreter, arguments or flag values carrying an execution marker, multi-line quoted
-    values, untokenizable lines. Masking can only ALLOW what the plain regex would block, never
-    block more.
+    fail-closed: BOTH masking branches require the ENTIRE text to be one simple command
+    (``_is_single_simple_command``: no unquoted connective, subshell, or newline, so no earlier
+    statement — ``export PATH=``, ``source``, ``hash -p``, … — can re-point what a command word
+    resolves to; t_88504e07 extended this from flag values to data sinks, which had kept
+    per-segment semantics and fell to the same shadowing), both refuse a word that is not the
+    program it names (``_data_word_is_the_program_it_names``: path-qualified word or non-inert
+    prefix assignment), and no shell function/alias redefinition may appear anywhere
+    (``_text_redefines_shell_commands``). Everything keeps its plain verdict when skipped:
+    segments piped into a shell/interpreter, arguments or flag values carrying an execution
+    marker, multi-line quoted values, untokenizable lines. Masking can only ALLOW what the
+    plain regex would block, never block more.
     """
     if _text_redefines_shell_commands(text):
         # Round-2 gate, unchanged: a definition anywhere disables ALL masking (flag values AND
         # data sinks) for the whole command — shared predicate card t_88504e07 reuses.
         return text
-    # Round-3 review (t_b87b9a60): the redefinition scan is itself a denylist, and the shell has
-    # more shadow forms than any list. Structural rule for prose flag values: the ENTIRE text
-    # must be one simple command so nothing can run before the allowlisted word. Data sinks
-    # keep their round-2 per-segment semantics (they do not consult a name allowlist).
-    flag_values_are_data = _is_single_simple_command(text)
+    # Round-3 review (t_b87b9a60) + t_88504e07: the redefinition scan is itself a denylist, and
+    # the shell has more shadow forms than any list. Structural rule for the WHOLE text, applied
+    # to BOTH masking branches (t_88504e07 removed the data-sink per-segment exception: an
+    # earlier `export PATH=`/`source`/`hash -p` statement re-points even a name-recognized
+    # data sink). Quote-aware: ``_shlex_tokens`` splits ``;&|()`` into punctuation tokens only
+    # OUTSIDE quotes, so prose like ``--body "fixed; the alias gh=eval incident"`` keeps its
+    # operators inside the word and still masks.
+    single_command = _is_single_simple_command(text)
     lines_out: list[str] = []
     changed = False
     for line in text.splitlines() or [text]:
@@ -961,7 +979,15 @@ def _mask_data_arguments(text: str) -> str:
         rebuilt: list[str] = []
         for segment in _split_segments(tokens, keep_controls=True):
             index = _command_token_index(segment)
-            if index is not None and Path(segment[index]).name in _DATA_SINK_EXECUTABLES:
+            # t_88504e07: the data-sink branch recognizes the command NAME only, so it needs
+            # BOTH remaining shadow guards — no earlier statement (structural) and no word
+            # that resolves to something other than the binary it names (identity).
+            if (
+                single_command
+                and index is not None
+                and Path(segment[index]).name in _DATA_SINK_EXECUTABLES
+                and _data_word_is_the_program_it_names(segment, index)
+            ):
                 arguments = segment[index + 1 :]
                 if not any(
                     _DOT_COMMAND_ARGUMENT.match(argument)
@@ -972,7 +998,7 @@ def _mask_data_arguments(text: str) -> str:
                     rebuilt.extend(segment[: index + 1])
                     rebuilt.extend("arg" for _ in arguments)
                     continue
-            if not flag_values_are_data or not _segment_stores_flag_values_as_data(segment):
+            if not single_command or not _segment_stores_flag_values_as_data(segment):
                 rebuilt.extend(segment)
                 continue
             masked_segment = _mask_data_flag_values(segment)
