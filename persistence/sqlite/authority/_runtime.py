@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 from contextlib import contextmanager
 from typing import Iterator, Optional
 
@@ -137,15 +138,16 @@ def _row(row):
     result.pop('payload_digest')
     result.pop('lineage_json')
     result.pop('retired_at', None)  # tombstone retention stamp, not admission state
+    result.pop('settled_at', None)  # reclaim age stamp (ADR-284), not admission state
     return result
 
 
-_CANCEL_QUEUED = "UPDATE session_admissions SET status='terminal',outcome='cancelled' WHERE admission_id=?"
+_CANCEL_QUEUED = "UPDATE session_admissions SET status='terminal',outcome='cancelled',settled_at=? WHERE admission_id=?"
 
 
 def _requeue_transfer(conn, *, admission_id: str, epoch: int, generation: int) -> bool:
     """A transfer still bound to the claim ``(epoch, generation)`` goes back to its FIFO place (``seq``)."""
-    return conn.execute("UPDATE session_admissions SET status='queued',outcome=NULL,generation=NULL "
+    return conn.execute("UPDATE session_admissions SET status='queued',outcome=NULL,settled_at=NULL,generation=NULL "
                         "WHERE admission_id=? AND status='terminal' AND outcome=? AND owner_epoch=? "
                         "AND generation=?", (admission_id, STEERING, epoch, generation)).rowcount == 1
 
@@ -178,7 +180,7 @@ def retire_replaced_input(conn, admission_id: str, binding: str) -> None:
     row = _admission(conn, admission_id)
     if row['status'] != 'queued':
         raise AuthorityRefusal('admission_started')
-    conn.execute(_CANCEL_QUEUED, (admission_id,))
+    conn.execute(_CANCEL_QUEUED, (time.time(), admission_id))
     conn.execute('INSERT OR REPLACE INTO state_meta(key,value) VALUES(?,?)', (binding, json.dumps(admission_id)))
 
 

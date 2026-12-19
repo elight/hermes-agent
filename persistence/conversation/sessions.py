@@ -102,7 +102,7 @@ __all__ = [
 
 #: Accidental end reasons recovery treats as resumable; an intentional reset may overwrite them.
 RECOVERABLE_END_REASONS: frozenset[str] = frozenset(
-    {"agent_close", "ws_orphan_reap", "superseded_by_resume", "startup_orphan_reap"}
+    {"agent_close", "ws_orphan_reap", "superseded_by_resume", "startup_orphan_reap", "stale_open_close"}
 )
 
 #: End stamps written by automatic cleanup; a writer that proves liveness may clear them.
