@@ -484,6 +484,18 @@ def _terminate_reclaimed_worker(
     kill = _kill_fn(signal_fn)
     if kill is None:
         return info
+    if started_at is None:
+        # Legacy row written before fingerprint capture existed: identity cannot be
+        # proven. The UNVERIFIED rule applies verbatim — a dead PID is "gone" (reclaim
+        # proceeds), a live one is held and NEVER signalled: a kill that cannot prove
+        # whose pid it signals refuses and logs (t_f9d1e6b0 item 3, #99558 doctrine).
+        info["signal_refused"] = True
+        info["terminated"] = not _kb._pid_alive(pid)
+        info["legacy_fingerprint"] = True
+        _kb._log.warning("kanban: refusing to signal worker pid %s under lock %s: no start-time "
+                         "fingerprint recorded (legacy row); reclaim holds until it exits",
+                         pid, claim_lock)
+        return info
     if started_at == UNVERIFIED_WORKER_FINGERPRINT:
         # Never signal by bare number: a dead PID is "gone" (reclaim proceeds), a live one is held.
         info["signal_refused"] = True
@@ -639,9 +651,10 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
         pid = int(row["worker_pid"])
         tid = row["id"]
         started_at = _kb._row_get(row, "worker_started_at")
-        if started_at == UNVERIFIED_WORKER_FINGERPRINT and _kb._pid_alive(pid):
-            # Fingerprint capture failed at spawn: we cannot prove this live PID is our worker, so
-            # it is neither signalled nor released beside (duplicate). It is reclaimed once it exits.
+        if (started_at is None or started_at == UNVERIFIED_WORKER_FINGERPRINT) and _kb._pid_alive(pid):
+            # Identity unprovable (capture failed, or a legacy pre-fingerprint row): we cannot
+            # prove this live PID is our worker, so it is neither signalled nor released beside
+            # (duplicate). It is reclaimed once it exits.
             _kb._log.warning("kanban: task %s worker pid %s exceeded max runtime but has no verified "
                              "identity; not signalled", tid, pid)
             continue

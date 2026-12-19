@@ -34,7 +34,9 @@ class ProcessTerminationMixin:
         """Terminate a host-visible PID and its descendants.
         ``expected_start`` (kernel start time at spawn) is re-validated first: a mismatch
         or dead PID means the number was recycled onto a stranger and we refuse to touch
-        it — a leaked orphan beats tree-killing someone's browser. POSIX: snapshot descendants,
+        it — a leaked orphan beats tree-killing someone's browser. Without a recorded
+        fingerprint at all, identity cannot be proven and nothing is signalled: a kill
+        must show whose pid it signals (t_f9d1e6b0). POSIX: snapshot descendants,
         SIGTERM the parent alone so it can perform an orderly shutdown, then clean up snapshot
         descendants that survive its grace window. Survivors are SIGKILLed after a second
         ``terminal.daemon_term_grace_seconds`` window. Windows:
@@ -42,7 +44,12 @@ class ProcessTerminationMixin:
         is the fallback."""
         from tools.process_registry import _IS_WINDOWS
 
-        if expected_start is not None and not cls._host_pid_is_ours(pid, expected_start):
+        if expected_start is None:
+            logger.warning(
+                "Refusing to terminate host pid %d: no recorded start-time fingerprint — "
+                "process identity cannot be proven (t_f9d1e6b0).", pid)
+            return
+        if not cls._host_pid_is_ours(pid, expected_start):
             logger.warning(
                 "Refusing to terminate host pid %d: start-time mismatch — "
                 "PID was recycled onto an unrelated process.", pid)

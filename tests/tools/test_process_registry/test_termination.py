@@ -72,6 +72,7 @@ class TestKillProcess:
         s = _make_session(sid="proc_detached", command="sleep 999")
         s.pid = 424242
         s.detached = True
+        s.host_start_time = 555  # t_f9d1e6b0: a kill needs a recorded fingerprint to proceed
         registry._running[s.id] = s
 
         terminate_calls = []
@@ -100,6 +101,8 @@ class TestKillProcess:
             # SIGKILL-escalation step (grace=0) so it doesn't call
             # ``psutil.wait_procs`` on the FakeProcess.
             with patch("gateway.status._pid_exists", side_effect=lambda pid: kill_state["alive"]), \
+                 patch.object(ProcessRegistry, "_safe_host_start_time",
+                              staticmethod(lambda pid: 555)), \
                  patch.object(ProcessRegistry, "_daemon_term_grace_seconds",
                               staticmethod(lambda: 0.0)), \
                  patch.object(_psutil, "Process", side_effect=lambda pid: FakeProcess(pid)):
@@ -122,6 +125,7 @@ class TestKillProcess:
         s = _make_session(sid="proc_kill_race", command="sleep 999")
         s.pid = 424243
         s.detached = True
+        s.host_start_time = 555  # identifiable recovered process (t_f9d1e6b0 contract)
         registry._running[s.id] = s
 
         def reader_wins_during_signal(pid, start=None):
@@ -140,6 +144,10 @@ class TestKillProcess:
             host_guard = patch.object(
                 ProcessRegistry, "_host_pid_is_ours", return_value=True
             )
+            alive = patch.object(ProcessRegistry, "_is_host_pid_alive",
+                                 staticmethod(lambda pid: True))
+            probe = patch.object(ProcessRegistry, "_safe_host_start_time",
+                                 staticmethod(lambda pid: 555))
             term_patch = patch.object(
                 ProcessRegistry,
                 "_terminate_host_pid",
@@ -148,7 +156,7 @@ class TestKillProcess:
             saver = patch(
                 "tools.process_registry.save_completed_result", side_effect=record_save
             )
-            with host_guard, term_patch, saver:
+            with host_guard, alive, probe, term_patch, saver:
                 result = registry.kill_process(s.id)
 
             assert result["status"] == "killed"
@@ -195,8 +203,11 @@ class TestTerminateHostPidWindows:
             return MagicMock(returncode=0, stderr="", stdout="")
 
         monkeypatch.setattr(pr.subprocess, "run", fake_run)
+        # t_f9d1e6b0: identity must be provable before anything is signalled.
+        monkeypatch.setattr(pr.ProcessRegistry, "_host_pid_is_ours",
+                            classmethod(lambda cls, pid, expected_start: True))
 
-        pr.ProcessRegistry._terminate_host_pid(12345)
+        pr.ProcessRegistry._terminate_host_pid(12345, expected_start=555)
 
         assert captured["args"][0] == "taskkill"
         assert "/PID" in captured["args"]
@@ -236,8 +247,14 @@ class TestTerminateHostPidPosix:
         # the configured no-SIGKILL behavior.
         monkeypatch.setattr(pr.ProcessRegistry, "_daemon_term_grace_seconds",
                             staticmethod(lambda: 0.0))
+        # t_f9d1e6b0: a kill without a provable fingerprint is refused; supply
+        # the identity probes the fake parent cannot provide.
+        monkeypatch.setattr(pr.ProcessRegistry, "_is_host_pid_alive",
+                            staticmethod(lambda pid: True))
+        monkeypatch.setattr(pr.ProcessRegistry, "_safe_host_start_time",
+                            staticmethod(lambda pid: 555))
 
-        pr.ProcessRegistry._terminate_host_pid(12345)
+        pr.ProcessRegistry._terminate_host_pid(12345, expected_start=555)
 
         assert terminate_order == [12345, 101, 102, 103], (
             "Parent must receive SIGTERM before any snapshot descendant"
@@ -273,7 +290,8 @@ class TestTerminateHostPidPosix:
         parent = subprocess.Popen(["bash", str(parent_sh)], stdin=subprocess.DEVNULL)
         try:
             assert _wait_until(lambda: log.exists() and "up" in log.read_text(), timeout=5.0)
-            ProcessRegistry._terminate_host_pid(parent.pid)
+            ProcessRegistry._terminate_host_pid(
+                parent.pid, expected_start=ProcessRegistry._safe_host_start_time(parent.pid))
             assert _wait_until(lambda: parent.poll() is not None, timeout=5.0)
             lines = log.read_text().split()
             assert parent.returncode == 0, f"supervisor must exit cleanly, got {parent.returncode}"
@@ -298,8 +316,13 @@ class TestTerminateHostPidPosix:
 
         monkeypatch.setattr(psutil, "Process", boom)
         monkeypatch.setattr(pr.os, "kill", fake_kill)
+        # t_f9d1e6b0: identity probes for the fake pid (psutil is intentionally broken here).
+        monkeypatch.setattr(pr.ProcessRegistry, "_is_host_pid_alive",
+                            staticmethod(lambda pid: True))
+        monkeypatch.setattr(pr.ProcessRegistry, "_safe_host_start_time",
+                            staticmethod(lambda pid: 555))
 
-        pr.ProcessRegistry._terminate_host_pid(12345)
+        pr.ProcessRegistry._terminate_host_pid(12345, expected_start=555)
 
         assert kill_calls == [(12345, signal.SIGTERM)]
 
@@ -381,7 +404,8 @@ class TestSigkillEscalation:
                             staticmethod(lambda: 0.3))
         proc = self._spawn_trap()
         try:
-            ProcessRegistry._terminate_host_pid(proc.pid)
+            ProcessRegistry._terminate_host_pid(
+                proc.pid, expected_start=ProcessRegistry._safe_host_start_time(proc.pid))
             assert _wait_until(lambda: proc.poll() is not None, timeout=4.0), \
                 "SIGTERM-ignoring daemon should be SIGKILLed after grace"
         finally:
@@ -448,7 +472,8 @@ class TestSigkillEscalation:
         child_pids = [int(x) for x in parent.stdout.readline().split()]
         all_pids = [parent.pid] + child_pids
         try:
-            ProcessRegistry._terminate_host_pid(parent.pid)
+            ProcessRegistry._terminate_host_pid(
+                parent.pid, expected_start=ProcessRegistry._safe_host_start_time(parent.pid))
 
             def _pid_dead(p: int) -> bool:
                 # A pid is "dead" for our purposes if it no longer exists OR

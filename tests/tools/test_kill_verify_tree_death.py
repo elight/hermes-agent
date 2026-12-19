@@ -42,7 +42,8 @@ def test_kill_with_surviving_root_keeps_session_running():
     reg._running[s.id] = s
     try:
         _, _, save = _paused_registry_calls()
-        with patch.object(ProcessRegistry, "_host_pid_is_ours", return_value=True), \
+        with patch.object(ProcessRegistry, "_is_host_pid_alive", staticmethod(lambda pid: True)), \
+             patch.object(ProcessRegistry, "_safe_host_start_time", staticmethod(lambda pid: 777001)), \
              patch("psutil.Process", side_effect=Exception("gone")):
             result = reg.kill_process(s.id)
     finally:
@@ -71,7 +72,8 @@ def test_kill_with_surviving_descendant_keeps_session_running():
     parent.children.return_value = [kid]
     try:
         _, _, save = _paused_registry_calls()
-        with patch.object(ProcessRegistry, "_host_pid_is_ours", return_value=True), \
+        with patch.object(ProcessRegistry, "_is_host_pid_alive", staticmethod(lambda pid: True)), \
+             patch.object(ProcessRegistry, "_safe_host_start_time", staticmethod(lambda pid: 777001)), \
              patch("psutil.Process", return_value=parent):
             result = reg.kill_process(s.id)
     finally:

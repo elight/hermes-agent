@@ -235,28 +235,13 @@ def _session_state(unit: str) -> Optional[str]:
 
 
 def _member_pids(unit: str) -> list[int]:
-    """Every pid inside the scope's cgroup (subgroups included; bounded traversal)."""
-    from tools.process_registry_cgroup import scope_cgroup_dir
+    """Every pid inside the scope's cgroup (subgroups included; bounded traversal).
 
-    directory = scope_cgroup_dir(unit)
-    if directory is None:
-        return []
-    pids: list[int] = []
-    stack, dirs_left = [directory], 32
-    while stack and dirs_left:
-        current = stack.pop()
-        dirs_left -= 1
-        try:
-            pids.extend(int(line) for line in
-                        (current / "cgroup.procs").read_text(encoding="utf-8-sig").split()
-                        if line.strip())
-        except (OSError, ValueError):
-            pass  # a unit unloading mid-walk: read what we can, the sweep re-lists next tick
-        try:
-            stack.extend(entry for entry in current.iterdir() if entry.is_dir())
-        except OSError:
-            pass
-    return sorted(set(pids))
+    Delegates to the registry's cgroup module so the reaper and the session-kill
+    guard read membership the same way (t_f9d1e6b0)."""
+    from tools.process_registry_cgroup import scope_member_pids
+
+    return scope_member_pids(unit)
 
 
 def _member_snapshot(pids: list[int], limit: int = 6) -> list[str]:

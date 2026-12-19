@@ -117,7 +117,7 @@ class ProcessCheckpointMixin:
         return [entry for entry in on_disk if isinstance(entry, dict) and entry.get("session_id") not in known
                 and (log := adoptable_log(entry.get("output_log"))) and Path(log).exists()
                 and (_exit_path(log).exists() or self._detached_host_fate(
-                    entry.get("pid"), entry.get("host_start_time")) == "running")]
+                    entry.get("pid"), entry.get("host_start_time")) in ("running", "unverified"))]
 
     def recover_from_checkpoint(self) -> int:
         """On gateway startup, probe PIDs from the checkpoint file; returns how many
@@ -174,7 +174,7 @@ class ProcessCheckpointMixin:
                     "an unrelated process; refusing to adopt or signal it.",
                     entry.get("session_id", "?"), pid)
                 continue
-            if fate != "running":
+            if fate not in ("running", "unverified"):
                 systemd_unit = entry.get("systemd_unit", "")
                 if systemd_unit and not _stop_systemd_unit(systemd_unit):
                     logger.warning(

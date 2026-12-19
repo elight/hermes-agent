@@ -100,11 +100,13 @@ class TestCheckpointReadopt:
                 proc.kill()
                 proc.wait()
 
-    def test_kill_terminates_readopted_pid_when_start_probe_fails(
+    def test_kill_refuses_readopted_pid_when_start_probe_fails(
         self, registry, monkeypatch
     ):
-        """kill must reach a re-adopted live child with an unreadable start
-        time, not report already_exited and leave it running unsupervised."""
+        """t_f9d1e6b0 contract inversion: a live child whose start-time probe
+        fails can no longer be proven ours, so kill REFUSES (refuse and log —
+        never degrade to liveness). It stays supervised rather than being
+        falsely killed or falsely closed; a positive probe still kills it."""
         proc = _sleep_proc()
         try:
             start = ProcessRegistry._safe_host_start_time(proc.pid)
@@ -114,7 +116,12 @@ class TestCheckpointReadopt:
 
             result = registry.kill_process(session.id)
 
-            assert result["status"] == "killed", result
+            assert result["status"] == "error" and "identity" in result["error"], result
+            assert proc.poll() is None, "an unprovable pid must not be signalled"
+            assert session.exited is False, "the child stays supervised"
+            # Recovery of the probe restores killability — it was never dead.
+            monkeypatch.undo()
+            assert registry.kill_process(session.id)["status"] == "killed"
             proc.wait(timeout=10)
             assert session.exited is True
         finally:
