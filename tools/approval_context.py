@@ -233,6 +233,28 @@ def _no_user_can_answer() -> bool:
             or _is_unattended_platform_approval_context())
 
 
+def no_human_answer_reason(*, has_notify: bool = False) -> str | None:
+    """Why a prompt raised right now reaches no human (a stable reason token for logs/markers),
+    or ``None`` when someone can answer it.
+
+    Same predicates as :func:`_no_user_can_answer` with the presence doctrine's ONE exception:
+    an api_server turn whose notify callback is registered HAS an answer route — the client
+    receives ``approval.request`` and resolves it through ``POST /v1/runs/{id}/approval``
+    (see ``_presence`` in tools/approval.py, #100532). webhook and msgraph_webhook are
+    notifier-blind: the generic TurnRunner lane registers a callback for every turn, but the
+    adapter renders no approval surface and the inbound lane has no reader, so a registered
+    callback there answers nothing (kanban worker turns are exactly this trap: finite AND
+    gateway-present with a registered notifier — t_9f1b9c35 parked 4 h on one)."""
+    if _is_single_query_approval_context():
+        return "single-query/finite"
+    if _is_cron_approval_context():
+        return "cron"
+    if _is_unattended_platform_approval_context() and (
+            not has_notify or _get_session_platform() in _NOTIFIER_BLIND_APPROVAL_PLATFORMS):
+        return f"unattended-platform({_get_session_platform()})"
+    return None
+
+
 def _is_gateway_approval_context() -> bool:
     """True inside a gateway/API session that can answer an approval.
 
