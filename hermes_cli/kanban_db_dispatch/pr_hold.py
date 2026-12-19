@@ -496,3 +496,44 @@ def guard_and_resolve_pr_hold(conn, task_id, *, lane: str, dry_run: bool,
     if reason != "active_pr" or lane != "ready":
         return reason
     return resolve_pr_hold(conn, task_id, dry_run=dry_run, board=board)
+
+
+# house: t_bbb9bbc6 — the spawn budget gates SPAWNS; guard+resolve is a
+# hand-off that spawns nothing, so a zero-slot tick must still run it.
+def ready_lane_guard_pass(conn, result, *, dry_run: bool = False,
+                          board: Optional[str] = None) -> None:
+    """Guard+resolve every ready row when the tick has ZERO spawn slots.
+
+    The incident (2026-12-11, island board): with the host at
+    ``kanban.max_in_progress``, ``_tick_spawn_budget`` froze the tick and
+    ``_dispatch_once_locked`` returned at the gate — before ``ready_rows`` was
+    even read. PR-hold auto-route and escalation were dark for hours: zero
+    ``respawn_guarded`` events, zero ``heal_pr_hold`` lines, while the manual
+    ``resolve_pr_hold`` call the next unfrozen tick would have made routed the
+    card instantly. Spawning is the only thing a spawn budget may gate.
+
+    Runs only when ``may_spawn`` is False; on a normal tick the queue loop
+    already evaluates every row it reaches, and in fan-out mode with budget 0
+    the loop skips every ready row — this pass covers both freeze shapes.
+    It mirrors the loop's guard step exactly (same seam, same
+    ``respawn_guarded`` event that anchors the hold clock, same result
+    bucket), but claims nothing and consumes zero slots. Deferred-not-dropped
+    survives: even when a hold lifts, the pass spawns no worker — the next
+    unfrozen tick claims it.
+    """
+    from hermes_cli import kanban_db as _kb
+    from hermes_cli import kanban_db_dispatch as _kbd
+
+    for row in _kbd._lane_rows(conn, "ready"):
+        task_id = row["id"]
+        reason = guard_and_resolve_pr_hold(conn, task_id, lane="ready",
+                                           dry_run=dry_run, board=board)
+        if reason is None:
+            # Hold lifted (next unfrozen tick spawns) or resolved this pass
+            # (B routed / D blocked): nothing to record.
+            continue
+        result.respawn_guarded.append((task_id, reason))
+        if not dry_run:
+            with _kb.write_txn(conn):
+                _kb._append_event(conn, task_id, "respawn_guarded",
+                                  {"reason": reason})

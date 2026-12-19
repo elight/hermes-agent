@@ -2094,7 +2094,7 @@ def _dispatch_once_locked(
     may_spawn, spawn_budget = _tick_spawn_budget(
         conn, result, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board,
     )
-    proceed, spawn_budget, _fanout = review_fanout_lane.tick_gate(result, may_spawn, spawn_budget)  # t_1f2a243c MF1: fan-out mode resolved BEFORE the gate — a busy ready lane freezes ready rows only; reviews + auditor ride the fan-out cap; critical memory pressure still freezes the whole tick
+    proceed, spawn_budget, _fanout = review_fanout_lane.tick_gate(conn, result, may_spawn, spawn_budget, dry_run=dry_run, board=board)  # t_1f2a243c MF1: fan-out mode resolved BEFORE the gate — a busy ready lane freezes ready rows only; reviews + auditor ride the fan-out cap; critical memory pressure still freezes the whole tick; t_bbb9bbc6: a spawn-frozen tick still runs the ready-lane guard pass — hand-offs spawn nothing
     if not proceed:
         return result
 
