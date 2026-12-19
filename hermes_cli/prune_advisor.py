@@ -121,11 +121,14 @@ def _retention_days(sessions: dict) -> int:
 
 
 def undecided(home: Optional[Path] = None) -> bool:
-    """True when the config explicitly sets ``sessions.auto_prune: false`` — the only install left
-    to advise. A missing key is already ON (the default); a managed True is decided and winnable
-    by nothing, and a managed False is the same refusal case."""
+    """True when the user's own config explicitly sets ``sessions.auto_prune: false`` — the only
+    install left to advise. A missing key is already ON (the default); a managed value — in EITHER
+    direction — is decided by the administrator, and asking would promise a choice the user cannot
+    make (every answer re-reads the managed value, so no prompt could ever be silenced). The
+    ``managed()`` probe runs only once the effective value already reads False, keeping the hot
+    session-start path free of the managed-layer lookup for every other install."""
     sessions = _effective_sessions(home)
-    return sessions is not None and sessions.get("auto_prune") is False
+    return sessions is not None and sessions.get("auto_prune") is False and not managed()
 
 
 def _snooze_path(home: Optional[Path]) -> Path:

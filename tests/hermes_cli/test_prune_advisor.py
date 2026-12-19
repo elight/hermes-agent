@@ -73,18 +73,22 @@ def test_prompt_says_pruning_will_not_help_when_nothing_is_old_enough(home, monk
         assert prune_advisor.advise(home).retention_days == 0, value
 
 
-def test_admin_managed_setting_is_never_asked_nor_overwritten(home, monkeypatch, tmp_path):
-    """An administrator-pinned auto_prune is already decided: no prompt, and /autoprune off must
-    not claim to have turned pruning off while the managed true still applies."""
+@pytest.mark.parametrize("managed_value", ["true", "false"])
+def test_admin_managed_setting_is_never_asked_nor_overwritten(home, monkeypatch, tmp_path, managed_value):
+    """An administrator-pinned auto_prune is already decided in EITHER direction: no prompt (a
+    managed false is an admin's refusal, not an open question — no user answer can stick), and
+    /autoprune off must not claim to have changed pruning while the managed value still wins."""
     from hermes_cli import managed_scope
     (home / "config.yaml").write_text("sessions: {}\n", encoding="utf-8")
     managed = tmp_path / "managed"
     managed.mkdir()
-    (managed / "config.yaml").write_text("sessions:\n  auto_prune: true\n", encoding="utf-8")
+    (managed / "config.yaml").write_text(
+        f"sessions:\n  auto_prune: {managed_value}\n", encoding="utf-8")
     monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
     managed_scope.invalidate_managed_cache()
     _disk(monkeypatch, free_gb=1)
     try:
+        assert prune_advisor.undecided(home) is False
         assert prune_advisor.should_ask(home) is None
         reply = prune_advisor.run_command("off", home)
         assert "administrator" in reply
