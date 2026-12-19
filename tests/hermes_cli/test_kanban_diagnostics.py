@@ -221,3 +221,84 @@ def test_severity_at_or_above_uses_threshold_semantics():
     assert kd.severity_at_or_above("error", "critical") is False
     assert kd.severity_at_or_above("mystery", "warning") is False
     assert kd.severity_at_or_above("warning", None) is True
+
+
+# ---------------------------------------------------------------------------
+# stale_running — approval_pending heartbeat flag + per-attempt start (t_13f5c0a6)
+# ---------------------------------------------------------------------------
+
+_NOW = int(time.time())
+
+
+def _stale_task(**overrides):
+    """The shape ``_rule_stale_running`` names: running, claim expired 2 h ago,
+    last beat 3 h ago, no recorded live pid. ``started_at`` is the FIRST
+    attempt's start (frozen by design); the active run (#7) started 30 min ago."""
+    base = {
+        "id": "t_stale01",
+        "status": "running",
+        "claim_expires": _NOW - 2 * 3600,
+        "claim_lock": f"{kb._host_prefix()}4242",
+        "last_heartbeat_at": _NOW - 3 * 3600,
+        "worker_pid": None,
+        "worker_started_at": None,
+        "current_run_id": 7,
+        "started_at": _NOW - 10 * 86400,
+    }
+    base.update(overrides)
+    return _task(**base)
+
+
+def _hb(run_id, ts, **payload):
+    return {"kind": "heartbeat", "run_id": run_id, "created_at": ts, "payload": payload or None}
+
+
+_ATTEMPT_RUNS = [{"id": 7, "outcome": None, "started_at": _NOW - 1800}]
+
+
+def _stale_diag(task, events, runs):
+    diags = [d for d in kd.compute_task_diagnostics(task, events, runs, now=_NOW)
+             if d.kind == "stale_running"]
+    assert len(diags) == 1
+    return diags[0]
+
+
+def test_stale_running_surfaces_approval_pending_and_per_attempt_start():
+    """Triage must see WHY a beating slot wedged: the latest heartbeat of the
+    ACTIVE run says a human approval was pending, and the age shown is the
+    attempt's start, not the frozen ``tasks.started_at`` (a 16-crash storm once
+    read as “one worker ran 28 h”)."""
+    task = _stale_task()
+    events = [_hb(7, _NOW - 4 * 3600), _hb(7, _NOW - 3 * 3600, approval_pending=True)]
+    d = _stale_diag(task, events, _ATTEMPT_RUNS)
+    assert d.data["approval_pending"] is True
+    assert "approval_pending" in d.detail
+    assert d.data["active_started_at"] == _NOW - 1800
+    assert d.data["active_started_at"] != task["started_at"]
+
+
+def test_stale_running_flag_clears_when_the_latest_beat_is_plain():
+    """A resumed worker's plain beat supersedes an earlier parked one: only the
+    LATEST heartbeat of the run speaks."""
+    events = [_hb(7, _NOW - 4 * 3600, approval_pending=True), _hb(7, _NOW - 3 * 3600)]
+    d = _stale_diag(_stale_task(), events, _ATTEMPT_RUNS)
+    assert d.data["approval_pending"] is False
+    assert "approval_pending" not in d.detail
+
+
+def test_stale_running_flag_reads_only_the_active_runs_heartbeats():
+    """An earlier attempt's park says nothing about this run (same run-scope rule
+    as the recorded pids)."""
+    events = [_hb(7, _NOW - 3 * 3600), _hb(6, _NOW - 2 * 3600, approval_pending=True)]
+    d = _stale_diag(_stale_task(), events, _ATTEMPT_RUNS)
+    assert d.data["approval_pending"] is False
+
+
+def test_stale_running_active_start_coalesces_like_the_reclaim_query():
+    """No run rows, or a run row with NULL started_at: COALESCE falls to
+    ``tasks.started_at``, exactly as enforce_max_runtime's expression does."""
+    d = _stale_diag(_stale_task(), [], [])
+    assert d.data["active_started_at"] == _NOW - 10 * 86400
+    d = _stale_diag(_stale_task(), [], [{"id": 7, "outcome": None, "started_at": None}])
+    assert d.data["active_started_at"] == _NOW - 10 * 86400
+    assert d.data["approval_pending"] is False

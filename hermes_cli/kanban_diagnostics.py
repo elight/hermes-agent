@@ -736,6 +736,55 @@ def _rule_stranded_in_ready(task, events, runs, now, cfg) -> list[Diagnostic]:
     )]
 
 
+def _latest_heartbeat_approval_pending(events: Iterable[Any], run_id: Any) -> bool:
+    """``approval_pending`` from the LATEST ``heartbeat`` event of the active run.
+
+    A worker parked on a human approval keeps heartbeating by design (stamp, do
+    not starve — t_b93ef155 D3); the bridge stamps the flag on each event payload
+    only while the wait is open, so the newest heartbeat is the current truth and
+    a resumed worker's plain beat clears it. Only the CURRENT run speaks: an
+    earlier attempt's park says nothing about this one.
+    """
+    newest_ts = -1
+    pending = False
+    for ev in events:
+        if run_id is not None and _task_field(ev, "run_id", None) != run_id:
+            continue
+        if _event_kind(ev) != "heartbeat":
+            continue
+        ts = _event_ts(ev)
+        if ts >= newest_ts:
+            newest_ts = ts
+            pending = bool(_parse_payload(ev).get("approval_pending"))
+    return pending
+
+
+def _active_started_at(task: Any, runs: Iterable[Any], run_id: Any) -> Optional[int]:
+    """Per-attempt start: ``COALESCE(active task_run.started_at, tasks.started_at)``.
+
+    Same expression as ``enforce_max_runtime``/``detect_stale_running`` use.
+    ``tasks.started_at`` records the FIRST start by design and freezes across
+    respawns (that misread a 16-crash storm as one 28 h worker); triage must
+    read the active run's start instead (t_b93ef155 D4).
+    """
+    from hermes_cli import kanban_db as kb
+    if run_id is not None:
+        for r in runs:
+            rid = _task_field(r, "id", None)
+            if rid is None:
+                continue
+            try:
+                matches = int(rid) == int(run_id)
+            except (TypeError, ValueError):
+                continue
+            if not matches:
+                continue
+            started = kb._to_epoch(_task_field(r, "started_at", None))
+            if started is not None:
+                return started
+    return kb._to_epoch(_task_field(task, "started_at", None))
+
+
 def _rule_stale_running(task, events, runs, now, cfg) -> list[Diagnostic]:
     """A ``running`` card whose claim expired >= cfg["stale_running_grace_seconds"]
     (default 1h) ago with no live recorded worker.
@@ -789,21 +838,29 @@ def _rule_stale_running(task, events, runs, now, cfg) -> list[Diagnostic]:
         severity = "warning"
 
     task_id = str(_task_field(task, "id") or "")
+    approval_pending = _latest_heartbeat_approval_pending(events, run_id)
+    active_started_at = _active_started_at(task, runs, run_id)
+    detail = (f"Nothing is executing this card and nothing has reclaimed it: the claim expired "
+              f"{age_str} ago, no heartbeat arrived inside the last hour, and no pid recorded for "
+              f"the run ({', '.join(str(p) for p in pids) or 'none'}) is alive. The dispatcher "
+              f"declines a reclaim when the run's owner receipt never resolved, so the card can "
+              f"hold its profile's worker slot indefinitely while every card queued behind it "
+              f"stays deferred. Check the card's log, then reclaim it.")
+    if approval_pending:
+        detail += (" The last heartbeat of this run carried approval_pending: the worker was "
+                   "parked waiting on a human approval, not doing work.")
     return [Diagnostic(
         kind="stale_running", severity=severity,
         title=f"Running {age_str} past its expired claim with no live worker",
-        detail=f"Nothing is executing this card and nothing has reclaimed it: the claim expired "
-               f"{age_str} ago, no heartbeat arrived inside the last hour, and no pid recorded for "
-               f"the run ({', '.join(str(p) for p in pids) or 'none'}) is alive. The dispatcher "
-               f"declines a reclaim when the run's owner receipt never resolved, so the card can "
-               f"hold its profile's worker slot indefinitely while every card queued behind it "
-               f"stays deferred. Check the card's log, then reclaim it.",
+        detail=detail,
         actions=[DiagnosticAction(kind="reclaim", label="Reclaim the dead claim", suggested=True),
                  _cli_hint("Reclaim from the CLI", f"hermes kanban reclaim {task_id}")],
         first_seen_at=expires, last_seen_at=expires, count=1,
         data={"claim_expires": expires, "expired_seconds": int(expired_seconds),
               "recorded_pids": pids, "last_heartbeat_at": hb,
-              "grace_seconds": int(grace_seconds)},
+              "grace_seconds": int(grace_seconds),
+              "approval_pending": approval_pending,
+              "active_started_at": active_started_at},
     )]
 
 
