@@ -19,6 +19,13 @@ _config_version: 55
 # NFS, or SMB. Hermes will not live-downgrade a database already open in WAL.
 database:
   journal_mode: "wal"  # Supported values: "wal", "delete"
+  # Free-page reclaim: "incremental" (default) sets PRAGMA auto_vacuum=INCREMENTAL, so
+  # maintenance can hand a shrunken store's tail pages back to the OS while other processes
+  # keep the database open (no full-VACUUM exclusive rewrite). "none" disables it. "full" is
+  # refused: its rewrite-at-commit stalls hold the write lock and endanger WAL generations
+  # sibling connections hold. Files created before this setting stay "none" until their
+  # first full `hermes sessions vacuum`, which converts them.
+  auto_vacuum: "incremental"
   # Optional WAL sizing pragmas (integers). Unset = SQLite defaults.
   # wal_autocheckpoint: 1000     # pages between automatic checkpoints
   # journal_size_limit: 67108864 # cap the WAL/journal file size in bytes
@@ -1119,15 +1126,23 @@ hosted_rooms:
 # It replaces dashboard.ws_orphan_reap_grace_s / startup_orphan_sweep for these
 # sessions; while it is unset, their opt-outs (0 / false) still turn it off.
 #
-# Uncomment to change the defaults shown; auto_prune: true bounds the file,
+# Uncomment to change the defaults shown; auto_prune: true (the default) bounds the file,
 # auto_prune: false keeps every ended session and silences the low-disk prompt.
 # sessions:
-#   auto_prune: false
-#   retention_days: 90
+#   auto_prune: true
+#   retention_days: 30
 #   vacuum_after_prune: true
 #   min_vacuum_interval_days: 30
 #   min_interval_hours: 24
 #   orphan_end_grace_s: 300
+#   # Byte budget: bounds state.db by SIZE, independent of the age window (age cannot
+#   # bound a busy writer). Over budget, only CLOSED sessions older than
+#   # budget_grace_days are deleted, and only after export to budget_archive_dir has
+#   # been verified id-by-id. Without budget_archive_dir an over-budget store only
+#   # warns; it never deletes. Personal installs ~2-3 GB; fleet secondaries ~2 GB.
+#   max_bytes: 3000000000
+#   budget_archive_dir: ~/.hermes/archive/sessions
+#   budget_grace_days: 14
 
 # Optional direct endpoint for autonomous Bot Mode rooms spanning gateways.
 # Leave unset for the safe default: Desktop coordinates cross-gateway rooms and
