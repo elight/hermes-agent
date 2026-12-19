@@ -179,16 +179,17 @@ def test_cli_board_flag_trumps_worker_env_pin_end_to_end(monkeypatch, tmp_path):
 # ---------------------------------------------------------------------------
 # Fenced callers keep the pinned path (side-effect screen on PR#131913).
 #
-# The env pins are the dispatcher's worker isolation (5ec6baa: "workers
-# physically cannot see other boards"), and kanban_path_is_fenced checks the
-# PINNED path / fenced root. Explicit board intent therefore only outranks the
-# pin where no fence applies: a dispatched worker (HERMES_KANBAN_TASK) or a
-# delegated child / descendant (HERMES_DELEGATED_CHILD_CONTEXT) passing
-# board=<other> must still resolve through the pin, or it would both see and
-# write a board outside the dispatcher's fence. Machine flows that enumerate
-# boards (gateway notifier / watcher / dispatcher ticks) are fenced the same
-# way via kanban_db.pin_first_board_resolution() — the enumerated slug is not
-# caller intent.
+# The env pins are the dispatcher's board SCOPING (not the isolation itself —
+# `env -u` strips them; per ruling t_5e200bf8 cross-board ENFORCEMENT lives in
+# the CLI gate hermes_cli.kanban._cross_board_ruling), and kanban_path_is_fenced
+# checks the PINNED path / fenced root. Explicit board intent therefore only
+# outranks the pin where no fence applies: a dispatched worker
+# (HERMES_KANBAN_TASK) or a delegated child / descendant
+# (HERMES_DELEGATED_CHILD_CONTEXT) passing board=<other> must still resolve
+# through the pin, or the DB-layer fence would be aiming at the wrong path.
+# Machine flows that enumerate boards (gateway notifier / watcher / dispatcher
+# ticks) are fenced the same way via kanban_db.pin_first_board_resolution() —
+# the enumerated slug is not caller intent.
 # ---------------------------------------------------------------------------
 
 def test_dispatched_worker_board_arg_stays_pinned(monkeypatch, tmp_path):
