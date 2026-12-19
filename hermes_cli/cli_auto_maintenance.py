@@ -59,15 +59,32 @@ def _run_state_db_auto_maintenance(session_db) -> None:
                 min_interval_hours=int(cfg.get("min_interval_hours", 24)),
             )
 
-        if not cfg.get("auto_prune", False):
-            return
-        session_db.maybe_auto_prune_and_vacuum(
-            retention_days=int(cfg.get("retention_days", 90)),
-            min_interval_hours=int(cfg.get("min_interval_hours", 24)),
-            min_vacuum_interval_days=int(cfg.get("min_vacuum_interval_days", 30)),
-            vacuum=bool(cfg.get("vacuum_after_prune", True)),
-            sessions_dir=_hermes_home_maint / "sessions",
-        )
+        if cfg.get("auto_prune", True):
+            session_db.maybe_auto_prune_and_vacuum(
+                retention_days=int(cfg.get("retention_days", 30)),
+                min_interval_hours=int(cfg.get("min_interval_hours", 24)),
+                min_vacuum_interval_days=int(cfg.get("min_vacuum_interval_days", 30)),
+                vacuum=bool(cfg.get("vacuum_after_prune", True)),
+                sessions_dir=_hermes_home_maint / "sessions",
+            )
+
+        # Byte budget (sessions.max_bytes): age-based retention cannot bound a store on a busy
+        # box, so the same startup path enforces size too. A separate short-lived store handle
+        # keeps this independent of whatever the legacy façade exposes.
+        if cfg.get("max_bytes"):
+            from gateway.session_ingress_media import native_inputs_root
+            from persistence_assembly import open_persistence, open_store_admin, profile_scope
+            from session_retention import run_session_budget
+            with open_persistence(profile_scope(home=_hermes_home_maint)) as _store:
+                run_session_budget(
+                    _store, open_store_admin(profile_scope(home=_hermes_home_maint), read_only=False),
+                    max_bytes=int(cfg["max_bytes"]),
+                    archive_dir=cfg.get("budget_archive_dir"),
+                    grace_days=int(cfg.get("budget_grace_days", 14)),
+                    store_home=_hermes_home_maint,
+                    media_root=str(native_inputs_root()),
+                    sessions_dir=_hermes_home_maint / "sessions",
+                )
     except Exception as exc:
         logger.debug("state.db auto-maintenance skipped: %s", exc)
 
