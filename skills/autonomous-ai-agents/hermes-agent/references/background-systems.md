@@ -100,9 +100,12 @@ sessions still have zero `kanban_*` schema footprint unless configured.
   Auto-blocks a task after `failure_limit` consecutive spawn failures
   (default 2; configurable via `kanban.failure_limit` or per-task
   `max_retries`).
-- **Isolation:** board is the hard boundary (workers get
-  `HERMES_KANBAN_BOARD` pinned in env); tenant is a soft namespace
-  within a board for workspace-path + memory-key isolation.
+- **Board scoping:** workers get `HERMES_KANBAN_BOARD` pinned in env to
+  scope them to their board — advisory scoping, not isolation (the CLI gate
+  enforces the cross-board ruling `t_5e200bf8`: fenced workers may only
+  COMMENT on another board, every other cross-board mutation refuses);
+  tenant is a soft namespace within a board for workspace-path + memory-key
+  isolation.
 
 Project-linked tasks (worktree + branch by default under a Project's primary folder, when it has one):
 `references/projects-and-folders.md`.
