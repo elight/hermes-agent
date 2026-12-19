@@ -593,3 +593,129 @@ def test_no_ci_repo_escalation_names_the_attestation(kanban_home, monkeypatch) -
         reason = blocked[0][1].get("reason", "")
         assert "attestation" in reason.lower()
         assert "acme/noci4" in reason
+
+
+# ---------------------------------------------------------------------------
+# t_bbb9bbc6 — the guard phase must run even when the host spawn budget froze
+# the tick's spawns (2026-12-11 incident: island board silent 10:30-10:50 UTC,
+# zero respawn_guarded events, zero heal_pr_hold lines, every tick frozen).
+# ---------------------------------------------------------------------------
+
+def _spawn_recorder(spawns: list):
+    def fake_spawn(task, workspace, board=None):
+        spawns.append(task.id)
+        return 42
+    return fake_spawn
+
+
+def _fill_host_budget(conn, assignee: str = "worker") -> str:
+    """One claimed (running) card spends a host budget of 1: every later
+    tick answers ``may_spawn=False`` until a slot frees."""
+    busy = kb.create_task(conn, title="busy", assignee=assignee)
+    assert kb.claim_task(conn, busy) is not None
+    return busy
+
+
+def test_frozen_tick_routes_pr_hold_with_zero_spawn_budget(
+    kanban_home, monkeypatch, caplog,
+) -> None:
+    """The acceptance cell, replaying the 2026-12-11 incident: host at
+    ``max_in_progress`` (zero spawn slots) with an ``active_pr``-held ready
+    card whose PR is open + CI green. PR-hold resolution is a hand-off that
+    spawns nothing, so the frozen tick must still route the card to review
+    (``heal_pr_hold action=routed``) and spawn NOTHING. Before the fix the
+    tick returned at the spawn-budget gate, before the ready lane was even
+    read — the manual ``resolve_pr_hold`` that rescued the incident card is
+    exactly the call this tick must now make itself."""
+    _config(monkeypatch, route_after_s=0)
+    head = "b" * 40
+    _stub_prs(monkeypatch, {("acme/frz", 21): {"status": "open", "head": head}})
+    _stub_ci(monkeypatch, "success")
+    spawns: list = []
+    with caplog.at_level(logging.WARNING, logger="hermes.kanban.healer"):
+        with kbc.connect() as conn:
+            _fill_host_budget(conn)
+            tid = kb.create_task(conn, title="held at frozen tick",
+                                 assignee="worker")
+            kb.add_comment(conn, tid, "worker",
+                           "Opened https://github.com/acme/frz/pull/21")
+            plain = kb.create_task(conn, title="ready but spawnless",
+                                   assignee="worker")
+            res = kbd.dispatch_once(conn, spawn_fn=_spawn_recorder(spawns),
+                                    max_in_progress=1, dry_run=False)
+            status = _status(conn, tid)
+            plain_status = _status(conn, plain)
+            requested = _events(conn, tid, "review_requested")
+    # Zero spawn budget held: nothing spawned, nothing claimed.
+    assert not spawns and not res.spawned
+    # ...yet the hand-off that spawns nothing went through.
+    assert status == "review"
+    assert requested, "frozen tick must still synthesize the review hand-off"
+    assert requested[-1][1]["reviewer"] == "principal-engineer"
+    assert any("heal_pr_hold" in r.getMessage() and "action=routed" in r.getMessage()
+               for r in caplog.records)
+    # A spawn would have been the only way to move the plain ready card —
+    # zero slots must stay zero slots.
+    assert plain_status == "ready"
+    assert plain not in [s[0] for s in res.spawned]
+
+
+def test_frozen_tick_records_hold_clock_and_routes_nothing(
+    kanban_home, monkeypatch,
+) -> None:
+    """Control cell for the same frozen tick: inside the route window the
+    pass holds exactly like an unfrozen tick — the ``respawn_guarded`` event
+    (the hold clock) is still written once, the result bucket still says
+    ``active_pr``, and still nothing spawns. Deferred, not dropped — and not
+    double-evaluated either: exactly ONE clock event per frozen tick."""
+    _config(monkeypatch, route_after_s=3600, escalate_after_s=3600)
+    _stub_prs(monkeypatch, {("acme/frz2", 22): {"status": "open", "head": "c" * 40}})
+    _stub_ci(monkeypatch, "success")
+    spawns: list = []
+    with kbc.connect() as conn:
+        _fill_host_budget(conn)
+        tid = kb.create_task(conn, title="held inside window", assignee="worker")
+        kb.add_comment(conn, tid, "worker",
+                       "Opened https://github.com/acme/frz2/pull/22")
+        res = kbd.dispatch_once(conn, spawn_fn=_spawn_recorder(spawns),
+                                max_in_progress=1, dry_run=False)
+        assert dict(res.respawn_guarded).get(tid) == "active_pr"
+        assert _status(conn, tid) == "ready"
+        assert len(_events(conn, tid, "respawn_guarded")) == 1
+        assert not spawns and not res.spawned
+
+
+def test_fanout_mode_zero_budget_still_routes_pr_hold(
+    kanban_home, monkeypatch,
+) -> None:
+    """The other freeze shape (fan-out on, merely busy host): ``may_spawn``
+    is False but the tick PROCEEDS with budget 0, and the queue loop skips
+    every ready row (they ride the ``continue``, not the guard). The routing
+    pass is gated on ``may_spawn``, not on ``proceed``, so this shape routes
+    too instead of keeping the ready lane dark."""
+    from hermes_cli import config as cfgmod
+    from hermes_cli import review_fanout as rf
+    from hermes_cli.kanban_db_dispatch import review_fanout_lane
+
+    cfg = dict(rf.DEFAULTS, enabled=True)
+    monkeypatch.setattr(cfgmod, "load_config", lambda *a, **k: {
+        "kanban": {"review_dispatch": True, "pr_hold": {"route_after_s": 0}}})
+    import hermes_cli.profiles as profmod
+    monkeypatch.setattr(profmod, "profile_exists", lambda name: True)
+    monkeypatch.setattr(kbd, "_memory_pressure_level", lambda *a, **k: "unknown")
+    monkeypatch.setattr(rf, "fanout_enabled", lambda *a, **k: True)
+    monkeypatch.setattr(rf, "fanout_config", lambda *a, **k: cfg)
+    monkeypatch.setattr(review_fanout_lane, "run_auditor_tick",
+                        lambda *a, **k: None)
+    _stub_prs(monkeypatch, {("acme/frz3", 23): {"status": "open", "head": "d" * 40}})
+    _stub_ci(monkeypatch, "success")
+    spawns: list = []
+    with kbc.connect() as conn:
+        _fill_host_budget(conn)
+        tid = kb.create_task(conn, title="held, fan-out frozen", assignee="worker")
+        kb.add_comment(conn, tid, "worker",
+                       "Opened https://github.com/acme/frz3/pull/23")
+        res = kbd.dispatch_once(conn, spawn_fn=_spawn_recorder(spawns),
+                                max_in_progress=1, dry_run=False)
+        assert _status(conn, tid) == "review"
+        assert not spawns and not res.spawned

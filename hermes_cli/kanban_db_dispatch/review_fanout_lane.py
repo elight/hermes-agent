@@ -84,17 +84,33 @@ def budget_gate(result, may_spawn: bool, spawn_budget: Optional[int],
     return True, 0
 
 
-def tick_gate(result, may_spawn: bool, spawn_budget: Optional[int],
+def tick_gate(conn, result, may_spawn: bool, spawn_budget: Optional[int],
+              *, dry_run: bool = False,
+              board: Optional[str] = None,
               ) -> tuple[bool, Optional[int], tuple[Optional[Any], Optional[dict], bool]]:
-    """One facade call: resolve fan-out state AND apply the budget gate.
+    """One facade call: resolve fan-out state, apply the budget gate, and run
+    the zero-slot routing pass.
 
     The mode is resolved BEFORE the gate (t_1f2a243c MF1): the gate needs it,
     and the queue loop plus ``run_auditor_tick`` need the state on a tick
     where the ready-lane budget is spent. Returns
     ``(proceed, spawn_budget, fanout_state)``.
+
+    house: t_bbb9bbc6 — a spawn-frozen tick (``may_spawn`` False) must still
+    run the ready-lane guard+resolve phase: PR-hold auto-route and escalation
+    are hand-offs that spawn nothing, and the frozen tick used to return at
+    the gate before the ready lane was read. The call folds into this gate
+    because ``kanban_db_dispatch/__init__.py`` is FILE_LINES-frozen (the
+    house pattern: fold new tick wiring into the callee). Gated on
+    ``may_spawn``, not ``proceed``: fan-out mode proceeds with budget 0 and
+    the queue loop then skips every ready row — both freeze shapes route.
     """
     fanout = fanout_state()
     proceed, budget = budget_gate(result, may_spawn, spawn_budget, fanout[2])
+    # house: t_bbb9bbc6 — zero-slot ticks must not go dark on PR-hold routing.
+    if not may_spawn:
+        from hermes_cli.kanban_db_dispatch import pr_hold  # per-tick lazy (reload doctrine)
+        pr_hold.ready_lane_guard_pass(conn, result, dry_run=dry_run, board=board)
     return proceed, budget, fanout
 
 
