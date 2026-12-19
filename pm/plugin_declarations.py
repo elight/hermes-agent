@@ -318,6 +318,12 @@ def read_core_base_closure(
     ``workspace/``). Returns ``None`` if the root or lockfile is missing, unreadable, malformed,
     or does not cover *target_env*, so callers fail conservatively. *root_extras* adds the
     closure of those core extras, as a sync selecting them installs it.
+
+    The cross-process closure cache belongs to the running install: it lives under the store
+    that ``pm.paths.repo_root`` anchors, so only an install-scoped read (no explicit
+    *project_root*) may read or write it. A read for a caller-passed root is work for a
+    foreign tree — an explicit-source build, a Docker context, a test sandbox — which must
+    neither read nor write the running install's state; the in-process memo still covers it.
     """
     from packaging.markers import default_environment
     from packaging.utils import canonicalize_name
@@ -339,20 +345,23 @@ def read_core_base_closure(
 
     from pm import declaration_cache
 
+    cacheable = project_root is None
     env_items = sorted(env.items())
-    cached = declaration_cache.get_core_closure(lock_path, env_items, selected)
-    if cached is not declaration_cache.MISS:
-        if len(_CORE_LOCK_CLOSURE_CACHE) >= 32:
-            _CORE_LOCK_CLOSURE_CACHE.clear()
-        _CORE_LOCK_CLOSURE_CACHE[cache_key] = cached
-        return cached
+    if cacheable:
+        cached = declaration_cache.get_core_closure(lock_path, env_items, selected)
+        if cached is not declaration_cache.MISS:
+            if len(_CORE_LOCK_CLOSURE_CACHE) >= 32:
+                _CORE_LOCK_CLOSURE_CACHE.clear()
+            _CORE_LOCK_CLOSURE_CACHE[cache_key] = cached
+            return cached
 
     result = _parse_core_base_closure(lock_path, root, env, canonicalize_name, Version, InvalidVersion,
                                       root_extras=selected)
     if len(_CORE_LOCK_CLOSURE_CACHE) >= 32:
         _CORE_LOCK_CLOSURE_CACHE.clear()
     _CORE_LOCK_CLOSURE_CACHE[cache_key] = result
-    declaration_cache.put_core_closure(lock_path, env_items, selected, result)
+    if cacheable:
+        declaration_cache.put_core_closure(lock_path, env_items, selected, result)
     return result
 
 
@@ -574,7 +583,9 @@ def _resolve_base_closure(
     root = _canonical_core_root(project_root)
     if root is None:
         return None
-    lock_closure = read_core_base_closure(root, target_env=target_env)
+    # Pass the caller's root through unresolved: the same lock, but read_core_base_closure
+    # keeps its cross-process cache to install-scoped reads only (project_root=None).
+    lock_closure = read_core_base_closure(project_root, target_env=target_env)
     if lock_closure is None:
         return None
     payload = payload_venv(root)
@@ -731,7 +742,7 @@ def _optional_dependencies_install(document: dict, *, project_root: Path | None,
             continue
         if extra not in core_extras or not isinstance(specs, list):
             return True
-        closure = read_core_base_closure(root, target_env=env, root_extras=(extra,))
+        closure = read_core_base_closure(project_root, target_env=env, root_extras=(extra,))
         # uv evaluates an extra's specs with ``extra`` bound to that extra's name, and unlike
         # base dependencies (stripped by ``applicable_requirements``) optional-dependencies keep
         # ``hermes-agent[x]`` intact for ``uv sync --all-packages --extra <name>``.

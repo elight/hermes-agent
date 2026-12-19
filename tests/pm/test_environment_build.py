@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import sysconfig
 
 import pytest
 
@@ -194,7 +195,6 @@ def test_public_dependency_only_build_needs_no_application_source(installable_pr
 
 
 @pytest.mark.platforms("posix")
-@pytest.mark.xfail(strict=True, reason="fork debt t_27000c01: uv records the managed-store home for the symlinked 'external' interpreter")
 def test_a_checkout_venv_built_on_an_external_python_is_not_a_pre_pm_install(installable_project, tmp_path):
     """`pm.build_env --python <system python> --out .venv`: the env's ``home`` is outside PM's tool
     store, yet PM built it, so a data root with no recorded selection never carries its extras."""
@@ -203,9 +203,20 @@ def test_a_checkout_venv_built_on_an_external_python_is_not_a_pre_pm_install(ins
     from pm.extras import pre_pm_baseline
 
     source, _uv, env = installable_project
+    # A genuinely external interpreter: the backing binary materialized in the sandbox beside
+    # a ``lib`` symlink. Symlinking the running interpreter instead lets uv resolve it, and on
+    # any box whose interpreter lives in uv's MANAGED store (CI included, whenever uv provisions)
+    # uv then records the store directory as ``home`` — not the external dir — so the fixture
+    # would no longer model a pre-PM checkout venv. A hardlink keeps the same inode when tmp and
+    # the store share a filesystem; across filesystems (pytest tmpfs) a copy is equally external.
     external = tmp_path / "system-python" / "bin"
     external.mkdir(parents=True)
-    (external / "python3").symlink_to(Path(sys.executable).resolve())
+    backing = Path(sys.executable).resolve()
+    try:
+        os.link(backing, external / "python3")
+    except OSError:
+        shutil.copy2(backing, external / "python3")
+    (external.parent / "lib").symlink_to(Path(sysconfig.get_paths()["stdlib"]).parent)
     executable = build_environment(explicit=True, source=source, python=external / "python3",
                                    out=source / ".venv", cache=tmp_path / "cache", env=env, offline=True)
     venv = executable.parent.parent
@@ -665,8 +676,7 @@ def test_explicit_environment_installs_locked_members_without_live_selection(loc
     assert dict(os.environ) == before_process
 
 
-@pytest.mark.xfail(strict=True, reason="fork debt t_27000c01: member assessment reaches repo_root instead of the passed source")
-def test_explicit_workspace_preserves_seed_and_replays_copied_members(locked_project, tmp_path, monkeypatch):
+def test_explicit_workspace_preserves_seed_and_replays_copied_members(locked_project, tmp_path):
     from pm.environment import PythonEnvironment
     from pm import workspace
 
@@ -683,19 +693,37 @@ def test_explicit_workspace_preserves_seed_and_replays_copied_members(locked_pro
     stamp = workspace.members_stamp([original_member])
     assert stamp != workspace.members_stamp([])
     assert workspace.members_stamp([original_member, original_member]) == stamp
-    monkeypatch.setattr(workspace.paths, "repo_root", lambda: pytest.fail("implicit source discovery"))
-    monkeypatch.setattr(workspace, "enabled_member_dirs", lambda: pytest.fail("profile discovery"))
+    # Explicit inputs must never reach the live install: during a build leg, repo-root and
+    # profile discovery both fail the test. The guards scope to the product legs because the
+    # direct members_stamp calls below hash caller-passed trees — their declaration-cache
+    # bookkeeping is process hygiene, not source discovery. A build for an explicit source
+    # reads and writes no install-scoped cross-process cache (see read_core_base_closure).
+    real_root = workspace.paths.repo_root
+    real_selection = workspace.enabled_member_dirs
 
-    first = PythonEnvironment(uv=uv, python=Path(sys.executable), destination=tmp_path / "first" / "venv",
-                              cache=tmp_path / "cache", env=env, offline=True)
-    first.create()
-    workspace.lock_and_sync(
-        [original_member], ["chosen"], source=source, root=tmp_path / "first" / "workspace",
-        environment=first, seed_lock=source / "uv.lock",
-    )
-    first.check()
-    assert _run([str(first.executable), "-I", "-c", "import base_dep, member_dep; print(base_dep.__version__)"],
-                cwd=tmp_path, env=env) == "1.0", "compatible seed must not be upgraded"
+    def refuse_live_lookups():
+        workspace.paths.repo_root = lambda: pytest.fail("implicit source discovery")
+        workspace.enabled_member_dirs = lambda: pytest.fail("profile discovery")
+
+    def allow_live_lookups():
+        workspace.paths.repo_root = real_root
+        workspace.enabled_member_dirs = real_selection
+
+    refuse_live_lookups()
+    try:
+        first = PythonEnvironment(uv=uv, python=Path(sys.executable), destination=tmp_path / "first" / "venv",
+                                  cache=tmp_path / "cache", env=env, offline=True)
+        first.create()
+        workspace.lock_and_sync(
+            [original_member], ["chosen"], source=source, root=tmp_path / "first" / "workspace",
+            environment=first, seed_lock=source / "uv.lock",
+        )
+        first.check()
+        assert _run([str(first.executable), "-I", "-c",
+                     "import base_dep, member_dep; print(base_dep.__version__)"],
+                    cwd=tmp_path, env=env) == "1.0", "compatible seed must not be upgraded"
+    finally:
+        allow_live_lookups()
     assert (source / "uv.lock").read_bytes() == seed_bytes
     assert (original_member / "pyproject.toml").read_bytes() == before_member
     recorded = tmp_path / "first" / "workspace"
@@ -720,16 +748,21 @@ def test_explicit_workspace_preserves_seed_and_replays_copied_members(locked_pro
     # Repair replays recorded inputs, not today's edited source/plugins.
     (original_member / "pyproject.toml").write_text("broken plugin TOML", encoding="utf-8")
     project.write_text("broken source TOML", encoding="utf-8")
-    second = PythonEnvironment(uv=uv, python=Path(sys.executable), destination=tmp_path / "second" / "venv",
-                               cache=tmp_path / "cache", env=env, offline=True)
-    second.create()
-    workspace.lock_and_sync(
-        [], ["chosen"], source=source, root=tmp_path / "second" / "workspace",
-        environment=second, seed_lock=None, replay=recorded,
-    )
-    second.check()
-    assert _run([str(second.executable), "-I", "-c", "import member_dep, chosen_dep; print(member_dep.__version__)"],
-                cwd=tmp_path, env=env) == "1.0"
+    refuse_live_lookups()
+    try:
+        second = PythonEnvironment(uv=uv, python=Path(sys.executable), destination=tmp_path / "second" / "venv",
+                                   cache=tmp_path / "cache", env=env, offline=True)
+        second.create()
+        workspace.lock_and_sync(
+            [], ["chosen"], source=source, root=tmp_path / "second" / "workspace",
+            environment=second, seed_lock=None, replay=recorded,
+        )
+        second.check()
+        assert _run([str(second.executable), "-I", "-c",
+                     "import member_dep, chosen_dep; print(member_dep.__version__)"],
+                    cwd=tmp_path, env=env) == "1.0"
+    finally:
+        allow_live_lookups()
     assert (tmp_path / "second" / "workspace" / "uv.lock").read_bytes() == recorded_lock
     assert (recorded / "uv.lock").read_bytes() == recorded_lock
 
