@@ -207,9 +207,12 @@ _avoid_account_stores() {
 }
 # Read-only check that the store already records this checkout's pins
 # (scripts/tool_store_pins.py says why and what counts); prints the Python minor.
+# A miss here is routine (the callers fall back to another store), so the
+# resolver is asked for its quiet answer: the searched-paths report belongs to
+# real failures, and printing it mid-run reads as a fatal setup error.
 _store_has_pins() {
   local python
-  python="$(HERMES_RUNTIME_DIR="$1" hermes_bootstrap_python "$REPO_ROOT")" || return 1
+  python="$(HERMES_RUNTIME_DIR="$1" HERMES_BOOTSTRAP_QUIET=1 hermes_bootstrap_python "$REPO_ROOT")" || return 1
   PYTHONHOME= "$python" -I -B "$REPO_ROOT/scripts/tool_store_pins.py" "$REPO_ROOT" "$1" 2>/dev/null
 }
 # Picks the tool store the setup below provisions; status 1 refuses the run.
