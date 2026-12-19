@@ -34,6 +34,9 @@ hermes_sync() {
 # any dependency is importable. It only emits the environment; it installs nothing.
 # When every rung misses, the failure names every path it searched, in order;
 # "run setup-hermes.sh" alone sent two workers digging for an hour.
+# HERMES_BOOTSTRAP_QUIET=1 skips that report for probe-style callers that treat
+# a miss as routine and report the status themselves (scripts/run_tests.sh's
+# store probe); real callers leave it unset and still get the full report.
 hermes_bootstrap_python() {
     local repo="$1" store candidate searched="" previous="" home_store
     home_store="${HERMES_HOME:-$HOME/.hermes}"
@@ -60,6 +63,10 @@ hermes_bootstrap_python() {
             [ -x "$candidate" ] && { printf '%s\n' "$candidate"; return 0; }
         done
     done
+    # A probe caller treats a total miss as a normal outcome and falls back to
+    # another store; the report would read as a fatal setup failure mid-run
+    # even though nothing failed. It still gets the return status.
+    [ -n "${HERMES_BOOTSTRAP_QUIET:-}" ] && return 1
     printf '%s\n' "no bootstrap Python found; run setup-hermes.sh" >&2
     printf '%s\n' "searched, in order:" >&2
     printf '%s' "$searched" | while IFS= read -r candidate; do
