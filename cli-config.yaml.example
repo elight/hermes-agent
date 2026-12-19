@@ -1126,6 +1126,14 @@ hosted_rooms:
 # It replaces dashboard.ws_orphan_reap_grace_s / startup_orphan_sweep for these
 # sessions; while it is unset, their opt-outs (0 / false) still turn it off.
 #
+# ADR-284: an OPEN session row nobody ever closes (an abandoned chat, a dead worker's
+# session) is invisible to closed-only retention, so the auto-maintenance pass also
+# closes open rows idle past stale_open_close_days (resumable; end_reason
+# stale_open_close; pinned rows, live leases/locks, pending worker executions and
+# live /loop /heartbeat /goal schedules are spared; 0 never closes). And stored worker
+# receipts of terminal executions are reclaimed after receipts_retention_days (live
+# executions keep their replay rows; 0 never reclaims).
+#
 # Uncomment to change the defaults shown; auto_prune: true (the default) bounds the file,
 # auto_prune: false keeps every ended session and silences the low-disk prompt.
 # sessions:
@@ -1135,6 +1143,8 @@ hosted_rooms:
 #   min_vacuum_interval_days: 30
 #   min_interval_hours: 24
 #   orphan_end_grace_s: 300
+#   stale_open_close_days: 14
+#   receipts_retention_days: 7
 #   # Byte budget: bounds state.db by SIZE, independent of the age window (age cannot
 #   # bound a busy writer). Over budget, only CLOSED sessions older than
 #   # budget_grace_days are deleted, and only after export to budget_archive_dir has

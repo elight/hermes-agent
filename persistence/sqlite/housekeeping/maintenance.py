@@ -18,7 +18,8 @@ from persistence.conversation.sessions import CANONICAL_BOT_CHAT_TITLE
 from persistence.core.errors import ExportTooLarge
 from persistence.core.identity import SessionId
 from persistence.housekeeping.maintenance import (
-    SESSION_PROJECTION_FIELDS, PruneCandidate, PruneCriteria, PruneReclaimEstimate, PruneResult, TreeServeFacts,
+    ORPHAN_REAP_END_REASON, SESSION_PROJECTION_FIELDS, STALE_OPEN_CLOSE_END_REASON, PruneCandidate, PruneCriteria,
+    PruneReclaimEstimate, PruneResult, TreeServeFacts,
 )
 
 from .._backend import SQLiteStore, register_repository, translated
@@ -29,7 +30,7 @@ from ..conversation._store.sql_common import _non_continuation_child_sql
 from ..conversation._store.write_guards import _guarded_ids, _write_guards_reject
 from ..gateway._routes import _sql_session_last_active
 from ._portability import SessionPortability
-from ._retirement import prune_retired_tombstones
+from ._retirement import prune_retired_tombstones, reclaim_terminal_results
 
 __all__ = ["SQLiteSessionMaintenance"]
 
@@ -84,10 +85,12 @@ def _one(clause: str, conv=None):
 # Prune/archive filters in evaluation order: (kwarg, applies-when, builder -> (clauses, params)).
 # ``applies-when``: "notnone" (numeric/time bounds; 0 is a real bound) or "truthy" ("" = unset).
 _PRUNE_FILTERS = (
-    # Orphan-swept rows age from the sweep, not old activity, or the next prune deletes them before recovery.
+    # Orphan-swept and stale-open-closed rows age from the close, not old activity, or the next prune
+    # deletes them before recovery.
     ("last_active_before", "notnone", lambda v: (
         [_LAST_ACTIVE_SQL + " < ?",
-         "(COALESCE(s.end_reason, '') != 'startup_orphan_reap' OR s.ended_at < ?)"],
+         f"(COALESCE(s.end_reason, '') NOT IN ('{ORPHAN_REAP_END_REASON}', "
+         f"'{STALE_OPEN_CLOSE_END_REASON}') OR s.ended_at < ?)"],
         [v, v])),
     ("last_active_after", "notnone", _one(_LAST_ACTIVE_SQL + " >= ?")),
     ("started_before", "notnone", _one("s.started_at < ?")),
@@ -260,6 +263,7 @@ class SQLiteSessionMaintenance(SessionPortability):
                 session_ids -= _guarded_ids(holder, conn, session_ids)
             session_ids = retire_prunable(conn, sorted(session_ids), media_root=media_root)
             prune_retired_tombstones(conn)  # every prune pass also reclaims expired deletion tombstones
+            reclaim_terminal_results(conn)  # and the settled admission results past the retry horizon (ADR-284)
             if not session_ids:
                 return 0
             # Batched: a cron-heavy store prunes tens of thousands of ids in one call.
@@ -345,6 +349,75 @@ class SQLiteSessionMaintenance(SessionPortability):
         with translated():
             holder = self._store.holder()
             return tuple(SessionId(sid) for sid in holder._execute_write(_do) or [])
+
+    def close_stale_open_sessions(
+            self, *, max_idle_seconds: float, sources: Optional[tuple[str, ...]] = None,
+            exclude_ids: tuple[str, ...] = (), exclude_pinned: bool = True,
+            heartbeat_staleness_seconds: Optional[float] = None,
+            heartbeat_ownership_grace_seconds: Optional[float] = None, respect_gateway_heartbeats: bool = True,
+        ) -> tuple[SessionId, ...]:
+        srcs = None if sources is None else tuple(s for s in sources if s)
+        if max_idle_seconds <= 0 or (srcs is not None and not srcs):
+            return ()
+        hb_staleness, hb_grace = heartbeat_staleness_seconds, heartbeat_ownership_grace_seconds
+        if not (hb_staleness and hb_staleness > 0):
+            hb_staleness = max_idle_seconds * 2
+        if not (hb_grace is not None and hb_grace >= 0):
+            hb_grace = hb_staleness
+        cutoff = (now := time.time()) - max_idle_seconds
+        pin_scope = f" AND {_not_pinned_sql('sessions')}" if exclude_pinned else ""
+        source_scope = f" AND source IN ({_placeholders(srcs)})" if srcs is not None else ""
+        # ADR-284 leak 3, on top of the sweep's guards: a non-terminal worker execution in the row's
+        # session means pending work however idle the row looks (the same set the sweep-side
+        # ``worker_states`` probe reads), and the gateway's own still-active /loop, /heartbeat or
+        # /goal record means it will act in the session again after its last viewer quit (the same
+        # liveness read the prune's served-tree guard uses — liveness, not existence).
+        stale_predicate = (f"started_at < ? AND {_sql_session_last_active('sessions')} < ?"
+                           " AND NOT EXISTS (SELECT 1 FROM worker_executions w"
+                           "     WHERE w.session_id = sessions.id"
+                           "       AND w.status IN ('registered','running','unknown'))"
+                           " AND NOT EXISTS (SELECT 1 FROM state_meta m"
+                           "     WHERE m.key IN ('loop:'||sessions.id,'heartbeat:'||sessions.id,'goal:'||sessions.id)"
+                           "       AND (json_valid(m.value)=0 OR COALESCE(json_extract(m.value,'$.status'),'active')"
+                           "='active'))")
+        heartbeat_params: tuple[float, ...] = ()
+        if respect_gateway_heartbeats:
+            stale_predicate += (" AND NOT EXISTS (SELECT 1 FROM gateway_heartbeats h WHERE"
+                                " h.last_heartbeat >= ? AND h.started_at <= sessions.started_at + ?)")
+            heartbeat_params = (now - hb_staleness, hb_grace)
+        scope_sql = f"{source_scope}{pin_scope} AND {stale_predicate}"
+        scope_params = (*srcs, cutoff, cutoff, *heartbeat_params) if srcs is not None else (cutoff, cutoff, *heartbeat_params)
+        def _do(conn):
+            rows = conn.execute(f"SELECT id FROM sessions WHERE ended_at IS NULL{scope_sql}",
+                                scope_params).fetchall()
+            excluded = {str(x) for x in exclude_ids if x}
+            victims = [sid for sid in (str(row["id"]) for row in rows)
+                       if sid not in excluded and not _write_guards_reject(holder, conn, sid)]
+            if not victims:
+                return []
+            # Re-apply every predicate under the write lock.
+            conn.execute(
+                f"UPDATE sessions SET ended_at = ?, end_reason = ?"
+                f" WHERE id IN ({_placeholders(victims)}) AND ended_at IS NULL{scope_sql}",
+                (time.time(), STALE_OPEN_CLOSE_END_REASON, *victims, *scope_params))
+            return victims
+        with translated():
+            holder = self._store.holder()
+            return tuple(SessionId(sid) for sid in holder._execute_write(_do) or [])
+
+    def reclaim_aged_receipts(self, *, retention_days: float) -> int:
+        if not retention_days or retention_days <= 0:
+            return 0
+        cutoff = time.time() - retention_days * 86400.0
+        def _do(conn):
+            # Terminal only: a live (registered/running/unknown) execution's receipts are its replay
+            # fence. ``created_at > 0``: a row with no recorded age is never deleted on guess.
+            return conn.execute(
+                "DELETE FROM worker_receipts WHERE created_at > 0 AND created_at <= ?"
+                " AND execution_id IN (SELECT execution_id FROM worker_executions WHERE status = 'terminal')",
+                (cutoff,)).rowcount
+        with translated():
+            return self._store.holder()._execute_write(_do) or 0
 
     # ── selection reads and the idle archive ──────────────────────────────
 

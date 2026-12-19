@@ -53,7 +53,8 @@ _BOUNDARY_END_REASONS = frozenset(_RESET_END_REASONS) | {"new_session"}
 # recovery SQL and the session store's RECOVERABLE_END_REASONS.  superseded_by_resume = sentinel-parked runtime replaced
 # by a fresh session.resume; startup_orphan_reap = dead-gateway sweep, same class as ws_orphan_reap but kept
 # distinct for forensics.
-_RECOVERABLE_END_REASONS = ("agent_close", "ws_orphan_reap", "superseded_by_resume", "startup_orphan_reap")
+_RECOVERABLE_END_REASONS = ("agent_close", "ws_orphan_reap", "superseded_by_resume", "startup_orphan_reap",
+                            "stale_open_close")
 
 # End reasons written by AUTOMATIC cleanup (shutdown, orphan reapers, idle/LRU eviction), not a deliberate
 # conversation boundary: "some runtime went away", so a writer that can prove liveness (e.g. a compression
