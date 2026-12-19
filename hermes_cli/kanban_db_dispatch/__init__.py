@@ -568,12 +568,15 @@ def heartbeat_worker(
     *,
     note: Optional[str] = None,
     expected_run_id: Optional[int] = None,
+    extra_payload: Optional[dict] = None,
 ) -> bool:
     """Record a ``heartbeat`` event + touch ``last_heartbeat_at``.
 
     Liveness signal orthogonal to the PID check: a worker whose forked child
     (train loop, crawl) is stuck can still have a live Python process.
     Returns False if the task is not running or its claim expired.
+    ``extra_payload`` (e.g. the bridge's ``{"approval_pending": True}``) lands in the
+    event payload only: columns unchanged, and reclaim never reads it (not a kill signal).
     """
     now = int(time.time())
     with _kb.write_txn(conn):
@@ -592,11 +595,8 @@ def heartbeat_worker(
         )
         if run_id is not None:
             conn.execute("UPDATE task_runs SET last_heartbeat_at = ? WHERE id = ?", (now, run_id))
-        _kb._append_event(
-            conn, task_id, "heartbeat",
-            {"note": note} if note else None,
-            run_id=run_id,
-        )
+        payload = {**({"note": note} if note else {}), **(extra_payload or {})}
+        _kb._append_event(conn, task_id, "heartbeat", payload or None, run_id=run_id)
     return True
 
 
