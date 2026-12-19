@@ -5,6 +5,7 @@ Every check is exercised on a synthetic skill tree; nothing touches the real
 mentions, transitively reachable files) are pinned as hard as the ones that must.
 """
 
+import json
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,7 @@ from tools.skill_rot_gate import (
     build_registry,
     check_skill,
     discover_skill_dirs,
+    main,
     run_gate,
 )
 
@@ -240,3 +242,20 @@ def test_run_gate_exit_and_baseline_suppression(tmp_path):
     assert findings2 == []
     assert suppressed == []              # first run had no baseline to suppress with
     assert len(suppressed2) == 1         # same finding now suppressed, not deleted
+
+
+def test_baseline_read_tolerates_bom(tmp_path):
+    """A BOM-prefixed baseline must still parse (windows-footgun policy: reads
+    take utf-8-sig). Windows tooling (PowerShell Set-Content/Out-File) BOMs
+    files it touches; a plain utf-8 read makes json.loads die with
+    'Expecting value: line 1 column 1', turning a fully-baselined tree red.
+    utf-8-sig strips a BOM and reads BOM-less files byte-identically."""
+    make_skill(tmp_path, "bad", "load `references/gone.md`")
+    findings, _ = run_gate([tmp_path], baseline=[])
+    assert findings  # premise: the tree is dirty until the baseline suppresses it
+    bpath = tmp_path / "baseline.json"
+    bpath.write_text(json.dumps({"findings": [
+        {"skill": "bad", "rule": findings[0].rule,
+         "path": findings[0].path, "reason": "tracked elsewhere"}]}),
+        encoding="utf-8-sig")            # BOM-prefixed, as Windows writes
+    assert main(["--root", str(tmp_path), "--baseline", str(bpath)]) == 0
