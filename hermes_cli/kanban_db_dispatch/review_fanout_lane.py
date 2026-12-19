@@ -67,7 +67,7 @@ def budget_gate(result, may_spawn: bool, spawn_budget: Optional[int],
                 fanout_mode: bool) -> tuple[bool, Optional[int]]:
     """(proceed, spawn_budget) once the ready-lane budget is computed (MF1).
 
-    Dark, or critical memory pressure: the whole tick freezes — the legacy
+    Dark, or critical memory/CPU pressure: the whole tick freezes — the legacy
     early-return shape, byte-preserved. Fan-out mode on a merely BUSY board
     (host/ready lane saturated): proceed with the ready lane frozen at 0,
     because the fan-out cap (``max_concurrent_reviews``) is the review-side
@@ -77,7 +77,9 @@ def budget_gate(result, may_spawn: bool, spawn_budget: Optional[int],
     """
     if may_spawn:
         return True, spawn_budget
-    if not fanout_mode or getattr(result, "memory_pressure", None) == "critical":
+    frozen = (getattr(result, "memory_pressure", None) == "critical"
+              or getattr(result, "cpu_pressure", None) == "critical")
+    if not fanout_mode or frozen:
         return False, spawn_budget
     return True, 0
 

@@ -281,6 +281,14 @@ just test tests/agent/ -v
 Both recipes call `scripts/run_tests.sh`; `just test` refuses to start
 without a path, and `just test-all` runs the full suite.
 
+Do not run the whole suite in one pytest process. Gateway tests build an
+event loop per test, and an abandoned loop pins its `asyncio_*` executor
+threads, sqlite handles, and task graphs for the life of the process — a
+whole-directory run in one process accumulates gigabytes this way
+(t_dd537189). The runner's per-file subprocess isolation is the contract;
+a module-boundary tripwire (`tests/asyncio_thread_guard.py`) turns any new
+leak into a red ERROR at the first offending file.
+
 On Windows, run the script through Bash. When no local `.venv` or `venv`
 contains pytest, the runner accepts the explicit `HERMES_PYTHON` above. It
 clears credentials, isolates `HERMES_HOME`, and runs each test file in a separate

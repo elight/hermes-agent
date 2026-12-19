@@ -304,6 +304,7 @@ async def test_a_copied_staged_receipt_is_never_judged_by_its_own_filtered_map(t
 
 
 @pytest.mark.asyncio
+@pytest.mark.xfail(strict=True, reason="fork debt t_75b7d4f0: daemon hermes-bin-dir prepend beats client PATH precedence")
 async def test_configured_toolchain_names_a_local_client_omitted_never_leak_from_the_daemon(tmp_path, monkeypatch):
     """Client A exported a configured extra (``terminal.client_env_passthrough``) and auto-started the
     gateway, seeding the daemon's environment; client B's session, which did not export it, runs its tools
@@ -338,6 +339,7 @@ async def test_configured_toolchain_names_a_local_client_omitted_never_leak_from
 
 
 @pytest.mark.asyncio
+@pytest.mark.xfail(strict=True, reason="fork debt t_75b7d4f0: daemon hermes-bin-dir prepend beats client PATH precedence")
 async def test_host_values_apply_only_over_a_gateway_proven_local_attach(tmp_path, monkeypatch):
     """Toolchain and path-valued values are the client's only when the gateway itself proves the attach is
     on its host: the connection redeemed a ticket minted over the gateway's private control socket

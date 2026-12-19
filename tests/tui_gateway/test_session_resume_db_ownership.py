@@ -206,7 +206,9 @@ def test_resume_closes_profile_db_on_live_session_fast_path(profile_dbs, monkeyp
         return db
 
     _route_profile_opens(monkeypatch, _factory)
-    live_session = {}
+    # The live-session fast path rebinds the transport under history_lock (t_7c11d475 lever B), so the
+    # stub record carries the lock a real live session always has.
+    live_session = {"history_lock": threading.Lock()}
     with server._sessions_lock:
         server._sessions["live-sid"] = live_session
     monkeypatch.setattr(

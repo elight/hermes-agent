@@ -10,9 +10,13 @@ profile-archive and blob-size guards that CI runs in workflows of their own.
     python scripts/check --install-hook [pre-commit|pre-push]   # run it automatically
     python scripts/check --uninstall-hook
 
-CI runs the same command (``.github/workflows/lint.yml``), so a green local run means a green
-lint lane. Hooks are skippable (``--no-verify``); CI is not. The code-health part honours the
-``ENFORCEMENT`` switch in ``scripts/code_health/config.py`` (blocking / advisory / off).
+The Woodpecker gate ran the same command (``.woodpecker/gate.yaml``) until that
+CI retired 2026-12-15 (t_7c616cfd); now this same command run at the final head
+IS the reviewer's targeted check, whose evidence rides the PR with the
+attestation. Hooks are skippable (``--no-verify``); the reviewer attestation is
+not — the deploy gate requires it for repos on ``kanban.pr_hold.no_ci_repos``.
+The code-health part
+honours the ``ENFORCEMENT`` switch in ``scripts/code_health/config.py`` (blocking/advisory/off).
 """
 
 from __future__ import annotations
@@ -98,8 +102,8 @@ exit $status
 """,
 }
 
-# name -> argv (relative to the repo root); mirrors the blocking steps in lint.yml, plus the
-# unconditional guards CI runs as steps of repo-guards.yml (case collisions, lazy_deps imports,
+# name -> argv (relative to the repo root); the unconditional CI guards inherited from the
+# retired Actions lint and repo-guards lanes (case collisions, lazy_deps imports,
 # profile archives, blob size, /tmp literals, Bash shebangs, AGENTS.md sizes).
 _GUARDS = {
     "footguns": ["scripts/check-windows-footguns.py", "--all"],
@@ -121,9 +125,29 @@ _GUARDS = {
     "lazy-deps": ["scripts/ci/check_lazy_deps_imports.py"],
     "profile-archives": ["scripts/ci/check_profile_archive_boundary.py"],
     "backend-imports": ["scripts/ci/check_backend_imports.py"],
+    # house: t_8234ba65 — the divergence ledger's only enforcement since the Woodpecker
+    # divergence-guard step died with the per-PR CI exit (PR #439): `# house:` markers must
+    # match .upstream/divergence.yaml both ways, and house-deleted paths stay deleted.
+    # Offline (no GitHub reads); --ci stays the PR-label gate for repos that still have CI.
+    "divergence-drift": ["scripts/check_upstream_divergence.py", "--drift"],
 }
 # Guards that judge a diff, not a tree: they get the same base/head as the ratchet
-# (the blob-size step of repo-guards.yml).
+# (the former Actions blob-size step, inherited into this map).
+# house: t_8629b38a — upstream's map also registers the blocking type gate
+# `"ty": ["scripts/ci/lint_baseline.py", "ty-gate"]`. Deliberately NOT registered on this
+# tree yet: that script, scripts/pre_push.py and the ty==1.1.0 dev pin arrive only when the
+# upstream roll-forward lands (none exist on main today; adding the row now would crash
+# every scripts/check run with a missing file). The gate is OFFLINE-capable — it type-checks
+# the base and head trees live (temp base worktree; pinned ty resolved from the synced venv,
+# `uvx ty@<pin>` fallback) — the GitHub-Actions baseline cache matters only to the
+# house-deleted lint.yml `diff --baseline-dir` lane. A repo-committed baseline file was
+# evaluated and REJECTED: baseline meta pins the exact base sha + config hash, so a
+# committed copy can never match and would silently rot. Measured on the roll-forward head
+# (receipts on card t_8629b38a): steady-state PR shape is green in ~36 s (pre-existing ty
+# errors cancel base-vs-head); a whole-fold window reads ~323 base-window errors and must
+# not be shipped green-gated. So: the roll-forward merges WITHOUT this row, then a
+# follow-up PR based on the merged main registers it (acceptance: full scripts/check
+# rc=0 with the ty leg included). Do not blind-re-add the row inside the fold itself.
 _DIFF_GUARDS = {"blob-size": ["scripts/ci/check_blob_size.py"]}
 _CHECKS = (*_GUARDS, *_DIFF_GUARDS, "ruff", "health")
 

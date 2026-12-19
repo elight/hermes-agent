@@ -2155,9 +2155,9 @@ def cmd_update(args):
     # _old_updater.in_historical_update(); historical on-disk updaters do not
     # declare this local, so only they hand off through retired shims.
     _hermes_current_updater_frame = True
-    from hermes_cli.update_owning_install import retarget_to_owning_install
+    from hermes_cli.update_owning_install import retarget_to_owning_install_if_admitted
 
-    retarget_to_owning_install(PROJECT_ROOT)
+    retarget_to_owning_install_if_admitted(PROJECT_ROOT)
     if _update_preflight_handled(args):
         return
     gateway_mode = getattr(args, "gateway", False)

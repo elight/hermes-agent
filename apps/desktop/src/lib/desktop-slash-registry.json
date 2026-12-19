@@ -35,6 +35,7 @@
   "/fast": "advanced",
   "/focus": null,
   "/footer": "terminal",
+  "/force": "hidden",
   "/fork": null,
   "/gateway": "terminal",
   "/generate-pet": null,

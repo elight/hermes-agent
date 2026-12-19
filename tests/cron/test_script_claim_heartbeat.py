@@ -4,9 +4,21 @@ from datetime import datetime, timedelta, timezone
 import contextlib
 import threading
 import time
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+
+
+@pytest.fixture(autouse=True)
+def _telemetry_off(monkeypatch):
+    """Hermetic telemetry knob: the deployed gateway env exports
+    HERMES_PERF_TELEMETRY=1 and every kanban worker shell inherits it, so
+    "offline" must be a fixture guarantee, not runner luck (t_b38f0229 pin).
+    """
+    import perf_telemetry
+
+    monkeypatch.setattr(perf_telemetry, "ENABLED", False)
 
 
 @pytest.mark.platforms("posix")
@@ -585,11 +597,19 @@ def test_heartbeat_thread_start_failure_does_not_start_execution(monkeypatch):
     monkeypatch.setattr(scheduler, "heartbeat_fire_claim", lambda *args, **kwargs: True)
     monkeypatch.setattr(scheduler, "_run_one_job_body", run_body)
     monkeypatch.setattr(scheduler, "finish_execution", finish)
-    monkeypatch.setattr(
-        scheduler.threading.Thread,
-        "start",
-        MagicMock(side_effect=RuntimeError("cannot start thread")),
-    )
+    class _HeartbeatStartFails(threading.Thread):
+        """The renewal monitor cannot start (thread limit): start() raises, exactly as
+        the old MagicMock(side_effect=...) on the shared class did for every thread."""
+
+        def start(self):
+            raise RuntimeError("cannot start thread")
+
+    # The heartbeat thread is built by cron/scheduler_script.py (:562) through its own
+    # threading reference — the shim refuses exactly that spawn (t_b38f0229 recipe,
+    # class-method leg by t_98b913c8). The old patch held Thread.start on the SHARED
+    # class for the whole run_one_job call, failing any unrelated spawn process-wide.
+    monkeypatch.setattr(sched_script, "threading",
+                        SimpleNamespace(**{**vars(threading), "Thread": _HeartbeatStartFails}))
 
     assert scheduler.run_one_job(job) is True
 

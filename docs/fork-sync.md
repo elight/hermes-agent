@@ -159,13 +159,30 @@ full suite on every new `nmm` commit") is live rather than intended.
 
 ## CI: two lanes, one commit each
 
-Woodpecker on llmbox has no webhook (ADR-222) — a poller watches every branch
-head and asks the server to build, so builds arrive as `manual` events. That is
-also why a build means "the branch head when the build started", and why
+> **RETIRED 2026-12-15 (t_7c616cfd).** Evan ruled 2026-12-14 that this repo
+> leaves per-PR CI: `.woodpecker/gate.yaml` and `.woodpecker/nmm-suite.yaml`
+> are deleted (divergence ledger: `house-deleted` — re-adding them without a
+> new ruling fails the guard), and llmbox's poller dropped the repo from its
+> watch list (elight/llmbox PR #402). Also dark with them: the drift leg —
+> `scripts/check_upstream_divergence.py --ci`, the ONLY runner of the
+> `house-deleted` pins, lived exclusively in the deleted gate step and
+> `scripts/check` has zero drift coverage, so nothing enforces those pins until
+> the drift leg is re-homed into `scripts/check` (carded t_8234ba65).
+> Everything in this section is the
+> historical design. Consequences that stay live: `check-ci` reads
+> commit statuses and finds none, so it reports `ci_ok_or_pending` forever —
+> silently, never a false card. The catchers for `nmm` regressions are now
+> the daily changed-tests digest on direwolf and the weekly full suite on
+> gozer (Evan's ruling of 2026-12-14); review + targeted checks gate merges,
+> per [`docs/ops/deploy-runbook.md`](ops/deploy-runbook.md).
+
+Woodpecker on llmbox has no webhook (ADR-222) — a poller watched every branch
+head and asked the server to build, so builds arrived as `manual` events. That
+was also why a build meant "the branch head when the build started", and why
 `check-ci` reads the verdict back from GitHub's commit-status API rather than
 trusting a timestamp.
 
-| File | Runs on | Label | Content |
+| File | Ran on | Label | Content |
 |---|---|---|---|
 | `.woodpecker/gate.yaml` | every branch and PR **except** `nmm` | `fast` | `scripts/check --base <merge-base>` (~165 s) |
 | `.woodpecker/nmm-suite.yaml` | commits on `nmm` only | `slow` | `scripts/check`, then `scripts/run_tests.sh` — the full suite |
@@ -257,6 +274,68 @@ requires — never by deleting one side — and the branch is merged by the revi
 Note what is *not* automated here on purpose: nothing in the cron set picks the
 step size or performs a partial merge. Choosing where to cut is an engineering
 decision, and the automation must not be trusted to make it.
+
+## Standing rule: `.github/**` conflicts resolve KEEP-DELETED
+
+One exception to "never resolve a conflict by deleting one side" (which
+`docs/upstream-roll-forward.md` requires everywhere else): the fork deleted
+`.github/workflows/` and `.github/actions/` because house CI is Woodpecker, so
+any upstream-sync merge conflict under `.github/**` resolves **KEEP-DELETED** —
+the delete side wins, and the fork never restores Actions files (card
+`t_f19ab9cf`).
+
+A **clean re-add** of those paths (no text conflict) is not a conflict but is
+equally forbidden: the divergence ledger's `house-deleted` rows turn
+`scripts/check`'s `divergence-drift` leg (it runs
+`scripts/check_upstream_divergence.py --drift`) red on any tree that tracks
+`.github/workflows/` or `.github/actions/` again. The
+resolution is to delete the resurrected files — never to annotate the ledger row
+and ship. The kept `.github/` files (`CODEOWNERS`, issue/PR templates,
+`actionlint.yaml`, `blob-size-allowlist.txt`, `dependabot.yml`, `scripts/`)
+remain upstream-owned and follow the normal rules.
+
+## Dormant upstream release and CI tooling
+
+These paths are upstream-owned and kept on purpose, under the normal
+fork-sync rules: no `# house:` marker, no divergence-ledger row. But nothing
+on this fork runs them — the Woodpecker gate (`gate.yaml`, `nmm-suite.yaml`)
+never invokes them, and the GitHub Actions workflows that used to are
+house-deleted (card `t_f19ab9cf`):
+
+- `scripts/release.py`, `scripts/render-builds-table.py`, `scripts/releases/`
+  — upstream's release machinery.
+- `scripts/ci/skills_index_watchdog_issue.py`, `scripts/ci/skills_index_probe.py`,
+  `scripts/ci/catalog_dead_repos.py`, `scripts/ci/live_comment.py`,
+  `scripts/ci/pr_diff_report.py`, `scripts/build_skills_index.py` — the
+  GitHub-robot helpers upstream's workflows called (issue openers, PR
+  commenters, index builders).
+- `tests/install/e2e-assets/red-tracker.mjs`,
+  `website/docs/developer-guide/stable-releases.md`, and the tests of the
+  scripts above.
+
+They are kept because upstream churns these paths heavily: in the 60 days to
+2026-12-13, `upstream/main` had 163 commits touching `scripts/releases/`,
+341 touching `scripts/ci/`, and 139 touching the release tests
+(`tests/scripts/test_release*`). Deleting them the KEEP-DELETED way would turn
+every upstream merge into delete/modify conflicts.
+
+**Do not run `scripts/release.py` or anything in `scripts/releases/` on this
+fork.** They start GitHub Actions workflows the fork deleted
+(`stable-release.yml`, `desktop-bundled-release.yml`). The repo has two
+remotes, so `resolve_push_remote` demands an explicit `--remote`, and neither
+answer ends well: with `origin` the script pushes the release tag and runs
+`gh release create` against `elight/hermes-agent`, then fails when it
+dispatches the missing workflow; with `upstream` it does the same against
+NousResearch's repository.
+
+The fork does not publish releases. `main` is production, and installs
+receive updates from `main` via `hermes update`: unconfigured official
+checkouts track `stable`, forks keep `main` (see the
+`hermes_cli/update_channel.py` docstring).
+
+The issue text and URLs inside these scripts still name the deleted
+workflows (as does `plugin-catalog/README.md`'s weekly-PR paragraph). They
+stay exactly as upstream wrote them; do not "fix" the references.
 
 ## Reading the log
 

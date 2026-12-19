@@ -1,13 +1,13 @@
 """Host-binary gates for tests that drive an external tool in a full-suite lane.
 
-Doctrine (see ``tests/ci/test_e2e_tmux_required.py`` and
-``.github/workflows/tests.yml``): a skip is green over zero coverage. On a
+Doctrine (see ``tests/ci/test_e2e_tmux_required.py``): a skip is green over zero coverage. On a
 developer box a missing binary may skip, but in a CI run it must fail — every
-CI full-suite lane (the GitHub ``test`` job, Woodpecker ``nmm-suite``)
-promises to run the tests that call this, and each commits to the binaries
-those tests need (the ``test`` job installs pnpm and its image ships tmux;
-nmm-suite is the fork's full-suite lane and goes red, not green, when a
-binary is gone from its image).
+full-suite runner promises to run the tests that call this: the canonical
+``scripts/run_tests.sh`` (which forwards ``CI``), and since 2026-12-15
+(t_7c616cfd, the repo left per-PR CI) the daily changed-tests digest on
+direwolf and the weekly full-suite run on gozer. Each commits to the binaries
+those tests need (the old upstream ``test`` job installed pnpm and its image
+shipped tmux; the fleet runners carry the same pins).
 """
 
 from __future__ import annotations

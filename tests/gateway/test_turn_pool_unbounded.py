@@ -10,10 +10,38 @@ for minutes with no log line naming the wait. Concurrency is bounded by one live
 from __future__ import annotations
 
 import threading
+import types
 
 import pytest
 
+from gateway import turn_executor
 from gateway.run import GatewayRunner
+
+
+def _threading_shim(**swaps):
+    """The ``threading`` namespace with only the named attributes swapped; every
+    other attribute stays the real thing.
+
+    Install this on the consumer module (here ``gateway.turn_executor``) — never
+    write attributes on the SHARED ``threading`` module or its classes
+    (t_b38f0229 recipe, class-method leg by t_98b913c8): ``setattr(threading.Thread,
+    "start", fake)`` holds process-wide for the window, so every unrelated spawn —
+    telemetry's QueueListener, background pollers, other fixtures — gets the fake too.
+    ``turn_executor`` builds its worker threads through its own module globals, so the
+    namespace shim covers exactly the spawns the old class hijack intercepted.
+    """
+    return types.SimpleNamespace(**{**vars(threading), **swaps})
+
+
+@pytest.fixture(autouse=True)
+def _telemetry_off(monkeypatch):
+    """Hermetic telemetry knob: the deployed gateway env exports
+    HERMES_PERF_TELEMETRY=1 and every kanban worker shell inherits it, so
+    "offline" must be a fixture guarantee, not runner luck (t_b38f0229 pin).
+    """
+    import perf_telemetry
+
+    monkeypatch.setattr(perf_telemetry, "ENABLED", False)
 
 
 def _runner():
@@ -63,11 +91,12 @@ def test_failed_thread_start_leaves_nothing_for_shutdown_to_join(monkeypatch):
 
     # At the OS thread limit Thread.start raises; that submit must fail without leaving an
     # unstarted thread behind, or shutdown's join() raises and skips the quiesce decision.
-    def refuse(self):
-        raise RuntimeError("can't start new thread")
+    class _StartRefused(threading.Thread):
+        def start(self):
+            raise RuntimeError("can't start new thread")
 
     with monkeypatch.context() as m:
-        m.setattr(threading.Thread, "start", refuse)
+        m.setattr(turn_executor, "threading", _threading_shim(Thread=_StartRefused))
         with pytest.raises(RuntimeError):
             ex.submit(lambda: None)
     # Release first and give a real deadline so the drain joins EVERY registered thread,

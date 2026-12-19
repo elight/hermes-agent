@@ -9,6 +9,9 @@ backend permanently serves the wrong profile's state.db.
 
 from __future__ import annotations
 
+import threading
+import types
+
 import pytest
 
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
@@ -16,6 +19,66 @@ from persistence.conversation.messages import NewMessage
 from persistence.conversation.sessions import NewSession
 from persistence_assembly import close_all_stores, live_stores, open_persistence, profile_scope, store_location
 from tui_gateway import server
+
+
+def _threading_shim(thread_factory):
+    """The ``threading`` namespace with ONLY ``Thread`` swapped for ``thread_factory``;
+    every other attribute stays the real thing.
+
+    Install this on the ``tui_gateway.server`` module — never on the SHARED
+    ``threading`` module (t_b38f0229 recipe, carried to the siblings by
+    t_1975c114): the dotted-string target ``"tui_gateway.server.threading.Thread"``
+    resolved THROUGH the shared module and hijacked it process-wide; the first
+    ``perf_telemetry.emit`` inside that window boots ``QueueListener.start()``,
+    and an inline fake Thread runs the listener's forever dequeue loop on the
+    test's main thread (knob-on casualty pinned in the t_1975c114 census: this
+    file failed 1/9 with the knob on). Gateway-owned raw spawns resolve
+    ``threading`` through ``server``'s globals (``method_ctx.bind_module``
+    rebinds the RPC bodies), so the server-namespace shim inlines exactly the
+    spawns the old global hijack did.
+    """
+    return types.SimpleNamespace(**{**vars(threading), "Thread": thread_factory})
+
+
+@pytest.fixture(autouse=True)
+def _telemetry_off(monkeypatch):
+    """Hermetic telemetry knob: the deployed gateway env exports
+    HERMES_PERF_TELEMETRY=1 and every kanban worker shell inherits it, so
+    "offline" must be a fixture guarantee, not runner luck (t_b38f0229 pin).
+    """
+    import perf_telemetry
+
+    monkeypatch.setattr(perf_telemetry, "ENABLED", False)
+
+
+def _inline_spawn_context_thread(target, *, name, daemon=True, args=(), kwargs=None):
+    """Stand-in for ``agent.memory_provider.spawn_context_thread`` returning a
+    thread that runs the body inline on the calling thread.
+
+    ``session_lifecycle._start_session_work`` late-imports the real function, so
+    patching the MODULE ATTRIBUTE takes effect (never the dotted-string form —
+    the compat Finder makes it a silent no-op in a fresh process). The shared
+    ``threading`` hijack this replaces inlined that spawn too; leaving it real
+    makes a second ``prompt.submit`` observe ``running=True`` and answer
+    ``queued`` (measured on t_1975c114). The inline body runs on the calling
+    thread, so the real ``ctx_bound`` contextvars transfer is a no-op we skip.
+    """
+    return types.SimpleNamespace(
+        name=name,
+        daemon=daemon,
+        start=lambda: target(*args, **(kwargs or {})),
+        is_alive=lambda: False,
+        join=lambda timeout=None: None,
+    )
+
+
+@pytest.fixture(autouse=True)
+def _inline_turn_seam(monkeypatch):
+    """Route gateway turn bodies (spawn_context_thread) inline — the seam half
+    of the t_b38f0229 recipe, matching what the old global hijack inlined."""
+    import agent.memory_provider as _memory_provider
+
+    monkeypatch.setattr(_memory_provider, "spawn_context_thread", _inline_spawn_context_thread)
 
 
 def _store_file(handle):
@@ -170,9 +233,14 @@ def test_prompt_background_turn_survives_parent_close(launch_db_env, tmp_path, m
     monkeypatch.setattr(server, "_load_cfg", lambda: {"max_turns": 25})
     monkeypatch.setattr(server, "_load_enabled_toolsets", lambda *_a, **_kw: ["file"])
     monkeypatch.setattr(server, "_load_reasoning_config", lambda *_a, **_kw: None)
-    with patch("tui_gateway.server.threading.Thread", InlineThread), \
+    # Admission seam: the side-agent family resolves its session through
+    # ``_sess_building`` since e05bd4fe004 (#230, "no inline RPC waits on the
+    # agent build anymore"); the older ``_sess`` patch silently missed and the
+    # real registry rejected the fake sid with 4001. Same swap as
+    # test_ephemeral_profile_override._run (t_71020944).
+    with patch("tui_gateway.server.threading", _threading_shim(InlineThread)), \
             patch("run_agent.AIAgent", FakeAgent), \
-            patch("tui_gateway.server._sess", return_value=(session, None)), \
+            patch("tui_gateway.server._sess_building", return_value=(session, None)), \
             patch("tui_gateway.server._set_session_context", return_value=None), \
             patch("tui_gateway.server._clear_session_context"), \
             patch("tui_gateway.server._session_cwd", return_value=str(tmp_path)), \

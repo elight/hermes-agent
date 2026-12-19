@@ -115,12 +115,21 @@ async def handshake(home, descriptor):
     async with connect(url, subprotocols=['hermes-gateway-v1',
                                         'hermes-gateway-ticket.' + reconnect['ticket']]) as viewer:
         assert await rpc(viewer, 'session.mutate', **edit) == renamed
+        # t_4b7c3a01: a stale SIDEBAR-family edit commits last-write-wins (the pin is the user's
+        # verdict on a flag no receipt can lose)…
+        stale = await rpc(viewer, 'session.mutate',
+                          **{**edit, 'request_id': 'stale-rename', 'payload': {'title': 'Stale overwrite'}})
+        assert stale['title'] == 'Stale overwrite', stale
+        # …and the fence stays armed for ops that can lose a concurrent write: a delete built
+        # on the same superseded revision refuses (its revision fence runs before any live guard).
         await rpc(viewer, 'session.mutate', expected_error='revision_conflict',
-                  **{**edit, 'request_id': 'stale-rename', 'payload': {'title': 'Stale overwrite'}})
+                  **{**edit, 'request_id': 'stale-delete', 'operation': 'delete', 'payload': {},
+                     'expected_generation': 0})
         listing = await rpc(viewer, 'session.list')
-        assert next(row for row in listing['sessions'] if row['session_id'] == sid)['title'] == renamed['title']
+        assert next(row for row in listing['sessions'] if row['session_id'] == sid)['title'] == 'Stale overwrite'
         print(json.dumps({'ordinary_created_session': sid, 'reply_persisted': True, 'reconnect_event_replay': True,
-                          'mutation_retry_after_reconnect': True, 'stale_mutation_rejected': True}))
+                          'mutation_retry_after_reconnect': True, 'stale_metadata_edit_committed': True,
+                          'stale_delete_rejected': True}))
     with pytest.raises(InvalidStatus):
         async with connect(url, subprotocols=protocols):
             pass

@@ -16,6 +16,8 @@ import threading
 import time
 from typing import Any, Callable
 
+import perf_telemetry
+
 from tui_gateway import server
 from agent import loop_stall
 from agent.message_sanitization import _sanitize_surrogates
@@ -132,7 +134,7 @@ _WS_READER_HEARTBEAT_RESULTS: dict[str, dict] = {"gateway.ping": {"ok": True}, "
 # (SO_KEEPALIVE/_disable_nagle, and kernel TCP_USER_TIMEOUT from #178, only speak to the kernel —
 # over the overlay the local daemon ACKs on the far side's behalf), and the WEBSOCKET-PROTOCOL layer
 # was healthy too: uvicorn's own ping ran at its 20/20 default (the event loop sat idle-in-epoll in
-# 191/243 sampled dumps, so pings fired on cadence) across ~500 cycles with zero keepalive closes —
+# 166/204 parseable py-spy dumps, so pings fired on cadence) across ~500 cycles with zero keepalive closes —
 # every ping was ANSWERED. A pong is emitted by the peer's transport stack, not its app: the far
 # clients' stacks were alive and auto-ponging while the far APPS had abandoned those legs in a
 # reconnect storm (one desktop: ~17 open abandoned legs; serve_threads 109→213 in 3h as every leg
@@ -171,6 +173,8 @@ class WSTransport:
     """Per-connection WS transport. ``write`` is safe from any thread *other than* the loop thread owning the
     socket (pool workers marshal onto the loop and block on the future); from the loop thread itself it would
     deadlock, so it detects that and fires-and-forgets. Loop-thread callers needing completion use ``write_async``."""
+
+    perf_proto = "ws"  # ADR-293 record tag; conn falls back to this transport's peer label
 
     def __init__(self, ws: Any, loop: asyncio.AbstractEventLoop, *, peer: str = "unknown",
                  auth_identity: dict | None = None) -> None:
@@ -214,6 +218,20 @@ class WSTransport:
         self.last_inbound = time.monotonic()
         if ping:
             self.ping_seen = True
+
+    def note_client_identity(self, identity: dict) -> None:
+        """Store the client label announced by ``client.capabilities`` and log ONE attribution line
+        per distinct label (card t_10431cf3: five loopback conns pinned the RPC lane for 7 h and no
+        log line named a single one). ``peer=`` matches the accept line and every perf row's
+        ``conn=``, so one grep joins a storm's slow-RPC rows to a client name + version + profile.
+        An identical re-announcement (a resumed handshake replays it) lands silently; a changed
+        label re-logs. Attribution only: a journal line, never a metric label (cardinality)."""
+        if self.client_identity == identity:
+            return
+        self.client_identity = identity
+        _log.info("ws client-identity peer=%s client=%s version=%s kind=%s profile=%s",
+                  self._peer, identity.get("name") or "-", identity.get("version") or "-",
+                  identity.get("kind") or "-", _announcement_profile_label())
 
     def _on_loop(self) -> bool:
         try:
@@ -398,6 +416,20 @@ def _ws_peer_label(ws: Any) -> str:
     return f"{host}:{port}" if port is not None else host
 
 
+def _announcement_profile_label() -> str:
+    """Profile name for the client-identity line: the HOME override this dispatch runs under —
+    the SAME source as the raw perf row's ``profile=`` field — or ``launch`` outside any override.
+    A shared Desktop socket serves many profiles; the announcement names the authority home it was
+    announced into, and per-row ownership stays on the perf rows. Decorative: never raises."""
+    try:
+        from hermes_constants import get_hermes_home_override, profile_name_for_home
+
+        override = get_hermes_home_override()
+        return (profile_name_for_home(override) if override else None) or "launch"
+    except Exception:  # health: allow BLE001 -- attribution field, never at the connection's expense
+        return "unknown"
+
+
 def _is_unknown_method(resp) -> bool:
     error = resp.get("error") if isinstance(resp, dict) else None
     return isinstance(error, dict) and error.get("code") == -32601
@@ -569,32 +601,58 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
         client_gone.set()
         held_dropped.update(key for key, started in held_waiting.items() if not started.is_set())
 
-    async def _dispatch_one(req: Any) -> None:
-        """Dispatch one request and write its inline reply."""
+    async def _dispatch_one(req: Any, t_perf: float | None = None) -> None:
+        """Dispatch one request and write its inline reply. *t_perf* is the frame-receive
+        stamp the read loop took BEFORE lane admission (ADR-293 honest clock, card
+        t_9d1433b7): the reported ms then covers lane wait + handler + reply write, so a
+        frame that queued 55 s can never report 48 ms. It is bound for the dispatch so the
+        context copies carry it to whoever closes the record (the pool worker's finish_pool)."""
         nonlocal dispatch_crashes
         req_id = req.get("id") if isinstance(req, dict) else None
         req_method = req.get("method") if isinstance(req, dict) else None
+        recv_token = perf_telemetry.bind_receive(t_perf)
+        # Lane-wait split (card t_10431cf3): bind the frame's receive stamp as the dispatch
+        # receipt and stamp dispatch entry NOW. _dispatch_one is reached only after the
+        # serial-queue / hold-for-start / read-slot waits, so this delta is exactly the
+        # starvation the Dec-15 storm showed (polls pinned >30 s with an idle host): the
+        # close helpers emit kind=dispatch-wait beside the duration record — same
+        # mutable-holder carrier t_e93030ef proved for the http pair, and it rides the
+        # pool's context copy to the worker that writes a pool reply.
+        dispatch_token = perf_telemetry.bind_dispatch(t_perf)
+        perf_telemetry.note_handler_start()
+        # rid (card t_9b6e840a): minted HERE — _dispatch_one is the single funnel for every
+        # ws frame (serial lane, concurrent-read lane, held-for-start lane) — so the entry
+        # line names the method at entry and the context copies made below (to_thread, the
+        # pool's copy_context) carry the rid to whoever closes the completion record.
+        rid_token = perf_telemetry.note_request_enter(req, transport)
         # dispatch() may schedule long handlers on the pool; it returns None then and the worker
         # writes the response itself via transport.write (a separate thread, so that is the safe
         # path). Inline handlers return the response dict, written here from the loop.
         try:
-            resp = await _dispatch_request(authority_connection, req, req_method, transport)
-        # health: allow BLE001 -- dispatch boundary: logs the traceback (_log.exception) and answers -32603
-        except Exception:
-            dispatch_crashes += 1
-            _log.exception("ws dispatch crash peer=%s id=%s method=%s", peer, req_id, req_method)
-            await _reply(_error(-32603, "internal error", req_id), "send_failed_after_dispatch_crash",
-                         "ws dispatch-crash reply send failed peer=%s id=%s method=%s", peer, req_id, req_method)
-            return
-        if resp is not None:
-            await _reply(resp, "send_failed_after_response",
-                         "ws response send failed peer=%s id=%s method=%s", peer, req_id, req_method)
+            try:
+                resp = await _dispatch_request(authority_connection, req, req_method, transport)
+            # health: allow BLE001 -- dispatch boundary: logs the traceback (_log.exception) and answers -32603
+            except Exception:
+                dispatch_crashes += 1
+                _log.exception("ws dispatch crash peer=%s id=%s method=%s", peer, req_id, req_method)
+                await _reply(_error(-32603, "internal error", req_id), "send_failed_after_dispatch_crash",
+                             "ws dispatch-crash reply send failed peer=%s id=%s method=%s", peer, req_id, req_method)
+                perf_telemetry.finish_ws(t_perf, req, {"error": {"code": -32603}}, transport)
+                return
+            if resp is not None:
+                await _reply(resp, "send_failed_after_response",
+                             "ws response send failed peer=%s id=%s method=%s", peer, req_id, req_method)
+            perf_telemetry.finish_ws(t_perf, req, resp, transport)
+        finally:
+            perf_telemetry.reset_receive(recv_token)
+            perf_telemetry.reset_dispatch(dispatch_token)
+            perf_telemetry.end_request(rid_token)
 
-    async def _dispatch_concurrent_read(req: Any) -> None:
+    async def _dispatch_concurrent_read(req: Any, t_perf: float | None = None) -> None:
         async with concurrent_read_slots:
             started_reads.add(asyncio.current_task())
             try:
-                await _dispatch_one(req)
+                await _dispatch_one(req, t_perf)
             except _SendFailed:
                 # A failed response ends the reader even from the concurrent lane, never by
                 # cancelling the serial lane's in-flight handler.
@@ -629,7 +687,7 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
                     held_room.release()
                 frames.clear()
             while frames:
-                await _dispatch_one(frames[0])
+                await _dispatch_one(*frames[0])  # held frames are (req, receive-stamp) pairs
                 frames.popleft()
                 held_room.release()
         except _SendFailed:
@@ -640,7 +698,7 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
             held_dropped.discard(key)
             del held[key]
 
-    async def _hold_for_profile_start(req: Any) -> bool:
+    async def _hold_for_profile_start(req: Any, t_perf: float | None = None) -> bool:
         if authority_connection is None or authority_connection.awaits_profile_start(req, held) is None:
             return False
         await _unless_dispatch_failed(held_room.acquire())
@@ -652,9 +710,9 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
             return False
         key, started = start
         if key in held:
-            held[key].append(req)
+            held[key].append((req, t_perf))  # the receive stamp rides the hold lane too
         else:
-            held[key] = collections.deque([req])
+            held[key] = collections.deque([(req, t_perf)])
             assert started is not None  # a start not held yet comes from the registry, with its event
             held_waiting[key] = started
             if client_gone.is_set() and not started.is_set():
@@ -684,26 +742,27 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
 
     async def _dispatch_loop() -> None:
         """Dispatch controls in arrival order; bounded expensive read-only projections run alongside them."""
-        while (req := await _next_request()) is not stop:
+        while (frame := await _next_request()) is not stop:
+            req, t_perf = frame  # (request, receive stamp): the honest clock queues WITH the frame
             req_method = req.get("method") if isinstance(req, dict) else None
             if req_method in _WS_CONCURRENT_READ_METHODS:
-                task = asyncio.create_task(_dispatch_concurrent_read(req))
+                task = asyncio.create_task(_dispatch_concurrent_read(req, t_perf))
                 concurrent_reads.add(task)
                 task.add_done_callback(_finish_concurrent_read)
                 continue
-            if await _hold_for_profile_start(req):
+            if await _hold_for_profile_start(req, t_perf):
                 continue
-            await _dispatch_one(req)
+            await _dispatch_one(req, t_perf)
 
-    async def _queue_request(req: Any) -> None:
+    async def _queue_request(req: Any, t_perf: float | None = None) -> None:
         if _answers_open_request(req):
-            await _dispatch_one(req)
+            await _dispatch_one(req, t_perf)
             return
         if isinstance(req, dict) and req.get("method") in _WS_CONCURRENT_READ_METHODS:
             # A read past the waiting cap parks the reader, as the serial lane did; released
             # when its task ends (a read cancelled before it ran releases it too).
             await _unless_dispatch_failed(read_admission.acquire())
-        await _unless_dispatch_failed(pending.put(req))
+        await _unless_dispatch_failed(pending.put((req, t_perf)))
 
     async def _end_reads() -> None:
         """Reads that never started are dropped (their client is gone); started ones finish before the
@@ -734,6 +793,9 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
         # Mark the client attached before the (possibly slow) ready/skin setup so scale-to-zero sees it.
         _note_dashboard_client_activity(force=True)
         _disable_nagle(ws)
+        # The accept precedes any announcement (identity arrives as client.capabilities, an RPC):
+        # when it lands, WSTransport.note_client_identity logs the peer's name/version/profile
+        # under this same peer label — grep it by the conn= port a perf row names (card t_10431cf3).
         _log.info("ws accepted peer=%s", peer)
         transport = WSTransport(ws, asyncio.get_running_loop(), peer=peer, auth_identity=auth_identity)
         authority_connection = _authority_connection(ws, transport, auth_identity, operator)
@@ -773,6 +835,10 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
         while True:
             try:
                 raw = await _unless_dispatch_failed(ws.receive_text())
+                # ADR-293 honest clock (card t_9d1433b7): stamp the moment the frame ARRIVES —
+                # before the serial/concurrent/hold lanes and before any semaphore. Every record
+                # closed for this frame reports from here, so queueing is inside the ms.
+                _t_perf = perf_telemetry.now()
                 _note_dashboard_client_activity()
                 transport.note_inbound()
             except _SendFailed:
@@ -803,7 +869,7 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
                               "id": req_id}, "send_failed_after_heartbeat",
                              "ws heartbeat reply send failed peer=%s id=%s", peer, req_id)
                 continue
-            await _queue_request(req)
+            await _queue_request(req, _t_perf)
     except _SendFailed:
         pass
     finally:

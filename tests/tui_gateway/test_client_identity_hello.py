@@ -121,3 +121,54 @@ async def test_client_activity_is_advertised_only_where_reports_are_kept(tmp_pat
     finally:
         await connection.close()
         await conn.connection.close()
+
+
+def _identity_lines(caplog):
+    return [r.getMessage() for r in caplog.records if 'ws client-identity' in r.getMessage()]
+
+
+@pytest.mark.asyncio
+async def test_the_announcement_is_logged_once_for_storm_attribution(tmp_path, monkeypatch, caplog):
+    """Dec-15 night: five loopback conns pinned the RPC lane for 7 h and nothing named
+    the client (card t_10431cf3). The announcement logs ``peer=`` — the SAME label the
+    accept line and every perf row carry — plus name/version/kind/profile, once per
+    distinct label: a resumed handshake must not re-flood, a changed client must re-name."""
+    import logging
+    conn, connection, peer = await _hello_connection(tmp_path, monkeypatch)
+    try:
+        with caplog.at_level(logging.INFO, logger='tui_gateway.ws'):
+            await _request(connection, peer, 1, {'client': {'name': 'hermes-desktop',
+                                                            'version': '2.1.0', 'kind': 'desktop'}})
+            lines = _identity_lines(caplog)
+            assert len(lines) == 1, caplog.records
+            line = lines[0]
+            assert 'peer=unknown' in line  # the peer default; real sockets carry host:port
+            assert 'client=hermes-desktop' in line and 'version=2.1.0' in line
+            assert 'kind=desktop' in line and 'profile=' in line
+            # A resume replays the identical announcement: attribution already landed.
+            await _request(connection, peer, 2, {'client': {'name': 'hermes-desktop',
+                                                            'version': '2.1.0', 'kind': 'desktop'}})
+            assert len(_identity_lines(caplog)) == 1
+            # A different client on the same connection re-names: the log follows the
+            # client, not the first word.
+            await _request(connection, peer, 3, {'client': {'name': 'hermes-cli', 'kind': 'tui'}})
+            lines = _identity_lines(caplog)
+            assert len(lines) == 2 and 'client=hermes-cli' in lines[1]
+    finally:
+        await connection.close()
+        await conn.connection.close()
+
+
+@pytest.mark.asyncio
+async def test_a_transport_that_keeps_no_identity_logs_nothing(tmp_path, monkeypatch, caplog):
+    """The log rides the stored label: stdio stores nothing, so it must log nothing."""
+    import logging
+    conn = await _connect(tmp_path, monkeypatch)
+    try:
+        with caplog.at_level(logging.INFO, logger='tui_gateway.ws'):
+            reply = await _request(conn.connection, conn.transport, 1,
+                                   {'client': {'name': 'hermes-desktop', 'kind': 'desktop'}})
+        assert reply is not None and 'result' in reply, reply
+        assert not _identity_lines(caplog)
+    finally:
+        await conn.connection.close()

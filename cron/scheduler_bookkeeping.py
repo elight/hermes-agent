@@ -14,7 +14,11 @@ def fail_empty_response(d, final_response):
 
 
 def finish_interrupted_run(job, execution_id, delivery_error):
-    """Shutdown already advanced this run; update a failed notice without spending another fire."""
+    """Shutdown already advanced this run; update a failed notice without spending another fire.
+
+    The ledger row is ``cancelled``, not ``failed`` (t_3bfb7f6a): this settlement exists only
+    for runs the gateway itself tore down, and an infrastructure stop must not page — the
+    honest interrupted text still rides the row."""
     from cron import scheduler
     logger = scheduler.logger
     if delivery_error:
@@ -25,7 +29,8 @@ def finish_interrupted_run(job, execution_id, delivery_error):
         except Exception as exc:
             logger.debug('Failed recording delivery_error for interrupted job %s: %s', job['id'], exc, exc_info=True)
     scheduler.finish_execution(execution_id, success=False,
-                               error='Interrupted by gateway shutdown before terminal completion.')
+                               error='Interrupted by gateway shutdown before terminal completion.',
+                               cancelled=True)
 
 
 def _classify_delivery_outcome(
@@ -85,6 +90,11 @@ def finish_completed_run(d, fire_owner: Optional[str], execution_id: str, *, rec
         mark_kwargs["expected_fire_owner"] = fire_owner
     if d.blocked_config:
         mark_kwargs["status"] = "blocked_config"
+    if d.restart_interrupted:
+        # Torn down by the gateway's own restart/shutdown (t_3bfb7f6a): booked exactly like an
+        # operator cancel — last_status ``cancelled``, no failure streak, no paging — while the
+        # honest cause text stays on the row and the ledger.
+        mark_kwargs["status"] = "cancelled"
     # A run that removed its own record has nothing left to mark; the delivery above is its result.
     marked = scheduler.self_removal_delivery_allowed(job["id"]) or scheduler.mark_job_run(
         job["id"], d.success, d.error, **mark_kwargs)
@@ -115,8 +125,11 @@ def finish_completed_run(d, fire_owner: Optional[str], execution_id: str, *, rec
     from functools import partial
     from cron.executions import FIRER_FINISHED_STATES, get_execution, recover_receipted_execution
     finish = partial(recover_receipted_execution, job_id=job['id']) if recovered else scheduler.finish_execution
+    # ``cancelled`` rides BOTH ledger writes: the live one and the receipt-recovery one (a fire
+    # a gateway stop tore down settles ``cancelled`` under the new owner too, t_3bfb7f6a).
     finished = finish(
-        execution_id, success=d.success, error=d.error, delivery_outcome=delivery_outcome)
+        execution_id, success=d.success, error=d.error, delivery_outcome=delivery_outcome,
+        cancelled=d.restart_interrupted)
     if recovered and finished is None:
         current = get_execution(execution_id)
         # A live foreign firer still owns this row. Keep its only recovery link until settlement.

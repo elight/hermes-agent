@@ -291,6 +291,11 @@ class ProjectsTreeResult(Result):
     projects: list[ProjectTreeNode]
     active_id: str | None = None
     scoped_session_ids: list[str] = Field(default_factory=list)
+    # Set only when the bounded-staleness cache served a previous answer on a
+    # proven-change miss (t_0c72253a); absent on a fresh build. Mirrors the sidebar's
+    # degraded marker — the tree's rebuild lands on one background leg, so the noticing
+    # poll is "one leg behind" rather than synchronously recomputed.
+    degraded: str | None = None
 
 
 method("projects.tree", params=ProjectsTreeParams, result=ProjectsTreeResult,

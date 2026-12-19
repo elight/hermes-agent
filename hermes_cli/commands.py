@@ -191,6 +191,11 @@ COMMAND_REGISTRY: list[CommandDef] = [
     CommandDef("model", "Switch model (session-scoped; --global to persist)", "Configuration",
                args_hint="[model|reset] [--provider name] [--reasoning level] [--global|--session] [--refresh]",
                busy_policy="reject", busy_handler="model", desktop="hidden"),
+    # Recovery twin of /model (t_79075937): the picker fails open to the configured/curated set
+    # when inventory probing dies, and the gateway dispatches it mid-run — a dead model is the
+    # exact state where the stuck turn holds the session and /model's busy-reject locks you out.
+    CommandDef("force", "Pick or set a model, even when the picker can't probe (recovery)", "Configuration",
+               args_hint="[model]", busy_policy="dispatch", desktop="hidden"),
     CommandDef("codex-runtime", "Toggle codex app-server runtime for OpenAI/Codex models",
                "Configuration", aliases=("codex_runtime",), args_hint="[auto|codex_app_server]",
                busy_policy="reject", busy_handler="codex-runtime"),

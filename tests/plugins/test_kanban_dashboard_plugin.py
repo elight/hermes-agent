@@ -288,17 +288,19 @@ def test_reopening_parent_demotes_ready_child(client):
 
 def test_reopening_parent_retracts_review_and_blocks_approval(client):
     with kbc.connect() as conn:
-        parent_id = kb.create_task(conn, title="parent", assignee="planner")
+        parent_id = kb.create_task(conn, title="parent", assignee="planner", body="deliverable: none")
         assert kb.complete_task(conn, parent_id, result="done")
         child_id = kb.create_task(
             conn,
             title="child in review",
+            body="deliverable: none",  # fixture card: deliverable-gate sentinel
             assignee="reviewer",
             parents=[parent_id],
         )
         grandchild_id = kb.create_task(
             conn,
             title="downstream",
+            body="deliverable: none",  # fixture card: deliverable-gate sentinel
             assignee="writer",
             parents=[child_id],
         )
@@ -356,11 +358,12 @@ def test_reopening_parent_retracts_review_and_blocks_approval(client):
 
 def test_reopening_parent_recursively_retracts_done_and_running_descendants(client):
     with kbc.connect() as conn:
-        parent_id = kb.create_task(conn, title="root", assignee="planner")
+        parent_id = kb.create_task(conn, title="root", assignee="planner", body="deliverable: none")
         assert kb.complete_task(conn, parent_id, result="done")
         child_id = kb.create_task(
             conn,
             title="accepted child",
+            body="deliverable: none",  # fixture card: deliverable-gate sentinel
             assignee="builder",
             parents=[parent_id],
         )
@@ -368,6 +371,7 @@ def test_reopening_parent_recursively_retracts_done_and_running_descendants(clie
         grandchild_id = kb.create_task(
             conn,
             title="running grandchild",
+            body="deliverable: none",  # fixture card: deliverable-gate sentinel
             assignee="writer",
             parents=[child_id],
         )
@@ -404,7 +408,7 @@ def test_reopening_parent_recursively_retracts_done_and_running_descendants(clie
 
 def test_dashboard_reclaim_of_active_review_preserves_review_phase(client):
     with kbc.connect() as conn:
-        task_id = kb.create_task(conn, title="active review", assignee="reviewer")
+        task_id = kb.create_task(conn, title="active review", assignee="reviewer", body="deliverable: none")
         implementation = kb.claim_task(conn, task_id)
         assert implementation is not None
         assert kb.request_review(
@@ -435,7 +439,14 @@ def test_dashboard_reclaim_of_active_review_preserves_review_phase(client):
 # ---------------------------------------------------------------------------
 
 def test_delete_task(client):
+    """Permanent delete enforces the CLI's two-step guard (t_d7366009): an
+    active card gets 409; only an ARCHIVED card can be hard-deleted."""
     t = client.post("/api/plugins/kanban/tasks", json={"title": "to-delete"}).json()["task"]
+    r = client.delete(f"/api/plugins/kanban/tasks/{t['id']}")
+    assert r.status_code == 409
+    assert "archiv" in r.json()["detail"].lower()
+    with kbc.connect() as conn:
+        assert kb.archive_task(conn, t["id"])
     r = client.delete(f"/api/plugins/kanban/tasks/{t['id']}")
     assert r.status_code == 200
     assert r.json()["deleted"] is True
@@ -836,7 +847,9 @@ def test_config_reads_dashboard_kanban_section(tmp_path, monkeypatch, client):
 
 def test_event_dict_includes_run_id(client):
     """GET /tasks/:id returns events with run_id populated."""
-    r = client.post("/api/plugins/kanban/tasks", json={"title": "e", "assignee": "worker"})
+    r = client.post("/api/plugins/kanban/tasks",
+                    json={"title": "e", "assignee": "worker",
+                          "body": "deliverable: none"})  # deliverable-gate sentinel
     tid = r.json()["task"]["id"]
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as kbc
@@ -931,7 +944,7 @@ def test_reclaim_endpoint_releases_running_claim(client):
     import secrets
     conn = kbc.connect()
     try:
-        t = kb.create_task(conn, title="running", assignee="x")
+        t = kb.create_task(conn, title="running", assignee="x", body="deliverable: none")
         lock = secrets.token_hex(8)
         future = int(time.time()) + 3600
         conn.execute(
@@ -974,7 +987,7 @@ def test_reassign_endpoint_switches_profile(client):
     """POST /tasks/<id>/reassign changes the assignee field."""
     conn = kbc.connect()
     try:
-        t = kb.create_task(conn, title="task", assignee="orig")
+        t = kb.create_task(conn, title="task", assignee="orig", body="deliverable: none")
     finally:
         conn.close()
 
@@ -1001,8 +1014,8 @@ def test_reassign_endpoint_switches_profile(client):
 def test_diagnostics_endpoint_surfaces_blocked_hallucination(client):
     conn = kbc.connect()
     try:
-        parent = kb.create_task(conn, title="parent", assignee="alice")
-        real = kb.create_task(conn, title="real", assignee="x", created_by="alice")
+        parent = kb.create_task(conn, title="parent", assignee="alice", body="deliverable: none")
+        real = kb.create_task(conn, title="real", assignee="x", created_by="alice", body="deliverable: none")
         import pytest as _pytest
         with _pytest.raises(kb.HallucinatedCardsError):
             kb.complete_task(
@@ -1173,7 +1186,7 @@ def test_board_card_exposes_current_run_start(client):
     retry_start = now - 90  # retry run started 90s ago
     conn = kbc.connect()
     try:
-        t = kb.create_task(conn, title="retried", assignee="x")
+        t = kb.create_task(conn, title="retried", assignee="x", body="deliverable: none")
         lock = "lock-runclock"
         future = now + 3600
         conn.execute(
@@ -1189,7 +1202,7 @@ def test_board_card_exposes_current_run_start(client):
         run_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
         conn.execute("UPDATE tasks SET current_run_id=? WHERE id=?", (run_id, t))
         # A sibling task with no run at all: key present, null.
-        u = kb.create_task(conn, title="unclaimed", assignee="x")
+        u = kb.create_task(conn, title="unclaimed", assignee="x", body="deliverable: none")
         conn.commit()
     finally:
         conn.close()

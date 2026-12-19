@@ -54,6 +54,11 @@ from hermes_cli.kanban_db_dispatch.spawnability import (
     defer_parked_assignee,
     parked_assignee_profile,
 )
+# Facade surface (t_5fb601f5): the worker-argv topic module — the worker client's launch
+# argv (cwd-excluded sys.path, so a Hermes-checkout workspace cannot shadow the pinned
+# tree) and its restart-safe scope wrap. Both names stay re-exported here: _default_spawn
+# and the tests call/patch them on this module. Safe at import time (no cycle).
+from hermes_cli.kanban_db_dispatch.worker_argv import _restart_safe_worker_argv, _worker_argv
 # Facade surface (t_fce58510): the worker-exit-evidence topic module — how a dead worker's exit
 # code is learned (the reaped wait status, the authority's recorded result, or the trailer the
 # worker wrote to its own log) and what each code means. Its surface is re-exported here because
@@ -65,6 +70,9 @@ from hermes_cli.kanban_db_dispatch.worker_exit_evidence import (
     _exit_code_kind,
     _worker_log_exit_code,
 )
+# Facade surface (t_f93d5df2): the park-shaped bookings that live beside the exit-code table —
+# how a death a retry cannot cure is booked, and the hand-off comment it leaves on the card.
+from hermes_cli.kanban_db_dispatch.crash_parking import dead_worker_for_exit, park_uncured_failure
 # Facade surface (t_b670a34c): the review-lane gates the merged dispatch queue
 # runs per review row before claiming — dependency park (D2), unchanged-head
 # dedup (D3), ping-pong escalation (D4).
@@ -83,7 +91,8 @@ from hermes_cli.kanban_review_staleness import warn_stale_reviews
 # Crash-text grammar lives in its own module (t_d63d98a8; FILE_LINES: dispatch may only shrink).
 from hermes_cli.kanban_worker_error import WORKER_OUTPUT_SEP, error_fingerprint as _error_fingerprint
 # Review-lane fan-out (t_1f2a243c): mode resolution + auditor tick (facade pattern, no cycle).
-from hermes_cli.kanban_db_dispatch import review_fanout_lane
+from hermes_cli.kanban_db_dispatch import pr_hold, review_fanout_lane
+from hermes_cli.kanban_db_dispatch.host_pressure import _system_memory_sample
 
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import Task
@@ -200,6 +209,10 @@ class DispatchResult:
     """Memory pressure that restricted this tick: ``"critical"`` (no new
     workers), ``"elevated"`` (at most one), ``None`` (no restriction).
     Reclaim/promotion bookkeeping still ran; deferred tasks stay queued."""
+    cpu_pressure: Optional[str] = None
+    """Host CPU-load pressure that restricted this tick (t_bf3a5f0f):
+    ``"critical"`` (no new workers), ``"elevated"`` (at most one), ``None``
+    (no restriction). Same defer-not-drop semantics as ``memory_pressure``."""
     parked_review_rows: list[tuple[str, str]] = field(default_factory=list)
     """``(task_id, reason)`` review rows parked by the merged-queue gates
     (t_b670a34c): ``"upstream unshipped: <parent>"`` (D2 — the parent task is
@@ -1057,18 +1070,10 @@ def _classify_dead_worker_exit(
             {"pid": pid, "claimer": claimer, "exit_code": code},
             rate_limited=True,
         )
-    if kind == "terminal_provider":
-        # The worker classified its own provider failure as unhealable (credential
-        # revoked, model gone): every further spawn would hit the same wall, so
-        # ``_account_crashes`` trips the breaker now instead of after ``failure_limit``.
-        return _DeadWorker(
-            kind, code,
-            f"pid {pid} exited on a terminal provider error (exit {code}): the provider rejected "
-            "this profile's credential or model — fix the configuration, then unblock.",
-            "crashed",
-            {"pid": pid, "claimer": claimer, "exit_kind": kind, "exit_code": code, "terminal_provider": True},
-            terminal_provider=True,
-        )
+    # An exit a retry cannot cure (terminal provider, exhausted context) is booked in
+    # ``crash_parking``, beside the card paperwork that booking produces.
+    if (parked := dead_worker_for_exit(kind, pid, claimer, code)) is not None:
+        return parked
     if kind == "nonzero_exit":
         error_text = f"pid {pid} exited with code {code}"
     elif kind == "signaled":
@@ -1227,20 +1232,12 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
                     "protocol_violation_limit": violation_limit,
                 },
             )
-        elif dead.terminal_provider:
-            # A retry cannot heal a revoked credential or a missing model, so
-            # the whole ``failure_limit`` budget would be spent on identical
-            # failures. ``force_trip`` blocks now, sticky: ``recompute_ready``
-            # must not auto-resume it before the operator fixes the provider.
-            tripped = _record_task_failure(
-                conn, tid,
-                error=error_text,
-                outcome="crashed",
-                force_trip=True,
-                release_claim=False,
-                end_run=False,
-                event_payload_extra={"pid": pid, "claimer": claimer, "terminal_provider": True},
-            )
+        elif dead.terminal_provider or dead.compression_exhausted:
+            # Neither heals on retry: a provider wall (the whole ``failure_limit`` budget would
+            # go on identical spawns, so ``force_trip`` blocks now, sticky) or a context the
+            # compressor cannot shrink (parked with a hand-off, nothing charged). Both live in
+            # ``crash_parking`` so the booking and its paperwork cannot drift.
+            tripped = park_uncured_failure(conn, tid, pid, claimer, dead)
         elif dead.infrastructure:
             # Already excluded from the systemic census above, so ``is_systemic`` is False here by
             # construction. ``infrastructure=True`` is what keeps ``consecutive_failures`` and the
@@ -1320,7 +1317,10 @@ def detect_crashed_workers(conn: sqlite3.Connection, board: Optional[str] = None
                 board=_board,
                 **hook_fields,
             )
-    return sweep.crashed
+    # A park is not a crash: this list IS the dispatcher's per-tick crash report, and a context
+    # the compressor cannot shrink is neither a crash nor a retry the card should have spent.
+    parked = {tid for tid, _, _, dead in sweep.crash_details if dead.compression_exhausted}
+    return [tid for tid in sweep.crashed if tid not in parked]
 
 
 def _record_task_failure(
@@ -1587,18 +1587,9 @@ DERIVED_MAX_IN_PROGRESS_FLOOR = 2
 DERIVED_MAX_IN_PROGRESS_CEILING = 8
 
 
-def _system_memory_sample() -> dict:
-    """Best-effort system memory snapshot (KiB values), ``{}`` when unknown.
-
-    Local import keeps ``kanban_db`` importable without the gateway package.
-    Module-level indirection is also the test seam — conftest patches this to
-    ``{}`` so results don't depend on the CI runner's live memory.
-    """
-    try:
-        from gateway.lifecycle_ledger import sample_memory
-        return sample_memory() or {}
-    except Exception:
-        return {}
+# ``_system_memory_sample`` moved to host_pressure.py (t_bf3a5f0f FILE_LINES
+# carve; re-exported at the top so conftest/test patches on this module's
+# attribute still land — facade callers resolve it through these globals).
 
 
 def derive_default_max_in_progress(sample: Optional[Mapping[str, Any]] = None) -> Optional[int]:
@@ -1853,7 +1844,7 @@ def _dispatch_lane_task(
         if current >= per_profile_cap:
             result.skipped_per_profile_capped.append((task_id, assignee, current))
             return False
-    guard_reason = check_respawn_guard(conn, task_id, lane=lane)
+    guard_reason = pr_hold.guard_and_resolve_pr_hold(conn, task_id, lane=lane, dry_run=dry_run, board=board)
     if guard_reason is not None:
         result.respawn_guarded.append((task_id, guard_reason))
         # Event so ``hermes kanban tail`` shows why the task looks stuck.
@@ -2021,7 +2012,11 @@ def _tick_spawn_budget(
                 "limiting to at most 1 new worker this tick"
             )
             spawn_budget = 1
-    return True, spawn_budget
+    # CPU-load lane (t_bf3a5f0f): the memory guard can't see a CPU convoy —
+    # MemAvailable stays healthy while every runnable queues behind the
+    # voice path. Defer, never drop, same doctrine.
+    from hermes_cli.kanban_db_dispatch import host_pressure  # per-tick lazy import (reload doctrine, healer precedent)
+    return host_pressure.apply_cpu_pace(result, True, spawn_budget)
 
 
 def _lane_rows(conn: sqlite3.Connection, status: str) -> list[sqlite3.Row]:
@@ -2378,58 +2373,14 @@ def _retag_legacy_worker_sessions(workspaces_root_path: str) -> None:
         _kb._log.debug("kanban worker: legacy session retag skipped (%s)", exc)
 
 
-def _worker_argv(task: Task, profile_arg: str, hermes_home: Optional[str]) -> list[str]:
-    """The profile owner executes; this subprocess only waits for its receipt."""
-    import sys
-    return [sys.executable, "-m", "hermes_cli.kanban_worker_client"]
-
-
-def _restart_safe_worker_argv(task: Task, command: list[str]) -> list[str]:
-    """Wrap a systemd-hosted dispatcher's worker in the shared restart-safe scope.
-
-    Kanban workers are long-lived agentic runs that outlive the dispatcher
-    tick, so they never take cron's degraded mode under the managed gateway:
-    ``require_restart_safe_scope=True`` makes the helper raise
-    ``RestartSafeScopeUnavailable`` there (an infrastructure spawn failure the
-    dispatcher does not charge to the card). Under any other systemd unit
-    (``Type=oneshot`` dispatch timers, #113612) ``outlives_parent=True`` gets the
-    worker its own scope so the unit's cgroup teardown cannot kill it.
-    """
-    from tools.process_registry import restart_safe_gateway_child_argv
-
-    if task.current_run_id is None:
-        # Outside managed systemd this is harmless, but a managed dispatch must
-        # never mint an untraceable worker.  Check topology through the shared
-        # helper first, using a placeholder suffix that cannot be launched.
-        dispatch = restart_safe_gateway_child_argv(
-            command,
-            unit_suffix=f"kanban-{task.id}-run-missing",
-            require_restart_safe_scope=True,
-            outlives_parent=True,
-        )
-        if dispatch.mode != "in_process":
-            raise RuntimeError(
-                "cannot create restart-safe systemd scope for Kanban worker: "
-                "the claimed task has no current run id"
-            )
-        return command
-
-    return restart_safe_gateway_child_argv(
-        command,
-        unit_suffix=f"kanban-{task.id}-run-{task.current_run_id}",
-        require_restart_safe_scope=True,
-        outlives_parent=True,
-    ).argv
-
-
 def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -> Optional[int]:
     """Fire-and-forget worker client (``-m hermes_cli.kanban_worker_client``) for the claim.
 
     Returns the child's PID so the dispatcher can detect crashes before the
     claim TTL expires; completion is still observed via the worker's own
-    ``complete`` / ``block`` transitions. ``board`` pins the child's
-    ``HERMES_KANBAN_DB`` / ``HERMES_KANBAN_BOARD`` / workspaces_root to the
-    board the task was claimed from, so workers cannot see other boards.
+    ``complete`` / ``block`` transitions. ``board`` scopes the child's
+    ``HERMES_KANBAN_DB`` / ``HERMES_KANBAN_BOARD`` / workspaces_root to the claimed
+    board — scoping only; cross-board enforcement is the CLI gate (ruling t_5e200bf8).
     """
     if not task.assignee:
         raise ValueError(f"task {task.id} has no assignee")
@@ -2537,8 +2488,8 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     # The worker is `-m hermes_cli.kanban_worker_client` with no console-script bootstrap, and the scrub
     # above strips our PYTHONPATH entries, so a PYTHONPATH-launched dispatcher's child died on
     # `No module named 'hermes_cli'` (#112729). Pinned last, after every other env decision.
-    from cron.scheduler_worker_env import pin_hermes_tree_on_pythonpath
-    env = pin_hermes_tree_on_pythonpath(env, Path(project_root_str()))
+    from cron.scheduler_worker_env import finalize_worker_env
+    env = finalize_worker_env(env, Path(project_root_str()))
     # A worker spawned by a managed systemd gateway must leave the gateway's
     # cgroup before startup; otherwise restarting the service kills the worker
     # that is performing the handoff.

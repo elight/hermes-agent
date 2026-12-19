@@ -21,6 +21,7 @@ from .vocabulary import OwnerRule, admission_fingerprint
 __all__ = [
     "COMPACTED_TARGET_DETAIL",
     "METADATA_FIELDS",
+    "METADATA_OPERATIONS",
     "ApiGenerations",
     "Archive",
     "Branch",
@@ -64,6 +65,17 @@ __all__ = [
 
 #: The sidebar metadata fields and their exact value types.
 METADATA_FIELDS: Mapping[str, type] = {"title": str, "archived": bool, "hidden": bool, "pinned": bool, "unread": bool}
+
+#: The mutation operations that move only sidebar/metadata state (the names of their payloads
+#: are the :data:`METADATA_FIELDS`): the session mutations a sidebar makes. Every payload is an
+#: absolute value (this title, this flag), so two concurrent edits are last-write-wins by nature
+#: and the operations carry no lost-update hazard. They are the operations :meth:`
+#: SessionRuntimeRepository.mutate` exempts from the revision fence: a live session's worker
+#: receipts bump ``runtime_revision`` continuously, so a pin fenced on a revision read seconds
+#: earlier would otherwise die ``revision_conflict`` as a coin flip (card t_4b7c3a01). Their
+#: idempotency is the exact-retry receipt, the receipt digest still covers the client's
+#: ``expected_revision``, and a metadata commit still bumps the revision every other fence reads.
+METADATA_OPERATIONS: frozenset[str] = frozenset({"rename", "archive", "sidebar"})
 
 #: The rewind refusal's ``detail`` for a target compaction summarized; clients match the ``compacted:`` prefix.
 COMPACTED_TARGET_DETAIL = "compacted: target user message was summarized when the session was compressed"
@@ -541,7 +553,7 @@ class SessionRuntimeRepository(Protocol):
     def mutate(self, epoch: int, *, principal_id: str, session_id: str, request_id: str, expected_revision: int, command: MutationCommand, expected_generation: int | None = None, live_guard: GateRefusal | None = None, history: HistoryWrite | None = None, prepared: PreparedMutation | None = None, media_root: str | None = None, owner: OwnerRule | None) -> MutationOutcome:
         """Commit one closed mutation and its retry receipt.
 
-        Before the write: identity texts, ``expected_revision``, the command (``parse_mutation`` of its payload), ``expected_generation`` (required for delete, rewind, reset, branch, model and compress), all ``invalid_params``. In the write: epoch; the receipt (another digest ``admission_conflict``; an exact retry returns it, ``replayed``); the session (``not_found``, except an import); revision (``revision_conflict``); generation (``stale_generation``); ``live_guard``; ``history``; the operation; every affected row's revision bumps; the receipt is stored. ``gone`` names the deleted ids, or the archived ones on a first archive. ``media_root`` is read only by ``Delete``: the folder whose hosted documents the retirement of the deleted sessions' admissions records, as ``SessionRepository.delete`` takes it; it is in no command's payload, so it never enters the receipt digest. ``owner`` is the owner rule ``history`` and the ``Delete`` walk read stored owners by (as ``SessionBindingRepository.authorize_history`` takes it); it is in no payload either.
+        Before the write: identity texts, ``expected_revision``, the command (``parse_mutation`` of its payload), ``expected_generation`` (required for delete, rewind, reset, branch, model and compress), all ``invalid_params``. In the write: epoch; the receipt (another digest ``admission_conflict``; an exact retry returns it, ``replayed``); the session (``not_found``, except an import); revision (``revision_conflict``; the :data:`METADATA_OPERATIONS` edits skip only this fence, keeping the epoch, replay and receipt); generation (``stale_generation``); ``live_guard``; ``history``; the operation; every affected row's revision bumps; the receipt is stored. ``gone`` names the deleted ids, or the archived ones on a first archive. ``media_root`` is read only by ``Delete``: the folder whose hosted documents the retirement of the deleted sessions' admissions records, as ``SessionRepository.delete`` takes it; it is in no command's payload, so it never enters the receipt digest. ``owner`` is the owner rule ``history`` and the ``Delete`` walk read stored owners by (as ``SessionBindingRepository.authorize_history`` takes it); it is in no payload either.
         """
         ...
 

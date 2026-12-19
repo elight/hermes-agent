@@ -58,16 +58,25 @@ def test_a_name_held_by_an_ended_ancestor_moves_to_the_tip(backend, scope_a):
     assert store.sessions.get("chat-2").title == "Tip name"
 
 
-def test_a_tip_rename_makes_an_older_copy_of_any_segment_stale(backend, scope_a):
+def test_a_tip_rename_commits_over_an_older_copy_and_still_advances_it(backend, scope_a):
     store = backend.open(scope_a)
     epoch = _compressed(store)
     stale = store.sessions.get("chat").runtime_revision
     _rename(store, epoch, "chat-2", "B name", "b1")
-    # CONTRACT: a committed rename advances every segment's revision, so a rename through an older copy of the ended segment refuses.
+    # CONTRACT (card t_4b7c3a01): a rename is an absolute-value edit — through an older copy of
+    # the ended segment it COMMITS (the sidebar family is exempt from the revision fence) and the
+    # title lands on the live tip as always.
+    assert _rename(store, epoch, "chat", "A name", "a1", expected_revision=stale)["title"] == "A name"
+    assert store.sessions.get("chat-2").title == "A name"
+    # CONTRACT: the committed rename still advances every segment's revision, so a NON-metadata
+    # edit built on that older copy refuses exactly as before.
+    tip = store.sessions.get("chat-2")
+    assert tip.runtime_revision > stale
     with pytest.raises(FenceStale) as refused:
-        _rename(store, epoch, "chat", "A name", "a1", expected_revision=stale)
+        store.runtime.mutate(epoch, principal_id=PRINCIPAL, session_id="chat-2", request_id="m1",
+                             expected_revision=stale, expected_generation=tip.runtime_generation,
+                             command=rt.ModelPick("other-model"), owner=None)
     assert refused.value.kind is StaleFenceKind.REVISION_CONFLICT
-    assert store.sessions.get("chat-2").title == "B name"
 
 
 def test_clearing_through_an_ended_segment_clears_the_listed_name(backend, scope_a):

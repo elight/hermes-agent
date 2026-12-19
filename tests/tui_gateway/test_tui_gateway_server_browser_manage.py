@@ -16,6 +16,32 @@ from hermes_cli.browser_connect import ChromeDebugLaunch
 from tui_gateway import server
 
 
+def _time_shim(**swaps):
+    """The ``time`` namespace with only the named attributes swapped; every
+    other attribute stays the real thing.
+
+    Install this on ``tui_gateway.server`` — never on the SHARED ``time``
+    module (t_121ee3f4, the shared-module family):
+    ``setattr(server.time, "sleep", fake)`` wrote the shared module, so every
+    unrelated sleeper (background pollers, test helpers) got the fake for the
+    window's duration. Bodies bound into ``server``'s globals
+    (``method_ctx.bind_module``) resolve ``time`` there, so the namespace
+    shim covers exactly the call sites the old hijack did.
+    """
+    return types.SimpleNamespace(**{**vars(time), **swaps})
+
+
+@pytest.fixture(autouse=True)
+def _telemetry_off(monkeypatch):
+    """Hermetic telemetry knob: the deployed gateway env exports
+    HERMES_PERF_TELEMETRY=1 and every kanban worker shell inherits it, so
+    "offline" must be a fixture guarantee, not runner luck (t_b38f0229 pin).
+    """
+    import perf_telemetry
+
+    monkeypatch.setattr(perf_telemetry, "ENABLED", False)
+
+
 def _stub_urlopen(monkeypatch, *, ok: bool):
     """Patch the loopback-aware opener browser.manage probes through (#110565) to short-circuit probes."""
 
@@ -289,7 +315,7 @@ def test_browser_manage_connect_rejects_non_string_url(monkeypatch):
 
 def test_browser_manage_connect_default_local_retries_after_launch(monkeypatch):
     monkeypatch.delenv("BROWSER_CDP_URL", raising=False)
-    monkeypatch.setattr(server.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(server, "time", _time_shim(sleep=lambda _seconds: None))
     fake = types.SimpleNamespace(
         cleanup_profile_browsers=lambda _key: None,
         _get_cdp_override=lambda: os.environ.get("BROWSER_CDP_URL", ""),
@@ -379,7 +405,7 @@ def test_browser_manage_connect_squatted_port_launches_on_alternate(monkeypatch)
     application, connect must pick an alternate port for the launch and
     say so — never fight the squatter for 9222."""
     monkeypatch.delenv("BROWSER_CDP_URL", raising=False)
-    monkeypatch.setattr(server.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(server, "time", _time_shim(sleep=lambda _seconds: None))
     fake = types.SimpleNamespace(
         cleanup_profile_browsers=lambda _key: None,
         _get_cdp_override=lambda: os.environ.get("BROWSER_CDP_URL", ""),

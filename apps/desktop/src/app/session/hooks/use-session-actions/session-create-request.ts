@@ -1,3 +1,4 @@
+import { randomUuid } from '@hermes/shared'
 import { requestGatewayForAgent } from '@/store/gateway'
 import {
   $activeGatewayProfile,
@@ -25,10 +26,12 @@ type RequestGateway = <T>(method: string, params?: Record<string, unknown>) => P
  *  updates from main (#128971). Each field below is safe to drop for them:
  *  - `cwd_explicit` (#122899): those backends always honoured the client `cwd`.
  *  - `service_tier` (Ultrafast): `fast` still rides, so they get Priority.
+ *  - `idempotency_key` (#65410): the retried create mints a fresh draft there,
+ *    the pre-dedupe behaviour; the one-drop resend keeps the create working.
  *  Matched on the stable prefix, not `isOutOfSyncRpcParams`: v0.21.3 already
  *  rejects but predates the "out of sync" suffix.
  *  Delete a field once no supported backend predates it. */
-const DROPPABLE_CREATE_FIELDS = ['cwd_explicit', 'service_tier'] as const
+const DROPPABLE_CREATE_FIELDS = ['cwd_explicit', 'service_tier', 'idempotency_key'] as const
 
 function rejectedField(params: Record<string, unknown>, error: unknown): string | undefined {
   const message = error instanceof Error ? error.message : String(error)
@@ -57,6 +60,17 @@ export async function createGatewaySession(
         )
       : requestGateway<SessionCreateResponse>('session.create', requestParams)
 
+  // The create identity a retried send must carry verbatim: the caller-driven intent
+  // (`request_id`, retained across retries by the New-chat action / the canonical
+  // `creates` map) doubles as the LEGACY dial's `idempotency_key`. A caller with no
+  // such intent gets one for its own invocation, so the wire never mints a create
+  // with no key at all — a lost response then re-sends the SAME logical create and
+  // the owner returns the original draft instead of a duplicate (#65410).
+  const createKey = typeof params.request_id === 'string' && params.request_id ? params.request_id : randomUuid()
+  const prepared = typeof params.idempotency_key === 'string' && params.idempotency_key
+    ? params
+    : { ...params, idempotency_key: createKey }
+
   // One resend per dropped field: a backend predating both rejects them one at a time.
   const create = async (requestParams: Record<string, unknown>): Promise<SessionCreateResponse> => {
     try {
@@ -74,7 +88,7 @@ export async function createGatewaySession(
     }
   }
 
-  return create(params)
+  return create(prepared)
 }
 
 // `session.create` params from the current profile + sticky-UI model/effort/fast,

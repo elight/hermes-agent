@@ -62,6 +62,20 @@ def _pm_environment_owner(venv: Path) -> Path | None:
     return owner
 
 
+def retarget_to_owning_install_if_admitted(project_root: Path) -> None:
+    """Retarget only while the distribution contract admits this updater.
+
+    The contract outranks the venv-repair retarget: a sealed or image-managed
+    payload must never spawn the owning install's updater (it is not that
+    install's update to run — ``tests/hermes_cli/test_commit_build_cli.py``),
+    so the repair retarget runs only when ``evaluate_update_admission`` is silent.
+    """
+    from hermes_cli.update_contract import evaluate_update_admission
+
+    if evaluate_update_admission(project_root) is None:
+        retarget_to_owning_install(project_root)
+
+
 def retarget_to_owning_install(project_root: Path) -> None:
     """Re-run this command with the owning install's code; returns only when nothing is redirected."""
     owner = owning_install_root(project_root)

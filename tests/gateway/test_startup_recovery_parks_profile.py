@@ -90,7 +90,7 @@ def test_a_secondary_whose_retirement_times_out_keeps_its_lock_but_is_never_star
         tmp_path, monkeypatch, failing=tmp_path / "profiles" / "beta")
     beta = runner.session_authorities.for_home(homes["beta"])
 
-    async def writer_outlives_stop(authority, timeout):
+    async def writer_outlives_stop(authority, timeout, reason=None):
         raise TimeoutError("Profile workers did not stop; ownership retained")
 
     monkeypatch.setattr("gateway.session_runtime_workers.join_authority_work", writer_outlives_stop)

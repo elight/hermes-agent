@@ -226,9 +226,63 @@ def _cron_store_scope(home: Path):
         reset_hermes_home_override(token)
 
 
+# t_e6386ba6 (card 8989): /api/cron/jobs polls ~6.5 times/min across EVERY installed
+# profile, and the dashboard's per-item lookups (_job_owner_profile /
+# _find_cron_job_profile) list profiles the same way. Every poll re-read every store
+# measured 718 ms pure compute per sweep on the deployed head (19 profiles / 120 jobs
+# / 387 KB of jobs.json), 3.0 s mean / 9.2 s p95 in service behind the gateway GIL.
+# List reads now fold onto the shared bounded-staleness cache
+# (tui_gateway.session_list_cache.CRON_JOBS — the t_990f9134 fold pattern): one
+# per-profile slice, freshness-gated on the cron/jobs.json file signature (small
+# store rewritten only on change — a settled matching signature is proof nothing
+# moved); a SETTLED out-of-band write (ticker fire, CLI, worker tool) is visible the
+# next poll; the mutation set below busts the owning slice, making the dashboard's
+# own writes read-after-write immediate; the TTL (HERMES_SESSION_LIST_CACHE_TTL_S,
+# <=0 kills the cache) is a bounded backstop, never the freshness design. The ticker
+# heartbeat age is re-read on EVERY poll — wall-clock values are never cache-served
+# (the dashboard reads ticker liveness from that field).
+_CRON_LIST_BUSTING_FUNCS = frozenset({
+    "create_job", "update_job", "pause_job", "resume_job", "remove_job",
+    "cancel_job_run",              # writes the cancellation into the run history the list projects
+    "note_fire_forward_failure",   # stamps last_fire_error onto the job record
+})
+
+
+def _cron_list_jobs_slice(home: Path, include_disabled: bool) -> list:
+    """The profile's raw job records, served while the jobs.json signature has not
+    moved; busted by ``_CRON_LIST_BUSTING_FUNCS``; a settled change recomputes
+    synchronously. A profile with no jobs.json has NO signature and is never cached
+    (asymmetric-None doctrine): its first write is seen on the very next poll."""
+    from tui_gateway.session_list_cache import CRON_JOBS, file_signature
+
+    jobs_file = home / "cron" / "jobs.json"
+
+    def _compute():
+        with _cron_store_scope(home) as cron_jobs:
+            return cron_jobs.list_jobs(include_disabled)
+
+    return CRON_JOBS.get_or_compute(
+        (str(home), "cron-list", bool(include_disabled)),
+        file_signature(jobs_file), _compute,
+        signature_fn=lambda: file_signature(jobs_file))
+
+
+def _cron_heartbeat_age(home: Path) -> Optional[float]:
+    """Seconds since this profile's ticker last iterated. Cheap marker read,
+    deliberately OUTSIDE the cached slice: a cached age would fake ticker liveness
+    (or staleness) for however long it served."""
+    with _cron_store_scope(home) as cron_jobs:
+        return cron_jobs.get_ticker_heartbeat_age()
+
+
 def _call_cron_for_profile(target_profile: Optional[str], func_name: str, *args, **kwargs):
     """Run a cron.jobs helper against the selected profile's cron directory."""
     profile_name, home = _cron_profile_home(target_profile)
+    if func_name == "list_jobs":
+        include_disabled = bool(args[0]) if args else bool(kwargs.get("include_disabled", False))
+        jobs = _cron_list_jobs_slice(home, include_disabled)
+        heartbeat_age = _cron_heartbeat_age(home)
+        return [_annotate_cron_job(j, profile_name, home, heartbeat_age) for j in jobs]
     with _cron_store_scope(home) as cron_jobs:
         if func_name == "create_job":
             from cron.scheduler import create_job_with_scheduler_registration
@@ -236,6 +290,15 @@ def _call_cron_for_profile(target_profile: Optional[str], func_name: str, *args,
         else:
             result = getattr(cron_jobs, func_name)(*args, **kwargs)
         heartbeat_age = cron_jobs.get_ticker_heartbeat_age()
+    if result and func_name in _CRON_LIST_BUSTING_FUNCS:
+        # A write THIS process committed must show on the next poll. A failed bust
+        # must never fail the mutation that succeeded behind it: the settled-signature
+        # gate catches the drift on the following poll regardless.
+        try:
+            from tui_gateway.session_list_cache import bust_profile_cron_jobs
+            bust_profile_cron_jobs(home)
+        except Exception:  # health: allow BLE001 -- bust is best-effort; the signature gate is the backstop
+            _log.warning("cron list-cache bust failed for home %s", home, exc_info=True)
     if isinstance(result, list):
         return [_annotate_cron_job(j, profile_name, home, heartbeat_age) for j in result]
     if isinstance(result, dict):

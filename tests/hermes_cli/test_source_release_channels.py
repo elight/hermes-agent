@@ -52,6 +52,9 @@ def releases(tmp_path, monkeypatch, request):
     monkeypatch.setattr(main, "PROJECT_ROOT", checkout)
     monkeypatch.setenv("HERMES_INSTALL_ROOT", str(checkout))
     monkeypatch.delenv("HERMES_MANAGED", raising=False)
+    # The fixture root is not this interpreter's owning install; the venv-repair
+    # retarget would re-exec pytest's argv onto the real CLI (t_8723b1b9).
+    monkeypatch.setattr("hermes_cli.update_owning_install.retarget_to_owning_install", lambda _root: None)
 
     responses = {}
     requests = []
