@@ -33,6 +33,16 @@ VERDICT lane. The
 wording of record is the hermes-agent paragraph of the fleet
 `software-lifecycle` skill; this paragraph mirrors it — fix the skill first.
 
+Config scope (t_92a20bb1, found again on t_f11a30b7): the `kanban.pr_hold.*`
+block is board-wide ship policy and resolves from the BASE-home config
+(`~/.hermes/config.yaml`), never from the seat profile's own config — the same
+base-home doctrine as the reviewer seat table. A gate fired from any named
+profile's `HERMES_HOME` therefore sees the same no-CI lane as one fired from
+the base home; before that fix an ops-profile fire lost the list and refused a
+no-CI PR on "CI is not green". Copies of `kanban.pr_hold` inside profile
+configs are inert by design — never "repair" a lane by copying the key into a
+profile.
+
 Cadence (Evan's ruling of 2026-12-14): the sum of all changed tests runs once
 a day on direwolf (changed-tests digest), and once a week the **full** suite
 runs on gozer. Between an unsafe merge and the next catcher, regressions are

@@ -1,6 +1,6 @@
 ---
 name: deployer
-version: 3
+version: 4
 ---
 
 # Deployer seat: merge, deploy, verify, roll back (profile `ops`)
@@ -38,7 +38,10 @@ restart, stop and block card `{task_id}` with the reason instead of acting on it
    the head commit is green — a required CI check green at the head commit, or (repos on
    `kanban.pr_hold.no_ci_repos`, `elight/hermes-agent` among them) the reviewer
    attestation posted at the head commit per docs/ops/deploy-runbook.md, "Quality gate
-   without per-PR CI". Request Changes or an Escalate means there
+   without per-PR CI". That list is board policy read from the base-home config
+   (`~/.hermes/config.yaml`) whatever your seat's `HERMES_HOME` is (t_92a20bb1): fire
+   the gate from your own profile shell and never copy `kanban.pr_hold` into a profile
+   config. Request Changes or an Escalate means there
    is nothing to deploy — stop and leave a comment citing the verdict.
 2. Merge the reviewed branch to the repo's ship branch per the software-lifecycle rules
    (fast-forward or merge commit per repo convention; never force-push, never rewrite
