@@ -1,4 +1,4 @@
-"""v35 re-binds a continued subagent's ``_delegate_from`` to the row's own parent.
+"""v36 (fork renumber of upstream v35) re-binds a continued subagent's ``_delegate_from`` to the row's own parent.
 
 Before the fix a continue stamped the session of whichever owner ran it over the child's marker
 (#162922): the delegator's newer segment once it had rotated by compression, or an ancestor further up.
@@ -114,7 +114,7 @@ def test_v35_gives_every_continued_subagent_its_own_marker_and_lease_back(tmp_pa
         history = _History(old, random.Random(seed))
         history.play(150)
         before, keys_before = _configs(old), _lease_keys(old)
-        old._conn.execute("UPDATE schema_version SET version = 34")
+        old._conn.execute("UPDATE schema_version SET version = 35")  # fork v35 == upstream v35 state (post-adopt, pre-re-bind)
         old._conn.commit()
         old.close()
 
