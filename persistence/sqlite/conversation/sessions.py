@@ -20,7 +20,8 @@ from persistence.conversation.sessions import (
     RecentSessionEntry, ReplaceSessionConfig, RosterSession, RosterSessions, RosterWorker, RuntimeLock,
     SessionCountQuery, SessionCwdUsage, SessionEdge, SessionExists, SessionFacetEntry, SessionLifecycleStatus,
     SessionLineageKind, SessionListEntry, SessionListRow, SessionOrder, SessionQuery, SessionRecencyEntry,
-    SessionRecord, SessionWindow, SkillScaffoldedSession, TitleConflict, TitleSource, is_corrupt_model_config,
+    SessionRecord, SessionWindow, SkillScaffoldedSession, TitleConflict, TitleSource,
+    parse_model_config_and_corruption,
 )
 from session_rules import onboarding_flow
 from session_rules.legacy_local import same_owner
@@ -44,7 +45,7 @@ from ._store.prompt_refresh import count_sessions_with_stored_prompt, prompt_ref
 from ._store.search import search_sessions_by_id
 from ._store.sql_common import _sql_session_last_active
 from ._store.sessions import (
-    INTERNAL_LISTING_SOURCES, _own_profile_name, _parse_model_config,
+    INTERNAL_LISTING_SOURCES, _own_profile_name,
     backfill_acp_session_cwd, backfill_null_session_profiles, backfill_repo_roots,
     clear_session_activity_labels, count_empty_sessions, create_session, declared_scope_identity, delete_empty_sessions,
     delete_session, delete_session_if_empty, delete_sessions, discard_unadmitted_session, end_session, get_session,
@@ -139,7 +140,7 @@ def _listed(values: Optional[Sequence[str]]) -> Optional[list[str]]:
 def session_record(row: Mapping[str, Any]) -> SessionRecord:
     """The record of one legacy session dict (``get_session`` and the listing rows; a compact row lacks the prompt
     columns)."""
-    config = _parse_model_config(row.get("model_config"))
+    config, model_config_corrupt = parse_model_config_and_corruption(row.get("model_config"))
     kind, origin_id = SessionLineageKind.NONE, None
     for key, marker_kind in _MARKERS:
         if _stripped(config.get(key)):
@@ -219,7 +220,7 @@ def session_record(row: Mapping[str, Any]) -> SessionRecord:
         runtime_revision=int(row.get("runtime_revision") or 0),
         runtime_generation=int(row.get("runtime_generation") or 0),
         lineage_origin_id=origin_id,
-        model_config_corrupt=is_corrupt_model_config(row.get("model_config")),
+        model_config_corrupt=model_config_corrupt,
         model_config_json=row.get("model_config"),
         origin_json=row.get("origin_json"),
         tool_names=row.get("tool_names"),
