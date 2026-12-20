@@ -1005,7 +1005,25 @@ t_42bcc3a6).
   and a drift repair the fork's own parity pin caught: upstream added
   `sessions.project_id` to `SESSION_PROJECTION_FIELDS`, so the fork's
   projection-epoch UPDATE trigger and the parity test's `_SENTINEL` grew the
-  column (drift the DDL comment itself warns is pinned by test).
+  column (drift the DDL comment itself warns is pinned by test). A third commit
+  carries the disposition of the seven cut-new test collisions the base-vs-head
+  solo matrix surfaced (0 unaddressed merge regressions otherwise): upstream
+  #154335's launcher-name fix had been orphaned by the automerge (it patched the
+  inline `_gateway_command_subcommand` that the step-1 split had already moved),
+  so it was ported into `gateway/status_inline_source.py` and the seam
+  parameterized (`launcher_names=` passed at the `gateway/status.py` call sites,
+  the patch site upstream's new tests monkeypatch); the t_bfb4e0b8 split-count
+  pin got a band (+constant for upstream's structured-scan replacement of the
+  7-regex bootstrap matcher); `tests/conftest.py`'s scratch-lane fixture falls
+  back to the native temp root where `scripts/` is not importable (the pooled
+  runner's isolated reprojection E2E); the pooled-runner E2E copy list grew
+  `suite_scratch.py`; the cursor-paging SQL-trace test moved from the
+  `sqlite3.connect` seam to a per-checkout wrap of the holder's `_read_ctx`
+  (the holder pools a connection per checkout); and three upstream CI tests
+  that police the house-deleted Actions tree were disposed per the KEEP-DELETED
+  law — `test_check_ci_budgets.py` and `test_docs_site_checks_workflow.py`
+  deleted, `test_required_results.py`'s gate-job pin guarded with a
+  house-deleted skip.
 
 ## How drop candidates were determined
 

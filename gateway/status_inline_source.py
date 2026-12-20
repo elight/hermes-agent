@@ -12,6 +12,8 @@ import shlex
 from collections.abc import Sequence
 from functools import lru_cache
 
+from pm.environments import cli_launcher_names
+
 
 def inline_source_flag_index(tokens: Sequence[str]) -> int | None:
     """Index of the ``-c`` token when *tokens* is an interpreter running INLINE SOURCE, else None.
@@ -190,17 +192,25 @@ def _inline_bootstrap_argv_cached(tokens: tuple[str, ...]) -> tuple[str, ...] | 
 
 
 @lru_cache(maxsize=512)
-def _gateway_command_subcommand(command: str | None) -> str | None:
+def _gateway_command_subcommand(command: str | None, *, launcher_names: frozenset[str] | None = None) -> str | None:
     """Hermes gateway lifecycle subcommand from a command line, or None. No loose substring matches
     (``"gateway" in cmdline`` also matched ``gateway status`` / ``python -m tui_gateway``): needs a
     Hermes entrypoint plus the ``gateway`` subcommand, or a gateway-dedicated entrypoint. Tokenizes
     quote-aware (Windows paths with spaces); ``--profile``/``-p`` selectors are stripped anywhere in
     argv since ``_apply_profile_override`` removes them before argparse.
 
+    Launcher names (#154335): a Microsoft Store install's sign-in launcher runs the payload under THIS
+    install's own channel name (``hermes-<channel>``), so the entrypoint test matches this install's
+    launcher names, not a hardcoded ``hermes``. ``gateway.status`` passes ``pm.environments``'
+    ``cli_launcher_names()`` at each call — the seam tests patch; the default resolves it internally
+    for direct callers.
+
     Cached per distinct command line (t_bfb4e0b8): every /proc record in every liveness walk re-ran
     this on repeat polls, and a store-launcher bootstrap line pays 10.5 ms of inline-bootstrap
-    re-resolution per token span. Pure over its argument, so the command line is the whole key;
-    callers pass case-preserved argv and the key stays the raw string (this lowercases internally).
+    re-resolution per token span. Pure over its arguments, so the command line plus launcher names are
+    the whole key; callers pass case-preserved argv and the key stays the raw string (this lowercases
+    internally). A default-names call caches under ``None`` like upstream's per-command cache did;
+    ``cli_launcher_names()`` changes require the caller-visible path or a cache clear.
 
     Lives beside the inline-source helpers it drives; ``gateway.status`` re-exports it unchanged."""
     if not command:
@@ -247,9 +257,8 @@ def _gateway_command_subcommand(command: str | None) -> str | None:
     if any(b in ("hermes-gateway", "hermes-gateway.exe") for b in basenames):
         return "run"
     joined = " ".join(tokens)
-    if "hermes_cli.main" not in joined and "hermes_cli/main.py" not in joined and not any(
-        b in ("hermes", "hermes.exe") for b in basenames
-    ):
+    if ("hermes_cli.main" not in joined and "hermes_cli/main.py" not in joined
+            and (launcher_names if launcher_names is not None else cli_launcher_names()).isdisjoint(basenames)):
         return None
     # Drop --profile X / -p X / --profile=X / -p=X (consumes a VALUE of "gateway" too).
     filtered = [t for i, t in enumerate(tokens) if t not in ("--profile", "-p")

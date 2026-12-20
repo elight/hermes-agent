@@ -556,7 +556,7 @@ def gateway_spawn_intent_subcommand(command: str | None) -> str | None:
     Still no substring matching: the wrapper is peeled token-wise and each remaining suffix is
     handed to the same canonical matcher.
     """
-    direct = _gateway_command_subcommand(command)
+    direct = _gateway_command_subcommand(command, launcher_names=cli_launcher_names())
     if direct is not None or not command:
         return direct
     try:
@@ -571,7 +571,7 @@ def gateway_spawn_intent_subcommand(command: str | None) -> str | None:
     # the embedded argv starts at an unknown offset (the watcher prefixes it with the old PID).
     start = flag_index + 2
     for i in range(start, len(cased_tokens)):
-        nested = _gateway_command_subcommand(" ".join(raw_tokens[i:]))
+        nested = _gateway_command_subcommand(" ".join(raw_tokens[i:]), launcher_names=cli_launcher_names())
         if nested is not None:
             return nested
     return None
@@ -579,14 +579,14 @@ def gateway_spawn_intent_subcommand(command: str | None) -> str | None:
 
 def looks_like_gateway_command_line(command: str | None) -> bool:
     """True only for a real ``gateway run`` process command line."""
-    return _gateway_command_subcommand(command) == "run"
+    return _gateway_command_subcommand(command, launcher_names=cli_launcher_names()) == "run"
 
 
 def looks_like_gateway_runtime_command_line(command: str | None) -> bool:
     """True for command lines that can host the runtime (``run`` or ``restart``: without a service
     manager the manual restart fallback runs ``run_gateway()`` in-process). For validating
     Hermes-owned records / cleanup scans only; ``looks_like_gateway_command_line`` stays strict."""
-    return _gateway_command_subcommand(command) in {"run", "restart"}
+    return _gateway_command_subcommand(command, launcher_names=cli_launcher_names()) in {"run", "restart"}
 
 
 def _looks_like_gateway_process(pid: int) -> bool:

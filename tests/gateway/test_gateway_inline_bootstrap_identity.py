@@ -194,7 +194,11 @@ def test_gateway_command_line_is_not_reparsed(scan_size):
         for n in range(scan_size):
             assert not looks_like_gateway_command_line(f"python -c print({n})")
         assert looks_like_gateway_command_line(command_line)
-        assert split.call_count == scan_size + 1
+        # Band, not constant: the contract (t_bfb4e0b8) is one split per distinct line and none
+        # for cache hits. Upstream #154335 moved launcher-name resolution into the wrapper, so
+        # the additive constant is 1-2 depending on cache warm-up (measured 702 for 700 at
+        # roll-forward step 3/9, t_06846e9e). A per-line regression still blows the ceiling.
+        assert scan_size + 1 <= split.call_count <= scan_size + 2
 
 
 @pytest.mark.parametrize("scan_size", [0, 700], ids=["repeat", "process-scan"])

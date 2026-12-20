@@ -1335,7 +1335,14 @@ def _pytest_scratch_temp_root(native: Path) -> Path:
     helped drive hermes-vm to ENOSPC). Dead suite scratch is swept on the way in: this
     lane's ``r-*``/``b-*`` prefixes at the same bounds the runner uses, plus migration
     sweeps of the legacy pre-per-uid disk root. Foreign directories are never visible."""
-    from scripts import suite_scratch
+    try:
+        from scripts import suite_scratch
+    except ImportError:
+        # A reprojected self-contained runner tree (tests/scripts/test_run_tests_pooled.py's
+        # pooled-runner E2E runs pytest inside a tmp tree with no scripts/ package) has no
+        # repo-owned scratch to prune; the scratch lane is a repo optimization, so fall back
+        # to the native temp root there.
+        return native
 
     root = suite_scratch.scratch_root()
     suite_scratch.gc_suite_scratch([root], 2.0, idle_session_hours=24.0)

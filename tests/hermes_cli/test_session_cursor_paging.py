@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from datetime import UTC, datetime
 from pathlib import Path
@@ -274,14 +275,23 @@ def test_cursor_paging_uses_indexed_seek_on_display_order(cursor_client, monkeyp
     assert cursor
 
     traced: list[str] = []
-    orig_connect = sqlite3.connect
+    # Fork seam: the sqlite holder hands out a pooled connection PER READ CHECKOUT, so neither
+    # patching sqlite3.connect nor attaching to one checked-out connection observes this
+    # request's statements (upstream's seam predates the holder pool). Wrap the holder class's
+    # read-checkout method: every checkout the request makes gets the trace callback.
+    _holder_cls = type(raw_holder(db))
+    _orig_read_ctx = _holder_cls._read_ctx
 
-    def _traced_connect(*args, **kwargs):
-        conn = orig_connect(*args, **kwargs)
-        conn.set_trace_callback(traced.append)
-        return conn
+    @contextlib.contextmanager
+    def _traced_read_ctx(self, *args, **kwargs):
+        with _orig_read_ctx(self, *args, **kwargs) as conn:
+            conn.set_trace_callback(traced.append)
+            try:
+                yield conn
+            finally:
+                conn.set_trace_callback(None)
 
-    monkeypatch.setattr(sqlite3, "connect", _traced_connect)
+    monkeypatch.setattr(_holder_cls, "_read_ctx", _traced_read_ctx)
     resp = client.get(
         f"/api/sessions/cursor-sess/messages?limit=10&order=latest&include_compacted=true&before_cursor={cursor}"
     )

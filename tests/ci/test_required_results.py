@@ -333,6 +333,11 @@ def test_gate_scripts_run_from_the_gate_jobs_sparse_checkout(tmp_path):
     required check red on every PR, and the report steps' failure would pass silently."""
     yaml = pytest.importorskip("hermes_yaml")
     root = SCRIPT.parents[2]
+    if not (root / ".github" / "workflows").is_dir():
+        # Fork: the GitHub Actions tree is house-deleted (aced3394535, Evan's 2026-12-14
+        # ruling); the upstream gate-job's sparse-checkout list does not exist here. The
+        # fork's gate contract is docs/ops/deploy-runbook.md (deploy_gate).
+        pytest.skip("GitHub Actions is house-deleted on this fork")
     gate = yaml.safe_load((root / ".github/workflows/ci.yaml").read_text(encoding="utf-8"))["jobs"]["all-checks-pass"]
     sparse = next(s["with"]["sparse-checkout"] for s in gate["steps"] if "sparse-checkout" in s.get("with", {}))
     for rel in sparse.split():
