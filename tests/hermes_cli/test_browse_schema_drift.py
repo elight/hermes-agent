@@ -27,7 +27,6 @@ from tests.fixtures.storage_holder import (
     schema_version,
 )
 from tests.fixtures.storage_schema import drop_sessions_column
-from tests.fixtures.storage_holder import omit_session_list_revision
 from tests.fixtures.storage_seed import seed_messages, seed_session
 
 _ADDED_TABLES = ("runtime_epoch", "session_admissions", "worker_executions", "worker_receipts")

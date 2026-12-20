@@ -306,7 +306,7 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
     # 4 h on a protected AGENTS.md write). The CLI branch below carried this rule first; the
     # gateway branch obeys it too. An api_server turn with a registered bridge is the one
     # no-human-predicate shape that CAN answer (POST /v1/runs/{id}/approval) — keep waiting there.
-    from approval.context import no_human_answer_reason
+    from approval.context import no_human_answer_reason  # health: allow PLC0415 -- lazy placement verbatim from base tools/approval_context.py:329; this fold only renamed the module path for the approval/ package split (same doctrine as browser_vault_tool.py:434: config-loading module stays off the tool module's import path)
     if no_human_answer_reason(has_notify=notify_cb is not None):
         return blocked.format(why=_NO_HUMAN)
 
