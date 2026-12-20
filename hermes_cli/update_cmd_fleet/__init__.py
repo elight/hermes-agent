@@ -26,6 +26,7 @@ from hermes_cli.update_cmd_common import _best_effort
 from hermes_cli.update_host_obligation import PROFILE_MARKER_NAME
 from hermes_cli.update_inventory import _gateway_service_matches_profile
 from hermes_cli.update_cmd_fleet.marker_obsolete import _marker_only_restart_obsolete
+from hermes_cli.update_cmd_fleet.gateway_probe import _idle_on_demand_gateways, _process_start_times
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("hermes_cli.update_cmd")
@@ -1623,33 +1624,6 @@ class _GatewayRestartOutcome:
                 killed_pids=sorted(self.killed_pids), failed_units=self.failed_or_stale_units,
                 incomplete=self.incomplete, **extra,
             )
-
-
-def _idle_on_demand_gateways(pids) -> set:
-    """Those of *pids* that run ``gateway run --idle-exit`` (started on demand by a chat window or a relaying
-    dashboard) and whose own runtime record shows no work now. Anything not proven (no flag, an unreadable
-    command line, no record of this process, an agent or drain work in it) is left out, so it keeps the
-    treatment every other gateway gets."""
-    from gateway.status import parse_active_agents, read_runtime_status
-    from hermes_cli.gateway import _capture_gateway_argv
-    from hermes_cli.update_fleet_scope import gateway_pid_home
-    idle = set()
-    for pid in pids or ():
-        with suppress(Exception):
-            if "--idle-exit" not in (_capture_gateway_argv(pid) or ()):
-                continue
-            home = gateway_pid_home(pid)
-            record = read_runtime_status(Path(home) / "gateway_state.json") if home else None
-            if (record and record.get("pid") == pid and not parse_active_agents(record.get("active_agents"))
-                    and not record.get("active_work")):
-                idle.add(pid)
-    return idle
-
-
-def _process_start_times(pids) -> dict:
-    """``{pid: start time}`` for *pids*; None where it cannot be read."""
-    from gateway.status import get_process_start_time
-    return {pid: get_process_start_time(pid) for pid in pids or ()}
 
 
 def _restart_manual_gateways(out: _GatewayRestartOutcome, _drain_budget) -> None:

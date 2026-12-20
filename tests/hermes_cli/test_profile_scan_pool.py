@@ -244,4 +244,4 @@ def test_requests_are_picklable_plain_values():
     # Crosses a process boundary: the request (and its defaults here) must not
     # carry closures, Paths or store handles.
     payload = pickle.dumps(_REQ)
-    assert pickle.loads(payload) == _REQ
+    assert pickle.loads(payload) == _REQ  # noqa: S301 -- round-trips the test's own object: picklability is what is asserted
