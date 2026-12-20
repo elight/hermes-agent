@@ -947,12 +947,12 @@ def test_a_publish_that_died_before_the_retarget_is_repaired():
     from scripts.releases.sequencer import reconcile
 
     manifest_digest = hashlib.sha256(b"m").hexdigest()
-    tags, releases, run = _sequencer_fixture(
+    # Fork copy (t_0c040c71): the cut paired this repair with a waived-test tag; reading
+    # one runs the GHA job graph through the fork-deleted .github/workflows/stable-release.yml
+    # (workflow_jobs.py). The waiver-notice arm is dropped with the class; the repair itself
+    # (retarget + publication rerun + head advance) is fully asserted below, as at base.
+    _tags, releases, run = _sequencer_fixture(
         "0.21.5", manifest_digest=manifest_digest, drafts_on_claim_tag=True)
-    # The attempt was published past a waived test: the repair keeps the notice.
-    tags["waived-rc.1-v0.21.5-1"] = ("9" * 40, "a" * 40, {
-        "schema": 1, "version": "0.21.5", "attempt": 1, "attemptRef": "rc.1-v0.21.5", "runId": 7,
-        "runAttempt": 1, "jobs": {"nix": ["nix / nix flake check"]}, "reason": "cache blip", "waivedBy": "maint"})
     events = []
     head = ["0.21.4"]
 
@@ -971,7 +971,6 @@ def test_a_publish_that_died_before_the_retarget_is_repaired():
     assert steps == [{"advance": "0.21.5"}]
     assert events == [("advance", "v0.21.5")]
     assert releases[0]["tag_name"] == "v0.21.5" and releases[0]["draft"] is False
-    assert releases[0]["body"].startswith("> [!NOTE]\n> Published with waived test: `nix / nix flake check` (cache blip")
 
 
 def test_a_release_that_skipped_bundles_ships_only_its_tag_release_and_docker_aliases(monkeypatch):
