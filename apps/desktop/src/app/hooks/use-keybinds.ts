@@ -566,8 +566,9 @@ export function useKeybinds(deps: KeybindRuntimeDeps): void {
   }, [])
 
   useEffect(() => {
-    // health: allow CC -- upstream's keydown dispatcher arrived whole in the roll-forward cut: the branch
-    // table is upstream's own dispatch shape; refactoring it inside a purity-preserving merge PR is worse.
+    // Upstream's keydown dispatcher arrived whole in the roll-forward cut; the branch
+    // table is upstream's own dispatch shape.
+    // health: allow CC -- refactoring this dispatcher inside a purity-preserving merge PR is worse than waiving it.
     const onKeyDown = (event: KeyboardEvent) => {
       noteSwitcherKeyDown(event.code)
 
