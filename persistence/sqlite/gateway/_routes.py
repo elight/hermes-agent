@@ -241,12 +241,6 @@ _PEER_BY_KEY_SQL = f"""{_PEER_SELECT_HEAD}                  AND s.session_key = 
                          COALESCE(s.last_activity_at, s.started_at) DESC
                 LIMIT 1
                 """
-# Fork edit (t_0c040c71 roll-forward step 2, disclosed): the tuple query additionally treats a
-# completed-handoff row as message-present. The fork's compression MOVES the carried transcript onto
-# the continuation child (upstream copies), so when a handoff's newest segment is DELETED the older
-# adopted row can hold zero messages; without that OR the fork would lose the chat upstream's
-# adoption contract (tests/gateway/test_handoff_adoption_backfill_v34.py) promises to reopen.
-# Ordinary rows are unchanged.
 _PEER_BY_TUPLE_SQL = f"""{_PEER_SELECT_HEAD}                  AND s.source = ?
                   AND COALESCE(s.user_id, '') = COALESCE(?, '')
                   AND COALESCE(s.chat_id, '') = COALESCE(?, '')
@@ -258,7 +252,7 @@ _PEER_BY_TUPLE_SQL = f"""{_PEER_SELECT_HEAD}                  AND s.source = ?
                        OR {_HANDOFF_OWNED_ROW_SQL})
                   AND (COALESCE(s.message_count, 0) > 0 OR EXISTS (
                       SELECT 1 FROM messages WHERE messages.session_id = s.id LIMIT 1
-                  ) OR {_HANDOFF_OWNED_ROW_SQL})
+                  ))
                   AND NOT EXISTS (
                       SELECT 1 FROM sessions b
                       WHERE b.source = s.source
