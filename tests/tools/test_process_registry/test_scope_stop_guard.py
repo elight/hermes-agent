@@ -293,7 +293,10 @@ def test_guard_refuses_truncated_membership_even_with_one_ours(monkeypatch, capl
                  host_start_time=None, started_at=now - 3600, exited=True, exited_at=now - 600)
     with caplog.at_level(logging.WARNING):
         assert cgroup.scope_stop_authorized(s) is False
-    assert any("could not be fully read" in r.getMessage() for r in caplog.records), caplog.text
+    # greptile P2 (thread 4995379096): the refusal must list EVERY pid the walk saw,
+    # owned ones included — that pid is the trace anchor for the refused stop.
+    assert any("could not be fully read" in r.getMessage() and "5150" in r.getMessage()
+               for r in caplog.records), caplog.text
 
 
 def test_guard_allows_complete_membership_with_one_ours(monkeypatch):

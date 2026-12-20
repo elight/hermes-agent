@@ -700,7 +700,7 @@ def scope_stop_authorized_for(
         return True  # confirmed empty, or at least one member provably ours (#70716)
     if not complete and members and len(foreign) < len(members):
         why = (f"membership could not be fully read (unreadable or truncated cgroup walk): of "
-               f"the {len(members)} visible member(s) ({_pid_list_shape(foreign)}) "
+               f"the {len(members)} visible member(s) ({_pid_list_shape(members)}) "
                f"{len(members) - len(foreign)} is/are provably ours, but the unseen remainder "
                "of the cgroup may hide strangers")
     elif members:
