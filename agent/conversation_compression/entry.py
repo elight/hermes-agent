@@ -270,7 +270,7 @@ def compress_context(
         approx_tokens=approx_tokens, attempt=attempt,
     )
     if lease is None:
-        return messages, _abort_prompt
+        return messages, _abort_prompt if _abort_prompt is not None else system_message
 
     # Publish the holder-qualified release hook before a timeout can win the
     # fence. If no durable lock was acquired there is no hook to publish.

@@ -818,7 +818,7 @@ def _sidebar_scan(scope, caps, recents_ex, messaging_ex, scanned, deadline=None)
             "messaging": _failed_load_slice(retryable, total=0),
             "errors": errors, "storage": storage}
 
-    body = {
+    body: dict[str, Any] = {
         "recents": {"sessions": _window("recents"), "profiles_truncated": recents_truncated,
                     "profiles_usage": profile_totals},
         "cron": {"sessions": _window("cron")},

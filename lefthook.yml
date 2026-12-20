@@ -24,29 +24,39 @@ pre-commit:
     - name: lint web
       root: web/
       glob: "web/**/*.{js,ts,tsx}"
-      run: "{just} eslint {staged_files}"
+      run: "{just} oxlint {staged_files}"
 
     - name: lint bootstrap installer
       root: apps/bootstrap-installer/
       glob: "*.{js,ts,tsx}"
-      run: "{just} eslint {staged_files}"
+      run: "{just} oxlint {staged_files}"
 
     - name: lint desktop app
       root: apps/desktop/
       glob: "*.{js,ts,tsx}"
-      run: "{just} eslint {staged_files}"
+      run: "{just} oxlint {staged_files}"
 
     - name: lint tui
       root: ui-tui/
       glob: "*.{js,ts,tsx}"
-      run: "{just} eslint {staged_files}"
+      # --config pins the root config (which already carries the packages/hermes-ink/**
+      # overrides): without it oxlint 1.94 also loads the nested packages/hermes-ink/
+      # oxlint.config.ts and dies — nested options.typeAware is root-only in 1.94, and
+      # upstream's own lint (scripts/ci/oxlint-check.mjs src/) never reaches that dir.
+      run: "{just} oxlint --config oxlint.config.ts {staged_files}"
 
     - name: lint shared
       root: apps/shared/
       glob: "*.{js,ts,tsx}"
-      run: "{just} eslint {staged_files}"
+      run: "{just} oxlint {staged_files}"
 
     - name: lint tests
       root: tests-js/
       glob: "*.{js,ts,tsx}"
-      run: "{just} eslint {staged_files}"
+      run: "{just} oxlint {staged_files}"
+
+pre-push:
+  jobs:
+    - name: fast changed-files lint, typecheck, and guards
+      use_stdin: true
+      run: "{just} pre-push --from-stdin"

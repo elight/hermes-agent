@@ -151,6 +151,13 @@ def _(rid, params: dict) -> dict:
     """Project -> repo -> lane overview with counts + a few preview sessions per project, plus the
     flat set of session ids claimed by any project (excluded from flat Recents). Lanes carry no
     session rows; drill-in uses ``projects.project_sessions``."""
+    if params.get("per_project_limit") is not None:
+        # Upstream opt-in paging: its own (uncached) shape, served straight.
+        with _profile_db(params) as db:
+            if db is None:
+                return _ok(rid, {"projects": [], "active_id": None, "scoped_session_ids": []})
+            from tui_gateway.project_tree_paging import handle_projects_tree_paged
+            return handle_projects_tree_paged(rid, params, db)
     # Bounded-staleness response cache (8919): the build scans up to session_limit rows and
     # resolves every cwd; the GIL makes that seconds per poll. A hit copies and returns.
     # The tree reads BOTH stores — sessions from the profile's state.db, projects/discovered
@@ -242,11 +249,15 @@ def _(rid, params: dict) -> dict:
     with _profile_db(params) as db:
         if db is None:
             return _ok(rid, {"project": None})
+        if params.get("limit") is not None or params.get("cursor") is not None:
+            from tui_gateway.project_tree_paging import handle_project_sessions_paged
+            return handle_project_sessions_paged(rid, params, db, project_id)
         # Drill-in only needs the entered project: skip the zero-session discovery tier.
         tree, _active = _stamped_project_tree(
             db, params, preview_limit=0, hydrate=True,
-            session_limit=int(params.get("session_limit") or 5000), include_discovered=False)
-        return _ok(rid, {"project": next((p for p in tree["projects"] if p["id"] == project_id), None)})
+            session_limit=int(params.get("session_limit") or 5000), include_discovered=False,
+            only_project_id=project_id)
+        return _ok(rid, {"project": next(iter(tree["projects"]), None)})
 
 
 # ── config.get — one getter per key returning the result payload.
