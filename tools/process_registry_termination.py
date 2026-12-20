@@ -34,7 +34,9 @@ class ProcessTerminationMixin:
         """Terminate a host-visible PID and its descendants.
         ``expected_start`` (kernel start time at spawn) is re-validated first: a mismatch
         or dead PID means the number was recycled onto a stranger and we refuse to touch
-        it — a leaked orphan beats tree-killing someone's browser. POSIX: snapshot descendants,
+        it — a leaked orphan beats tree-killing someone's browser. Without a recorded
+        fingerprint at all, identity cannot be proven and nothing is signalled: a kill
+        must show whose pid it signals (t_f9d1e6b0). POSIX: snapshot descendants,
         SIGTERM the parent alone so it can perform an orderly shutdown, then clean up snapshot
         descendants that survive its grace window. Survivors are SIGKILLed after a second
         ``terminal.daemon_term_grace_seconds`` window. Windows:
@@ -42,7 +44,12 @@ class ProcessTerminationMixin:
         is the fallback."""
         from tools.process_registry import _IS_WINDOWS
 
-        if expected_start is not None and not cls._host_pid_is_ours(pid, expected_start):
+        if expected_start is None:
+            logger.warning(
+                "Refusing to terminate host pid %d: no recorded start-time fingerprint — "
+                "process identity cannot be proven (t_f9d1e6b0).", pid)
+            return
+        if not cls._host_pid_is_ours(pid, expected_start):
             logger.warning(
                 "Refusing to terminate host pid %d: start-time mismatch — "
                 "PID was recycled onto an unrelated process.", pid)
@@ -179,12 +186,23 @@ class ProcessTerminationMixin:
             if pty_alive:
                 survivors.append(session.pid)
         if session.pid_scope == "host" and session.pid:
-            if self._detached_host_fate(session.pid, session.host_start_time) == "running":
+            fate = self._detached_host_fate(session.pid, session.host_start_time)
+            if fate == "running":
                 if session.pid not in survivors:
                     survivors.append(session.pid)
                 survivors.extend(
                     pid for pid in self._live_descendants(session.pid)
                     if pid not in survivors)
+            elif fate == "unverified":
+                # ``unverified`` implies the pid is alive; its identity is merely
+                # unprovable, which removes killability, not life. The refusal in
+                # ``_signal_kill``/``_terminate_host_pid`` then left the root
+                # running while this probe reported nothing — a killed receipt on
+                # a live process (t_52020f03, greptile #534 finding 3). Count the
+                # root; do NOT walk descendants of a pid we cannot vouch for —
+                # after recycling they are strangers' children.
+                if session.pid not in survivors:
+                    survivors.append(session.pid)
             # A dead/recycled root has no PID-scope descendants left to find:
             # reparented orphans are outside PID scope (systemd scope stop,
             # issued before this check, covers the cgroup case).

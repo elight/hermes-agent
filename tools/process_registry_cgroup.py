@@ -17,6 +17,7 @@ budget) so the registry shrinks rather than grows:
 
 import logging
 import os
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -441,6 +442,12 @@ def _stop_systemd_unit(unit_name: str) -> bool:
     ``TimeoutStopSec``). True if stopped or already gone; False if ``systemctl`` is
     unavailable or the stop failed.
 
+    Every attempted stop logs one WARNING naming the unit and its current member
+    pids (t_f9d1e6b0): this stop is a tree-wide SIGKILL, and a DEBUG-only trace made
+    the incident's collateral kills unattributable — gateway.log is the only audit
+    surface on hosts without user journald. Session-scoped kills gate themselves
+    first through ``scope_stop_authorized``; this log covers every stop.
+
     See #70716. Lives here (the scope/cgroup module) because ``tools/process_registry.py``
     is at its FILE_LINES cap; re-exported from there for existing importers.
     """
@@ -449,6 +456,8 @@ def _stop_systemd_unit(unit_name: str) -> bool:
 
     from tools.process_registry import systemd_user_bus_env
 
+    held = _pid_list_shape(scope_member_pids(unit_name))
+    logger.warning("stopping systemd scope %s (holding %s)", unit_name, held)
     binary = shutil.which("systemctl")
     if binary is None:
         return False
@@ -465,9 +474,266 @@ def _stop_systemd_unit(unit_name: str) -> bool:
             stderr = (result.stderr or b"").decode(errors="replace").strip()
             if any(marker in stderr.lower() for marker in ("not loaded", "not found", "does not exist")):
                 return True
-            logger.debug("systemctl --user stop %s exited %d: %s", unit_name, result.returncode, stderr)
+            logger.warning("systemctl --user stop %s exited %d: %s", unit_name, result.returncode, stderr)
             return False
         return True
     except Exception as exc:
-        logger.debug("systemctl --user stop %s failed: %s", unit_name, exc)
+        logger.warning("systemctl --user stop %s failed: %s", unit_name, exc)
         return False
+
+
+# --------------------------------------------------------------------------
+# Scope membership and the targeted-stop decision (t_f9d1e6b0)
+# --------------------------------------------------------------------------
+#
+# Incident (t_e2ff1836): a stale worker-session record was killed; its scope unit
+# still existed, systemd stopped it, and every process inside the cgroup — an
+# unrelated pytest tree that had joined the same scope later — died with rc=137.
+# A blanket scope stop is a tree-wide SIGKILL; it is only safe when its members
+# can be shown to belong to the session whose record is being cleaned.
+
+_MEMBER_DIR_CAP = 32
+_MEMBER_LOG_CAP = 8
+# Birth margin: the scope wrapper is created a breath before the recorded spawn
+# timestamp; allow clock/jitter room below the session's ``started_at``.
+_SCOPE_OWNERSHIP_FLOOR_SLACK_SECONDS = 5.0
+# Exit margin: the registry learns ``exited_at`` when a poller/reader observes the
+# death, which can lag the real exit; children born just before death are ours.
+_SCOPE_STOP_EXIT_GRACE_SECONDS = 60.0
+
+
+def _locate_scope_cgroup_dir(unit: str) -> tuple[Optional[Path], bool]:
+    """``(scope cgroup dir or None, membership_certain)``.
+
+    Certain-absent (``None, True``) means the unit's cgroup is confirmed not there
+    (already collected): the scope provably has no members. ``None, False`` is the
+    unknown case — this process's own cgroup path is unreadable, or the scope dir
+    exists but its ``cgroup.procs`` cannot be probed — where emptiness proves
+    nothing and an authorization decision must fail closed (t_52020f03)."""
+    relative = _cgroup_of()
+    if not relative or "/" not in relative:
+        return None, False
+    root = _CGROUP_ROOT
+    unit = unit if unit.endswith(".scope") else f"{unit}.scope"
+    dir_exists = False
+    for candidate in (root / Path(relative).parent / unit, root / relative / unit):
+        if (candidate / "cgroup.procs").is_file():
+            return candidate, True
+        dir_exists = dir_exists or candidate.is_dir()
+    return (None, False) if dir_exists else (None, True)
+
+
+def _read_scope_members(unit: str) -> Optional[tuple[list[int], bool]]:
+    """``(sorted pids, walk complete)`` for the scope, or None when membership is
+    unknowable. A capped walk, an unreadable ``cgroup.procs``, or an unreadable
+    subdirectory all read as INCOMPLETE — never as an empty set (t_52020f03: a
+    truncated read must not masquerade as "no members" and authorise a stop)."""
+    directory, certain = _locate_scope_cgroup_dir(unit)
+    if not certain:
+        return None
+    if directory is None:
+        return [], True  # collected: confirmed empty
+    pids: list[int] = []
+    complete = True
+    stack, dirs_left = [directory], _MEMBER_DIR_CAP
+    while stack:
+        if not dirs_left:
+            complete = False  # cap hit: subgroups below this were never read
+            break
+        current = stack.pop()
+        dirs_left -= 1
+        try:
+            pids.extend(int(line) for line in
+                        (current / "cgroup.procs").read_text(encoding="utf-8-sig").split()
+                        if line.strip())
+        except (OSError, ValueError):
+            complete = False  # a unit unloading mid-walk: what we cannot read, we cannot rule out
+        try:
+            stack.extend(entry for entry in current.iterdir() if entry.is_dir())
+        except OSError:
+            complete = False
+    return sorted(set(pids)), complete
+
+
+def scope_member_pids(unit: str) -> list[int]:
+    """Every pid inside the scope's cgroup (subgroups included; bounded walk).
+
+    This is a visibility read only: an unknown or truncated read is reported here
+    as the pids that WERE seen. Authorization never reads visibility alone — it
+    goes through ``scope_stop_authorized_for``, which performs ONE bounded
+    ``_read_scope_members`` read and fails closed unless the read was complete
+    (t_52020f03: two separate reads could describe two different membership
+    states — the skew greptile #534 round 3 named). Mirrors
+    ``gateway.worker_scope_reaper``, which delegates here so both readers share one
+    walk."""
+    read = _read_scope_members(unit)
+    return read[0] if read else []
+
+
+def _pid_alive(pid: int) -> bool:
+    from gateway.status import _pid_exists
+
+    return _pid_exists(pid)
+
+
+def _recorded_start_time(pid: int) -> Optional[int]:
+    from gateway.status import get_process_start_time
+
+    return get_process_start_time(pid)
+
+
+def member_wall_start(pid: int) -> Optional[float]:
+    """Wall-clock birth of a pid, or None when unreadable. An unreadable birth
+    proves nothing: the caller must treat that member as unprovable, never as ours."""
+    try:
+        import psutil
+
+        return psutil.Process(pid).create_time()
+    except Exception:  # health: allow BLE001 -- an unreadable birth is not proof of ownership
+        return None
+
+
+def pid_is_descendant(pid: int, ancestor_pid: int, max_depth: int = 24) -> bool:
+    """True when ``pid``'s live parent chain reaches ``ancestor_pid``."""
+    try:
+        import psutil
+
+        proc = psutil.Process(pid)
+        for _ in range(max_depth):
+            parent = proc.parent()
+            if parent is None:
+                return False
+            if parent.pid == ancestor_pid:
+                return True
+            proc = parent
+    except Exception:  # health: allow BLE001 -- unreadable ancestry proves nothing
+        return False
+    return False
+
+
+def _pid_list_shape(pids: list[int]) -> str:
+    if not pids:
+        return "no members"
+    shown = ", ".join(str(p) for p in pids[:_MEMBER_LOG_CAP])
+    return shown if len(pids) <= _MEMBER_LOG_CAP else f"{shown} … +{len(pids) - _MEMBER_LOG_CAP} more"
+
+
+def scope_foreign_members(
+    unit: str,
+    *,
+    started_at: Optional[float] = None,
+    exited_at: Optional[float] = None,
+    session_exited: bool = True,
+    root_pid: Optional[int] = None,
+    root_start: Optional[int] = None,
+) -> tuple[list[int], list[int], bool]:
+    """Split a scope's members into ``(all, unprovable, membership_read_complete)``.
+
+    A member is provably ours on any of three proofs: it is the session root and the
+    root's own start-time fingerprint matches (liveness alone is not proof — a
+    recycled root would vouch for every stranger it now parents, t_52020f03); it is
+    a live descendant of that fingerprint-verified root; or its birth falls inside
+    the session's lifetime window (floor ``started_at``; ceiling ``exited_at`` plus
+    grace — while the session has not exited the ceiling is open). Anything else is
+    UNPROVABLE, which is not proof of foreignness: a stop is refused when no
+    member is provably ours, and equally when the read is incomplete —
+    ``membership_read_complete`` False means hidden members may exist, and even
+    a visible provably-ours member cannot vouch for what the walk never saw
+    (round 3, greptile thread 4995319963)."""
+    read = _read_scope_members(unit)
+    if read is None:
+        # Membership unknowable: no sight at all. Reported as the empty-and-
+        # incomplete shape so every caller fails closed (t_52020f03).
+        return [], [], False
+    members, complete = read
+    if not members:
+        return [], [], complete
+    # The root vouches for its descendants only after its OWN identity is proven:
+    # a recycled PID that merely looks alive would otherwise certify its new,
+    # unrelated children as session-owned (greptile #534 finding 1).
+    root_live = bool(root_pid) and root_start is not None and _pid_alive(root_pid) \
+        and _recorded_start_time(root_pid) == root_start
+    if not session_exited:
+        upper: Optional[float] = time.time() + _SCOPE_STOP_EXIT_GRACE_SECONDS
+    elif exited_at:
+        upper = exited_at + _SCOPE_STOP_EXIT_GRACE_SECONDS
+    else:
+        upper = None  # exited but the exit was never timestamped: no ceiling to prove against
+    lower = started_at - _SCOPE_OWNERSHIP_FLOOR_SLACK_SECONDS if started_at else None
+    ours: set[int] = set()
+    for member in members:
+        if root_live and member == root_pid:
+            ours.add(member)
+            continue
+        if root_live and pid_is_descendant(member, root_pid):
+            ours.add(member)
+            continue
+        if lower is not None and upper is not None:
+            born = member_wall_start(member)
+            if born is not None and lower <= born <= upper:
+                ours.add(member)
+    return members, [m for m in members if m not in ours], complete
+
+
+def scope_stop_authorized_for(
+    unit: str,
+    *,
+    started_at: Optional[float] = None,
+    exited_at: Optional[float] = None,
+    session_exited: bool = True,
+    root_pid: Optional[int] = None,
+    root_start: Optional[int] = None,
+) -> bool:
+    """The single blanket-stop gate, shared by the kill path and checkpoint recovery
+    (t_52020f03: recovery must not bypass what ``_stop_scope`` enforces).
+
+    Allows only with FULL sight: at least one member provably ours (mixed scopes
+    keep #70716 double-fork reaping) or the scope CONFIRMED empty. Refuses when
+    every member is unprovable, and — round 3, greptile thread 4995319963 —
+    whenever the membership read was incomplete even if a visible member is
+    provably ours: the SIGKILL acts on the whole cgroup, and what the walk could
+    not read it cannot rule out. Unknown members are unprovable members."""
+    members, foreign, complete = scope_foreign_members(
+        unit, started_at=started_at, exited_at=exited_at, session_exited=session_exited,
+        root_pid=root_pid, root_start=root_start)
+    if complete and ((not members) or len(foreign) < len(members)):
+        return True  # confirmed empty, or at least one member provably ours (#70716)
+    if not complete and members and len(foreign) < len(members):
+        why = (f"membership could not be fully read (unreadable or truncated cgroup walk): of "
+               f"the {len(members)} visible member(s) ({_pid_list_shape(members)}) "
+               f"{len(members) - len(foreign)} is/are provably ours, but the unseen remainder "
+               "of the cgroup may hide strangers")
+    elif members:
+        why = (f"none of its {len(members)} member(s) ({_pid_list_shape(foreign)}) can be proven "
+               "to descend from this session")
+    else:
+        why = ("membership could not be fully read (unreadable or truncated cgroup walk): "
+               "unknown members are unprovable members")
+    logger.warning(
+        "refusing blanket stop of systemd scope %s: %s (root pid %s, window %s..%s); "
+        "leaving the scope running for the scope reaper",
+        unit, why, root_pid, started_at or "?", exited_at or "?")
+    return False
+
+
+def scope_stop_authorized(session) -> bool:
+    """Whether a blanket stop of ``session``'s systemd scope is targeted enough to run.
+
+    Returns False — leaving the scope running — when the scope holds members but
+    NONE is provably a descendant of this session (foreign orphans that joined the
+    same scope after the fact; the t_e2ff1836 collateral-kill class), or when the
+    scope's membership cannot be fully read (t_52020f03). The refusal names the
+    scope and its members at WARNING so the operator sees exactly who was protected;
+    the gateway scope reaper stays the janitor for such scopes, killing them under
+    its own dead-owner + grace policy."""
+    unit = getattr(session, "systemd_unit", "") or ""
+    if not unit:
+        return True
+    return scope_stop_authorized_for(
+        unit,
+        started_at=getattr(session, "started_at", 0.0) or None,
+        exited_at=getattr(session, "exited_at", 0.0) or None,
+        session_exited=bool(getattr(session, "exited", True)),
+        root_pid=getattr(session, "pid", None),
+        root_start=getattr(session, "host_start_time", None),
+    )

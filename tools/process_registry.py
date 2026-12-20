@@ -49,6 +49,7 @@ from tools.process_registry_cgroup import (
     note_scope_property_rejection,
     optional_scope_properties,
     runs_under_supervised_gateway as _runs_under_supervised_gateway,
+    scope_stop_authorized,
 )
 from tools.process_registry_bus_env import systemd_user_bus_env as _systemd_user_bus_env
 from tools.process_registry_wait import max_wait_timeout, process_deadline_floor
@@ -873,29 +874,27 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         The kernel recycles PIDs, so a stored number can later name an unrelated
         process (seen in the wild: a browser's session leader tree-killed). The kernel
         start time captured at spawn must match the live one; with no baseline
-        (legacy checkpoints, no ``/proc``) degrade to a bare liveness check."""
-        return cls._is_host_pid_alive(pid) and (
-            expected_start is None or cls._safe_host_start_time(pid) == expected_start)
+        (legacy checkpoints, no ``/proc``) liveness never authorises a signal."""
+        return (expected_start is not None and cls._is_host_pid_alive(pid)
+                and cls._safe_host_start_time(pid) == expected_start)
 
     def _detached_host_fate(self, pid: Optional[int], expected_start: Optional[int]) -> str:
         """How a recovered host PID should be supervised.
 
-        ``running`` — alive and still ours (start time matches, no baseline, or
-        the start-time probe could not be read). Re-attach; do not invent an exit.
-        ``reused`` — alive, and the start time positively differs. The number
-        belongs to someone else; close our entry and never signal that PID.
-        ``gone`` — the PID is not alive. Prune it; no exit status was collected.
+        ``running`` — alive and ours: the recorded start time matches. Re-attach; do
+        not invent an exit. ``unverified`` — alive but identity unprovable (no baseline
+        or unreadable probe): supervised, but never signalled and never a blanket
+        scope stop (t_f9d1e6b0). ``reused`` — alive with a positive start-time
+        mismatch: close our entry, never signal. ``gone`` — not alive: prune.
         """
-        if self._host_pid_is_ours(pid, expected_start):
-            return "running"
         if not pid or not self._is_host_pid_alive(pid):
             return "gone"
         if expected_start is None:
-            return "running"
+            return "unverified"
         current = self._safe_host_start_time(pid)
-        if current is None or current == expected_start:
-            return "running"
-        return "reused"
+        if current is None:
+            return "unverified"
+        return "running" if current == expected_start else "reused"
 
     def _refresh_detached_session(self, session: Optional[ProcessSession]) -> Optional[ProcessSession]:
         """Re-attach, close, or prune a recovered host-PID session.
@@ -906,10 +905,12 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         if session is None or session.exited or not session.detached or session.pid_scope != "host" or session.output_log:
             return session  # a log-backed adoption's reader collects the recorded exit itself
         fate = self._detached_host_fate(session.pid, session.host_start_time)
-        if fate == "running":
+        if fate in ("running", "unverified"):
+            # A live child stays supervised even when its identity probe fails; unverified only removes KILLABILITY (t_f9d1e6b0).
             return session
         if fate == "gone":
             return self._prune_uncollected_detached(session)
+        # reused: the number positively belongs to someone else; close, never signal.
         self._close_reused_detached(session)
         return session
 
@@ -2034,14 +2035,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         if session is None:
             return _not_found(session_id)
         if session.exited:
-            # A double-forked descendant may still be alive in the systemd scope even
-            # though the main process exited — stop the scope to reap survivors.
-            # See #70716.
-            # If the worker was spawned in its own systemd scope (#70716), stop the entire unit to reap any
-            # double-forked descendants that were reparented inside the scope and survived the PID signal
-            # above (reviewer gap #2). ``systemctl --user stop`` sends SIGTERM to every process in the
-            # cgroup and escalates to SIGKILL after TimeoutStopSec. This is additive — the PID-based kill
-            # above already handled the main process; this catches stragglers.
+            # Stop the whole unit: #70716 double-fork survivors may live there. _stop_scope skips foreign-only scopes.
             scope_stopped = self._stop_scope(session)
             with session._lock:
                 result = self._exit_snapshot(session, "already_exited")
@@ -2120,10 +2114,13 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
 
     @staticmethod
     def _stop_scope(session: ProcessSession) -> bool:
-        """Stop the session's systemd scope: True when it has none or the stop worked. Every kill
-        path stops the scope through here, so a failed stop always leaves it marked for retry."""
+        """Stop the session's systemd scope: True when it has none, its members are provably ours
+        (or none remain), and the stop worked; failed or refused stops stay marked for retry."""
         if not session.systemd_unit:
             return True
+        if not scope_stop_authorized(session):
+            session._scope_stop_pending = True
+            return False
         stopped = _stop_systemd_unit(session.systemd_unit)
         session._scope_stop_pending = not stopped
         return stopped
@@ -2145,29 +2142,32 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         elif session.env_ref and session.pid:
             session.env_ref.execute(f"kill {session.pid} 2>/dev/null", cwd="/", timeout=5)
         elif session.detached and session.pid_scope == "host" and session.pid:
-            # Same fate as poll/list: a gone or reused PID means our process is
-            # gone — never tree-kill the stranger — but a live PID with an
-            # unreadable start time is still ours and must really be killed.
-            # If this recovered session also carries an owned systemd scope, stop that scope before
-            # returning: a daemonized descendant may still be alive there even though the wrapper PID exited
-            # or was recycled across the gateway restart (#70716, teknium1 review).
-            if self._detached_host_fate(session.pid, session.host_start_time) != "running":
-                scope_stopped = self._stop_scope(session)
-                with session._lock:
-                    output = _completion_output(session)
-                if consume_output:
-                    self._completion_consumed.add(session.id)
-                # No waitable handle, so this is not a collected exit. Close the
-                # entry without queueing a completion, and do not signal a PID
-                # whose start time does not match.
-                self._close_reused_detached(session)
-                result = {"status": "already_exited", "exit_code": session.exit_code, **output}
-                if not scope_stopped:
-                    result["scope_stop_failed"] = session.systemd_unit
-                return result
-            # Identity was just proven above. Re-passing the start time would make
-            # an unreadable probe refuse the kill and leave the re-adopted child running.
-            self._terminate_host_pid(session.pid)
+            # Same fate as poll/list: gone or reused means our process is gone — never tree-kill the
+            # stranger. UNVERIFIED means identity is unprovable: neither signalled nor scope-stopped
+            # (t_f9d1e6b0 item 3). A gone wrapper's owned scope may still hold a daemonized descendant (#70716).
+            fate = self._detached_host_fate(session.pid, session.host_start_time)
+            if fate == "unverified":
+                logger.warning(
+                    "Refusing to kill session %s: recovered host pid %s is alive but its identity cannot be "
+                    "proven (start-time fingerprint missing or unreadable) — never signalled, never "
+                    "scope-stopped; it stays supervised (t_f9d1e6b0 item 3).", session.id, session.pid)
+                return {"status": "error", "session_id": session.id,
+                        "error": "Refusing to kill a recovered process whose identity cannot be proven"}
+            if fate == "running":
+                # ``running`` is a start-time proof; re-pass it so the kill revalidates now.
+                self._terminate_host_pid(session.pid, session.host_start_time)
+                return None
+            scope_stopped = self._stop_scope(session)
+            with session._lock:
+                output = _completion_output(session)
+            if consume_output:
+                self._completion_consumed.add(session.id)
+            # No waitable handle (not a collected exit): close without queueing a completion; never signal the mismatched PID.
+            self._close_reused_detached(session)
+            result = {"status": "already_exited", "exit_code": session.exit_code, **output}
+            if not scope_stopped:
+                result["scope_stop_failed"] = session.systemd_unit
+            return result
         else:
             return {
                 # Reject non-positive timeouts — the schema declares minimum=1, but not every caller
