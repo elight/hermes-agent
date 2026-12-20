@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 
 from persistence.authority.admissions import ActiveReplace, CarrierRewind, RetryRewriteRefused
 from persistence.core.errors import AuthorityRefusal
@@ -20,6 +21,7 @@ from ._runtime import (
     _admission,
     _epoch,
     _json,
+    _sqlite_payload_json,
     _row,
     load_result,
     replacement_binding,
@@ -67,9 +69,9 @@ def authorize_admission(holder, conn, *, epoch, principal_id, session_id, reques
 def _replace_queued(conn, admission_id, session_id):
     """Write guard: cancel the replaced queued tick in the replacement's own transaction; refuse the
     replacement when that tick was claimed or settled first (its output already ran)."""
-    changed = conn.execute("UPDATE session_admissions SET status='terminal',outcome='cancelled' "
+    changed = conn.execute("UPDATE session_admissions SET status='terminal',outcome='cancelled',settled_at=? "
                            "WHERE admission_id=? AND target_session_id=? AND status='queued'",
-                           (admission_id, session_id)).rowcount
+                           (time.time(), admission_id, session_id)).rowcount
     if changed != 1:
         raise AuthorityRefusal('stale_generation')
 
@@ -88,7 +90,7 @@ def _fold_queued(conn, admission_id, session_id, skip):
     _replace_queued(conn, admission_id, session_id)
     payload = folded_payload(json.loads(row[1]))
     conn.execute('UPDATE session_admissions SET payload_json=? WHERE admission_id=?',
-                 (json.dumps(payload, separators=(',', ':'), ensure_ascii=False), admission_id))
+                 (_sqlite_payload_json(payload), admission_id))
 
 
 # The state_meta key prefix of an API session's stored turn settings.
@@ -383,7 +385,7 @@ def compact_api_payloads(holder, ids):
             payload = compacted_api_payload(json.loads(row[0]), row[1])
             if payload is not None:
                 conn.execute('UPDATE session_admissions SET payload_json=? WHERE admission_id=?',
-                             (_json(payload), row_id))
+                             (_sqlite_payload_json(payload), row_id))
                 compacted += 1
         return compacted
     return holder._execute_write(write) if ids else 0

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import heapq
 import json
+import time
 import uuid
 
 from persistence.authority.vocabulary import (
@@ -28,6 +29,8 @@ from ._runtime import (
     _row,
     _session,
     _text,
+    _sqlite_payload_json,
+    _sqlite_text,
     check_replaced_input,
     compact_result,
     encode_result,
@@ -69,12 +72,12 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
         _text(value)
     if intent not in ('queue', 'steer', 'redirect'):
         raise AuthorityRefusal('invalid_params')
-    encoded = _json(payload)
+    stored_payload = _sqlite_payload_json(payload)
     retired = retry_terminal_admission(holder, epoch=epoch, principal_id=principal_id, session_id=session_id,
         request_id=request_id, payload=payload, intent=intent)
     if retired is not None:
         return retired, False
-    digest = admission_fingerprint(canonical_target=session_id, payload={'input': retry_input(json.loads(encoded)), 'intent': intent})
+    digest = admission_fingerprint(canonical_target=session_id, payload={'input': retry_input(json.loads(stored_payload)), 'intent': intent})
     def write(conn):
         _epoch(conn, epoch)
         _session(conn, session_id)
@@ -101,7 +104,7 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
         conn.execute('''INSERT INTO session_admissions(admission_id,request_id,principal_id,
             target_session_id,lineage_json,payload_json,payload_digest,intent,status,owner_epoch)
             VALUES(?,?,?,?,?,?,?,?,'queued',?)''',
-            (admission_id, request_id, principal_id, session_id, json.dumps([session_id]), encoded, digest, intent, epoch))
+            (admission_id, request_id, principal_id, session_id, json.dumps([session_id]), stored_payload, digest, intent, epoch))
         return _row(_admission(conn, admission_id)), True
     return holder._execute_write(write)
 
@@ -242,8 +245,9 @@ def settle_session_input(holder, *, epoch: int, admission_id: str, generation: i
             encoded = _json(encode_result(compact_result(result, user_message=json.loads(row['payload_json']).get('text'))))
             conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) '
                          'ON CONFLICT(key) DO UPDATE SET value=excluded.value',
-                         (RESULT_PREFIX + admission_id, encoded))
-        conn.execute("UPDATE session_admissions SET status='terminal',outcome=? WHERE admission_id=?", (outcome, admission_id))
+                         (RESULT_PREFIX + admission_id, _sqlite_text(encoded)))
+        conn.execute("UPDATE session_admissions SET status='terminal',outcome=?,settled_at=? WHERE admission_id=?",
+                     (outcome, time.time(), admission_id))
         settle_steer_transfers(conn, epoch=epoch, generation=generation, transfers=_transfers, outcome=outcome)
         conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (row['target_session_id'],))
         return _row(_admission(conn, admission_id))
@@ -260,7 +264,7 @@ def cancel_session_input(holder, *, epoch: int, admission_id: str) -> dict:
         if row['status'] == 'started' or row['outcome'] == STEERING:
             raise AuthorityRefusal('stale_generation')
         if row['status'] == 'queued':
-            conn.execute(_CANCEL_QUEUED, (admission_id,))
+            conn.execute(_CANCEL_QUEUED, (time.time(), admission_id))
         return _row(_admission(conn, admission_id))
     return holder._execute_write(write)
 
@@ -287,8 +291,8 @@ def steer_session_input(holder, *, epoch: int, admission_id: str, generation: in
                 "SELECT 1 FROM session_admissions WHERE target_session_id=? AND status='started' "
                 "AND owner_epoch=? AND generation=?", (row['target_session_id'], epoch, generation)).fetchone() is None:
             raise AuthorityRefusal('session_idle')
-        conn.execute("UPDATE session_admissions SET status='terminal',outcome=?,owner_epoch=?,generation=? "
-                     "WHERE admission_id=?", (STEERING, epoch, generation, admission_id))
+        conn.execute("UPDATE session_admissions SET status='terminal',outcome=?,owner_epoch=?,generation=?,settled_at=? "
+                     "WHERE admission_id=?", (STEERING, epoch, generation, time.time(), admission_id))
         return _row(_admission(conn, admission_id)), True
     return holder._execute_write(write)
 
@@ -360,10 +364,11 @@ def retarget_local_automation(holder, *, epoch: int, session_id: str, principal_
             if not isinstance(descriptor, dict) or descriptor.get('target') not in old_targets:
                 continue
             descriptor['target'] = new_target
+            stored_payload = _sqlite_payload_json(payload)
             digest = admission_fingerprint(canonical_target=session_id, payload={
-                'input': retry_input(payload), 'intent': row['intent']})
+                'input': retry_input(json.loads(stored_payload)), 'intent': row['intent']})
             conn.execute("UPDATE session_admissions SET payload_json=?,payload_digest=? WHERE admission_id=? AND status='queued'",
-                         (_json(payload), digest, row['admission_id']))
+                         (stored_payload, digest, row['admission_id']))
             moved.append(row['admission_id'])
         if moved:
             conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (session_id,))
@@ -426,14 +431,14 @@ def resolve_unknown_session_input(holder, *, epoch: int, admission_id: str, gene
                 raise AuthorityRefusal('invalid_params')
             conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) '
                          'ON CONFLICT(key) DO UPDATE SET value=excluded.value',
-                         (RESULT_PREFIX + admission_id, _json(encode_result(compact_result(
-                             stored, user_message=json.loads(row['payload_json']).get('text'))))))
+                         (RESULT_PREFIX + admission_id, _sqlite_text(_json(encode_result(compact_result(
+                             stored, user_message=json.loads(row['payload_json']).get('text')))))))
         # ``notice`` says the turn was interrupted: never beside a captured result this resolution commits.
         close_discarded_turn(holder, conn, row, None if (
             _captured is not None and row['owner_epoch'] == epoch) else notice)
         _retire_admission_workers(conn, row, row['owner_epoch'])
-        conn.execute("UPDATE session_admissions SET status='terminal',outcome=? WHERE admission_id=?",
-                     (outcome, admission_id))
+        conn.execute("UPDATE session_admissions SET status='terminal',outcome=?,settled_at=? WHERE admission_id=?",
+                     (outcome, time.time(), admission_id))
         conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (row['target_session_id'],))
         return _row(_admission(conn, admission_id))
     return holder._execute_write(write)

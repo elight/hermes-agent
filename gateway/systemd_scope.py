@@ -50,24 +50,26 @@ _SYSTEMD_SCOPE_PROBE_TTL_SECONDS = 60.0
 _SYSTEMD_RUN_NO_EXPAND = True
 
 
-def _systemd_scope_argv(binary: str, unit_name: str, *argv: str) -> list[str]:
+def _systemd_scope_argv(binary: str, unit_name: str, *argv: str, memory_max: bool = True) -> list[str]:
     """``systemd-run --user --scope`` argv shared by the probe and real spawns.
     ``--collect`` self-cleans the scope after exit; ``--unit`` names it for systemctl.
-    ``OOMPolicy=continue`` spares a live worker on a child OOM kill (t_3d265682).
+    ``OOMPolicy=continue`` spares a live worker on a child OOM kill (t_3d265682); with
+    CPUWeight it drops out on hosts whose systemd (<253) rejects those properties (#102486).
     ``--expand-environment=no`` keeps the command byte-identical (#132385).
     ``MemorySwapMax=0`` makes ``MemoryMax`` lethal: with swap allowed, a runaway at the
     cap thrashes (reclaim stalls, host-wide IO pressure) instead of being OOM-killed —
     measured live on a swap-enabled host where a scope sat pinned at 4 GiB for a full
     minute (t_0deb97a1). No swap means the cap throttles, exactly like the unit cgroup.
     ``CPUWeight=`` (config ``process.worker_cpu_weight``, default 50) makes worker
-    scopes yield CPU to the gateway/serve slice under contention (t_bf3a5f0f);
-    OOMPolicy and CPUWeight drop on hosts whose systemd rejects them."""
+    scopes yield CPU to the gateway/serve slice under contention (t_bf3a5f0f).
+    ``memory_max=False`` keeps the separate cgroup but no worker cap (foreground commands);
+    the swap-kill companion travels with the cap."""
     no_expand = ["--expand-environment=no"] if _SYSTEMD_RUN_NO_EXPAND else []
+    limit = ["--property", f"MemoryMax={_worker_memory_max_bytes()}",
+             "--property", "MemorySwapMax=0"] if memory_max else []
     return [
         binary, "--user", "--scope", "--quiet", *no_expand, "--unit", unit_name, "--collect",
-        "--property", "MemoryAccounting=yes",
-        "--property", f"MemoryMax={_worker_memory_max_bytes()}",
-        "--property", "MemorySwapMax=0",
+        "--property", "MemoryAccounting=yes", *limit,
         *optional_scope_properties(),
         "--", *argv,
     ]
@@ -216,7 +218,8 @@ def _is_supervised_gateway_process() -> bool:
         return False
 
 
-def _build_systemd_scope_argv(shell_argv: list[str], unit_suffix: str) -> list[str]:
+def _build_systemd_scope_argv(shell_argv: list[str], unit_suffix: str, *,
+                              prefix: str = "hermes-worker", memory_max: bool = True) -> list[str]:
     """Wrap *shell_argv* in a ``systemd-run --user --scope`` invocation with its own
     memory accounting, so an OOM in the worker cannot kill the gateway cgroup.
 
@@ -229,7 +232,7 @@ def _build_systemd_scope_argv(shell_argv: list[str], unit_suffix: str) -> list[s
     if binary is None:
         # Caller should have probed availability; never pass None into Popen anyway.
         return shell_argv
-    return _systemd_scope_argv(binary, f"hermes-worker-{unit_suffix}", *shell_argv)
+    return _systemd_scope_argv(binary, f"{prefix}-{unit_suffix}", *shell_argv, memory_max=memory_max)
 
 
 _scope_degraded_warned = False
@@ -359,12 +362,59 @@ def restart_safe_gateway_child_argv(
     return GatewayChildDispatch("scoped", scoped)
 
 
-def _stop_systemd_unit(unit_name: str) -> bool:
+def list_systemd_user_scope_units(pattern: str) -> list[str]:
+    """Unit names the user manager currently has loaded as scopes matching ``pattern``.
+
+    Fail-closed, like the other systemd seams here: no ``systemctl``, an unreachable
+    manager, or a failed call returns ``[]``, which callers read as "nothing to do".
+    ``--all`` is deliberate — a scope whose processes are gone can still be loaded.
+    """
+    import shutil
+
+    binary = shutil.which("systemctl")
+    if binary is None:
+        return []
+    try:
+        result = subprocess.run(
+            [
+                binary,
+                "--user",
+                "list-units",
+                "--type=scope",
+                "--all",
+                "--plain",
+                "--no-legend",
+                "--no-pager",
+                pattern,
+            ],
+            capture_output=True,
+            timeout=15,
+            stdin=subprocess.DEVNULL,
+            env=systemd_user_bus_env(),
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if result.returncode != 0:
+        return []
+    units: list[str] = []
+    for line in (result.stdout or b"").decode(errors="replace").splitlines():
+        fields = line.split()
+        if fields and fields[0].endswith(".scope"):
+            units.append(fields[0])
+    return units
+
+
+def _stop_systemd_unit(unit_name: str, *, no_block: bool = False) -> bool:
     """Stop a transient systemd user scope by unit name.
     Reaps the *entire* cgroup — catching double-forked descendants reparented to init
     inside the scope that survive a plain PID signal (SIGTERM all, SIGKILL after
     ``TimeoutStopSec``). True if stopped or already gone; False if ``systemctl`` is
     unavailable or the stop failed.
+
+    ``no_block`` enqueues the job and returns without waiting for it (``systemctl
+    --no-block``), for shutdown and restart paths that must not spend the unit's
+    ``TimeoutStopSec`` on an escapee that ignores SIGTERM.
 
     See #70716.
     """
@@ -375,7 +425,7 @@ def _stop_systemd_unit(unit_name: str) -> bool:
         return False
     try:
         result = subprocess.run(
-            [binary, "--user", "stop", unit_name],
+            [binary, "--user", *(("--no-block",) if no_block else ()), "stop", unit_name],
             capture_output=True,
             timeout=15,
             stdin=subprocess.DEVNULL,

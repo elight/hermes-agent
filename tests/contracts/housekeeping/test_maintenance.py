@@ -12,13 +12,14 @@ from typing import Any, Callable
 
 import pytest
 
-from persistence import RetiredSessionError, SessionId
-from persistence.conversation.sessions import NewSession
+from persistence import AuthorityEpoch, RetiredSessionError, SessionId
+from persistence.conversation.sessions import RECOVERABLE_END_REASONS, NewSession
 from persistence.housekeeping.maintenance import (
     GHOST_SESSION_MIN_AGE,
     IMPORT_MAX_MESSAGES_PER_SESSION,
     IMPORT_MAX_SESSION_BYTES,
     ORPHAN_REAP_END_REASON,
+    STALE_OPEN_CLOSE_END_REASON,
     ForeignImportResult,
     ForeignOrigin,
     ForeignTurn,
@@ -26,6 +27,8 @@ from persistence.housekeeping.maintenance import (
 )
 from tests.contracts._concurrency import run_concurrently
 from tests.contracts._scopes import MEDIA_ROOT
+from tests.contracts.workers._support import register as register_worker, require_workers
+from persistence.workers.executions import WorkerExecutionId
 
 
 _BASE = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC).timestamp()
@@ -265,6 +268,108 @@ def test_ghost_prune_two_contenders_disjoint(backend, scope_a):
     assert all(store_a.sessions.get(SessionId(sid)) is None for sid in ids)
 
 
+# ── stale open-empty prune ───────────────────────────────────────────────────
+
+
+def _cron_open(session_id: str, started_at: float, **kw: Any) -> dict[str, Any]:
+    """An open (never-ended), empty cron row: the shape a dead fire's process leaves behind."""
+    return _payload(session_id, source="cron", messages=[], started_at=started_at, **kw)
+
+
+def test_stale_open_empty_prune_reaps_only_state_owned_empty_old_rows(backend, scope_a):
+    store_a = backend.open(scope_a)
+    now = time.time()
+    _seed(
+        backend, scope_a,
+        _cron_open("soe-cron", now - 3 * _DAY),
+        _cron_open("soe-young", now - _HOUR),
+        _payload("soe-tui", source="tui", messages=[], started_at=now - 3 * _DAY),
+        _payload("soe-msgs", source="cron", started_at=now - 3 * _DAY),
+        _payload("soe-ended", source="cron", messages=[], ended_at=_BASE + 60, end_reason="done"),
+        _cron_open("soe-pinned", now - 3 * _DAY),
+    )
+    assert store_a.sessions.set_pinned(SessionId("soe-pinned"), True)
+    # CONTRACT: only open, unpinned, message-less rows of the state-owned sources past the age floor are deleted, and their ids are returned.
+    assert store_a.maintenance.prune_stale_open_empty_sessions(media_root=MEDIA_ROOT) == (SessionId("soe-cron"),)
+    assert store_a.sessions.get(SessionId("soe-cron")) is None
+    # CONTRACT: a reaped id is retired like a deleted one.
+    with pytest.raises(RetiredSessionError):
+        store_a.sessions.create(NewSession(SessionId("soe-cron"), "cron"))
+    for sid in ("soe-young", "soe-tui", "soe-msgs", "soe-ended", "soe-pinned"):
+        assert store_a.sessions.get(SessionId(sid)) is not None, sid
+    # CONTRACT: a second run finds nothing.
+    assert store_a.maintenance.prune_stale_open_empty_sessions(media_root=MEDIA_ROOT) == ()
+
+
+def test_stale_open_empty_prune_spares_live_process_owned_sources(backend, scope_a):
+    store_a = backend.open(scope_a)
+    now = time.time()
+    _seed(
+        backend, scope_a,
+        _payload("soe-cli", source="cli", messages=[], started_at=now - 3 * _DAY),
+        _payload("soe-api", source="api_server", messages=[], started_at=now - 3 * _DAY),
+        _payload("soe-acp", source="acp", messages=[], started_at=now - 3 * _DAY),
+        _cron_open("soe-titled", now - 3 * _DAY, title="kept: a deliberate creation"),
+    )
+    # CONTRACT: a cli, api_server or acp row can be a LIVE process's own empty session between
+    # turns (an eager /new, a provisioned API session) — those are left to the orphan sweep's
+    # close, never deleted here, and a titled open row is a deliberate creation, not a leak.
+    assert store_a.maintenance.prune_stale_open_empty_sessions(media_root=MEDIA_ROOT) == ()
+    for sid in ("soe-cli", "soe-api", "soe-acp", "soe-titled"):
+        assert store_a.sessions.get(SessionId(sid)) is not None, sid
+
+
+def test_stale_open_empty_prune_spares_a_live_turn_lease(backend, scope_a):
+    store_a = backend.open(scope_a)
+    now = time.time()
+    _seed(backend, scope_a, _cron_open("soe-lease", now - 3 * _DAY))
+    store_a.coordination.try_acquire_turn_lease(session_id=SessionId("soe-lease"), holder="opaque", ttl_seconds=3600)
+    # CONTRACT: a row a live turn lease guards is acting right now; it survives the reap.
+    assert store_a.maintenance.prune_stale_open_empty_sessions(media_root=MEDIA_ROOT) == ()
+    assert store_a.sessions.get(SessionId("soe-lease")) is not None
+
+
+def test_stale_open_empty_prune_two_contenders_disjoint(backend, scope_a):
+    store_a = backend.open(scope_a)
+    ids = [f"soe-race-{i}" for i in range(5)]
+    now = time.time()
+    _seed(backend, scope_a, *(_cron_open(sid, now - 3 * _DAY) for sid in ids))
+    prune = partial(store_a.maintenance.prune_stale_open_empty_sessions, media_root=MEDIA_ROOT)
+    a, b = _race(prune, prune)
+    # RACE OUTCOME: each stale empty row is deleted exactly once; the two id sets are disjoint and cover the rows.
+    assert set(a).isdisjoint(b) and set(a) | set(b) == {SessionId(sid) for sid in ids}
+    assert all(store_a.sessions.get(SessionId(sid)) is None for sid in ids)
+
+
+def test_stale_open_empty_prune_detaches_a_child(backend, scope_a):
+    store_a = backend.open(scope_a)
+    now = time.time()
+    _seed(
+        backend, scope_a,
+        _cron_open("soe-parent", now - 3 * _DAY),
+        dict(_payload("soe-child", source="cron", started_at=now - 2 * _DAY), parent_session_id="soe-parent"),
+    )
+    # CONTRACT: the empty parent is reaped; its child (which holds messages, so it is not a
+    # candidate) survives, detached — the delete never cascades.
+    assert store_a.maintenance.prune_stale_open_empty_sessions(media_root=MEDIA_ROOT) == (SessionId("soe-parent"),)
+    child = store_a.sessions.get(SessionId("soe-child"))
+    assert child is not None and child.parent_session_id is None
+
+
+def test_stale_open_empty_prune_sweeps_a_local_conversation_only_whole(backend, scope_a):
+    store_a = backend.open(scope_a)
+    now = time.time()
+    _seed(
+        backend, scope_a,
+        _payload("soe-conv-own", source="tool", messages=[], started_at=now - 3 * _DAY),
+        _payload("soe-conv-seg", source="tool", started_at=now - 3 * _DAY),
+    )
+    store_a.runtime.seed_local_receipt("soe-conv-own", {"session_id": "soe-conv-own", "lineage": ["soe-conv-own", "soe-conv-seg"]})
+    # CONTRACT: an empty segment of a local reset conversation whose other segment is kept is spared, as retire_prunable fences it.
+    assert store_a.maintenance.prune_stale_open_empty_sessions(media_root=MEDIA_ROOT) == ()
+    assert store_a.sessions.get(SessionId("soe-conv-own")) is not None
+
+
 def test_prune_counts_mirror_candidates_and_open_skips(backend, scope_a):
     store_a = backend.open(scope_a)
     _seed(
@@ -447,3 +552,81 @@ def test_foreign_records_refuse_empty_identity():
         ForeignOrigin(tool="codex", path="")
     with pytest.raises(ValueError):
         ForeignTurn(role="", content="x")
+
+
+# ── stale-open close (ADR-284: stores nobody closes) ─────────────────────────
+
+
+def _close_stale(store, **kw: Any) -> tuple[SessionId, ...]:
+    return store.maintenance.close_stale_open_sessions(max_idle_seconds=_HOUR, **kw)
+
+
+def test_close_stale_open_closes_idle_rows_of_every_source(backend, scope_a):
+    store_a = backend.open(scope_a)
+    _seed(backend, scope_a, _payload("so-matrix", source="matrix"), _payload("so-fresh", started_at=time.time()))
+    assert _close_stale(store_a) == (SessionId("so-matrix"),)
+    # CONTRACT: the reason is its own (operators must tell it from the startup sweep), the row stays resumable-closed.
+    assert store_a.sessions.get(SessionId("so-matrix")).end_reason == STALE_OPEN_CLOSE_END_REASON
+    # CONTRACT: idempotent — an ended row is never a candidate again; degenerate windows touch nothing.
+    assert _close_stale(store_a) == ()
+    assert store_a.maintenance.close_stale_open_sessions(max_idle_seconds=0) == ()
+    assert store_a.sessions.get(SessionId("so-fresh")).ended_at is None
+
+
+def test_close_stale_open_spares_leased_and_pinned_rows(backend, scope_a):
+    store_a = backend.open(scope_a)
+    _seed(backend, scope_a, _payload("so-leased"), _payload("so-pinned"), _payload("so-plain"))
+    assert store_a.coordination.try_acquire_compression_lock(session_id=SessionId("so-leased"), holder="h1", ttl_seconds=60) is True
+    assert store_a.sessions.set_pinned(SessionId("so-pinned"), True)
+    assert _close_stale(store_a) == (SessionId("so-plain"),)
+
+
+def test_close_stale_open_respects_gateway_heartbeats_by_default(backend, scope_a):
+    store_a = backend.open(scope_a)
+    _seed(backend, scope_a, _payload("so-owned"))
+    _hb(store_a, "owner", started_at=_BASE - _DAY, last_heartbeat=time.time())
+    # CONTRACT: heartbeat respect is ON by default for this sweep (a live backend may own any source's row).
+    assert _close_stale(store_a) == ()
+    # The flag off reaps as if no backend record existed.
+    assert store_a.maintenance.close_stale_open_sessions(
+        max_idle_seconds=_HOUR, respect_gateway_heartbeats=False) == (SessionId("so-owned"),)
+
+
+def test_close_stale_open_spares_sessions_with_live_workers(backend, scope_a):
+    require_workers(backend)
+    store_a = backend.open(scope_a)
+    _seed(backend, scope_a, _payload("so-worker"), _payload("so-plain"))
+    epoch = AuthorityEpoch(store_a.runtime.begin_epoch(instance_id="instance-stale-close"))
+    register_worker(backend, scope_a, epoch, execution_id=WorkerExecutionId("so-exec"), session_id=SessionId("so-worker"))
+    # CONTRACT: a non-terminal worker execution in the lineage means work is pending, however idle the row looks.
+    assert _close_stale(store_a) == (SessionId("so-plain"),)
+
+
+def test_close_stale_open_spares_served_trees(backend, scope_a):
+    store_a = backend.open(scope_a)
+    _seed(backend, scope_a, _payload("so-looped"), _payload("so-plain"))
+    store_a.state_meta.set("loop:so-looped", '{"status": "active"}')
+    assert _close_stale(store_a) == (SessionId("so-plain"),)
+    store_a.state_meta.set("loop:so-looped", '{"status": "done"}')
+    # CONTRACT: the guard reads liveness, not existence: a finished schedule stops sparing the row.
+    assert _close_stale(store_a) == (SessionId("so-looped"),)
+
+
+def test_stale_open_close_is_recoverable_and_its_prune_grace_matches_the_sweep():
+    # CONTRACT: a stale-open close is a recoverable end (a later message resumes it), in the same class as the startup sweep.
+    assert STALE_OPEN_CLOSE_END_REASON in RECOVERABLE_END_REASONS
+
+
+def test_prune_gives_stale_closed_rows_a_full_window_after_the_close(backend, scope_a):
+    store_a = backend.open(scope_a)
+    now = time.time()
+    _seed(backend, scope_a,
+          _payload("st-stale-fresh", ended_at=now - _DAY, end_reason=STALE_OPEN_CLOSE_END_REASON),
+          _payload("st-agent-fresh", ended_at=now - _DAY, end_reason="agent_close"),
+          _payload("st-stale-old", ended_at=now - 31 * _DAY, end_reason=STALE_OPEN_CLOSE_END_REASON))
+    # CONTRACT: the message-age window spares a freshly stale-closed row (same grace the startup sweep gets),
+    # while the control closed by the user's own close goes; a stale close past its own window goes too.
+    result = store_a.maintenance.prune_sessions(older_than_days=30, media_root=MEDIA_ROOT)
+    assert result.count == 2
+    assert set(result.deleted_ids) == {SessionId("st-agent-fresh"), SessionId("st-stale-old")}
+    assert store_a.sessions.get(SessionId("st-stale-fresh")) is not None

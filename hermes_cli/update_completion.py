@@ -341,7 +341,7 @@ def _prepare(request: dict, request_path: Path, result_path: Path) -> int:
         if refused is not None:
             raise RuntimeError("could not join the update's checkout lock "
                                f"({refused.reason or f'held by process {refused.pid}'})")
-    from hermes_cli.venv_sync import arm_completion, collect_superseded_generations
+    from hermes_cli.venv_sync import arm_completion, collect_superseded_generations, record_failed_sync
 
     # The foreign-owned-venv refusal runs in the parent BEFORE the swap (update_cmd_commit
     # .preflight_refusal); the tail was armed there too, so this re-arm is an idempotent backstop.
@@ -350,13 +350,20 @@ def _prepare(request: dict, request_path: Path, result_path: Path) -> int:
     convert_treeless_checkout_first(root)
     with receipt.worker_context(update_id):
         try:
-            # This file runs from the new tree, so its lockfile carries the new
-            # pins; tools (incl. bumped uv/python) land before the sync uses them.
-            ensure_tools_for_sync()
-            # An update never fails because of a plugin: misfits are disabled and reported. A
-            # pre-PM tree that reached this code with no recorded selection carries its old venv.
-            pm.sync_venv(first_generation_selection(root), explicit=True, project_root=root,
-                         evict_incompatible_plugins=True)
+            try:
+                # This file runs from the new tree, so its lockfile carries the new
+                # pins; tools (incl. bumped uv/python) land before the sync uses them.
+                ensure_tools_for_sync()
+                # An update never fails because of a plugin: misfits are disabled and reported. A
+                # pre-PM tree that reached this code with no recorded selection carries its old venv.
+                pm.sync_venv(first_generation_selection(root), explicit=True, project_root=root,
+                             evict_incompatible_plugins=True)
+            except Exception:
+                # As a launch's failed sync does: the previous generation stays selected, and the
+                # paused gateways may resume on it instead of waiting for a retry (#145470). Only
+                # this dependency step counts: a collector failure after it leaves the venv current.
+                record_failed_sync(root)
+                raise
             collect_superseded_generations(root)
         finally:
             request["pm_receipt"] = receipt.last_for_update(update_id)
@@ -378,6 +385,20 @@ def _prepare(request: dict, request_path: Path, result_path: Path) -> int:
         return _settle_after_commit(request, result_path, "completion",
                                     f"the completion process exited {code} without a result")
     return code
+
+
+def _suppress_bounded_fleet_restart() -> None:
+    """The loud stop both budget-bounded restart routes share: announce the suppression, record
+    why in the receipt, mark the restart skipped. The announcement is part of the contract (a
+    bound that hushes itself is how the 2026-11-20 loop hid for a day), so the catch-up override
+    and the degraded-host gate below must never carry two copies of it that can drift."""
+    from hermes_cli import update_cmd
+    from hermes_cli.update_receipt import record_skip, record_stage
+
+    update_cmd._announce_fleet_restart_suppressed()
+    record_skip("gateway_restart", "bounded: restart passes used up while the fleet stayed "
+                                   "off the checkout; investigate instead of restarting again")
+    record_stage("restart", "skipped")
 
 
 def _complete_selected(request: dict) -> bool:
@@ -458,10 +479,7 @@ def _complete_selected(request: dict) -> bool:
         # dead-pid custody, this override re-restarted every launch (a ~26-min gateway SIGTERM loop)
         # on a condition a restart cannot cure. Past the budget: escalate loudly, never re-kill.
         if update_cmd._fleet_restart_catchup_blocked():
-            update_cmd._announce_fleet_restart_suppressed()
-            record_skip("gateway_restart", "bounded: restart passes used up while the fleet stayed "
-                                           "off the checkout; investigate instead of restarting again")
-            record_stage("restart", "skipped")
+            _suppress_bounded_fleet_restart()
             return complete
         print(f"  → Gateway restart not skipped ({skip}): gateways are still off the checkout code.")
         skip = None
@@ -469,6 +487,14 @@ def _complete_selected(request: dict) -> bool:
         record_skip("gateway_restart", skip)
         record_stage("restart", "skipped")
         print(f"  ✓ Gateway restart skipped: {skip}.")
+        return complete
+    if update_cmd._fleet_restart_catchup_blocked():
+        # A degraded host — the host state dir unwritable, the debt armed on the per-home
+        # breadcrumb only — never reaches a skip reason: there is no host record to hold a
+        # "restarted" stamp, so without this gate EVERY such run re-restarts a fleet that is off
+        # the checkout by a condition a restart cannot cure. Same 2026-11-20 loop class, bounded
+        # by the pass count the breadcrumb mirrors (update_host_obligation).
+        _suppress_bounded_fleet_restart()
         return complete
     # This is a fresh interpreter: the gateways the pause left running with their restart pending ride
     # the request's token, so the fleet restart does not wait the full drain on them a second time.

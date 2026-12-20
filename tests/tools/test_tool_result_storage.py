@@ -418,7 +418,7 @@ class TestSpillover:
 
     def test_local_env_persists_to_spillover_not_sandbox(self):
         """LocalEnvironment routes host-side: no env.execute() shell-out."""
-        from tools.environments.local import LocalEnvironment
+        from terminal_backends.local import LocalEnvironment
 
         env = MagicMock(spec=LocalEnvironment)
         env.uses_host_filesystem = LocalEnvironment.uses_host_filesystem
@@ -548,7 +548,8 @@ class TestSpillover:
         import tools.results as trs
 
         monkeypatch.setattr(hermes_cli.config, "load_config_readonly", dict)
-        assert trs._spillover_retention_hours() == 90 * 24
+        # A bare config reads the fleet default (30 d, the config_defaults sessions.retention_days).
+        assert trs._spillover_retention_hours() == 30 * 24
 
         def _boom():
             raise RuntimeError("config unreadable")

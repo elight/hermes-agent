@@ -163,7 +163,7 @@ def track_pending(request_id: str, session_key: str, platform: str, chat_id: str
     if not record_pending(request_id, session_key, platform, chat_id, thread_id):
         return
     try:
-        from tools.approval import observe_gateway_settle
+        from approval.gate import observe_gateway_settle
         observe_gateway_settle(session_key, request_id, lambda reason: drop_pending(request_id))
     except Exception:
         logger.warning("approval ledger: could not attach settle observer for %s", request_id, exc_info=True)

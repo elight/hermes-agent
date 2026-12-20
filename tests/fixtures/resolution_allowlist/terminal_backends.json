@@ -1,0 +1,7 @@
+[
+  {
+    "path": "terminal_backends/local.py",
+    "symbol": "LocalEnvironment._force_kill_process",
+    "kind": "bare_which"
+  }
+]

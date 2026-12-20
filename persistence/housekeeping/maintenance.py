@@ -26,6 +26,7 @@ __all__ = [
     "ORPHAN_REAP_END_REASON",
     "PRUNE_FILTER_NAMES",
     "SESSION_PROJECTION_FIELDS",
+    "STALE_OPEN_CLOSE_END_REASON",
     "ExportedMessage",
     "ForeignImportResult",
     "ForeignOrigin",
@@ -45,11 +46,29 @@ __all__ = [
 #: ``end_reason`` stamped on rows the orphan sweep ends.
 ORPHAN_REAP_END_REASON = "startup_orphan_reap"
 
+#: ``end_reason`` stamped on open rows the stale-open close ends (ADR-284 leak 3). Distinct from the
+#: startup sweep's: operators must be able to tell "the backend that owned it died" from "nobody has
+#: touched it in weeks and no backend claims it". A later message resumes the row (recoverable end).
+STALE_OPEN_CLOSE_END_REASON = "stale_open_close"
+
 #: The ghost prune's source: lazy TUI creation leaves untitled empty rows.
 GHOST_SESSION_SOURCE = "tui"
 
 #: A ghost row must have started at least this long ago.
 GHOST_SESSION_MIN_AGE = timedelta(hours=24)
+
+#: An open row of a state-owned source must have started at least this long ago for the stale
+#: open-empty prune: an empty row holds nothing to resume, so it does not need the orphan sweep's
+#: full retention window (a crashed fire's row would otherwise sit open, saturating live-session
+#: iteration, for ``retention_days`` before the sweep even closes it).
+STALE_OPEN_EMPTY_MIN_AGE = timedelta(hours=24)
+
+#: The sources the stale open-empty prune reaps: the fire-driven lifecycles whose process can die
+#: before the first turn. ``cli``, ``api_server`` and ``acp`` are excluded on purpose: a LIVE
+#: process there owns an open empty row between turns (an eager ``/new``, a provisioned API
+#: session) with no lease, lock or ledger to fence with, and retiring the id would break that
+#: session's persistence. Those sources keep the orphan sweep's close-after-retention semantics.
+STALE_OPEN_EMPTY_SOURCES: tuple[str, ...] = ("cron", "kanban", "subagent", "tool", "recovered")
 
 #: Sources whose stale open rows the automatic prune reaps.
 AUTO_PRUNE_STALE_OPEN_SOURCES: tuple[str, ...] = ("cli", "cron", "kanban", "acp", "api_server", "subagent", "tool", "recovered")
@@ -315,8 +334,20 @@ class SessionMaintenance(Protocol):
         """Delete every ended, untitled ``GHOST_SESSION_SOURCE`` row that started more than ``GHOST_SESSION_MIN_AGE`` ago and holds no message row, skipping rows whose ledger holds work, in one write; return the deleted ids. ``media_root`` as for ``SessionRepository.delete``."""
         ...
 
+    def prune_stale_open_empty_sessions(self, *, media_root: str) -> tuple[SessionId, ...]:
+        """Delete every OPEN row of a ``STALE_OPEN_EMPTY_SOURCES`` source that started more than ``STALE_OPEN_EMPTY_MIN_AGE`` ago, has been equally idle, is untitled and holds no message row, in one write; return the deleted ids. Spared: pinned rows (and continuations of a pinned segment), rows a live turn lease or compression lock guards (expired guards are reclaimed), and rows whose ledger holds work; a local reset/compression conversation is swept only whole, as ``retire_prunable`` fences it. The sources are the fire-driven lifecycles only — a ``cli``/``api_server``/``acp`` row can be a live process's own empty session between turns, so those keep the orphan sweep's close-after-retention semantics. An empty row of a reaped source holds nothing to resume, so unlike the orphan sweep it is deleted outright rather than closed to age another retention window. ``media_root`` as for ``SessionRepository.delete``."""
+        ...
+
     def sweep_orphaned_sessions(self, *, max_idle_seconds: float, sources: tuple[str, ...] = ('tui', 'desktop', 'subagent'), exclude_ids: tuple[str, ...] = (), exclude_pinned: bool = False, heartbeat_staleness_seconds: Optional[float] = None, heartbeat_ownership_grace_seconds: Optional[float] = None, respect_gateway_heartbeats: bool = True) -> tuple[SessionId, ...]:
         """End the open rows of ``sources`` whose ``started_at`` and recency are both older than ``max_idle_seconds``, with ``end_reason = ORPHAN_REAP_END_REASON``, and return their ids. ``max_idle_seconds <= 0`` or no non-empty source returns () without store access. Spared: ``exclude_ids``, pinned rows (and continuations of a pinned segment) under ``exclude_pinned``, rows under a live turn lease or compression lock, and, with ``respect_gateway_heartbeats``, rows a live backend could own (a heartbeat within the staleness window, default ``2 * max_idle_seconds``, whose ``started_at`` is at most the row's ``started_at`` plus the grace, default the staleness). Selection and update are one write."""
+        ...
+
+    def close_stale_open_sessions(self, *, max_idle_seconds: float, sources: Optional[tuple[str, ...]] = None, exclude_ids: tuple[str, ...] = (), exclude_pinned: bool = True, heartbeat_staleness_seconds: Optional[float] = None, heartbeat_ownership_grace_seconds: Optional[float] = None, respect_gateway_heartbeats: bool = True) -> tuple[SessionId, ...]:
+        """End the open rows ``sources`` (default: every source) idle past ``max_idle_seconds`` with ``end_reason = STALE_OPEN_CLOSE_END_REASON`` and return their ids (ADR-284 leak 3: abandoned open rows are immortal to closed-only retention). ``max_idle_seconds <= 0`` or an all-empty ``sources`` returns () without store access. Spared, on top of ``sweep_orphaned_sessions``' guards (``exclude_ids``, pinned under ``exclude_pinned``, live turn lease or compression lock, ``respect_gateway_heartbeats`` — ON by default here because a live backend may own any source's row): rows with a non-terminal worker execution (pending work, however idle the row) and rows with a live gateway schedule (an active ``/loop``, ``/heartbeat`` or ``/goal`` record). Selection and update are one write."""
+        ...
+
+    def reclaim_aged_receipts(self, *, retention_days: float) -> int:
+        """Delete the stored receipts of *terminal* worker executions written more than ``retention_days`` ago and return the row count (ADR-284 leak 2: ``worker_receipts`` grew unbounded with no age at all). ``retention_days <= 0`` means never: returns 0 without store access. Receipts of live (registered/running/unknown) executions are never touched — their replay semantics depend on the rows. Rows with no recorded age are never deleted; receipts written before the age column existed age from the upgrade, never earlier."""
         ...
 
     def auto_archive_lineage(self, session_id: SessionId) -> bool:
@@ -377,6 +408,10 @@ class SessionMaintenance(Protocol):
 
     def find_foreign_import(self, origin: ForeignOrigin) -> Optional[SessionId]:
         """The session imported from ``origin``: a row of source ``origin.tool`` whose ``origin_json.imported_from`` names the tool and the same foreign id, or, without one, the same path."""
+        ...
+
+    def session_projection_revision(self, *, busy_timeout_s: float = 0.05) -> Optional[tuple[int, int]]:
+        """Opaque, comparable session-list revision and store generation stamp; None if the store keeps none (use ``session_projection_digest``)."""
         ...
 
     def session_projection_digest(self, *, busy_timeout_s: float = 0.05) -> Optional[tuple[tuple[str, ...], bytes]]:

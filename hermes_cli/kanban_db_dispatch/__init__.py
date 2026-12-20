@@ -28,7 +28,6 @@ from pathlib import Path
 from typing import Any
 from typing import Callable
 from typing import Iterable
-from typing import Iterator
 from typing import Mapping
 from typing import Optional
 from typing import TYPE_CHECKING
@@ -70,6 +69,9 @@ from hermes_cli.kanban_db_dispatch.worker_exit_evidence import (
     _exit_code_kind,
     _worker_log_exit_code,
 )
+# Facade surface (t_f93d5df2): the park-shaped bookings that live beside the exit-code table —
+# how a death a retry cannot cure is booked, and the hand-off comment it leaves on the card.
+from hermes_cli.kanban_db_dispatch.crash_parking import dead_worker_for_exit, park_uncured_failure
 # Facade surface (t_b670a34c): the review-lane gates the merged dispatch queue
 # runs per review row before claiming — dependency park (D2), unchanged-head
 # dedup (D3), ping-pong escalation (D4).
@@ -1067,18 +1069,10 @@ def _classify_dead_worker_exit(
             {"pid": pid, "claimer": claimer, "exit_code": code},
             rate_limited=True,
         )
-    if kind == "terminal_provider":
-        # The worker classified its own provider failure as unhealable (credential
-        # revoked, model gone): every further spawn would hit the same wall, so
-        # ``_account_crashes`` trips the breaker now instead of after ``failure_limit``.
-        return _DeadWorker(
-            kind, code,
-            f"pid {pid} exited on a terminal provider error (exit {code}): the provider rejected "
-            "this profile's credential or model — fix the configuration, then unblock.",
-            "crashed",
-            {"pid": pid, "claimer": claimer, "exit_kind": kind, "exit_code": code, "terminal_provider": True},
-            terminal_provider=True,
-        )
+    # An exit a retry cannot cure (terminal provider, exhausted context) is booked in
+    # ``crash_parking``, beside the card paperwork that booking produces.
+    if (parked := dead_worker_for_exit(kind, pid, claimer, code)) is not None:
+        return parked
     if kind == "nonzero_exit":
         error_text = f"pid {pid} exited with code {code}"
     elif kind == "signaled":
@@ -1167,11 +1161,11 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                 "retry_status": retry_status,
             })
             if dead.rate_limited or dead.protocol_violation:
-                # Stamp last_failure_error WITHOUT touching ``consecutive_failures``:
-                # a rate-limited requeue must show ``check_respawn_guard`` a quota
-                # blocker; a below-budget protocol violation never reaches
-                # ``_record_task_failure`` (which stamps this column), yet the
-                # board UI and retry worker need the corrective message.
+                # Stamp last_failure_error WITHOUT touching ``consecutive_failures``
+                # for the board UI and the retry worker (``check_respawn_guard``
+                # judges a rate-limited run by its outcome, not this text); a
+                # below-budget protocol violation never reaches
+                # ``_record_task_failure``, which stamps this column otherwise.
                 conn.execute(
                     "UPDATE tasks SET last_failure_error = ? WHERE id = ?",
                     (dead.error_text[:500], row["id"]),
@@ -1237,20 +1231,12 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
                     "protocol_violation_limit": violation_limit,
                 },
             )
-        elif dead.terminal_provider:
-            # A retry cannot heal a revoked credential or a missing model, so
-            # the whole ``failure_limit`` budget would be spent on identical
-            # failures. ``force_trip`` blocks now, sticky: ``recompute_ready``
-            # must not auto-resume it before the operator fixes the provider.
-            tripped = _record_task_failure(
-                conn, tid,
-                error=error_text,
-                outcome="crashed",
-                force_trip=True,
-                release_claim=False,
-                end_run=False,
-                event_payload_extra={"pid": pid, "claimer": claimer, "terminal_provider": True},
-            )
+        elif dead.terminal_provider or dead.compression_exhausted:
+            # Neither heals on retry: a provider wall (the whole ``failure_limit`` budget would
+            # go on identical spawns, so ``force_trip`` blocks now, sticky) or a context the
+            # compressor cannot shrink (parked with a hand-off, nothing charged). Both live in
+            # ``crash_parking`` so the booking and its paperwork cannot drift.
+            tripped = park_uncured_failure(conn, tid, pid, claimer, dead)
         elif dead.infrastructure:
             # Already excluded from the systemic census above, so ``is_systemic`` is False here by
             # construction. ``infrastructure=True`` is what keeps ``consecutive_failures`` and the
@@ -1330,7 +1316,10 @@ def detect_crashed_workers(conn: sqlite3.Connection, board: Optional[str] = None
                 board=_board,
                 **hook_fields,
             )
-    return sweep.crashed
+    # A park is not a crash: this list IS the dispatcher's per-tick crash report, and a context
+    # the compressor cannot shrink is neither a crash nor a retry the card should have spent.
+    parked = {tid for tid, _, _, dead in sweep.crash_details if dead.compression_exhausted}
+    return [tid for tid in sweep.crashed if tid not in parked]
 
 
 def _record_task_failure(
@@ -2341,7 +2330,7 @@ def _resolve_worker_cli_toolsets(hermes_home: Optional[str]) -> Optional[list[st
         return None
     try:
         from hermes_cli.config import load_config
-        from hermes_cli.tools_config import _get_platform_tools
+        from tools.toolsets import _get_platform_tools
 
         with _worker_profile_scope(hermes_home):
             cfg = load_config()
@@ -2403,7 +2392,7 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
 
     from agent.secret_scope import is_multiplex_active
     from hermes_cli.kanban_worker_env import worker_client_env
-    from tools.environments.local import _is_routed_home, build_subprocess_env
+    from terminal_backends.local import _is_routed_home, build_subprocess_env
 
     try:
         profile_home = resolve_profile_env(profile_arg)
@@ -2413,7 +2402,7 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
         profile_home = None
 
     # Scrub for a ROUTED home, not only under multiplex: the authority test is "does this worker act
-    # for another profile", exactly as served_profile_child_env decides it (tools/environments/local.py).
+    # for another profile", exactly as served_profile_child_env decides it (terminal_backends/local.py).
     # Gating on the gateway-wide flag left B's worker inheriting the dispatcher's own OPENAI_API_KEY and
     # systemd-injected tokens on every single-profile host.
     routed = bool(profile_home) and _is_routed_home(profile_home)

@@ -52,7 +52,7 @@ def test_roster_resolves_a_background_process_route_key_to_its_stored_conversati
     (``agent:main:local:dm:...``) as its ``session_key``, not the stored id; the roster still reports it
     under the stored conversation that route belongs to, so a background-only row lights after a reload."""
     from tests.fixtures.storage_seed import seed_session
-    from tools.process_registry import ProcessSession, process_registry
+    from terminal_backends.process_registry import ProcessSession, process_registry
     from tui_gateway import server
 
     _, call = roster
@@ -121,7 +121,7 @@ def test_roster_dedupes_route_resolutions(roster, monkeypatch):
     list repeats routes whenever several processes belong to one conversation, so the per-distinct-
     route cost must be one lookup per poll, not one per owner."""
     from tests.fixtures.storage_seed import seed_session
-    from tools.process_registry import ProcessSession, process_registry
+    from terminal_backends.process_registry import ProcessSession, process_registry
     from tui_gateway import server
 
     _, call = roster

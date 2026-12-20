@@ -49,8 +49,9 @@ def _busy(authority, session_id, target):
 # both of which main's TUI followed with on_session_reset for the session it opened next).
 _RESET_REASONS = frozenset({'new_session', 'tui_close'})
 # Ends nobody asked for (#143547 LC-35/LC-37): the last viewer vanished without closing (a killed
-# terminal, a dropped socket), or the previous gateway stopped under it. Both stay resumable.
-ORPHAN_REASONS = frozenset({'ws_orphan_reap', 'startup_orphan_reap'})
+# terminal, a dropped socket), the previous gateway stopped under it, or the stale-open close found
+# nobody owning the row (ADR-284). All stay resumable.
+ORPHAN_REASONS = frozenset({'ws_orphan_reap', 'startup_orphan_reap', 'stale_open_close'})
 # The legacy startup sweep's session TTL (tui_gateway ``_SESSION_TTL_S``): see arm_startup_orphan_closes.
 STARTUP_IDLE_S = 6 * 3600.0
 
@@ -153,6 +154,22 @@ def rearm_persisted_closes(authority):
         authority.pending_closes.setdefault(session_id, _PendingClose.from_record(record))
         armed.append(session_id)
     return armed
+
+
+def forget_finished_closes(authority):
+    """Blocking, at boot before the receipts are read: drop in one write every stored close with
+    nothing left to finish (its row already ended, no input or worker pending). Settling one only
+    forgets it (``_requeue_if_busy``), yet boot restores every session that has a stored close
+    before anything settles: tens of thousands of skipped cron fires never booted. Returns how
+    many went."""
+    try:
+        forgotten = authority_persistence(authority).runtime.forget_finished_viewer_closes(authority.epoch)
+    except AuthorityRefusal as exc:
+        logger.info('Finished stored closes left in place: %s', exc)
+        return 0
+    if forgotten:
+        logger.info('Dropped %d stored close(s) whose session had already ended', forgotten)
+    return forgotten
 
 
 def _seconds(raw, default):

@@ -24,7 +24,7 @@ from tools.binary_extensions import (
     is_pdf_path,
     is_sqlite_sidecar,
 )
-from tools.file_tools_paths import (
+from terminal_backends.workspace_paths import (
     _expand_tilde, _resolve_path_for_task, _ssh_path_escapes_home, _terminal_env_type_for_task)
 from tools.file_tools_read_tracking import _has_full_write_baseline, _is_own_blind_patch, _read_mtime_drifted
 import itertools
@@ -102,7 +102,7 @@ def _writes_host_filesystem(task_id: str) -> bool:
     """Whether this task's writes land on THIS host's disk: only then may a guard stat the target.
     A hosted path names the tenant's sandbox and an SSH/container path the backend's filesystem;
     probing the same string here would judge an unrelated host file."""
-    from tools.environments.sandbox_scope import hosted_scope
+    from terminal_backends.hosted_scope import hosted_scope
     return hosted_scope() is None and _terminal_env_type_for_task(task_id) == "local"
 
 
@@ -214,7 +214,7 @@ def _protected_instruction_reason(filepath: str, task_id: str = "default",
     if not enabled:
         return None
 
-    from tools.environments.sandbox_scope import hosted_scope, sandbox_lexical_path
+    from terminal_backends.hosted_scope import hosted_scope, sandbox_lexical_path
     hosted = hosted_scope() is not None
     try:
         normalized = os.path.normpath(_expand_tilde(filepath, task_id))
@@ -286,10 +286,10 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
     denied = blocked.format(why="was denied by the user.")
 
     try:
-        import tools.approval as _approval
-        from tools.approval_context import _fire_approval_hook, get_current_session_key
-        from tools.approval_gateway_wait import _await_gateway_decision
-        from tools.approval_prompt import prompt_dangerous_approval
+        import approval.gate as _approval
+        from approval.context import _fire_approval_hook, get_current_session_key
+        from approval.gateway_wait import _await_gateway_decision
+        from approval.prompt import prompt_dangerous_approval
     except Exception:
         return blocked.format(why=_APPROVAL_UNAVAILABLE)
 
@@ -298,6 +298,17 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
     # past its parent turn (#133514). One-operation only — no scope buttons.
     session_key = get_current_session_key()
     notify_cb = _approval._gateway_notify_cb(session_key)
+
+    # No human can answer here: fail closed NOW, whatever approvals.<context>_mode says — this
+    # injection guard is never auto-approved. A registered callback is not someone attached:
+    # every kanban worker is finite AND has the TurnRunner's per-turn notifier, and this branch
+    # used to park the card for the full approvals.timeout on it (t_9f1b9c35, gpud t_c5d8db63:
+    # 4 h on a protected AGENTS.md write). The CLI branch below carried this rule first; the
+    # gateway branch obeys it too. An api_server turn with a registered bridge is the one
+    # no-human-predicate shape that CAN answer (POST /v1/runs/{id}/approval) — keep waiting there.
+    from approval.context import no_human_answer_reason  # health: allow PLC0415 -- lazy placement verbatim from base tools/approval_context.py:329; this fold only renamed the module path for the approval/ package split (same doctrine as browser_vault_tool.py:434: config-loading module stays off the tool module's import path)
+    if no_human_answer_reason(has_notify=notify_cb is not None):
+        return blocked.format(why=_NO_HUMAN)
 
     if notify_cb is not None:
         approval_data = {
@@ -321,16 +332,17 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
         except Exception:
             callback = None
         if callback is None:
-            # No human channel (script, cron, background thread): fail closed —
+            # No human channel (script, background thread): fail closed —
             # auto-approving here would recreate the persistence vector.
             return blocked.format(why=_NO_HUMAN)
         # -q (every kanban worker), cron and unattended platforms can have a callback registered that nobody
-        # answers: fail closed now, and never auto-approve, whatever approvals.<context>_mode says.
-        from tools.approval_context import _no_user_can_answer
+        # answers: fail closed now, and never auto-approve, whatever approvals.<context>_mode says
+        # (the gateway branch above is already refused via no_human_answer_reason; this closes the CLI branch).
+        from approval.context import _no_user_can_answer
         if _no_user_can_answer():
             return blocked.format(why=_NO_HUMAN)
         # Same observer payload as the gateway branch (#131876), fired like the
-        # dangerous-command CLI prompt in tools/approval.py.
+        # dangerous-command CLI prompt in approval/gate.py.
         hook_kwargs = dict(command=display, description=description, pattern_key="protected_instruction_file",
                            pattern_keys=["protected_instruction_file"], session_key=session_key, surface="cli")
         _fire_approval_hook("pre_approval_request", **hook_kwargs)
@@ -399,7 +411,7 @@ def _check_approval_required_write(paths: list[str], task_id: str = "default") -
             "without the user's explicit consent.")
 
         try:
-            import tools.approval as _approval
+            import approval.gate as _approval
         except Exception:
             return blocked.format(why=_APPROVAL_UNAVAILABLE)
 
@@ -591,7 +603,7 @@ def _stale_overwrite_blocker(filepath: str, resolved: str | None, task_id: str) 
         return (
             f"{filepath} was modified since you last read it (external edit or "
             "concurrent agent). Re-read the file before writing.")
-    from tools.environments.sandbox_scope import hosted_scope
+    from terminal_backends.hosted_scope import hosted_scope
     if not resolved or hosted_scope() is not None or _has_full_write_baseline(resolved, task_id):
         # A hosted agent's path names its sandbox, where no host baseline can exist (as for any
         # remote backend, whose files the host-side existence check below never finds).

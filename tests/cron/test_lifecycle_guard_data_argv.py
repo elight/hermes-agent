@@ -61,7 +61,7 @@ flag-value branch, not a second rule) — so the exemption answers "is this the 
 controls).
 """
 
-from tools.approval import detect_dangerous_command
+from approval.gate import detect_dangerous_command
 
 from cron.lifecycle_guard import (
     contains_executed_gateway_lifecycle_command,

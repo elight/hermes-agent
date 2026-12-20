@@ -12,6 +12,8 @@ import pytest
 from persistence.housekeeping.maintenance import SESSION_PROJECTION_FIELDS, PruneCriteria
 from persistence.sqlite.conversation._store.sessions import create_session
 from persistence.sqlite.housekeeping.maintenance import PROJECTION_EPOCH_TRIGGERS
+from tests.fixtures.storage_holder import omit_session_list_revision
+
 
 NOW = time.time()
 DAY = 86400.0
@@ -118,6 +120,8 @@ def test_projection_digest_probe_keeps_its_own_contract(seeded):
     """The digest stays exact and activity-blind (the watcher's fallback and the export probes use it)."""
     store = seeded(_seed_selection)
     maintenance = store.maintenance
+    store.holder()._execute_write(omit_session_list_revision)
+    assert maintenance.session_projection_revision() is None
     digest = maintenance.session_projection_digest()
     assert digest is not None and digest[0] == SESSION_PROJECTION_FIELDS
     store.holder()._write_sql("UPDATE sessions SET last_activity_at = ? WHERE id = 'old-a'", (NOW,))

@@ -9,6 +9,7 @@ from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite.conversation._store.sessions import create_session
 from persistence_assembly import profile_scope
 from tests.fixtures.storage_schema import drop_sessions_column
+from tests.fixtures.storage_holder import omit_session_list_revision
 
 
 @pytest.fixture()
@@ -245,6 +246,8 @@ class TestReconcileColumnsErrorHandling:
         seed.close()
         conn = sqlite3.connect(str(db_path))
         try:
+            omit_session_list_revision(conn)
+            conn.commit()
             drop_sessions_column(conn, "last_read_at")
             conn.commit()
         finally:

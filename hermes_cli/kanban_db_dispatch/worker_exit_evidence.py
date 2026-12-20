@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 from hermes_cli.worker_exit_codes import (
+    KANBAN_COMPRESSION_EXHAUSTED_EXIT_CODE,
     KANBAN_OWNER_WIRE_LOSS_EXIT_CODE,
     KANBAN_RATE_LIMIT_EXIT_CODE,
     KANBAN_TERMINAL_PROVIDER_EXIT_CODE,
@@ -44,6 +45,8 @@ def _exit_code_kind(code: int) -> tuple[str, int]:
         return ("terminal_provider", code)
     if code == KANBAN_OWNER_WIRE_LOSS_EXIT_CODE:
         return ("owner_wire_loss", code)
+    if code == KANBAN_COMPRESSION_EXHAUSTED_EXIT_CODE:
+        return ("compression_exhausted", code)
     return ("nonzero_exit", code)
 
 
@@ -91,9 +94,18 @@ class _DeadWorker:
     consulted, and :func:`check_respawn_guard` spaces the retry on the shared cooldown. Unlike a
     quota wall this stays a ``crashed`` run — the worker really did die — which is why the guard
     reads ``metadata.infrastructure`` and not just the run outcome."""
+    compression_exhausted: bool = False
+    """``KANBAN_COMPRESSION_EXHAUSTED_EXIT_CODE``: the turn ended with the session at its context
+    cap and nothing left to compress. A retry would replay the same transcript into the same wall,
+    so this is neither a crash nor a requeue: ``crash_parking.park_uncured_failure`` blocks the
+    card with a hand-off comment on the first occurrence and charges no failure (t_f93d5df2)."""
 
     @property
     def run_outcome(self) -> str:
         # A rate-limited requeue is recorded as ``rate_limited`` so board history
-        # doesn't show a phantom crash for a quota wall.
+        # doesn't show a phantom crash for a quota wall, and a context-exhausted attempt as
+        # ``compression_exhausted`` for the same reason: the card was not at fault, so its
+        # history must not read as one more crash in a retry ladder that never ran.
+        if self.compression_exhausted:
+            return "compression_exhausted"
         return "rate_limited" if self.rate_limited else "crashed"

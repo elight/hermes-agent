@@ -10,6 +10,7 @@ import argparse
 import json
 import os
 import subprocess
+from contextlib import suppress
 from pathlib import Path
 
 from hermes_cli.steward import UPDATE_MECHANISMS
@@ -260,7 +261,9 @@ def _record_completion_attempt(root: Path, *, failed: bool, inputs: str | None =
     marker alone cannot distinguish "never tried" from "tried and failed N
     times". The attempts record can: success clears both, failure bumps it.
     *inputs* (a failed dependency sync's input digest) restarts the count when
-    the failures before it were for other inputs.
+    the failures before it were for other inputs. A tail attempt (no *inputs*)
+    is charged against the tree it runs on, so failed syncs of other inputs --
+    which ``completion_retry_state`` already ignores -- never carry into it.
     """
     record = _completion_attempts_path(root)
     if not failed:
@@ -270,12 +273,65 @@ def _record_completion_attempt(root: Path, *, failed: bool, inputs: str | None =
         attempts, recorded = _read_completion_attempts(record)
     except (OSError, ValueError):
         attempts, recorded = 0, None
-    if inputs is not None and recorded is not None and recorded != inputs:
+    if recorded is not None and recorded != (inputs or _sync_inputs_digest(root)):
         attempts = 0
     try:
         record.write_text(f"{attempts + 1}\n" + (f"{inputs}\n" if inputs else ""), encoding="utf-8")
     except OSError:
         pass  # a read-only install state degrades to unbounded retries, never blocks boot
+
+
+def _charge_completion_attempt(root: Path) -> tuple[bytes, int, int] | None:
+    """Charge the tail attempt BEFORE its child starts (#127284); returns the record it replaced.
+
+    A tail that dies with the launch that started it -- the Desktop stopping its backend at a
+    deadline, the kill-on-close job taking the child down with it, a power loss -- never returns
+    to be counted, so a charge taken only on a non-zero exit left every later launch at attempt
+    0 and the backoff and cap above never engaged. Only success (``clear_completion``) or the
+    user's own interrupt (``_refund_completion_attempt``) takes the charge back; re-arming the
+    pending marker on the stale-dependency path writes the marker alone and never touches it.
+    """
+    record = _completion_attempts_path(root)
+    try:
+        before = record.stat()
+        # Bytes, not text: a damaged record must not stop the owed tail from starting.
+        previous = (record.read_bytes(), before.st_atime_ns, before.st_mtime_ns)
+    except OSError:
+        previous = None
+    _record_completion_attempt(root, failed=True)
+    return previous
+
+
+def _refund_completion_attempt(root: Path, previous: tuple[bytes, int, int] | None) -> None:
+    """A tail the user interrupted (Ctrl+C) did not fail: restore the record its charge replaced,
+    age included, so the failures before it keep their backoff window."""
+    record = _completion_attempts_path(root)
+    try:
+        if previous is None:
+            record.unlink(missing_ok=True)
+            return
+        data, atime_ns, mtime_ns = previous
+        record.write_bytes(data)
+        os.utime(record, ns=(atime_ns, mtime_ns))
+    except OSError:
+        pass  # bookkeeping never blocks a launch; the charge stands
+
+
+def record_failed_sync(project_root: Path) -> None:
+    """A dependency sync of the tree's current inputs failed: count it against those inputs."""
+    root = Path(project_root)
+    _record_completion_attempt(root, failed=True, inputs=_sync_inputs_digest(root))
+
+
+def dependency_sync_failed(project_root: Path) -> bool:
+    """A sync of the tree's current dependency inputs is on record as failed (the attempts record
+    carries their digest until a completion clears or a tail charge replaces it)."""
+    root = Path(project_root)
+    try:
+        attempts, inputs = _read_completion_attempts(_completion_attempts_path(root))
+    except (OSError, ValueError):
+        return False
+    return attempts > 0 and inputs == _sync_inputs_digest(root)
 
 
 def completion_retry_state(project_root: Path, *, now=None) -> tuple[bool, int, int]:
@@ -539,7 +595,7 @@ def _note_owed_tail_or_remember_verdict(root: Path, *, owed_to_cli: bool) -> Non
         _remember_healthy_venv(root)
 
 
-def prepare_launch(project_root: Path, argv: list[str]) -> Path | None:
+def prepare_launch(project_root: Path, argv: list[str]) -> Path | None:  # health: allow CC -- roll-forward step 1/9 (t_42bcc3a6): the upstream cut grew prepare_launch 20->21 (exactly at target on both main and nmm base); their branch is kept verbatim in landed payload, and extraction takes its own card
     """Finish a self-managed source update before importing app dependencies.
 
     PM's successful input stamp signals a finished dependency sync; the
@@ -648,7 +704,7 @@ def prepare_launch(project_root: Path, argv: list[str]) -> Path | None:
             return None
         # The marker alone first (a process the live update spawned runs under its claim and
         # inherits no checkout lock); install_root still names the checkout whose held lock
-        # keeps a dead update's marker (R6: refused as held, never reclaimed).
+        # keeps a dead update's marker refused as held (R6: only ``_reclaim_dead`` ever reclaims).
         lock = UpdateLock(install_root=root, checkout_first=False)
         if not lock.acquire():
             raise RuntimeError("an update is still running; wait for it to exit, then relaunch Hermes")
@@ -658,6 +714,10 @@ def prepare_launch(project_root: Path, argv: list[str]) -> Path | None:
             if not lock.acquired and read_live_update(install_root=root) is not None:
                 if current:
                     return None
+                if dependency_sync_failed(root):
+                    # A sync of these inputs is on record as failed: a gateway the update resumes
+                    # now would repeat it before serving, inside the resume's readiness window (#145470).
+                    raise RuntimeError("a dependency sync for these inputs already failed")
                 # A process the update spawns before its dependencies are current (a restarted
                 # gateway) would boot on a tree built for another interpreter. Sync — never the
                 # tail, which is the updater's — then relaunch below into a current install.
@@ -749,7 +809,7 @@ def _finish_source_update(root: Path, *, current: bool, pending: Path) -> None:
             # it, every Desktop relaunch bypasses the retry backoff and starts
             # the same expensive repair again.
             if not completed:
-                _record_completion_attempt(root, failed=True, inputs=_sync_inputs_digest(root))
+                record_failed_sync(root)
             raise
         if completed:
             clear_completion(root)
@@ -780,6 +840,7 @@ def _finish_source_update(root: Path, *, current: bool, pending: Path) -> None:
     # fd; Windows: created suspended and bound to the lock owner's kill-on-close job), so a
     # contender never sees the checkout free while it builds. A child the job refuses never runs:
     # the tail stays owed.
+    charged_over = _charge_completion_attempt(root)
     try:
         code = run(
             [sys.executable, "-I", "-B", "-u",
@@ -791,8 +852,17 @@ def _finish_source_update(root: Path, *, current: bool, pending: Path) -> None:
     except CustodyRefused as exc:
         print(f"hermes: {exc.reason}", file=sys.stderr, flush=True)
         code = 1
+    except KeyboardInterrupt:
+        _refund_completion_attempt(root, charged_over)
+        raise
+    except OSError:
+        # A child that could not be spawned did not spend a completion attempt.
+        _refund_completion_attempt(root, charged_over)
+        raise
     if code != 0:
-        _record_completion_attempt(root, failed=True)
+        # Already charged; the backoff window runs from this failure, not from the start.
+        with suppress(OSError):
+            os.utime(_completion_attempts_path(root))
         raise RuntimeError(
             "source update completion failed; run `hermes update` to finish it"
         )

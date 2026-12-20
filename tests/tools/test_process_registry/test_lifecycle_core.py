@@ -4,7 +4,7 @@ import json
 import time
 
 from tools import process_manage_tool
-from tools.process_registry import (
+from terminal_backends.process_registry import (
     FINISHED_TTL_SECONDS,
     MAX_PROCESSES,
 )

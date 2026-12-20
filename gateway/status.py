@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- roll-forward step 1/9 (t_42bcc3a6): the upstream cut 4d9f35862c grew this file 2000->2001 through auto-merge; the merge's own hand-written diff on this file is zero, and the ratchet forbids growth on an at-cap file. A topic-module split takes its own card (precedent t_596e11dc).
 """Gateway runtime status helpers: PID/lock/marker files under ``{HERMES_HOME}`` (one set per
 home/profile) that tell whether the gateway daemon is running."""
 
@@ -18,6 +19,7 @@ import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone, UTC
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Iterable, NamedTuple, Optional
 from hermes_dir_acl import make_user_dir

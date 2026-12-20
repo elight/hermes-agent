@@ -175,6 +175,15 @@ class StoreAdmin(Protocol):
         """``(pid, path)`` of each other holder that makes a vacuum unsafe now."""
         ...
 
+    def auto_vacuum_mode(self) -> Optional[str]:
+        """The file's on-disk auto-vacuum mode (``"none"``, ``"full"``, ``"incremental"``); None when unreadable."""
+        ...
+
+    def incremental_reclaim(self, max_pages: Optional[int] = None) -> Optional[int]:
+        """Release free pages at the end of the file while other connections hold it (the online sibling of
+        ``vacuum``); pages actually freed, or None when the file cannot do it. Never raises."""
+        ...
+
     def try_acquire_auto_maintenance_lock(self) -> Optional[AdminLockHandle]:
         """The auto-maintenance lock, or None when another process holds it."""
         ...
@@ -196,8 +205,9 @@ class StoreAdmin(Protocol):
         """``{valid, message, size}`` for a database file with no live store behind it: its size, its header, then a full integrity check, or a cheap structural probe instead for a file over ``max_bytes`` (2 GiB by default)."""
         ...
 
-    def restore_from(self, snapshot: Path) -> bool:
-        """Replace the store's pages with ``snapshot``'s; the snapshot is never modified."""
+    def restore_from(self, snapshot: Path, *, before_publish: Optional[Callable[[], None]] = None) -> bool:
+        """Replace the store's pages with ``snapshot``'s; the snapshot is never modified. ``before_publish`` runs once
+        right before the store first changes, while no other writer can commit; if it raises, nothing is published."""
         ...
 
     def restore_epoch_floor(self) -> int:
@@ -246,6 +256,14 @@ class ProfileRepairAdmin(Protocol):
 
     def list_gateway_routing_rows(self) -> list[dict[str, Any]]:
         """Every gateway routing row."""
+        ...
+
+    def gateway_routing_row(self, scope: str, keys: Iterable[str]) -> dict[str, Any] | None:
+        """The first of the keys, in order, holding a routing row under the scope; None when none does."""
+        ...
+
+    def stale_legacy_receipt_ids(self, profile: str) -> list[str]:
+        """Sessions already keyed to the profile whose stored receipt still routes the legacy namespace."""
         ...
 
     def find_profile_less_telegram_topic_rows(self) -> list[dict[str, Any]]:

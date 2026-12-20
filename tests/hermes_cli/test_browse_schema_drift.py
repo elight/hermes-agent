@@ -22,6 +22,7 @@ from tests.fixtures.storage_holder import (
     browse_budgets,
     browse_integrity_scan,
     forget_slow_scans,
+    omit_session_list_revision,
     raw_holder,
     schema_version,
 )
@@ -41,6 +42,7 @@ def _pre_merge_store(path, *, version=31):
         seed_messages(store, "kept", {"role": "user", "content": "history survives"})
     with closing(sqlite3.connect(path)) as conn:
         conn.execute("DROP TRIGGER IF EXISTS sessions_runtime_ledger_delete_guard")
+        omit_session_list_revision(conn)
         for table in reversed(_ADDED_TABLES):
             conn.execute(f"DROP TABLE {table}")
         conn.execute("DROP INDEX IF EXISTS idx_sessions_local_created_started")
@@ -244,6 +246,7 @@ def _drop_session_column(path, column):
     with closing(sqlite3.connect(path)) as conn:
         # Drops the index/trigger objects that reference the column too: SQLite refuses
         # DROP COLUMN under a referencing trigger, and a pre-column store has neither.
+        omit_session_list_revision(conn)
         drop_sessions_column(conn, column)
         conn.commit()
 
@@ -315,6 +318,7 @@ def _lagging_store_with_history(home, rows=400):
         seed_messages(store, "kept", *({"role": "user", "content": f"history {i} " * 40} for i in range(rows)))
     with closing(sqlite3.connect(path)) as conn:
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        omit_session_list_revision(conn)
         drop_sessions_column(conn, "last_read_at")
         conn.commit()
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")

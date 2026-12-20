@@ -115,7 +115,7 @@ def _unit_is_active(unit: str) -> bool:
     """Whether a transient user scope still exists (its kill counts)."""
     import subprocess  # health: allow PLC0415 -- probe-only; keeps the mixin module's import surface minimal
 
-    from tools.process_registry import systemd_user_bus_env  # health: allow PLC0415 -- top-level is a cycle: process_registry composes this mixin
+    from terminal_backends.process_registry import systemd_user_bus_env  # health: allow PLC0415 -- top-level is a cycle: process_registry composes this mixin
 
     try:
         result = subprocess.run(
@@ -140,7 +140,7 @@ def kill_run_job_record(entry: dict, *, kill_fn: Optional[Callable[[dict], Any]]
     if kill_fn is not None:
         kill_fn(entry)
         return True
-    from tools.process_registry import ProcessRegistry, _stop_systemd_unit, process_registry  # health: allow PLC0415 -- cycle: ProcessRegistry composes this mixin at its top
+    from terminal_backends.process_registry import ProcessRegistry, _stop_systemd_unit, process_registry  # health: allow PLC0415 -- cycle: ProcessRegistry composes this mixin at its top
 
     killed = False
     pid = entry.get("pid")

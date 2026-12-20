@@ -18,6 +18,7 @@ import os
 import subprocess
 import sys
 import time as _time
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -59,11 +60,13 @@ def _write_gateway_update_exit_code(ok: bool) -> None:
 
 
 def _fleet_restart_pending_marker_path() -> Path:
-    """LEGACY per-``HERMES_HOME`` breadcrumb. Read-compat only — nothing writes it any more.
+    """LEGACY per-``HERMES_HOME`` breadcrumb, also the fallback store every arm degrades to.
 
     One host runs one multiplexing gateway, so the pull→restart obligation is host-scoped
     (``hermes_cli/update_host_obligation.py``). An obligation armed by the old per-profile code
-    is still read and cleared here so an in-flight update is discharged after the upgrade.
+    is still read and cleared here so an in-flight update is discharged after the upgrade. An
+    arm whose host state dir cannot be written lands here too — and so does its restart-pass
+    counter, or the catch-up bound would be inert on exactly that host (``arm_host_obligation``).
     """
     from hermes_cli.update_cmd import get_hermes_home
     return get_hermes_home() / _FLEET_RESTART_PENDING_NAME
@@ -122,7 +125,7 @@ def _obligation_fields() -> dict[str, str] | None:
 
     ``None`` means nothing armed OR a malformed record; both must leave the obligation standing.
     """
-    from hermes_cli.update_host_obligation import host_obligation_present, obligation_fields
+    from hermes_cli.update_host_obligation import host_obligation_present, obligation_fields, read_marker_fields
     fields = obligation_fields()
     if fields is not None:
         return fields
@@ -130,17 +133,7 @@ def _obligation_fields() -> dict[str, str] | None:
         # The record exists but its terms are unknown (corrupt, or a NEWER CLI's version). An
         # unrelated legacy marker's inventory cannot discharge terms nobody can read: fail closed.
         return None
-    try:
-        text = _fleet_restart_pending_marker_path().read_text(encoding="utf-8-sig")
-    except (OSError, UnicodeError):
-        return None
-    legacy: dict[str, str] = {}
-    for line in text.splitlines():
-        key, sep, value = line.partition("=")
-        if not sep or key in legacy:
-            return None
-        legacy[key] = value
-    return legacy
+    return read_marker_fields(_fleet_restart_pending_marker_path())
 
 
 def _current_checkout_sha() -> str | None:
@@ -461,28 +454,37 @@ def _restart_passes_of(record: dict) -> int:
 
 
 def _record_fleet_restart_pass() -> int:
-    """Count this fleet-restart pass in the armed host obligation; the count recorded (0 without one).
+    """Count this fleet-restart pass against the armed obligation; the count recorded (0 without one).
 
-    Never raises (record/amend are read-tolerant and merge under the record mutex). A pass with no
-    armed record is uncounted: nothing is bound because nothing is owed.
+    Never raises (record/amend are read-tolerant and merge under the record mutex; the breadcrumb
+    rewrite is stdlib-only and fail-soft). A pass with no armed obligation is uncounted: nothing
+    is bound because nothing is owed. On a DEGRADED host — the host state dir was unwritable and
+    the arm fell back to the per-home breadcrumb — there is no record to amend, so the count
+    mirrors into that breadcrumb: the budget must survive the loop class it exists to stop
+    (2026-11-20) exactly where the record cannot exist (read-only mount, container UID).
     """
     from hermes_cli import update_host_obligation
     record = update_host_obligation.read_host_obligation()
-    if record is None:
-        return 0
-    passes = _restart_passes_of(record) + 1
-    update_host_obligation.amend_host_obligation(restart_passes=passes)
-    return passes
+    if record is not None:
+        passes = _restart_passes_of(record) + 1
+        update_host_obligation.amend_host_obligation(restart_passes=passes)
+        return passes
+    return update_host_obligation.bump_breadcrumb_restart_passes(_fleet_restart_pending_marker_path())
 
 
 def _fleet_restart_catchup_blocked() -> bool:
     """True when the catch-up tail must NOT restart the fleet again: the armed obligation already
     spent its pass budget and the fleet is STILL off the checkout code (that is precisely the
-    condition a further restart cannot cure). No record — no bound: a normal update's own restart
-    phase and the per-home breadcrumb fallback keep their existing behavior."""
+    condition a further restart cannot cure). Nothing armed — no bound: a normal update's own
+    restart phase rides free. The budget lives on the host record, or, when that record could not
+    be armed at all, on the per-home breadcrumb the fallback wrote (same two-pass budget; see
+    ``_record_fleet_restart_pass``)."""
     from hermes_cli import update_host_obligation
     record = update_host_obligation.read_host_obligation()
-    return record is not None and _restart_passes_of(record) >= FLEET_RESTART_MAX_PASSES
+    if record is not None:
+        return _restart_passes_of(record) >= FLEET_RESTART_MAX_PASSES
+    return update_host_obligation.breadcrumb_restart_passes(
+        _fleet_restart_pending_marker_path()) >= FLEET_RESTART_MAX_PASSES
 
 
 def _announce_fleet_restart_suppressed() -> None:
@@ -850,8 +852,9 @@ def _service_unit_supports_graceful_sigusr1_restart(svc_name: str) -> bool:
     return svc_name == "hermes-gateway" or svc_name.startswith("hermes-gateway-")
 
 
-def _warn_incomplete_gateway_fleet_restart(failed_units: list) -> None:
-    """Print an explicit incomplete-update warning for unrestarted units."""
+def _warn_incomplete_gateway_fleet_restart(failed_units: list, left_running: Collection[str] = ()) -> None:
+    """Print an explicit incomplete-update warning for unrestarted units; *left_running* system units
+    (already given their root repair) are excluded from the ``sudo systemctl restart`` advice."""
     from hermes_cli.gateway import is_macos
     if not failed_units:
         return
@@ -875,7 +878,9 @@ def _warn_incomplete_gateway_fleet_restart(failed_units: list) -> None:
     print("    hermes gateway status")
     if any(not name.startswith("ai.hermes.") for name in ordered):
         print("    systemctl --user restart <unit>   # user-scope")
-        print("    sudo systemctl restart <unit>     # system-scope")
+        not_system = sorted(set(left_running) & set(ordered))
+        exception = f" (not {', '.join(not_system)}: use the root command above)" if not_system else ""
+        print(f"    sudo systemctl restart <unit>     # system-scope{exception}")
     if any(name.startswith("ai.hermes.") for name in ordered):
         print("    launchctl kickstart -k gui/$UID/<label>   # macOS (or user/$UID)")
 
@@ -1338,10 +1343,12 @@ def _repair_unit_without_fatal_exit_park(svc_name: str, scope: str) -> None:
 def _restart_one_systemd_gateway_unit(
     svc_name: str, *, scope: str, scope_cmd: list, drain_budget: float, _manage_cmd_cache: dict,
     restarted_services: list, failed_or_stale_units: list, self_restart_pending: set | None = None,
+    left_running: set | None = None,
 ) -> None:
     """Restart one active systemd gateway/serve unit: graceful SIGUSR1 drain, then forced restart.
 
-    Appends settled names to ``restarted_services`` and failures to ``failed_or_stale_units``.
+    Appends settled names to ``restarted_services`` and failures to ``failed_or_stale_units``; a
+    unit left on its stale ``ExecStart`` is also added to ``left_running`` when the caller passes it.
     """
     check = _systemctl(scope_cmd + ["is-active", svc_name], timeout=5)
     if check.stdout.strip() != "active":
@@ -1349,6 +1356,14 @@ def _restart_one_systemd_gateway_unit(
     if not _systemd_unit_owned_by_update(scope_cmd, svc_name):
         return
     _repair_unit_without_fatal_exit_park(svc_name, scope)
+    from hermes_cli.update_cmd_stale_survivors import stale_system_unit_home, warn_stale_system_unit_left_running
+    # Checked before the drain: a SIGUSR1 exit respawns the unit as installed too (#151375).
+    if _needs_sudo(scope) and (unit_home := stale_system_unit_home(svc_name, scope)) is not None:
+        failed_or_stale_units.append(svc_name)
+        warn_stale_system_unit_left_running(svc_name, unit_home)
+        if left_running is not None:
+            left_running.add(svc_name)
+        return
 
     # None ⇒ no non-interactive privilege path; avoid manage-units verbs
     # entirely or polkit prompts inside the captured subprocess.
@@ -1446,6 +1461,7 @@ def _restart_one_systemd_gateway_unit(
 
 def _restart_systemd_gateway_units(
     restarted_services, failed_or_stale_units, restarted_scoped_units, drain_budget, self_restart_pending=None,
+    left_running=None,
 ):
     """Restart every active hermes-gateway*/hermes-serve* systemd unit (user + system).
 
@@ -1522,6 +1538,7 @@ def _restart_systemd_gateway_units(
                 restarted_services=restarted_services,
                 failed_or_stale_units=failed_or_stale_units,
                 self_restart_pending=self_restart_pending,
+                left_running=left_running,
             )
         except subprocess.TimeoutExpired as exc:
             _on_unit_timeout(svc_name, exc)
@@ -1571,6 +1588,10 @@ class _GatewayRestartOutcome:
     #: (``_drain_or_signal_gateway_for_update`` branch 1): they restart only after this process
     #: exits, so the fleet matrix renders them as pending instead of STALE (#119597).
     self_restart_pending_pids: set = field(default_factory=set)
+    #: System units left running because their installed ``ExecStart`` differs from the generated one
+    #: (#151375): the stale-survivor escalation must not drain their gateways into a respawn of that
+    #: command, and the generic ``sudo systemctl restart`` advice must not point at them.
+    left_running_units: set = field(default_factory=set)
     #: Units the restart phase itself could not restart. Verification warns about the ones its fleet
     #: probe does not prove current: a timed-out ``systemctl`` call can still bring its unit up. Not
     #: ``failed_or_stale_units``: the Windows resume merge and an aborted phase add to that list, and
@@ -1852,7 +1873,7 @@ def _restart_gateway_fleet_after_update(_pre_update_plan, gateway_mode: bool):
 
         _restart_systemd_gateway_units(
             out.restarted_services, out.failed_or_stale_units, restarted_scoped_units, _drain_budget,
-            out.self_restart_pending_pids,
+            out.self_restart_pending_pids, out.left_running_units,
         )
 
         # macOS: EVERY ai.hermes.gateway* LaunchAgent (systemd parity).
@@ -1868,7 +1889,12 @@ def _restart_gateway_fleet_after_update(_pre_update_plan, gateway_mode: bool):
         if out.failed_or_stale_units:
             # Owed restart (C3): verification records the follow-up; the /update marker stays committed.
             out.incomplete = True
+        # A left-running unit printed its own root repair; generic systemctl advice would boot it.
+        # One occurrence each: a same-named user unit that failed keeps its advice.
         out.unrestarted_units = list(out.failed_or_stale_units)
+        for unit in out.left_running_units:
+            if unit in out.unrestarted_units:
+                out.unrestarted_units.remove(unit)
         out.record_receipt()
         _force_kill_stuck_gateways(out.killed_pids)
 

@@ -140,14 +140,18 @@ production. The mechanics:
   purpose.
 - **Probe.** `deploy/soak-probe.sh` prints exactly one line and exits non-zero
   on FAIL:
-  `soak: idle` (no SOAK.json — nothing pinned) | `soak: PASS …` | `soak: FAIL …
-  reasons=[…]`. Checks: unit active; `/api/health` == 200 on 127.0.0.1:10119;
-  `git rev-parse HEAD` == the pinned commit; `NRestarts` unchanged since the
-  last probe (first probe after a deploy only records the baseline); and new
-  err-or-worse journal lines for the unit since the last probe — more than
-  `ERR_LIMIT` (default 10) fails. It appends the same line, UTC-stamped, to
-  `SOAK.log` and records its counters back into `SOAK.json`. It NEVER restarts
-  or redeploys anything.
+  `soak: idle idle_days=N` (no SOAK.json — nothing pinned; not a failure,
+  exit 0; N counts the idle probes already in `SOAK.log` since the last
+  PASS/FAIL, so a slot that has held nothing for a week reads `idle_days=6`
+  on day seven) | `soak: PASS …` | `soak: FAIL … reasons=[…]`. Checks: unit
+  active; `/api/health` == 200 on 127.0.0.1:10119; `git rev-parse HEAD` ==
+  the pinned commit; `NRestarts` unchanged since the last probe (first probe
+  after a deploy only records the baseline); and new err-or-worse journal
+  lines for the unit since the last probe — more than `ERR_LIMIT` (default
+  10) fails. Every verdict — idle included — is appended to `SOAK.log` with
+  a UTC stamp, so the log has no silent gap; only a pinned probe (PASS/FAIL)
+  records its counters back into `SOAK.json`, which a deploy owns. The probe
+  NEVER restarts or redeploys anything.
 - **Schedule.** hermes cron job `hermes-test-soak-probe` on the
   **principal-engineer** profile, daily ~06:00 `America/New_York`, `--no-agent`
   (the script IS the job — zero LLM cost), `--deliver local`. It runs the

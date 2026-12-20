@@ -217,7 +217,7 @@ def check_respawn_guard(
     #    in seconds — which is exactly the stampede this spacing exists to prevent.
     rl_cooldown = _kb._resolve_rate_limit_cooldown_seconds()
     latest_run = conn.execute(
-        "SELECT outcome, ended_at, metadata FROM task_runs "
+        "SELECT outcome, ended_at, metadata, error FROM task_runs "
         "WHERE task_id = ? AND ended_at IS NOT NULL "
         "ORDER BY ended_at DESC, id DESC LIMIT 1",  # runs end on whole seconds: the later insert wins a tie
         (task_id,),
@@ -241,18 +241,24 @@ def check_respawn_guard(
         # (spaced by the cooldown) until quota returns or a real run supersedes it.
         return None
 
-    # 2. Quota / auth blocker: retrying immediately will not help.  A plain
-    # crash is different: its persisted error includes the worker's last
-    # captured output, which is context rather than a diagnosis and may contain
-    # benign commands such as ``claude auth status`` (#117097). The same holds
-    # for a stamp left by a SUPERSEDED run: once a later run ends as a
-    # successful handoff (completed / review_requested / changes_requested),
-    # the quota condition is history — keeping it parked healthy review cards
-    # forever, because no failure re-stamped the row and ``unblock`` refuses
-    # non-blocked statuses (t_b13a4839). An infrastructure spawn refusal is
-    # never blocker_auth either: its text is the host's deferral, not this
-    # card's wall (#114720) — it retries on the shared cooldown above.
-    err = _kb._lossy_text(row["last_failure_error"])
+    # 2. Quota / auth blocker: retrying immediately will not help.  The text
+    #    judged is the LATEST ended run's own ``error`` (fallbacks in
+    #    ``_blocker_evidence``, upstream #550/#119070), not the task-level
+    #    ``last_failure_error`` stamp alone: that stamp is cleared only on
+    #    success/unblock/reassign, so a stale quota string would otherwise park
+    #    the card over evidence that no longer holds. The stamp still gates the
+    #    match (a NULLed stamp is the operator's retry latch). A plain crash is
+    #    different: its persisted error includes the worker's last captured
+    #    output, which is context rather than a diagnosis and may contain benign
+    #    commands such as ``claude auth status`` (#117097). The same holds for a
+    #    stamp left by a SUPERSEDED run: once a later run ends as a
+    #    successful handoff (completed / review_requested / changes_requested),
+    #    the quota condition is history — keeping it parked healthy review cards
+    #    forever, because no failure re-stamped the row and ``unblock`` refuses
+    #    non-blocked statuses (t_b13a4839). An infrastructure spawn refusal is
+    #    never blocker_auth either: its text is the host's deferral, not this
+    #    card's wall (#114720) — it retries on the shared cooldown above.
+    err = _blocker_evidence(row["last_failure_error"], latest_run)
     latest_outcome = latest_run["outcome"] if latest_run is not None else None
     if (err and latest_outcome not in _RESPAWN_STAMP_SUPERSEDED and not infrastructure
             and _RESPAWN_BLOCKER_RE.search(err)):
@@ -363,19 +369,38 @@ def _repeated_attach_failure(conn: sqlite3.Connection, task_id: str, now: int) -
 
 _GUARD_TIME_COLS = {"task_runs": "ended_at", "task_events": "created_at", "task_comments": "created_at"}
 
+# Failing outcomes whose ``_record_task_failure`` path stamps ``last_failure_error`` together
+# with closing the run: when such a run carries no text of its own, the stamp stands in for it.
+_STAMPING_OUTCOMES = frozenset({"spawn_failed", "timed_out", "gave_up"})
+
+
+def _blocker_evidence(stamp: Any, latest_run: Optional[sqlite3.Row]) -> Optional[str]:
+    """Text that may still claim a quota/auth blocker, or None.
+
+    None while the stamp is cleared (the operator's retry latch). Otherwise the latest ended run's
+    own ``error``; the stamp stands in when there is no ended run at all (boards migrated from
+    ``last_spawn_error``) or the latest run is a stamping failure that recorded no text."""
+    if stamp is None:
+        return None
+    if latest_run is None:
+        return _kb._lossy_text(stamp)
+    if latest_run["error"] is not None:
+        return _kb._lossy_text(latest_run["error"])
+    return _kb._lossy_text(stamp) if latest_run["outcome"] in _STAMPING_OUTCOMES else None
+
 
 def _rows_since(conn: sqlite3.Connection, table: str, task_id: str, since: int, where: str = "", *,
-                cols: str = "", unreadable: Optional[int] = None) -> Iterator[tuple[int, Any]]:
-    """``(epoch, row)`` for ``task_id``'s ``table`` rows timed at/after ``since``.
+                cols: str = "", strict: bool = False, unreadable: Optional[int] = None) -> Iterator[tuple[int, Any]]:
+    """``(epoch, row)`` for ``task_id``'s ``table`` rows timed at/after ``since`` (after, if ``strict``).
     SQLite sorts TEXT above every INTEGER, so the indexed range also returns every text stamp (written
     outside the mutators, #97455); those are decided on their parsed epoch. An unreadable time is
     dropped (never guards or lifts) unless the caller substitutes ``unreadable``."""
     col = _GUARD_TIME_COLS[table]
-    sql = f"SELECT {col}{cols} FROM {table} WHERE task_id = ? {where} AND {col} >= ?"
+    sql = f"SELECT {col}{cols} FROM {table} WHERE task_id = ? {where} AND {col} {'>' if strict else '>='} ?"
     for row in conn.execute(sql, (task_id, since)):
         t = _kb._to_epoch(row[0])
         t = unreadable if t is None else t
-        if t is not None and t >= since:
+        if t is not None and (t > since if strict else t >= since):
             yield t, row
 
 

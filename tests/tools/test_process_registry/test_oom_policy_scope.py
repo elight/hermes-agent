@@ -16,7 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from gateway import systemd_scope  # nmm home of the scope family (moved out of tools.process_registry)
+from gateway import systemd_scope  # nmm home of the scope family (moved out of terminal_backends.process_registry)
 import tools.process_registry_cgroup as cgroup
 
 pytestmark = pytest.mark.skipif(
