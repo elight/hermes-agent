@@ -727,7 +727,17 @@ def _sidebar_scan(scope, caps, recents_ex, messaging_ex, scanned, deadline=None)
         # page, and a total that shrank when you scrolled would be worse than no total at all.
         recents = _slice(store, "recents", recents_subagents)
         usage = store.usage.usage_totals()
-        return {"recents": recents, "usage": {"tokens": usage.tokens, "cost_usd": usage.cost_usd},
+        # How many rows the recents slice would hold unpaged, so a header can state the profile's
+        # real size. Counted here, inside the per-store fan-out, so it costs one COUNT per change
+        # of the store and nothing per refresh. (Upstream cached these slices with a route-local
+        # _sidebar_profile_cache here; the fork moved that caching into the shared
+        # tui_gateway.session_list_cache — this whole builder, count included, rides that cache.)
+        include_subagents, exclude = recents_subagents
+        sessions = store.sessions.count_sessions(SessionCountQuery(
+            exclude_sources=tuple(exclude or ()), min_message_count=1, exclude_children=True,
+            include_subagents=include_subagents))
+        return {"recents": recents,
+                "usage": {"tokens": usage.tokens, "cost_usd": usage.cost_usd, "sessions": sessions},
                 "cron": _slice(store, "cron"), "messaging": _slice(store, "messaging")}
 
     contributed: set = set()
@@ -1288,7 +1298,17 @@ async def describe_profile_auto_endpoint(name: str, body: ProfileDescribeAuto):
 
     def _run():
         from hermes_cli import profile_describer
-        return profile_describer.describe_profile(name, overwrite=bool(body.overwrite))
+        from hermes_cli.web_server_profiles import _config_profile_scope
+
+        # describe_profile reads this profile's API key through the auxiliary
+        # client. Under multiplexing an unscoped secret read is fail-closed, so
+        # without a bound scope the generation always dies as
+        # "LLM error: UnscopedSecretError" regardless of configuration.
+        # named=True: a profile named "current" is that profile here, not the
+        # dashboard's own. Not _profile_scope: this call can sit on the network
+        # for 60 s and must not hold the config mutation lock.
+        with _config_profile_scope(name, named=True):
+            return profile_describer.describe_profile(name, overwrite=bool(body.overwrite))
 
     with _profile_errors("POST /api/profiles/%s/describe-auto failed", name,
                          not_found=(), bad_request=()):

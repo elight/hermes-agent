@@ -1,4 +1,3 @@
-# health: allow FILE_LINES -- fold step (t_933652c3): main's stricter ratchet re-judges nmm's long-standing methods_tools.py at 2009 lines (main 1999); the growth rides from the nmm lane, not this PR's own diff (tests/tools/conftest.py). A topic-module split takes its own card, not this additive fold.
 """Tools & system / slash / insights / rollback / plugins / cron / skills / MCP JSON-RPC handlers.
 
 Rebound onto server.py's globals at install time (``method_ctx.bind_module``), so
@@ -31,7 +30,7 @@ def _profile_scoped_rpc(
 
     The scope is the same home + secret + terminal composition a turn binds
     (``_session_profile_runtime_scope``), not HERMES_HOME alone: these bodies read config.yaml,
-    whose ``${VAR}`` refs (``config._env_ref_lookup``) and the MCP probe's own header/env
+    whose ``${VAR}`` refs (``config_env_refs._env_ref_lookup``) and the MCP probe's own header/env
     interpolation resolve through ``get_secret`` — with only the home bound they read plain
     ``os.environ``, i.e. the launch profile's values, so ``mcp.servers.test`` for a secondary
     reported green against the default profile's token (or the literal placeholder). External
@@ -112,6 +111,31 @@ def _mcp_rpc(name: str, required=_NAME):
     """mcp.servers.* contract: profile scope, ``required`` params (default ``name``), body errors → 5024,
     profile-resolve errors propagate to dispatch()."""
     return _scoped_rpc(f"mcp.servers.{name}", required=required, catch_resolve=False)
+
+
+def _mcp_server_rows():
+    config_servers = _tools_mod("hermes_cli.mcp_config")._get_mcp_servers()
+    return _tools_mod("tui_gateway.mcp_rpc_helpers").server_configs_with_sources(config_servers)
+
+
+def _mcp_named_server(rid, params):
+    """(name, servers, None) for a configured server, else (name, servers, 4064 error)."""
+    name, servers = _str_arg(params, "name"), _mcp_server_rows()[0]
+    return name, servers, None if name in servers else _err(rid, 4064, f"server '{name}' not found")
+
+
+def _mcp_plugin_write_error(rid, name: str, plugins: dict):
+    if (plugin := plugins.get(name)) is not None:
+        return _err(rid, 4090, f"server '{name}' is provided by plugin '{plugin}' and cannot be modified")
+    from hermes_cli.config_backend import ConfigIgnoredError, user_config_ignored  # before .env
+    return _err(rid, 4001, str(ConfigIgnoredError())) if user_config_ignored() else None
+
+
+def _mcp_config_server_or_error(rid, params):
+    name, servers, err = _mcp_named_server(rid, params)
+    if err:
+        return name, servers, err
+    return name, servers, _mcp_plugin_write_error(rid, name, _mcp_server_rows()[1])
 
 
 def _busy_error(rid, session, cmd: str):
@@ -260,18 +284,9 @@ _rpc("process.list", 5010, live_session=True)(
     lambda rid, params, session: _ok(rid, {"processes": _session_processes(session)}))
 
 
-@_rpc("process.kill", fail_code=5010)
-def _(rid, params: dict) -> dict:
-    """Kill ONE background process, scoped to the caller's session (unlike process.stop's kill_all).
-
-    Resolves with ``_sess_building``, not ``_sess``: the body reads only
-    ``session_key`` and the process-global registry, and background processes
-    outlive the agent that started them — a kill must land while the agent is
-    (re-)building. Waiting here would stall the socket's serial lane behind a
-    cold build (the approval-RPC reconnect loop class, t_37db4569)."""
-    session, err = _sess_building(params, rid)
-    if err:
-        return err
+@_rpc("process.kill", live_session=True, fail_code=5010)
+def _(rid, params: dict, session) -> dict:
+    """Kill ONE background process, scoped to the caller's session (unlike process.stop's kill_all)."""
     proc_id = str(params.get("process_id") or "")
     if not proc_id:
         return _err(rid, 4012, "process_id required")
@@ -282,17 +297,76 @@ def _(rid, params: dict) -> dict:
     return _ok(rid, registry.kill_process(proc_id))
 
 
+def _mcp_reload_confirm_required() -> bool:
+    """``approvals.mcp_reload_confirm`` from disk config; True (safe) on any failure."""
+    try:
+        cfg = _tools_mod("hermes_cli.config").load_config()
+        approvals = cfg.get("approvals") if isinstance(cfg, dict) else None
+        return bool(approvals.get("mcp_reload_confirm", True)) if isinstance(approvals, dict) else True
+    except Exception:
+        return True
+
+
+def _refresh_live_sessions(home=None, *, preserve_prefix: bool = False,
+                           plugin_note: tuple[str, str] | None = None) -> None:
+    """Rebuild live sessions' cached tool snapshots from the registry and push session.info (agents
+    never re-read the registry). The MCP pool is process-global, so refreshing only the requester
+    would leave sibling sessions on stale tools until /new — and a request without a resolvable
+    session_id (desktop passes ``activeSessionId ?? undefined``) would refresh nothing while still
+    answering "reloaded". ``enabled_override`` re-resolves toolsets so a server enabled this session
+    (config or a just-installed plugin) is in the session's ``tool_call`` scope.
+
+    ``home``: only sessions of that profile home (a session with no ``profile_home`` belongs to the
+    launch home). ``preserve_prefix``: append-only rebuild inside a live conversation. ``plugin_note``:
+    ``(plugin_key, text)`` queued once per session for its next tool result or turn
+    (``agent/plugin_live_notes.py``)."""
+    from agent.onboarding_session import carry_onboarding_toolset
+    from hermes_constants import hermes_home_key
+    want = hermes_home_key(home) if home is not None else None
+    with _sessions_lock:
+        live = [(sid, sess) for sid, sess in _sessions.items() if sess.get("agent") is not None and (
+            want is None or hermes_home_key(sess.get("profile_home") or get_process_hermes_home()) == want)]
+    refresh = _tools_mod("agent.tool_snapshot").refresh_agent_mcp_tools
+    for sid, sess in live:
+        agent = sess["agent"]
+        try:
+            with _session_profile_runtime_scope(sess):
+                enabled = carry_onboarding_toolset(_load_enabled_toolsets(getattr(agent, "platform", None)), agent)
+                disabled = _load_disabled_toolsets()
+                refresh(agent, enabled_override=enabled, disabled_override=disabled,
+                        quiet_mode=True, preserve_prefix=preserve_prefix)
+        except Exception as _exc:
+            logger.warning("Failed to refresh cached agent tools (session %s): %s", sid, _exc)
+        if plugin_note:
+            _tools_mod("agent.plugin_live_notes").queue_plugin_notice(agent, *plugin_note)
+        _emit("session.info", sid, _session_info(agent, sess))
+
+
+def refresh_plugin_sessions(home, plugin_key: str, note: str) -> None:
+    """A plugin just went live in ``home``: append its MCP tools to that profile's open chats (deferred
+    behind tool_search, so the model-facing tool array is unchanged) and queue ``note``, replacing an
+    older one for ``plugin_key``, for their next tool result or turn. Called by
+    ``hermes_cli.plugins_activation.load_and_go_live``."""
+    _refresh_live_sessions(home, preserve_prefix=True, plugin_note=(plugin_key, note) if note else None)
+
+
 @_rpc("reload.mcp", 5015)
 def _(rid, params: dict) -> dict:
     session = _sessions.get(params.get("session_id", ""))
-    # Prompt-cache invalidation gate: without confirm=true honour ``approvals.mcp_reload_confirm``
-    # (Ink prints ``message`` and re-invokes with confirm=true, or flips the config).
-    if not bool(params.get("confirm", False)) and _mcp_reload_confirm_required():
-        message = (
-            "⚠️  /reload mcp invalidates the prompt cache (next message re-sends full input tokens). "
-            "Reply `/reload mcp now` to proceed, or `/reload mcp always` to proceed and "
-            "silence this prompt permanently.")
-        return _ok(rid, {"status": "confirm_required", "message": message})
+    if isinstance(session, dict):
+        target_home = session.get("profile_home") or None
+    else:
+        from tui_gateway.ws_legacy_fallback import connection_profile_home
+        target_home = connection_profile_home() or None
+    if not bool(params.get("confirm", False)):
+        with _session_profile_runtime_scope({"profile_home": target_home}):
+            confirm_required = _mcp_reload_confirm_required()
+        if confirm_required:
+            message = (
+                "⚠️  /reload mcp invalidates the prompt cache (next message re-sends full input tokens). "
+                "Reply `/reload mcp now` to proceed, or `/reload mcp always` to proceed and "
+                "silence this prompt permanently.")
+            return _ok(rid, {"status": "confirm_required", "message": message})
     if session and _session_uses_compute_host(session):
         try:
             ack = _get_compute_host_supervisor().reload_mcp(
@@ -302,63 +376,52 @@ def _(rid, params: dict) -> dict:
         return _ok(rid, {"status": "reloaded", "turn_isolation": True, "host_ack": ack})
     _mcp_agent, _mcp_lifecycle, _mcp_discovery = (
         _tools_mod("agent.tool_snapshot"), _tools_mod("tools.mcp.lifecycle"), _tools_mod("tools.mcp.discovery"))
-    global _mcp_reload_gen, _mcp_reload_loaded_rev
-    # Revision the CALLER wants loaded; empty on legacy clients / manual /reload mcp
-    # (generation-only coalescing).
+    from hermes_constants import hermes_home_key
+    global _mcp_reload_gen, _mcp_reload_loaded_rev, _mcp_reload_loaded_scope
     req_rev = str(params.get("rev") or "")
+    refresh_home = target_home or get_process_hermes_home()
+    target_scope_key = hermes_home_key(refresh_home)
 
     def _refresh_session_agent() -> None:
         """Runs under _mcp_reload_lock so a concurrent reload can't tear the registry down mid-refresh."""
-        _refresh_live_sessions()
+        _refresh_live_sessions(refresh_home)
 
     def _do_full_reload() -> None:
-        """shutdown+discover+refresh under the lock, then mark a completed generation. Config
-        can change WHILE discover connects: re-hash and repeat until stable so the marked
-        generation matches what loaded."""
-        global _mcp_reload_gen, _mcp_reload_loaded_rev
-        # The launch profile is a profile too: its servers' connect-time credential reads (stdio
-        # child env, ``${VAR}`` header refs) go through ``get_secret``, which fails closed once this
-        # process multiplexes — an unscoped rediscovery parked every launch-profile stdio server
-        # with UnscopedSecretError while the RPC still answered "reloaded" (#113746).
-        with _session_profile_runtime_scope({"profile_home": None}):
+        """Scoped shutdown+discover+refresh under the lock, repeating until the config hash settles."""
+        global _mcp_reload_gen, _mcp_reload_loaded_rev, _mcp_reload_loaded_scope
+        with _session_profile_runtime_scope({"profile_home": target_home}):
+            reload_scope = _tools_mod("tools.mcp.client")._mcp_registry_scope()
             loaded = _compute_mcp_rev()
             for _ in range(_MCP_RELOAD_MAX_PASSES):
-                _mcp_lifecycle.shutdown_mcp_servers()
+                _mcp_lifecycle.shutdown_mcp_servers(scope=reload_scope)
                 _mcp_agent.reprobe_tool_availability()
                 _mcp_discovery.discover_mcp_tools()
                 after = _compute_mcp_rev()
                 if after == loaded:
                     break
                 loaded = after
-        # The unscoped shutdown tore down every profile's servers, but discover_mcp_tools() above
-        # only rebuilt the launch profile's overlay; a secondary-profile session refreshed against
-        # that registry would lose its MCP tools until its own reload.
-        with _sessions_lock:
-            homes = {sess.get("profile_home") for sess in _sessions.values() if sess.get("agent") is not None}
-        for home in sorted(homes - {None}):
-            try:
-                with _session_profile_runtime_scope({"profile_home": home}):
-                    _mcp_discovery.discover_mcp_tools()
-            except Exception as _exc:
-                logger.warning("MCP rediscovery failed for profile %s: %s", home, _exc)
         _refresh_session_agent()
         _mcp_reload_loaded_rev = loaded
+        _mcp_reload_loaded_scope = target_scope_key
         _mcp_reload_gen += 1
 
-    # LEADER (won the non-blocking acquire) runs the full reload. FOLLOWER waits, then — still
-    # holding the lock — coalesces only if a reload COMPLETED meanwhile (generation advanced
-    # ⇒ leader didn't throw) AND it loaded the requested revision; otherwise it re-runs.
     if _mcp_reload_lock.acquire(blocking=False):
         try:
             _do_full_reload()
         finally:
             _mcp_reload_lock.release()
-        return _finish_reload(rid, params, coalesced=False)
+        with _session_profile_runtime_scope({"profile_home": target_home}):
+            return _finish_reload(rid, params, coalesced=False)
     gen_before = _mcp_reload_gen
     with _mcp_reload_lock:
-        coalesced = _mcp_reload_gen > gen_before and (not req_rev or req_rev == _mcp_reload_loaded_rev)
+        coalesced = (
+            _mcp_reload_gen > gen_before
+            and _mcp_reload_loaded_scope == target_scope_key
+            and (not req_rev or req_rev == _mcp_reload_loaded_rev)
+        )
         _refresh_session_agent() if coalesced else _do_full_reload()
-    return _finish_reload(rid, params, coalesced=coalesced)
+    with _session_profile_runtime_scope({"profile_home": target_home}):
+        return _finish_reload(rid, params, coalesced=coalesced)
 
 
 # ─── Command catalog / dispatch ──────────────────────────────────────────────
@@ -373,7 +436,7 @@ def _(rid, params: dict) -> dict:
     from tui_gateway.command_discovery import command_catalog
     scope = _session_home_scope(_sessions.get(params.get("session_id", "")), cwd=_completion_cwd(params),
                                 profile=params.get("profile"))
-    return _ok(rid, command_catalog(load_cfg=_load_cfg, module_loader=_tools_mod, scope=scope, cache=True))
+    return _ok(rid, command_catalog(load_cfg=_load_cfg, module_loader=_tools_mod, scope=scope))
 
 
 @method("cli.exec")
@@ -1185,7 +1248,7 @@ def _(rid, params: dict) -> dict:
 # ─── Tools / toolsets / agents ───────────────────────────────────────────────
 @_rpc("tools.show", 5034)
 def _(rid, params: dict) -> dict:
-    mt = _tools_mod("model_tools")
+    mt = _tools_mod("tools.schemas")
     session = _sessions.get(params.get("session_id", ""))
     enabled, disabled = _session_toolsets(session)
     # Pre-assembly list: /tools must also show tools deferred behind the tool_search bridge (as the CLI).
@@ -1414,10 +1477,12 @@ def _(rid, params: dict) -> dict:
 @_mcp_rpc("list", required=())
 def _(rid, params: dict) -> dict:
     """``{servers: [{name, transport, url, command, args, env (key names), auth, oauth_tokens_present,
-    enabled, tools}]}``"""
+    enabled, tools, description?}]}``"""
     servers, plugins = _mcp_server_rows()
+    descriptions = _tools_mod("tui_gateway.mcp_rpc_helpers").plugin_server_descriptions()
     return _ok(rid, {"servers": [
-        _mcp_summarize_server(name, cfg, plugins[name]) for name, cfg in sorted(servers.items())
+        _mcp_summarize_server(name, cfg, plugins[name], description=descriptions.get(name))
+        for name, cfg in sorted(servers.items())
     ]})
 
 
@@ -1516,32 +1581,13 @@ def _(rid, params: dict) -> dict:
 
 @_mcp_rpc("test")
 def _(rid, params: dict) -> dict:
-    """Connect, list tools, disconnect → ``{ok, tools, prompts, resources, oauth_needed,
-    oauth_tokens_present}`` (``{ok: false, error, tools: []...}`` on failure). RPC pool: cold npx blocks."""
-    mc = _tools_mod("hermes_cli.mcp_config")
+    """Return cached live tools when connected (unless ``refresh=True``), else cold probe."""
     name, servers, err = _mcp_named_server(rid, params)
     if err:
         return err
-    cfg = servers[name]
-    # An `auth: oauth` server serving tools/list anonymously would probe OK with no
-    # token — a false green. Require a token on disk for it.
-    needs_oauth_token = cfg.get("auth") == "oauth"
-    details: dict = {}
-
-    def failure(error: str, oauth_needed: bool, tokens_present) -> dict:
-        return _ok(rid, {"ok": False, "error": error, "tools": [], "oauth_needed": oauth_needed,
-                         "oauth_tokens_present": tokens_present})
-    try:
-        tools = mc._probe_single_server(name, cfg, details=details)
-        token_present = mc._oauth_tokens_present(name) if needs_oauth_token else True
-    except Exception as exc:
-        return failure(str(exc), needs_oauth_token, mc._oauth_tokens_present(name) if needs_oauth_token else None)
-    if not token_present:
-        return failure("OAuth authentication required — no token found.", True, False)
-    return _ok(rid, {
-        "ok": True, "tools": [{"name": t, "description": d} for t, d in tools],
-        "prompts": details.get("prompts", 0), "resources": details.get("resources", 0),
-        "oauth_needed": needs_oauth_token, "oauth_tokens_present": True if needs_oauth_token else None})
+    res = _tools_mod("tui_gateway.mcp_rpc_helpers").test_mcp_server_rpc(
+        name, servers[name], refresh=bool(params.get("refresh")))
+    return _ok(rid, res)
 
 
 @_mcp_rpc("remove")
@@ -1557,27 +1603,12 @@ def _(rid, params: dict) -> dict:
 
 @_mcp_rpc("oauth.start")
 def _(rid, params: dict) -> dict:
-    """Begin a session-backed OAuth flow → ``{ok, session_id, auth_url, flow: "pkce"}``; the client
-    opens ``auth_url`` and polls ``mcp.servers.oauth.poll``. With ``client_redirect_uri`` the CLIENT
-    hosts the loopback and relays the code via ``mcp.servers.oauth.callback`` (desktop and gateway
-    on different machines). Runs on the RPC pool (_LONG_HANDLERS)."""
-    client_redirect_uri = _str_arg(params, "client_redirect_uri") or None
-    try:
-        name, servers, err = _mcp_config_server_or_error(rid, params)
-        if err:
-            return err
-        cfg = dict(servers[name])
-        if not cfg.get("url"):
-            return _err(rid, 4001, "stdio servers authenticate via env keys, not OAuth")
-        if cfg.get("headers") and cfg.get("auth") != "oauth":
-            return _err(rid, 4001, "this server uses header/API-key auth, not OAuth")
-        cfg["auth"] = "oauth"
-        hermes_home = str(_tools_mod("hermes_constants").get_hermes_home().expanduser().resolve(strict=False))
-        result = _tools_mod("tui_gateway.mcp_oauth_sessions").start_flow(
-            hermes_home, name, cfg, client_redirect_uri=client_redirect_uri)
-    except ValueError as e:
-        return _err(rid, 4001, str(e))
-    return _ok(rid, {"ok": True, **{k: result[k] for k in ("session_id", "auth_url", "flow")}})
+    """Begin a session-backed OAuth flow → ``{ok, session_id, auth_url, flow: "pkce"}``."""
+    servers, plugins = _mcp_server_rows()
+    res, err = _tools_mod("tui_gateway.mcp_rpc_helpers").start_mcp_oauth_rpc(
+        _str_arg(params, "name"), servers, plugins,
+        client_redirect_uri=_str_arg(params, "client_redirect_uri") or None)
+    return _err(rid, *err) if err else _ok(rid, res)
 
 
 @_mcp_rpc("oauth.poll", _NAME_SESSION)
@@ -1606,6 +1637,46 @@ def _(rid, params: dict) -> dict:
 
 
 # ─── Plugins ─────────────────────────────────────────────────────────────────
+def _plugin_rows() -> list[dict]:
+    pc = _tools_mod("hermes_cli.plugins_cmd")
+    cat = _tools_mod("hermes_cli.plugins_cmd_catalog")
+    enabled, disabled = pc._get_enabled_set(), pc._get_disabled_set()
+    # pins power the desktop's "Update to <pin>" affordance; titles are the server-sentence display
+    # names. One live-catalog resolution for the whole listing (see ``catalog_rows_maps``).
+    pins, versions, titles = cat.catalog_rows_maps()
+    ref_pins = pc._read_install_metadata()  # ``--ref`` installs: pinned_sha so the desktop can show the pin
+    # git installs the last update check found behind (the gateway's daily check or `check-updates`); no
+    # network here — the listing must stay fast.
+    git_updates = _tools_mod("hermes_cli.plugins_cadence").cached_git_updates(ref_pins)
+    out = []
+    active = pc._category_active_names()
+    owned_tools = _plugin_tool_ownership()
+    for name, version, desc, source, _dir, key in sorted(pc._discover_all_plugins()):
+        # Bundled backends/platforms/providers and the live memory provider run without an explicit
+        # enable: _plugin_status reports the truthful default instead of "not enabled" (reads as OFF).
+        status = pc._plugin_status(name, enabled, disabled, key=key, source=source, dir_path=_dir, active=active)
+        # key = canonical registry key (names collide across category dirs); portable = Agent Plugins v1.
+        # ``has_desktop_half``: the package also ships a Desktop UI half (``desktop_source``: a root or
+        # ``desktop/`` plugin.js). The app pairs its app-level copy of that half with this ONE row.
+        _dir_path = Path(str(_dir)) if _dir else None
+        portable = pc._is_portable_plugin_dir(_dir)
+        out.append({
+            "name": name, "key": key, "version": str(version or ""), "description": desc or "",
+            "source": source, "status": status, "portable": portable,
+            "install_dir": str(_dir_path) if _dir_path else "",
+            "has_desktop_half": bool(_dir_path and _tools_mod("hermes_cli.desktop_plugin_halves").desktop_source(_dir_path)),
+            # Manifest ``config_schema`` + current values: the Plugins hub renders these as a form.
+            "settings_schema": _tools_mod("hermes_cli.plugins_settings").plugin_settings_fields(key, _dir_path),
+            "servers": _plugin_server_rows(_dir_path, key, portable=portable, catalog_titles=titles),
+            # Tools this package's own code registered: Desktop's tool-media renderer ownership check.
+            "tools": owned_tools.get(key, []),
+            **cat.catalog_row_fields(_dir, pins, versions),
+            **({"update_available": True, "update_target": target}
+               if _dir_path and (target := git_updates.get(_dir_path.name)) else {}),
+            **({"pinned_sha": sha} if (sha := pc.pinned_revision(name, ref_pins)) else {})})
+    return out
+
+
 # Latest ``on_plugin_loaded`` summaries by plugin name — the TUI server's own subscription, so an
 # install/toggle/update result reports what the load actually activated (#87770). One listener per manager.
 _plugin_activations: dict = {}
@@ -1805,9 +1876,7 @@ def _portable_server_names(plugin_dir: Path, key: str) -> set[str]:
 
 
 def _plugins_update_all(rid, params):
-    """Check every installed plugin and update each one ``hermes plugins update`` would move. Nothing is
-    accepted on the user's behalf: a widened catalog pin or a caution scan of a git update comes back
-    ``needs_review``."""
+    """Check every installed plugin and run unattended updates (widened pins/caution scans return ``needs_review``)."""
     _ensure_plugin_activation_listener()
     return _ok(rid, _tools_mod("hermes_cli.plugins_auto_update").update_all_unattended())
 
@@ -1823,6 +1892,13 @@ def _plugins_auto_update(rid, params):
         return _err(rid, 4021, str(e))
 
 
+def _plugins_check(rid, params):
+    """Read-only update check; records results and returns refreshed rows."""
+    cadence, pdir = _tools_mod("hermes_cli.plugins_cadence"), _tools_mod("hermes_cli.plugins_cmd")._plugins_dir()
+    checked, results = cadence.snapshot_installs(pdir), _tools_mod("hermes_cli.plugins_updates").run_checks(pdir, include_pip=False)
+    cadence.record_check_results(results, checked)
+    return _ok(rid, {"check_results": [r.to_json() for r in results], "plugins": _plugin_rows()})
+
 def _plugins_onboarding(rid, params):
     """Catalog plugins curated for the onboarding card that this OS runs, each with its app state."""
     return _ok(rid, {"onboarding": _tools_mod("hermes_cli.plugin_catalog_presence").onboarding_entries()})
@@ -1837,17 +1913,11 @@ _PLUGINS_ACTIONS = {"list": _plugins_list, "onboarding": _plugins_onboarding, "p
                     "toggle": _plugins_toggle, "install": _plugins_install, "inspect": _plugins_inspect,
                     "install_desktop": _plugins_install_desktop, "remove_desktop": _plugins_remove_desktop,
                     "update": _plugins_update, "remove": _plugins_remove, "settings": _plugins_settings,
-                    "update_all": _plugins_update_all, "auto_update": _plugins_auto_update}
-
+                    "update_all": _plugins_update_all, "auto_update": _plugins_auto_update, "check": _plugins_check}
 
 @_scoped_rpc("plugins.manage", 5026, catch_resolve=False)
 def _(rid, params: dict) -> dict:
-    """TUI Plugins Hub backend (shares primitives with ``hermes plugins`` / the dashboard):
-    ``list`` → {plugins, user_count, bundled_count}; ``toggle`` flips ``key``/``name`` per ``enable``;
-    ``install`` git-clones ``identifier``/``repo`` or a curated ``catalog_name`` (``force``, ``enable``
-    default True); ``inspect`` reports which halves that source ships, installing nothing; ``update`` re-pins a catalog install or pulls a git install (``force`` accepts a caution scan); ``remove`` deletes
-    a user install by ``name``; ``settings`` writes manifest-declared ``values`` for ``key``; ``update_all``
-    updates every plugin with an update; ``auto_update`` reads or (with ``enable``) sets ``plugins.auto_apply``."""
+    """Plugins Hub RPC dispatcher (list/onboarding/presence/toggle/install/inspect/update/remove/settings/update_all/auto_update/check)."""
     return _run_action(rid, params, _PLUGINS_ACTIONS, "plugins")
 
 
@@ -1887,7 +1957,6 @@ def _(rid, params: dict) -> dict:
 def register(server) -> None:
     """Rebind this module's helpers + handlers onto ``server`` and register the handlers."""
     bind_module(globals(), server, skip=("_",))
-    from . import methods_tools_mcp_servers, methods_tools_plugin_commands  # same-namespace helper stages
+    from . import methods_tools_plugin_commands  # the plugin-command stage's helpers, same namespace
 
-    methods_tools_mcp_servers.register(server)  # mcp.servers.* lookup + /reload mcp refresh
     methods_tools_plugin_commands.register(server)
