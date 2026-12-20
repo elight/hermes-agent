@@ -354,11 +354,15 @@ def test_shutdown_drain_sleep_never_overshoots_the_reserve(monkeypatch):
         slept.append(seconds)
         clock[0] += seconds
 
-    monkeypatch.setattr(
-        compute_host,
-        "time",
-        _time_shim(monotonic=lambda: clock[0], sleep=_recording_sleep),
-    )
+    # The drain loop moved to ``agent.deadline.poll_until`` (upstream cut
+    # 86099dd301): the sleeps now resolve ``time`` in ``agent.deadline``'s own
+    # globals, so the shim must cover that module too — the clamp the test
+    # freezes is ``poll_until``'s ``sleep(min(interval, remaining))``.
+    import agent.deadline as _deadline
+
+    shim = _time_shim(monotonic=lambda: clock[0], sleep=_recording_sleep)
+    monkeypatch.setattr(compute_host, "time", shim)
+    monkeypatch.setattr(_deadline, "time", shim)
 
     host = ComputeHost(stdout=io.StringIO(), heartbeat_secs=0)
     release = threading.Event()

@@ -273,7 +273,7 @@ def test_credential_fill_passes_path_and_sanitizes_url_for_use_http_path(tmp_pat
     # Azure DevOps URL with org@ userinfo, percent-encoded space, query, and #subdir fragment.
     url_with_user = "https://myorg@dev.azure.com/myorg/My%20Project/_git/repo?foo=1#plugins/sub"
     assert git_credentials.resolve_git_basic_auth(url_with_user) == ("az-user", "az-pat")
-    seen = dict(line.split("=", 1) for line in capture.read_text(encoding="utf-8").splitlines() if "=" in line)
+    seen = dict(line.split("=", 1) for line in capture.read_text(encoding="utf-8-sig").splitlines() if "=" in line)
     assert seen == {
         "protocol": "https",
         "host": "dev.azure.com",
@@ -285,7 +285,7 @@ def test_credential_fill_passes_path_and_sanitizes_url_for_use_http_path(tmp_pat
     capture.unlink()
     url_without_user = "https://dev.azure.com/myorg/My%20Project/_git/repo"
     assert git_credentials.resolve_git_basic_auth(url_without_user) == ("az-user", "az-pat")
-    seen_no_user = dict(line.split("=", 1) for line in capture.read_text(encoding="utf-8").splitlines() if "=" in line)
+    seen_no_user = dict(line.split("=", 1) for line in capture.read_text(encoding="utf-8-sig").splitlines() if "=" in line)
     assert seen_no_user == {
         "protocol": "https",
         "host": "dev.azure.com",
@@ -296,7 +296,7 @@ def test_credential_fill_passes_path_and_sanitizes_url_for_use_http_path(tmp_pat
     capture.unlink()
     url_with_pass = "https://myorg:inline-pass@dev.azure.com/myorg/proj/_git/repo"
     assert git_credentials.resolve_git_basic_auth(url_with_pass) == ("az-user", "az-pat")
-    seen_pass = dict(line.split("=", 1) for line in capture.read_text(encoding="utf-8").splitlines() if "=" in line)
+    seen_pass = dict(line.split("=", 1) for line in capture.read_text(encoding="utf-8-sig").splitlines() if "=" in line)
     assert seen_pass == {
         "protocol": "https",
         "host": "dev.azure.com",
@@ -307,7 +307,7 @@ def test_credential_fill_passes_path_and_sanitizes_url_for_use_http_path(tmp_pat
     # IPv6 literal with explicit port retains brackets and port.
     capture.unlink()
     assert git_credentials.resolve_git_basic_auth("https://[::1]:8443/team/repo.git") == ("az-user", "az-pat")
-    seen_ipv6 = dict(line.split("=", 1) for line in capture.read_text(encoding="utf-8").splitlines() if "=" in line)
+    seen_ipv6 = dict(line.split("=", 1) for line in capture.read_text(encoding="utf-8-sig").splitlines() if "=" in line)
     assert seen_ipv6 == {
         "protocol": "https",
         "host": "[::1]:8443",
@@ -318,6 +318,33 @@ def test_credential_fill_passes_path_and_sanitizes_url_for_use_http_path(tmp_pat
     capture.unlink()
     assert git_credentials.resolve_git_basic_auth("https://dev.azure.com/other/proj/_git/repo") is None
     assert not capture.exists()
+
+
+@pytest.mark.platforms("posix")  # POSIX shell stub credential helper
+def test_path_scoped_helper_credential_is_sent_only_to_its_repository(tmp_path, monkeypatch):
+    """A credential a ``useHttpPath`` helper returned for one repository authenticates that
+    repository (and its ``.git`` form, e.g. LFS), never a sibling repository on the same host."""
+    helper = tmp_path / "azure-helper.sh"
+    helper.write_text("#!/bin/sh\n[ \"$1\" = get ] && printf 'username=az-user\\npassword=az-pat\\n'\n",
+                      encoding="utf-8")
+    helper.chmod(0o755)
+    gitconfig = tmp_path / "gitconfig"
+    gitconfig.write_text(f'[credential "https://dev.azure.com/myorg"]\n\tuseHttpPath = true\n'
+                         f"\thelper = !{shlex.quote(str(helper))}\n", encoding="utf-8")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(gitconfig))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    repo = "https://dev.azure.com/myorg/proj/_git/repo"
+    env = git_credentials.with_git_auth(noninteractive_git_env(), repo)
+
+    def header_for(url):
+        return subprocess.run(["git", "config", "--get-urlmatch", "http.extraheader", url], env=env,
+                              capture_output=True, text=True, check=False).stdout.strip()
+
+    sent = "Authorization: basic " + base64.b64encode(b"az-user:az-pat").decode()
+    assert header_for(f"{repo}/info/refs") == sent
+    assert header_for(f"{repo}.git/info/lfs/objects/batch") == sent
+    assert header_for("https://dev.azure.com/myorg/proj/_git/sibling/info/refs") == ""
+    assert header_for(f"{repo}-fork/info/refs") == ""
 
 
 def test_credential_fill_rejects_malformed_and_unsafe_urls_without_spawning_git(monkeypatch):

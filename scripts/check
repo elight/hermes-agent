@@ -124,6 +124,7 @@ _GUARDS = {
     "dockerfile-downloads": ["scripts/ci/check_dockerfile_downloads.py"],
     "lazy-deps": ["scripts/ci/check_lazy_deps_imports.py"],
     "profile-archives": ["scripts/ci/check_profile_archive_boundary.py"],
+    "desktop-design-tokens": ["scripts/check_desktop_design_tokens.py"],
     "backend-imports": ["scripts/ci/check_backend_imports.py"],
     # house: t_8234ba65 — the divergence ledger's only enforcement since the Woodpecker
     # divergence-guard step died with the per-PR CI exit (PR #439): `# house:` markers must
