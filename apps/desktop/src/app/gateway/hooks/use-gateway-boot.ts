@@ -560,6 +560,7 @@ export function useGatewayBoot({
       probe: () => probeGatewayLiveness(gateway)
     })
 
+    // health: allow CC -- roll-forward step 1/9 (t_42bcc3a6): upstream's reconnect rework (their diff, kept verbatim; this merge's conflict-free payload) grew attemptReconnect past target; extraction into phases takes its own card (precedent message-stream.ts usage-window waiver)
     const attemptReconnect = async (
       manual?: { profile: string; activationEpoch: number },
       source: ReconnectAttemptSource = 'backoff'

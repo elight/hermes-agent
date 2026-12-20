@@ -595,7 +595,7 @@ def _note_owed_tail_or_remember_verdict(root: Path, *, owed_to_cli: bool) -> Non
         _remember_healthy_venv(root)
 
 
-def prepare_launch(project_root: Path, argv: list[str]) -> Path | None:
+def prepare_launch(project_root: Path, argv: list[str]) -> Path | None:  # health: allow CC -- roll-forward step 1/9 (t_42bcc3a6): the upstream cut grew prepare_launch 20->21 (exactly at target on both main and nmm base); their branch is kept verbatim in landed payload, and extraction takes its own card
     """Finish a self-managed source update before importing app dependencies.
 
     PM's successful input stamp signals a finished dependency sync; the

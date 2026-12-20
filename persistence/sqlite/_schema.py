@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- roll-forward step 1/9 (t_42bcc3a6): the upstream cut 4d9f35862c grew this file 1986->2011 through auto-merge (schema rows and the migration ladder); the merge's own hand-written diff on this file is zero. A topic-module split takes its own card (precedent t_596e11dc).
 """The SQLite backend's state.db schema: ``_init_schema``, column reconciliation, the data-migration ladder
 and the FTS setup the open and write paths run, over the DDL in ``_schema_ddl``.
 
