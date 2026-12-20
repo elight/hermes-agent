@@ -293,17 +293,22 @@ class TestScriptRootedAskThreads:
 
     @pytest.mark.asyncio
     async def test_own_echo_in_other_room_not_learned(self, tmp_path, monkeypatch):
-        """Blast radius: only the requests room learns; legacy rooms keep their exact
-        require_mention semantics (an out-of-band send there must not open a free lane)."""
-        adapter = _arm(tmp_path, monkeypatch)
+        """Blast radius: with thread_require_mention OFF an out-of-band send in
+        another room must not open a free lane — legacy rooms keep their exact
+        require_mention semantics. (With the flag ON the echo IS learned on
+        purpose — t_065746af, pinned in test_matrix_own_root_learning.py.)"""
+        monkeypatch.delenv("MATRIX_THREAD_REQUIRE_MENTION", raising=False)
+        adapter = _arm(tmp_path, monkeypatch, thread_require_mention=False)
         await adapter._on_room_message(_echo("$otherroot", room=OTHER_ROOM))
         assert "$otherroot" not in adapter._threads
 
     @pytest.mark.asyncio
     async def test_deafness_off_skips_learning(self, tmp_path, monkeypatch):
         """requests_room_deafness=false restores fully legacy behavior — including no
-        new thread marks from own echoes."""
-        adapter = _arm(tmp_path, monkeypatch, requests_room_deafness=False)
+        new thread marks from own echoes (requests lane off AND the t_065746af
+        general lane off, which requires thread_require_mention=false too)."""
+        monkeypatch.delenv("MATRIX_THREAD_REQUIRE_MENTION", raising=False)
+        adapter = _arm(tmp_path, monkeypatch, requests_room_deafness=False, thread_require_mention=False)
         await adapter._on_room_message(_echo("$scriptroot"))
         assert "$scriptroot" not in adapter._threads
 

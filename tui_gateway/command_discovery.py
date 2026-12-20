@@ -4,8 +4,13 @@ Transport wrappers own authentication and profile binding before calling these
 builders. Keep the legacy catalog and completion semantics identical here.
 """
 import contextlib
+from copy import deepcopy
 from importlib import import_module
 import logging
+import os
+from pathlib import Path
+import threading
+import time
 
 logger = logging.getLogger(__name__)
 
@@ -203,7 +208,88 @@ def _catalog_skills(cat: _Catalog, skills: dict[str, dict], module_loader) -> st
     return "; ".join(filter(None, map(collision_note, names)))
 
 
-def command_catalog(load_cfg=None, module_loader=import_module, scope=None) -> dict:
+# ─── Response cache (t_65026a17: ``commands.catalog`` p50 6.0 s on every menu open) ─
+# The build below walks plugin discovery, the skill scan and the profile config INSIDE the
+# request path. Measured live (prod checkout, 2026-12-16): first open after idle 7.0 s, the
+# third 0.22 s; the fleet gateway never stays warm (its log shows ~12 full plugin-discovery
+# sweeps per hour, and skill/project identity churns across served profiles). A menu-open
+# is a read of slowly-changing definitions, so the bounded-staleness response-cache lattice
+# (session_list_cache / PR #331 playbook) applies: serve while the stat signature is stable
+# AND the TTL holds; the TTL bounds what the signature cannot see (usage counts, in-place
+# SKILL.md content edits, entrypoint-plugin wheel swaps). Explicit invalidation: forced
+# plugin reloads and ``reload_skills()`` clear every entry. Kill switch (0 disables):
+# HERMES_COMMAND_CATALOG_CACHE_TTL_S, mirroring HERMES_SESSION_LIST_CACHE_TTL_S.
+# Opt-in per call site: only request-path callers pass ``cache=True`` — the loader stubs
+# tests swap between calls must never be served an entry.
+_CATALOG_CACHE_TTL_S_DEFAULT = 300.0
+_CATALOG_CACHE_MAX_SCOPES = 32  # scopes per gateway are profile x repo; bounded like skill_commands
+_catalog_cache: dict[tuple, tuple[tuple, dict, float]] = {}
+_catalog_cache_lock = threading.Lock()
+
+
+def _catalog_cache_ttl_s() -> float:
+    raw = os.environ.get("HERMES_COMMAND_CATALOG_CACHE_TTL_S", "").strip()  # health: allow HX002 -- ops kill switch mirroring HERMES_SESSION_LIST_CACHE_TTL_S: flip it to 0 to bypass this cache without a redeploy, not a behavioural setting
+    if raw == "0":
+        return 0.0
+    if not raw:
+        return _CATALOG_CACHE_TTL_S_DEFAULT
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        logger.warning("HERMES_COMMAND_CATALOG_CACHE_TTL_S=%r is not a number; using the default %s s",
+                       raw, _CATALOG_CACHE_TTL_S_DEFAULT)
+        return _CATALOG_CACHE_TTL_S_DEFAULT
+
+
+def invalidate_command_catalog_cache() -> None:
+    """Drop every cached catalog. Called by the two writers whose effect the stat signals
+    cannot see: a forced plugin reload (the whole plugin command set may have moved) and
+    ``reload_skills()`` (in-place SKILL.md edits leave every mtime of a rename-free
+    rewrite unchanged). Cheap and rare; the next open per scope rebuilds."""
+    with _catalog_cache_lock:
+        _catalog_cache.clear()
+
+
+def _catalog_cache_key() -> tuple:
+    """Scope identity — the same (platform, home, project) triple ``skill_commands`` keys
+    its per-scope maps with: profile overrides (home) and trusted project roots (project)
+    each change the catalog's CONTENT, so two scopes must never share an entry."""
+    from agent.skill_commands import (
+        _resolve_skill_commands_home, _resolve_skill_commands_platform,
+        _resolve_skill_commands_project)
+    return (_resolve_skill_commands_platform(), _resolve_skill_commands_home(),
+            _resolve_skill_commands_project())
+
+
+def _mtime_ns(path: Path) -> int | None:
+    try:
+        return os.stat(path).st_mtime_ns
+    except OSError:
+        return None
+
+
+def _catalog_cache_signature() -> tuple | None:
+    """Stat-cheap signals over the mutable sources of the built response, computed inside
+    the caller's scope: the skills tree (same signal the skill-command maps watch — it
+    covers installs, removals, the disabled set and the ``.usage.json`` rewrite, whose
+    counts ARE catalog content), the profile config (quick commands and the plugin
+    selection live there), the profile's plugins dir, and the checkout's bundled plugins
+    dir. None = a signal could not be computed → serve fresh and store nothing (a missing
+    signal must never pin a stale entry). Entrypoint-plugin wheel swaps are invisible
+    here; the TTL bounds that staleness and a ``reload-plugins`` clears it now."""
+    from tools.skills_tool import _get_disabled_skill_names, _skills_scan_signature, skill_search_dirs
+    try:
+        roots, _active = skill_search_dirs()
+        skills_sig = _skills_scan_signature([d for _tier, d in roots], _get_disabled_skill_names())
+    except OSError:
+        return None
+    from hermes_constants import get_hermes_home
+    home = get_hermes_home()
+    return (skills_sig, _mtime_ns(home / "config.yaml"), _mtime_ns(home / "plugins"),
+            _mtime_ns(Path(__file__).resolve().parents[1] / "plugins"))
+
+
+def command_catalog(load_cfg=None, module_loader=import_module, scope=None, cache=False) -> dict:
     """Registry-backed slash metadata, categorized, no aliases. Discovery failures land in ``warning``
     (skills' message wins, then quick commands', then plugins'); only with no failure does it carry
     the built-in-name collision notice for skills that have no ``/<name>`` (empty when none). A plugin
@@ -213,22 +299,37 @@ def command_catalog(load_cfg=None, module_loader=import_module, scope=None) -> d
     binding the calling session's profile home and workspace) wraps every loader: project-local skills
     register for the repo the session is actually in (#114359), and a profile-routed palette never
     lists the launch profile's quick/plugin commands. A scope that cannot bind (unknown profile)
-    raises out of here — the caller maps it to 4064 like ``complete.slash`` (#124651)."""
+    raises out of here — the caller maps it to 4064 like ``complete.slash`` (#124651). ``cache=True``
+    (request paths only) serves the built response from the bounded-staleness cache below while its
+    scope signature is stable and the TTL holds; stubbed loaders must leave it off."""
     if load_cfg is None:
         from hermes_cli.config import load_config_readonly
         load_cfg = load_config_readonly
-    cat = _Catalog()
-    _catalog_registry(cat, module_loader)
-    warning = plugin_error = ""
-    skills: dict[str, dict] = {}
-    # Each loader is a degrade boundary: user config, third-party plugin registration and skill
-    # files can raise anything, and one failing source must never blank the whole palette.
+    ttl = _catalog_cache_ttl_s() if cache else 0.0
+    key = signature = None
+    degraded = False
     with scope if scope is not None else contextlib.nullcontext():
+        if ttl > 0:
+            # Key and signals resolve INSIDE the scope: home/project overrides are context vars.
+            key = _catalog_cache_key()
+            signature = _catalog_cache_signature()
+            if signature is not None:
+                with _catalog_cache_lock:
+                    entry = _catalog_cache.get(key)
+                if entry is not None and entry[0] == signature and (time.monotonic() - entry[2]) < ttl:
+                    return deepcopy(entry[1])
+        cat = _Catalog()
+        _catalog_registry(cat, module_loader)
+        warning = plugin_error = ""
+        skills: dict[str, dict] = {}
+        # Each loader is a degrade boundary: user config, third-party plugin registration and skill
+        # files can raise anything, and one failing source must never blank the whole palette.
         try:
             _catalog_quick_commands(cat, load_cfg)
         except Exception as e:
             logger.debug("quick_commands discovery failed", exc_info=True)
             warning = f"quick_commands discovery unavailable: {e}"
+            degraded = True
         try:
             _catalog_plugin_commands(cat, module_loader)
         except Exception as e:
@@ -241,13 +342,23 @@ def command_catalog(load_cfg=None, module_loader=import_module, scope=None) -> d
         except Exception as e:
             logger.debug("skill discovery failed", exc_info=True)
             warning = f"skill discovery unavailable: {e}"
-    return {
+            degraded = True
+    response = {
         "pairs": cat.pairs, "sub": {k: v[:] for k, v in module_loader("hermes_cli.commands").SUBCOMMANDS.items()},
         "canon": cat.canon,
         "commands": cat.commands,
         "categories": [{"name": c, "pairs": rows} for c, rows in cat.cat_map.items()],
         "skills": skills, "skill_count": len(skills), "warning": warning, "plugin_discovery_error": plugin_error,
         "plugin_commands": cat.plugin_commands}
+    # Never cache a failed scan (playbook): a degraded or plugin-errored response is computed
+    # and dropped; the next open either rebuilds or is served by the earlier healthy entry.
+    if key is not None and signature is not None and not degraded and not plugin_error:
+        with _catalog_cache_lock:
+            _catalog_cache.pop(key, None)  # recency order: evict the least-recently-used scope
+            _catalog_cache[key] = (signature, deepcopy(response), time.monotonic())
+            while len(_catalog_cache) > _CATALOG_CACHE_MAX_SCOPES:
+                _catalog_cache.pop(next(iter(_catalog_cache)))
+    return response
 
 
 def slash_completions(text: str = "", scope=None) -> dict:

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 
 from persistence.authority.admissions import ActiveReplace, CarrierRewind, RetryRewriteRefused
 from persistence.core.errors import AuthorityRefusal
@@ -67,9 +68,9 @@ def authorize_admission(holder, conn, *, epoch, principal_id, session_id, reques
 def _replace_queued(conn, admission_id, session_id):
     """Write guard: cancel the replaced queued tick in the replacement's own transaction; refuse the
     replacement when that tick was claimed or settled first (its output already ran)."""
-    changed = conn.execute("UPDATE session_admissions SET status='terminal',outcome='cancelled' "
+    changed = conn.execute("UPDATE session_admissions SET status='terminal',outcome='cancelled',settled_at=? "
                            "WHERE admission_id=? AND target_session_id=? AND status='queued'",
-                           (admission_id, session_id)).rowcount
+                           (time.time(), admission_id, session_id)).rowcount
     if changed != 1:
         raise AuthorityRefusal('stale_generation')
 

@@ -439,7 +439,7 @@ def test_a_live_legacy_profile_claim_is_honored(tmp_path, monkeypatch):
     lock.release()
 
 
-# --- R6: a dead marker is never reclaimed while the checkout lock is held ---------------------
+# --- R6: a dead marker over a held lock is kept when the holder could be the update's tree -------
 
 _LOCK_HOLDER = """
 import sys, time

@@ -70,6 +70,9 @@ from hermes_cli.kanban_db_dispatch.worker_exit_evidence import (
     _exit_code_kind,
     _worker_log_exit_code,
 )
+# Facade surface (t_f93d5df2): the park-shaped bookings that live beside the exit-code table —
+# how a death a retry cannot cure is booked, and the hand-off comment it leaves on the card.
+from hermes_cli.kanban_db_dispatch.crash_parking import dead_worker_for_exit, park_uncured_failure
 # Facade surface (t_b670a34c): the review-lane gates the merged dispatch queue
 # runs per review row before claiming — dependency park (D2), unchanged-head
 # dedup (D3), ping-pong escalation (D4).
@@ -1067,18 +1070,10 @@ def _classify_dead_worker_exit(
             {"pid": pid, "claimer": claimer, "exit_code": code},
             rate_limited=True,
         )
-    if kind == "terminal_provider":
-        # The worker classified its own provider failure as unhealable (credential
-        # revoked, model gone): every further spawn would hit the same wall, so
-        # ``_account_crashes`` trips the breaker now instead of after ``failure_limit``.
-        return _DeadWorker(
-            kind, code,
-            f"pid {pid} exited on a terminal provider error (exit {code}): the provider rejected "
-            "this profile's credential or model — fix the configuration, then unblock.",
-            "crashed",
-            {"pid": pid, "claimer": claimer, "exit_kind": kind, "exit_code": code, "terminal_provider": True},
-            terminal_provider=True,
-        )
+    # An exit a retry cannot cure (terminal provider, exhausted context) is booked in
+    # ``crash_parking``, beside the card paperwork that booking produces.
+    if (parked := dead_worker_for_exit(kind, pid, claimer, code)) is not None:
+        return parked
     if kind == "nonzero_exit":
         error_text = f"pid {pid} exited with code {code}"
     elif kind == "signaled":
@@ -1237,20 +1232,12 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
                     "protocol_violation_limit": violation_limit,
                 },
             )
-        elif dead.terminal_provider:
-            # A retry cannot heal a revoked credential or a missing model, so
-            # the whole ``failure_limit`` budget would be spent on identical
-            # failures. ``force_trip`` blocks now, sticky: ``recompute_ready``
-            # must not auto-resume it before the operator fixes the provider.
-            tripped = _record_task_failure(
-                conn, tid,
-                error=error_text,
-                outcome="crashed",
-                force_trip=True,
-                release_claim=False,
-                end_run=False,
-                event_payload_extra={"pid": pid, "claimer": claimer, "terminal_provider": True},
-            )
+        elif dead.terminal_provider or dead.compression_exhausted:
+            # Neither heals on retry: a provider wall (the whole ``failure_limit`` budget would
+            # go on identical spawns, so ``force_trip`` blocks now, sticky) or a context the
+            # compressor cannot shrink (parked with a hand-off, nothing charged). Both live in
+            # ``crash_parking`` so the booking and its paperwork cannot drift.
+            tripped = park_uncured_failure(conn, tid, pid, claimer, dead)
         elif dead.infrastructure:
             # Already excluded from the systemic census above, so ``is_systemic`` is False here by
             # construction. ``infrastructure=True`` is what keeps ``consecutive_failures`` and the
@@ -1330,7 +1317,10 @@ def detect_crashed_workers(conn: sqlite3.Connection, board: Optional[str] = None
                 board=_board,
                 **hook_fields,
             )
-    return sweep.crashed
+    # A park is not a crash: this list IS the dispatcher's per-tick crash report, and a context
+    # the compressor cannot shrink is neither a crash nor a retry the card should have spent.
+    parked = {tid for tid, _, _, dead in sweep.crash_details if dead.compression_exhausted}
+    return [tid for tid in sweep.crashed if tid not in parked]
 
 
 def _record_task_failure(
@@ -2388,9 +2378,9 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
 
     Returns the child's PID so the dispatcher can detect crashes before the
     claim TTL expires; completion is still observed via the worker's own
-    ``complete`` / ``block`` transitions. ``board`` pins the child's
-    ``HERMES_KANBAN_DB`` / ``HERMES_KANBAN_BOARD`` / workspaces_root to the
-    board the task was claimed from, so workers cannot see other boards.
+    ``complete`` / ``block`` transitions. ``board`` scopes the child's
+    ``HERMES_KANBAN_DB`` / ``HERMES_KANBAN_BOARD`` / workspaces_root to the claimed
+    board — scoping only; cross-board enforcement is the CLI gate (ruling t_5e200bf8).
     """
     if not task.assignee:
         raise ValueError(f"task {task.id} has no assignee")

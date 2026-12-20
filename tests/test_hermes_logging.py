@@ -1009,13 +1009,37 @@ class TestJournalStreamHandler:
         handler = hermes_logging.JournalStreamHandler(stream)
         handler.setFormatter(logging.Formatter("%(levelname)s"))
         try:
-            for levelno in (logging.WARNING, logging.INFO, logging.DEBUG):
+            for levelno in (logging.CRITICAL, logging.ERROR, logging.WARNING, logging.INFO, logging.DEBUG):
                 handler.handle(logging.LogRecord("probe", levelno, "", 0, "x", (), None))
             written = os.read(read_fd, 4096).decode().splitlines()
         finally:
             stream.close()
             os.close(read_fd)
-        assert written == ["<4>WARNING", "<6>INFO", "<7>DEBUG"], written
+        # CRITICAL is the paging level: if its mapping drifts to <6>, severity routing
+        # goes silent — no alert fires, nothing else notices. Pin the whole table.
+        assert written == ["<2>CRITICAL", "<3>ERROR", "<4>WARNING", "<6>INFO", "<7>DEBUG"], written
+
+    def test_format_is_idempotent_the_prefix_is_never_written_back(self, monkeypatch):
+        """format() computes the prefix fresh; it must never persist onto the record.
+
+        A refactor that writes the prefixed text back onto the record (or prefixes
+        inside emit()) makes the SECOND format nest a second '<N>': journald reads
+        the leading '<3>' as the priority and swallows '<3>ERROR boom' as message
+        body — severity routing silently degrades, so pin equality across calls.
+        """
+        read_fd, stream = self._journal_pipe(monkeypatch)
+        handler = hermes_logging.JournalStreamHandler(stream)
+        handler.setFormatter(logging.Formatter("%(levelname)s %(message)s"))
+        record = logging.LogRecord("probe", logging.ERROR, "", 0, "boom", (), None)
+        try:
+            first = handler.format(record)
+            second = handler.format(record)
+        finally:
+            stream.close()
+            os.close(read_fd)
+        assert first == "<3>ERROR boom", first
+        assert first == second, (first, second)
+        assert second.count("<3>") == 1, second
 
     def test_other_streams_keep_streamhandler_behaviour(self, monkeypatch):
         """A terminal (or a container's log driver) gets no prefix and no flattening:

@@ -80,7 +80,7 @@ def build_models_payload(
     capabilities: bool = False, featured: bool = False, force_fresh_nous_tier: bool = False,
     refresh: bool = False, probe_custom_providers: bool = True, probe_current_custom_provider: bool = False,
     for_picker: bool = False, max_models: int | None = None, non_blocking_catalogs: bool = False,
-    fast_custom_probe: bool | None = None,
+    fast_custom_probe: bool | None = None, fail_open: bool = False,
 ) -> dict:
     """Build the ``{providers, model, provider}`` shape every consumer needs. ``explicit_only`` keeps
     only providers the user explicitly configured — hides ambient/auto-seeded credentials from
@@ -89,18 +89,37 @@ def build_models_payload(
     ``non_blocking_catalogs``: provider catalogs come from the disk cache only — a degraded provider
     cannot stall the response (GUI picker opens). ``fast_custom_probe`` overrides the
     custom-endpoint discovery budget ``for_picker`` otherwise implies (1.5s vs 5s) — ``None`` keeps
-    the coupling, ``False`` retains the full 5s budget (#103843)."""
+    the coupling, ``False`` retains the full 5s budget (#103843). ``fail_open`` (the ``/force``
+    recovery picker): never raise and never return an empty provider set — live probing is forced
+    off (disk cache + curated lists only), and a failure or empty result falls back to the
+    CONFIGURED set from the context instead of blanking the picker."""
     from hermes_cli.model_switch import list_authenticated_providers
 
-    rows = list_authenticated_providers(
-        current_provider=ctx.current_provider, current_base_url=ctx.current_base_url,
-        current_model=ctx.current_model, user_providers=ctx.user_providers,
-        custom_providers=ctx.custom_providers, force_fresh_nous_tier=force_fresh_nous_tier,
-        max_models=max_models, refresh=refresh, probe_custom_providers=probe_custom_providers,
-        probe_current_custom_provider=probe_current_custom_provider, for_picker=for_picker,
-        excluded_providers=ctx.excluded_providers or [],
-        non_blocking_catalogs=non_blocking_catalogs, fast_custom_probe=fast_custom_probe,
-    )
+    if fail_open:
+        # A recovery listing must never wait on — or be blanked by — a live probe: no endpoint
+        # discovery, disk-cache catalogs, and no refresh (``refresh`` forces live fetches inside
+        # list_authenticated_providers, defeating the whole point).
+        refresh = False
+        probe_custom_providers = False
+        probe_current_custom_provider = False
+        non_blocking_catalogs = True
+
+    try:
+        rows = list_authenticated_providers(
+            current_provider=ctx.current_provider, current_base_url=ctx.current_base_url,
+            current_model=ctx.current_model, user_providers=ctx.user_providers,
+            custom_providers=ctx.custom_providers, force_fresh_nous_tier=force_fresh_nous_tier,
+            max_models=max_models, refresh=refresh, probe_custom_providers=probe_custom_providers,
+            probe_current_custom_provider=probe_current_custom_provider, for_picker=for_picker,
+            excluded_providers=ctx.excluded_providers or [],
+            non_blocking_catalogs=non_blocking_catalogs, fast_custom_probe=fast_custom_probe,
+        )
+    except Exception:
+        if not fail_open:
+            raise
+        rows = []
+    if not rows and fail_open:
+        rows = _configured_recovery_rows(ctx)
 
     rows, local_row = inject_local_runtime_row(rows, ctx)
 
@@ -152,6 +171,101 @@ def build_models_payload(
     drop_unofferable_model_ids(rows)
 
     return {"providers": rows, "model": ctx.current_model, "provider": ctx.current_provider}
+
+
+def _configured_recovery_rows(ctx: ConfigContext) -> list[dict]:
+    """``fail_open`` fallback: the CONFIGURED set with no credential gating and no network.
+
+    Every provider named in config.yaml (``providers`` map, ``custom_providers`` list, the current
+    route) contributes its configured model ids plus the curated list. ``list_authenticated_providers``
+    normally builds these rows but HIDES a provider whose credential/discovery probe fails — the
+    exact failure that blanks the ``/force`` picker this path recovers from (t_79075937). A picked
+    row still runs the normal switch path, so a genuinely broken credential reports truthfully
+    at switch time instead of silently vanishing from the list now.
+    """
+    from hermes_cli.providers import custom_provider_slug, get_label
+    try:
+        from hermes_cli.model_switch_providers import _build_curated_lists, _entry_base_url, _first_curated
+        curated = _build_curated_lists(ctx.current_provider or "", ctx.current_base_url or "",
+                                       ctx.current_model or "", non_blocking=True)
+    except Exception:  # health: allow BLE001 -- recovery listing boundary: a broken curated catalog must degrade to config-only rows, never blank the picker
+        _first_curated = _entry_base_url = None
+        curated = {}
+
+    def _curated_for(slug: str) -> list:
+        if _first_curated is None:
+            return []
+        try:
+            return list(_first_curated(curated, (slug.lower(),)) or [])
+        except Exception:  # health: allow BLE001 -- recovery listing boundary: a malformed curated row adds no models, it never blanks the picker
+            return []
+
+    def _entry_model_ids(entry: dict) -> list[str]:
+        out: list[str] = []
+        models = entry.get("models")
+        if isinstance(models, dict):
+            out.extend(str(k) for k in models)
+        elif isinstance(models, (list, tuple)):
+            for m in models:
+                mid = (m if isinstance(m, str)
+                       else str(m.get("id") or m.get("name") or m.get("model") or "").strip())
+                if mid and mid not in out:
+                    out.append(mid)
+        single = str(entry.get("model") or "").strip()
+        if single and single not in out:
+            out.append(single)
+        return out
+
+    rows: list[dict] = []
+    seen: set[str] = set()
+    current_slug = str(ctx.current_provider or "").strip().lower()
+
+    def _add(slug: str, name: str = "", models: list | None = None, api_url: str = "",
+             is_user_defined: bool = True, source: str = "user-config") -> None:
+        slug = str(slug or "").strip()
+        if not slug or slug.lower() in seen:
+            return
+        seen.add(slug.lower())
+        model_ids = list(models or [])
+        if slug.lower() == current_slug and ctx.current_model and ctx.current_model not in model_ids:
+            model_ids.insert(0, ctx.current_model)  # the picker marks/keeps the current route visible
+        rows.append({
+            "slug": slug, "name": name or get_label(slug), "is_current": slug.lower() == current_slug,
+            "is_user_defined": is_user_defined, "api_url": api_url,
+            "models": model_ids, "total_models": len(model_ids), "source": source,
+        })
+
+    if isinstance(ctx.user_providers, dict):
+        for key in ctx.user_providers:
+            key_slug = str(key).strip().lower()
+            # A keyed entry for a BUILT-IN id keeps the built-in slug (switching must route the
+            # built-in profile, not resurrect it as a nonexistent custom endpoint).
+            try:
+                from providers import get_provider_profile
+                builtin = get_provider_profile(key_slug) is not None
+            except Exception:  # health: allow BLE001 -- recovery listing boundary: provider-profile import trouble falls back to the curated-row heuristic
+                builtin = bool(curated.get(key_slug))
+            if builtin:
+                _add(key_slug, models=_curated_for(key_slug), source="built-in", is_user_defined=False)
+            else:
+                _add(custom_provider_slug(key_slug, key_slug), models=_curated_for(key_slug))
+    for entry in (ctx.custom_providers or []):
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("name") or "").strip()
+        if not name:
+            continue
+        provider_key = str(entry.get("provider_key") or "").strip()
+        api_url = str(_entry_base_url(entry) if _entry_base_url is not None
+                      else entry.get("base_url") or entry.get("url") or "").strip().rstrip("/")
+        _add(custom_provider_slug(name, provider_key), name=name,
+             models=_entry_model_ids(entry), api_url=api_url, source="model-config")
+    # The current route itself, even when neither list names it (bare ``model: provider: x``).
+    if current_slug and current_slug not in seen:
+        _add(current_slug, models=_curated_for(current_slug), is_user_defined=False,
+             source="model-config",
+             api_url=str(ctx.current_base_url or "").strip().rstrip("/") if current_slug == "custom" else "")
+    return rows
 
 
 def _strip_aggregator_overlaps(rows: list[dict]) -> None:

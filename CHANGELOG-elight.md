@@ -35,6 +35,24 @@ earlier history.
 
 ### Fixed
 
+- **Kanban card workers no longer sit hours on an approval nobody can
+  answer.** A worker running a board card has no human attached to answer
+  approval prompts, yet the approval gates handed the prompt to the
+  gateway and waited the full approval timeout (4 h in the fleet config)
+  anyway — one card froze 4 h on a write to its own protected instruction
+  file (an `AGENTS.md`-class file), with the same wait lurking behind any
+  dangerous terminal command or `execute_code` run from a card. No-human
+  sessions now resolve instantly: the dangerous-command and `execute_code`
+  gates obey `approvals.single_query_mode` (deny → immediate BLOCKED with
+  the existing don't-retry-elsewhere advice; approve → auto-approve), and
+  the protected-instruction-file gate stays blocked in BOTH modes — that
+  injection guard is never auto-approved without a human. Chats, Discord
+  ask-mode, and the API-server approval bridge keep their prompt and their
+  full window, and `approvals.timeout` still only means how long a
+  reachable human has. A parked worker's heartbeat now also carries an
+  `approval_pending` flag and diagnostics show the active attempt's start,
+  so a wedged card stops reading as healthy to dispatch and triage.
+  (t_9f1b9c35, t_13f5c0a6)
 - **Kanban: changelog-entry cards queue behind each other instead of
   racing for `CHANGELOG-elight.md`.** Every completed feature fires one
   changelog card, every one of those cards writes that single file, and

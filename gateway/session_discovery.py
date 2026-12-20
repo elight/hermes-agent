@@ -30,7 +30,7 @@ async def discover_commands(authority, actor, params, *, completion=False):
         from tui_gateway.command_discovery import command_catalog, slash_completions
         with _profile_runtime_scope(home):
             return (slash_completions(params.get('text', ''), scope=scope) if completion
-                    else command_catalog(scope=scope))
+                    else command_catalog(scope=scope, cache=True))
 
     return await asyncio.to_thread(discover)
 

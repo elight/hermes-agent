@@ -2081,7 +2081,7 @@ class MatrixAdapter(BasePlatformAdapter):
         logger.debug(
             "Matrix: callback fired — event %s from %s in %s", getattr(event, "event_id", "?"), sender, room_id)
         if self._is_self_sender(sender):
-            await _ask_ledger.learn_own_ask_root(self, event, room_id)  # t_05dbe1d3: out-of-band ask roots ride the echo
+            await _ask_ledger.learn_own_roots(self, event, room_id)  # t_05dbe1d3/t_065746af: own roots ride the echo
             return
         # Own messages are ignored (case-insensitive; also drops while our user_id is unresolved —
         # see _is_self_sender and #15763). Bridge/system identities must never reach the pairing flow

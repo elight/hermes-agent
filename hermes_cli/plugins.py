@@ -474,6 +474,11 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
             # ``on_plugin_loaded`` reports the plugins this sweep loads that the process did not have before
             # (boot: everything; a mid-run install/enable: just the newcomer), keyed on the pre-sweep set.
             loaded_before = frozenset(k for k, p in self._plugins.items() if not p.error and not p.deferred)
+            # Catalog-cache gate: which plugins and which plugin slash commands existed before the
+            # sweep. The fleet gateway force-rescans on a real cadence (~12/h measured 2026-12-16);
+            # a sweep that ends with the same command set changes nothing the catalog publishes,
+            # and must not clear the response cache every time (t_65026a17).
+            catalog_identity_before = (frozenset(self._plugin_commands), frozenset(self._plugins)) if force else None
             if force:
                 self.unload()  # the ledger owns teardown of process-global registries
             if env_var_enabled("HERMES_SAFE_MODE"):
@@ -505,6 +510,14 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
                     # process that never imported providers has nothing stale to reload.
                     if (providers := sys.modules.get("providers")) is not None:
                         providers.refresh_bound_home()
+                    # The slash-command catalog embeds the plugin command set in cached responses;
+                    # drop the cache only when this sweep replaced that identity (next open rebuilds
+                    # per scope). Non-forced discovery returns early and never lands here (t_65026a17).
+                    if catalog_identity_before is not None and (
+                            catalog_identity_before != (frozenset(self._plugin_commands), frozenset(self._plugins))):
+                        with suppress(ImportError):
+                            from tui_gateway.command_discovery import invalidate_command_catalog_cache
+                            invalidate_command_catalog_cache()
             except BaseException:
                 self._discovered = False
                 raise

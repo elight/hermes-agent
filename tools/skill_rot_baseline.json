@@ -1,0 +1,1996 @@
+{
+  "generated_by": "tools/skill_rot_gate.py (card t_5d5d0089, 2026-12-18)",
+  "policy": "baseline suppresses KNOWN findings by (skill, rule, path) so the gate can go green on a legacy fleet and fail on anything NEW. Every entry names the lane that owns the real fix. code-monkey-owned findings are never baselined \u2014 they get fixed.",
+  "findings": [
+    {
+      "skill": "audit-doc-against-code",
+      "rule": "dangling-reference",
+      "path": "references/pr-workflow.md",
+      "where": [
+        "profiles/code-monkey",
+        "profiles/rorschach"
+      ],
+      "reason": "pointer targets the `github` skill, which HAS the file; remaining flagged copies use the pre-fix wording that names no owner"
+    },
+    {
+      "skill": "baoyu-infographic",
+      "rule": "orphan-file",
+      "path": "references/layouts/bento-grid.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "baoyu-infographic",
+      "rule": "orphan-file",
+      "path": "references/layouts/binary-comparison.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "baoyu-infographic",
+      "rule": "orphan-file",
+      "path": "references/layouts/bridge.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "baoyu-infographic",
+      "rule": "orphan-file",
+      "path": "references/layouts/circular-flow.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "baoyu-infographic",
+      "rule": "orphan-file",
+      "path": "references/layouts/comic-strip.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "baoyu-infographic",
+      "rule": "orphan-file",
+      "path": "references/layouts/comparison-matrix.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "baoyu-infographic",
+      "rule": "orphan-file",
+      "path": "references/layouts/dashboard.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "baoyu-infographic",
+      "rule": "orphan-file",
+      "path": "references/layouts/dense-modules.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "baoyu-infographic",
+      "rule": "orphan-file",
+      "path": "references/layouts/funnel.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "baoyu-infographic",
+      "rule": "orphan-file",
+      "path": "references/layouts/hierarchical-layers.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "baoyu-infographic",
+      "rule": "orphan-file",
+      "path": "references/layouts/hub-spoke.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "baoyu-infographic",
+      "rule": "orphan-file",
+      "path": "references/layouts/iceberg.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "baoyu-infographic",
+      "rule": "orphan-file",
+      "path": "references/layouts/isometric-map.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "baoyu-infographic",
+      "rule": "orphan-file",
+      "path": "references/layouts/jigsaw.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "baoyu-infographic",
+      "rule": "orphan-file",
+      "path": "references/layouts/linear-progression.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "baoyu-infographic",
+      "rule": "orphan-file",
+      "path": "references/layouts/periodic-table.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "baoyu-infographic",
+      "rule": "orphan-file",
+      "path": "references/layouts/story-mountain.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "baoyu-infographic",
+      "rule": "orphan-file",
+      "path": "references/layouts/structural-breakdown.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "baoyu-infographic",
+      "rule": "orphan-file",
+      "path": "references/layouts/tree-branching.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "baoyu-infographic",
+      "rule": "orphan-file",
+      "path": "references/layouts/venn-diagram.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "baoyu-infographic",
+      "rule": "orphan-file",
+      "path": "references/layouts/winding-roadmap.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "baoyu-infographic",
+      "rule": "orphan-file",
+      "path": "references/styles/aged-academia.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "baoyu-infographic",
+      "rule": "orphan-file",
+      "path": "references/styles/bold-graphic.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "baoyu-infographic",
+      "rule": "orphan-file",
+      "path": "references/styles/chalkboard.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "baoyu-infographic",
+      "rule": "orphan-file",
+      "path": "references/styles/claymation.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "baoyu-infographic",
+      "rule": "orphan-file",
+      "path": "references/styles/corporate-memphis.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "baoyu-infographic",
+      "rule": "orphan-file",
+      "path": "references/styles/craft-handmade.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "baoyu-infographic",
+      "rule": "orphan-file",
+      "path": "references/styles/cyberpunk-neon.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "baoyu-infographic",
+      "rule": "orphan-file",
+      "path": "references/styles/hand-drawn-edu.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "baoyu-infographic",
+      "rule": "orphan-file",
+      "path": "references/styles/ikea-manual.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "baoyu-infographic",
+      "rule": "orphan-file",
+      "path": "references/styles/kawaii.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "baoyu-infographic",
+      "rule": "orphan-file",
+      "path": "references/styles/knolling.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "baoyu-infographic",
+      "rule": "orphan-file",
+      "path": "references/styles/lego-brick.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "baoyu-infographic",
+      "rule": "orphan-file",
+      "path": "references/styles/morandi-journal.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "baoyu-infographic",
+      "rule": "orphan-file",
+      "path": "references/styles/origami.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "baoyu-infographic",
+      "rule": "orphan-file",
+      "path": "references/styles/pixel-art.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "baoyu-infographic",
+      "rule": "orphan-file",
+      "path": "references/styles/pop-laboratory.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "baoyu-infographic",
+      "rule": "orphan-file",
+      "path": "references/styles/retro-pop-grid.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "baoyu-infographic",
+      "rule": "orphan-file",
+      "path": "references/styles/storybook-watercolor.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "baoyu-infographic",
+      "rule": "orphan-file",
+      "path": "references/styles/subway-map.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "baoyu-infographic",
+      "rule": "orphan-file",
+      "path": "references/styles/technical-schematic.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "baoyu-infographic",
+      "rule": "orphan-file",
+      "path": "references/styles/ui-wireframe.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "catsdb-extract",
+      "rule": "dangling-reference",
+      "path": "references/failure-modes.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/rorschach"
+      ],
+      "reason": "ops + global copies re-pointed to the `catsdb-auditor` owner 2026-12-18 (card t_5d5d0089); remaining flagged copies await fleet sync"
+    },
+    {
+      "skill": "character-bot-profile",
+      "rule": "dangling-reference",
+      "path": "assets/avatar.png",
+      "where": [
+        "global",
+        "profiles/bones"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "cli-api-key-setup",
+      "rule": "orphan-file",
+      "path": "references/firecrawl-worked-example.md",
+      "where": [
+        "profiles/mad-shopper"
+      ],
+      "reason": "profile-tree skill rot surfaced by the full-fleet gate run 2026-12-18; owning profile to wire or drop (card t_5d5d0089)"
+    },
+    {
+      "skill": "design-md",
+      "rule": "orphan-file",
+      "path": "templates/starter.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "exit-node-blackhole-triage",
+      "rule": "orphan-file",
+      "path": "references/matrix-message-forensics.md",
+      "where": [
+        "profiles/mad-shopper"
+      ],
+      "reason": "profile-tree skill rot surfaced by the full-fleet gate run 2026-12-18; owning profile to wire or drop (card t_5d5d0089)"
+    },
+    {
+      "skill": "fehb-brochure-mining",
+      "rule": "orphan-file",
+      "path": "references/plan-oop-maximum-reading.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/ops",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "fog-gate",
+      "rule": "orphan-file",
+      "path": "references/where-my-record-lives.md",
+      "where": [
+        "profiles/bones"
+      ],
+      "reason": "profile-tree skill rot surfaced by the full-fleet gate run 2026-12-18; owning profile to wire or drop (card t_5d5d0089)"
+    },
+    {
+      "skill": "github",
+      "rule": "orphan-file",
+      "path": "templates/bug-report.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "github",
+      "rule": "orphan-file",
+      "path": "templates/feature-request.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "github",
+      "rule": "orphan-file",
+      "path": "templates/pr-body-bugfix.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "github",
+      "rule": "orphan-file",
+      "path": "templates/pr-body-feature.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "github-issues",
+      "rule": "orphan-file",
+      "path": "templates/bug-report.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "github-issues",
+      "rule": "orphan-file",
+      "path": "templates/feature-request.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "github-pr-workflow",
+      "rule": "orphan-file",
+      "path": "references/ci-troubleshooting.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "github-pr-workflow",
+      "rule": "orphan-file",
+      "path": "references/conventional-commits.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "github-pr-workflow",
+      "rule": "orphan-file",
+      "path": "templates/pr-body-bugfix.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "github-pr-workflow",
+      "rule": "orphan-file",
+      "path": "templates/pr-body-feature.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "github-repo-management",
+      "rule": "orphan-file",
+      "path": "references/github-api-cheatsheet.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "grafana-alerting-live-vs-repo",
+      "rule": "dangling-reference",
+      "path": "templates/template_data.go",
+      "where": [
+        "profiles/ops"
+      ],
+      "reason": "profile-tree skill rot surfaced by the full-fleet gate run 2026-12-18; owning profile to wire or drop (card t_5d5d0089)"
+    },
+    {
+      "skill": "grounded-citations",
+      "rule": "orphan-file",
+      "path": "references/grounding-rationale.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "ha-human-path-inventory",
+      "rule": "orphan-file",
+      "path": "references/findings-2026-12-09.md",
+      "where": [
+        "profiles/ops"
+      ],
+      "reason": "profile-tree skill rot surfaced by the full-fleet gate run 2026-12-18; owning profile to wire or drop (card t_5d5d0089)"
+    },
+    {
+      "skill": "hermes-agent",
+      "rule": "dangling-reference",
+      "path": "references/matrix-rooms-and-dms.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "file exists in the global and bones copies; scanned copy lacks it \u2014 fleet-sync follow-up"
+    },
+    {
+      "skill": "hermes-agent",
+      "rule": "dangling-reference",
+      "path": "references/skill-index-cost-audit.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "file exists in the global and bones copies of this skill; the scanned copy lacks it \u2014 cross-copy fleet-sync follow-up (card t_5d5d0089)"
+    },
+    {
+      "skill": "hermes-agent",
+      "rule": "dangling-reference",
+      "path": "references/web-surfaces-and-ports.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "file exists in the global and bones copies; scanned copy lacks it \u2014 fleet-sync follow-up"
+    },
+    {
+      "skill": "hermes-kanban-operations",
+      "rule": "dangling-reference",
+      "path": "references/client-visibility.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "hermes-kanban-operations",
+      "rule": "dangling-reference",
+      "path": "references/dispatcher-caps.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "hermes-kanban-operations",
+      "rule": "orphan-file",
+      "path": "references/cli-output-parsing.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "hermes-kanban-operations",
+      "rule": "orphan-file",
+      "path": "references/dispatcher-gotchas.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "hermes-kanban-operations",
+      "rule": "orphan-file",
+      "path": "references/incident-card-fields.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "hermes-kanban-operations",
+      "rule": "orphan-file",
+      "path": "references/open-pr-coverage-sweep.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "hermes-kanban-operations",
+      "rule": "orphan-file",
+      "path": "references/pause-and-dispatch.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "hermes-kanban-operations",
+      "rule": "orphan-file",
+      "path": "references/perf-metric-verification.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "hermes-kanban-operations",
+      "rule": "orphan-file",
+      "path": "references/protected-file-approval-gate.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "hermes-kanban-operations",
+      "rule": "orphan-file",
+      "path": "references/serial-chains.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "huggingface-hub",
+      "rule": "dangling-reference",
+      "path": "references/large-downloads.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "llmbox-access",
+      "rule": "dangling-reference",
+      "path": "references/cachyos-strata-and-polystrata.md",
+      "where": [
+        "profiles/code-monkey",
+        "profiles/principal-engineer"
+      ],
+      "reason": "profile-tree skill rot surfaced by the full-fleet gate run 2026-12-18; owning profile to wire or drop (card t_5d5d0089)"
+    },
+    {
+      "skill": "llmbox-pr-flow",
+      "rule": "orphan-file",
+      "path": "references/gpud-live-endpoints-2026-12.md",
+      "where": [
+        "profiles/ops"
+      ],
+      "reason": "profile-tree skill rot surfaced by the full-fleet gate run 2026-12-18; owning profile to wire or drop (card t_5d5d0089)"
+    },
+    {
+      "skill": "notify-evan-matrix",
+      "rule": "orphan-file",
+      "path": "references/read-history-and-replies.md",
+      "where": [
+        "global",
+        "profiles/pm"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "notion",
+      "rule": "orphan-file",
+      "path": "references/block-types.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "obliteratus",
+      "rule": "orphan-file",
+      "path": "references/methods-guide.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "quantitative-fact-acquisition",
+      "rule": "dangling-reference",
+      "path": "references/llm-benchmark-comparison.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "quantitative-fact-acquisition",
+      "rule": "dangling-reference",
+      "path": "references/release-feed-verification.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "reportkit-charts",
+      "rule": "dangling-reference",
+      "path": "references/chart-qa-gates.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/rorschach"
+      ],
+      "reason": "restored sha-verified (d40669ace4ed) into the ops copy 2026-12-18; other profile copies await fleet sync"
+    },
+    {
+      "skill": "research-paper-writing",
+      "rule": "orphan-file",
+      "path": "templates/acl/acl_lualatex.tex",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "research-paper-writing",
+      "rule": "orphan-file",
+      "path": "templates/acl/anthology.bib.txt",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "research-paper-writing",
+      "rule": "orphan-file",
+      "path": "templates/acl/custom.bib",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "research-paper-writing",
+      "rule": "orphan-file",
+      "path": "templates/acl/formatting.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "research-paper-writing",
+      "rule": "orphan-file",
+      "path": "templates/colm2025/colm2025_conference.bib",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "research-paper-writing",
+      "rule": "orphan-file",
+      "path": "templates/colm2025/colm2025_conference.pdf",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "research-paper-writing",
+      "rule": "orphan-file",
+      "path": "templates/colm2025/fancyhdr.sty",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "research-paper-writing",
+      "rule": "orphan-file",
+      "path": "templates/colm2025/math_commands.tex",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "research-paper-writing",
+      "rule": "orphan-file",
+      "path": "templates/colm2025/natbib.sty",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "research-paper-writing",
+      "rule": "orphan-file",
+      "path": "templates/iclr2026/fancyhdr.sty",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "research-paper-writing",
+      "rule": "orphan-file",
+      "path": "templates/iclr2026/iclr2026_conference.bib",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "research-paper-writing",
+      "rule": "orphan-file",
+      "path": "templates/iclr2026/iclr2026_conference.pdf",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "research-paper-writing",
+      "rule": "orphan-file",
+      "path": "templates/iclr2026/math_commands.tex",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "research-paper-writing",
+      "rule": "orphan-file",
+      "path": "templates/iclr2026/natbib.sty",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "research-paper-writing",
+      "rule": "orphan-file",
+      "path": "templates/icml2026/algorithm.sty",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "research-paper-writing",
+      "rule": "orphan-file",
+      "path": "templates/icml2026/algorithmic.sty",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "research-paper-writing",
+      "rule": "orphan-file",
+      "path": "templates/icml2026/example_paper.bib",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "research-paper-writing",
+      "rule": "orphan-file",
+      "path": "templates/icml2026/example_paper.pdf",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "research-paper-writing",
+      "rule": "orphan-file",
+      "path": "templates/icml2026/fancyhdr.sty",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "research-paper-writing",
+      "rule": "orphan-file",
+      "path": "templates/icml2026/icml_numpapers.pdf",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "research-paper-writing",
+      "rule": "orphan-file",
+      "path": "templates/neurips2025/extra_pkgs.tex",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "retail-price-comparison",
+      "rule": "orphan-file",
+      "path": "references/amazon-price-verification.md",
+      "where": [
+        "profiles/mad-shopper"
+      ],
+      "reason": "profile-tree skill rot surfaced by the full-fleet gate run 2026-12-18; owning profile to wire or drop (card t_5d5d0089)"
+    },
+    {
+      "skill": "retail-price-comparison",
+      "rule": "orphan-file",
+      "path": "references/retailer-stock-parsing.md",
+      "where": [
+        "profiles/mad-shopper"
+      ],
+      "reason": "profile-tree skill rot surfaced by the full-fleet gate run 2026-12-18; owning profile to wire or drop (card t_5d5d0089)"
+    },
+    {
+      "skill": "sdlc-review",
+      "rule": "dangling-reference",
+      "path": "references/container-cap-and-woodpecker-db-verification.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "sdlc-review",
+      "rule": "dangling-reference",
+      "path": "references/contributor-gate.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "sdlc-review",
+      "rule": "dangling-reference",
+      "path": "references/no-test-leg-cards.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "sdlc-review",
+      "rule": "orphan-file",
+      "path": "references/attachment-handling.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "sdlc-review",
+      "rule": "orphan-file",
+      "path": "references/board-and-red-old-pitfalls.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "sdlc-review",
+      "rule": "orphan-file",
+      "path": "references/boot-guard-e2e-hermeticity.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "sdlc-review",
+      "rule": "orphan-file",
+      "path": "references/fork-main-merge-and-fetch.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "sdlc-review",
+      "rule": "orphan-file",
+      "path": "references/fork-sync-merge-pr-review.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "sdlc-review",
+      "rule": "orphan-file",
+      "path": "references/hermes-reconciler-census.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "sdlc-review",
+      "rule": "orphan-file",
+      "path": "references/matrix-claim-readback.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "sdlc-review",
+      "rule": "orphan-file",
+      "path": "references/self-gating-cards-and-citations.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "sdlc-review",
+      "rule": "orphan-file",
+      "path": "references/sqlite-verification.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "sdlc-review",
+      "rule": "oversized-file",
+      "path": "references/pitfalls-test-runs.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "serving-llms-vllm",
+      "rule": "dangling-reference",
+      "path": "references/patch-and-bench-workflow.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    },
+    {
+      "skill": "ssdi-monthly-report",
+      "rule": "orphan-file",
+      "path": "references/pipeline-notes.md",
+      "where": [
+        "profiles/bones"
+      ],
+      "reason": "profile-tree skill rot surfaced by the full-fleet gate run 2026-12-18; owning profile to wire or drop (card t_5d5d0089)"
+    },
+    {
+      "skill": "us-contractor-license-records",
+      "rule": "orphan-file",
+      "path": "references/dc-md-va-endpoints.md",
+      "where": [
+        "profiles/rorschach"
+      ],
+      "reason": "profile-tree skill rot surfaced by the full-fleet gate run 2026-12-18; owning profile to wire or drop (card t_5d5d0089)"
+    },
+    {
+      "skill": "used-hardware-sale-vetting",
+      "rule": "orphan-file",
+      "path": "references/worked-example-3090.md",
+      "where": [
+        "profiles/mad-shopper",
+        "profiles/rorschach"
+      ],
+      "reason": "profile-tree skill rot surfaced by the full-fleet gate run 2026-12-18; owning profile to wire or drop (card t_5d5d0089)"
+    },
+    {
+      "skill": "writing-plans",
+      "rule": "orphan-file",
+      "path": "references/builder-check-prompt.md",
+      "where": [
+        "profiles/pm",
+        "profiles/principal-engineer"
+      ],
+      "reason": "profile-tree skill rot surfaced by the full-fleet gate run 2026-12-18; owning profile to wire or drop (card t_5d5d0089)"
+    },
+    {
+      "skill": "youtube-content",
+      "rule": "orphan-file",
+      "path": "references/output-formats.md",
+      "where": [
+        "global",
+        "profiles/bones",
+        "profiles/code-monkey",
+        "profiles/guard-bouncer",
+        "profiles/hermes-test",
+        "profiles/libby",
+        "profiles/mad-shopper",
+        "profiles/ops",
+        "profiles/pm",
+        "profiles/principal-engineer",
+        "profiles/rorschach"
+      ],
+      "reason": "vendored upstream skill (repo skills/ tree shipped to profiles): SKILL.md routes by directory/category prose, not per-file pointers; upstream owns the layout"
+    }
+  ]
+}
