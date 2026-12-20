@@ -71,13 +71,13 @@ def test_scope_member_pids_empty_when_unit_has_no_cgroup(monkeypatch):
     # certain-absent: the unit's cgroup is confirmed collected, which IS empty.
     monkeypatch.setattr(cgroup, "_locate_scope_cgroup_dir", lambda unit: (None, True))
     assert cgroup.scope_member_pids("hermes-worker-proc_gone.scope") == []
-    assert cgroup.scope_membership_complete("hermes-worker-proc_gone.scope") is True
+    assert cgroup._read_scope_members("hermes-worker-proc_gone.scope") == ([], True)
 
 
 def test_stop_systemd_unit_warns_with_unit_and_members(monkeypatch, caplog):
     """The stop must be one WARNING naming the unit and the member pids, mirroring
     gateway/worker_scope_reaper — this was the incident's blind spot."""
-    monkeypatch.setattr(cgroup, "scope_member_pids", lambda unit: [708533, 708535])
+    monkeypatch.setattr(cgroup, "_read_scope_members", lambda unit: ([708533, 708535], True))
     monkeypatch.setattr(
         subprocess, "run",
         lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout=b"", stderr=b""))
@@ -89,7 +89,7 @@ def test_stop_systemd_unit_warns_with_unit_and_members(monkeypatch, caplog):
 
 
 def test_stop_systemd_unit_failures_are_warnings_not_debug(monkeypatch, caplog):
-    monkeypatch.setattr(cgroup, "scope_member_pids", lambda unit: [])
+    monkeypatch.setattr(cgroup, "_read_scope_members", lambda unit: ([], True))
     monkeypatch.setattr(
         subprocess, "run",
         lambda *a, **k: subprocess.CompletedProcess(a, 1, stdout=b"", stderr=b"No such unit"))
@@ -104,14 +104,14 @@ def test_stop_systemd_unit_failures_are_warnings_not_debug(monkeypatch, caplog):
 # --------------------------------------------------------------------------
 
 def test_guard_allows_stop_when_scope_is_empty(monkeypatch):
-    monkeypatch.setattr(cgroup, "scope_member_pids", lambda unit: [])
+    monkeypatch.setattr(cgroup, "_read_scope_members", lambda unit: ([], True))
     s = _session(systemd_unit="hermes-worker-proc_x.scope", exited=True, exited_at=time.time())
     assert cgroup.scope_stop_authorized(s) is True
 
 
 def test_guard_allows_stop_for_live_root_with_matching_fingerprint(monkeypatch):
     unit = "hermes-worker-proc_live.scope"
-    monkeypatch.setattr(cgroup, "scope_member_pids", lambda u: [4242, 4243])
+    monkeypatch.setattr(cgroup, "_read_scope_members", lambda u: ([4242, 4243], True))
     monkeypatch.setattr(cgroup, "_pid_alive", lambda p: True)
     monkeypatch.setattr(cgroup, "_recorded_start_time", lambda p: 1000)
     s = _session(systemd_unit=unit, pid=4242, host_start_time=1000, exited=False)
@@ -123,7 +123,7 @@ def test_guard_allows_stop_for_survivors_born_inside_the_session_window(monkeypa
     lived are reaped when its stale record is killed."""
     now = time.time()
     unit = "hermes-worker-proc_job.scope"
-    monkeypatch.setattr(cgroup, "scope_member_pids", lambda u: [5150])
+    monkeypatch.setattr(cgroup, "_read_scope_members", lambda u: ([5150], True))
     monkeypatch.setattr(cgroup, "_pid_alive", lambda p: False)  # root already gone
     monkeypatch.setattr(cgroup, "pid_is_descendant", lambda a, b: False)
     monkeypatch.setattr(cgroup, "member_wall_start", lambda p: now - 1800)  # during the session
@@ -137,7 +137,7 @@ def test_guard_refuses_scope_of_foreign_orphans_only(monkeypatch):
     later-joined stranger alone and say so."""
     now = time.time()
     unit = "hermes-worker-session-g4000-s-deadbeef.scope"
-    monkeypatch.setattr(cgroup, "scope_member_pids", lambda u: [9001, 9002])
+    monkeypatch.setattr(cgroup, "_read_scope_members", lambda u: ([9001, 9002], True))
     monkeypatch.setattr(cgroup, "_pid_alive", lambda p: False)
     monkeypatch.setattr(cgroup, "pid_is_descendant", lambda a, b: False)
     monkeypatch.setattr(cgroup, "member_wall_start", lambda p: now + 10)  # joined after death
@@ -150,7 +150,7 @@ def test_guard_refuses_when_exit_time_never_recorded(monkeypatch):
     """No exit timestamp means no upper bound, so no member can be proven born
     inside the session: fail closed and let the scope reaper handle it."""
     now = time.time()
-    monkeypatch.setattr(cgroup, "scope_member_pids", lambda u: [9001])
+    monkeypatch.setattr(cgroup, "_read_scope_members", lambda u: ([9001], True))
     monkeypatch.setattr(cgroup, "_pid_alive", lambda p: False)
     monkeypatch.setattr(cgroup, "pid_is_descendant", lambda a, b: False)
     monkeypatch.setattr(cgroup, "member_wall_start", lambda p: now - 1800)
@@ -164,7 +164,7 @@ def test_guard_allows_mixed_scope_one_ours_is_enough(monkeypatch):
     one provable survivor still gets its blanket stop."""
     now = time.time()
     unit = "hermes-worker-proc_mixed.scope"
-    monkeypatch.setattr(cgroup, "scope_member_pids", lambda u: [5150, 9001])
+    monkeypatch.setattr(cgroup, "_read_scope_members", lambda u: ([5150, 9001], True))
     monkeypatch.setattr(cgroup, "_pid_alive", lambda p: False)
     monkeypatch.setattr(cgroup, "pid_is_descendant", lambda a, b: False)
     starts = {5150: now - 1800, 9001: now + 10}
@@ -183,7 +183,7 @@ def test_kill_exited_session_foreign_members_survive_with_warning(monkeypatch, c
                  host_start_time=1000, started_at=now - 3600,
                  exited=True, exit_code=0, exited_at=now - 600)
     registry._finished[s.id] = s
-    monkeypatch.setattr(cgroup, "scope_member_pids", lambda u: [9001, 9002])
+    monkeypatch.setattr(cgroup, "_read_scope_members", lambda u: ([9001, 9002], True))
     monkeypatch.setattr(cgroup, "_pid_alive", lambda p: False)
     monkeypatch.setattr(cgroup, "pid_is_descendant", lambda a, b: False)
     monkeypatch.setattr(cgroup, "member_wall_start", lambda p: now + 10)
@@ -208,7 +208,7 @@ def test_kill_exited_session_reaps_own_survivors(monkeypatch, registry):
                  host_start_time=1000, started_at=now - 3600,
                  exited=True, exit_code=0, exited_at=now - 600)
     registry._finished[s.id] = s
-    monkeypatch.setattr(cgroup, "scope_member_pids", lambda u: [5150])
+    monkeypatch.setattr(cgroup, "_read_scope_members", lambda u: ([5150], True))
     monkeypatch.setattr(cgroup, "_pid_alive", lambda p: False)
     monkeypatch.setattr(cgroup, "pid_is_descendant", lambda a, b: False)
     monkeypatch.setattr(cgroup, "member_wall_start", lambda p: now - 1800)
@@ -231,7 +231,7 @@ def test_guard_refuses_when_root_pid_is_alive_but_recycled(monkeypatch):
     root must not certify them."""
     now = time.time()
     unit = "hermes-worker-proc_recycled.scope"
-    monkeypatch.setattr(cgroup, "scope_member_pids", lambda u: [4000, 9001])
+    monkeypatch.setattr(cgroup, "_read_scope_members", lambda u: ([4000, 9001], True))
     monkeypatch.setattr(cgroup, "_pid_alive", lambda p: True)          # root looks alive
     monkeypatch.setattr(cgroup, "_recorded_start_time", lambda p: 2000)  # but is a stranger
     monkeypatch.setattr(cgroup, "pid_is_descendant", lambda a, b: True)  # stranger IS its child now
@@ -245,7 +245,7 @@ def test_guard_allows_descendants_of_fingerprint_verified_root(monkeypatch):
     """Finding 1, other side: the same live root WITH a matching fingerprint still
     vouches for its live descendants."""
     unit = "hermes-worker-proc_ourtree.scope"
-    monkeypatch.setattr(cgroup, "scope_member_pids", lambda u: [4000, 4001])
+    monkeypatch.setattr(cgroup, "_read_scope_members", lambda u: ([4000, 4001], True))
     monkeypatch.setattr(cgroup, "_pid_alive", lambda p: True)
     monkeypatch.setattr(cgroup, "_recorded_start_time", lambda p: 1000)  # matches root_start
     monkeypatch.setattr(cgroup, "pid_is_descendant", lambda a, b: True)
@@ -277,14 +277,34 @@ def test_guard_refuses_on_truncated_membership_with_only_strangers(monkeypatch):
     assert cgroup.scope_stop_authorized(s) is False
 
 
-def test_guard_allows_truncated_membership_when_one_member_is_ours(monkeypatch):
-    """Finding 2, other side: an incomplete walk still permits the stop once a
-    visible member is provably ours (mixed-scope rule unchanged)."""
+def test_guard_refuses_truncated_membership_even_with_one_ours(monkeypatch, caplog):
+    """Round-3 contract inversion (greptile #534, thread 4995319963): an incomplete
+    walk must NOT authorize the blanket stop even when a visible member is provably
+    ours. The SIGKILL hits the whole cgroup; whatever the truncated walk never saw
+    may be a stranger (the t_e2ff1836 class), and one visible ours cannot vouch for
+    the blind spot. The scope reaper stays the janitor for blind scopes.
+    (Round 2 pinned the opposite — "one ours permits a truncated read" — its own
+    gate docstring already promised refusal on incomplete; the docstring wins.)"""
     now = time.time()
     monkeypatch.setattr(cgroup, "_read_scope_members", lambda unit: ([5150], False))
     monkeypatch.setattr(cgroup, "_pid_alive", lambda p: False)
     monkeypatch.setattr(cgroup, "member_wall_start", lambda p: now - 1800)
     s = _session(systemd_unit="hermes-worker-proc_cap2.scope", pid=4000,
+                 host_start_time=None, started_at=now - 3600, exited=True, exited_at=now - 600)
+    with caplog.at_level(logging.WARNING):
+        assert cgroup.scope_stop_authorized(s) is False
+    assert any("could not be fully read" in r.getMessage() for r in caplog.records), caplog.text
+
+
+def test_guard_allows_complete_membership_with_one_ours(monkeypatch):
+    """Round-3 other side: the same single member with a COMPLETE read is still
+    ours to stop — the refusal punishes the blind spot, not the member count
+    (#70716 mixed-scope reaping survives complete reads)."""
+    now = time.time()
+    monkeypatch.setattr(cgroup, "_read_scope_members", lambda unit: ([5150], True))
+    monkeypatch.setattr(cgroup, "_pid_alive", lambda p: False)
+    monkeypatch.setattr(cgroup, "member_wall_start", lambda p: now - 1800)
+    s = _session(systemd_unit="hermes-worker-proc_cap3.scope", pid=4000,
                  host_start_time=None, started_at=now - 3600, exited=True, exited_at=now - 600)
     assert cgroup.scope_stop_authorized(s) is True
 

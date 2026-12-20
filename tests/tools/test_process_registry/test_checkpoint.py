@@ -97,7 +97,7 @@ class TestCheckpoint:
         # (the wrapper's death time was never recorded -> no ceiling). Patched on
         # the old shared seam so this test also proves RED on the pre-fix head.
         monkeypatch.setattr(
-            "tools.process_registry_cgroup.scope_member_pids", lambda unit: [9001])
+            "tools.process_registry_cgroup._read_scope_members", lambda unit: ([9001], True))
         monkeypatch.setattr("tools.process_registry_cgroup._pid_alive", lambda p: False)
 
         with patch("tools.process_registry._checkpoint_path", return_value=checkpoint), patch(

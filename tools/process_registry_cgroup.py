@@ -559,21 +559,15 @@ def scope_member_pids(unit: str) -> list[int]:
     """Every pid inside the scope's cgroup (subgroups included; bounded walk).
 
     This is a visibility read only: an unknown or truncated read is reported here
-    as the pids that WERE seen. Authorization callers must read completeness
-    through ``scope_membership_complete`` — only a confirmed-empty scope means
-    "nothing left to hurt"; a truncated read is never that (t_52020f03). Mirrors
+    as the pids that WERE seen. Authorization never reads visibility alone — it
+    goes through ``scope_stop_authorized_for``, which performs ONE bounded
+    ``_read_scope_members`` read and fails closed unless the read was complete
+    (t_52020f03: two separate reads could describe two different membership
+    states — the skew greptile #534 round 3 named). Mirrors
     ``gateway.worker_scope_reaper``, which delegates here so both readers share one
     walk."""
     read = _read_scope_members(unit)
     return read[0] if read else []
-
-
-def scope_membership_complete(unit: str) -> bool:
-    """False when the scope's membership could not be fully read (unreadable
-    location, truncated walk, or mid-walk failure). True only for a complete read,
-    including a confirmed-empty one."""
-    read = _read_scope_members(unit)
-    return bool(read) and read[1]
 
 
 def _pid_alive(pid: int) -> bool:
@@ -641,12 +635,17 @@ def scope_foreign_members(
     a live descendant of that fingerprint-verified root; or its birth falls inside
     the session's lifetime window (floor ``started_at``; ceiling ``exited_at`` plus
     grace — while the session has not exited the ceiling is open). Anything else is
-    UNPROVABLE, which is not proof of foreignness: a stop is refused only when no
-    member is provably ours and the membership read gives full sight of that —
-    ``membership_read_complete`` False means hidden members may exist, and an
-    unknown-only-empty scope must never authorise a SIGKILL of the cgroup."""
-    members = scope_member_pids(unit)
-    complete = scope_membership_complete(unit)
+    UNPROVABLE, which is not proof of foreignness: a stop is refused when no
+    member is provably ours, and equally when the read is incomplete —
+    ``membership_read_complete`` False means hidden members may exist, and even
+    a visible provably-ours member cannot vouch for what the walk never saw
+    (round 3, greptile thread 4995319963)."""
+    read = _read_scope_members(unit)
+    if read is None:
+        # Membership unknowable: no sight at all. Reported as the empty-and-
+        # incomplete shape so every caller fails closed (t_52020f03).
+        return [], [], False
+    members, complete = read
     if not members:
         return [], [], complete
     # The root vouches for its descendants only after its OWN identity is proven:
@@ -688,27 +687,32 @@ def scope_stop_authorized_for(
     """The single blanket-stop gate, shared by the kill path and checkpoint recovery
     (t_52020f03: recovery must not bypass what ``_stop_scope`` enforces).
 
-    Allows when at least one member is provably ours (mixed scopes keep #70716
-    double-fork reaping) or the scope is CONFIRMED empty. Refuses when every member
-    is unprovable, and equally when membership could not be fully read: unknown
-    members are unprovable members, and "failed to see anyone" is not proof that
-    stopping the cgroup hurts no one."""
+    Allows only with FULL sight: at least one member provably ours (mixed scopes
+    keep #70716 double-fork reaping) or the scope CONFIRMED empty. Refuses when
+    every member is unprovable, and — round 3, greptile thread 4995319963 —
+    whenever the membership read was incomplete even if a visible member is
+    provably ours: the SIGKILL acts on the whole cgroup, and what the walk could
+    not read it cannot rule out. Unknown members are unprovable members."""
     members, foreign, complete = scope_foreign_members(
         unit, started_at=started_at, exited_at=exited_at, session_exited=session_exited,
         root_pid=root_pid, root_start=root_start)
-    if members and len(foreign) < len(members):
-        return True  # at least one member is provably ours
-    if not members and complete:
-        return True  # confirmed empty: the stop hurts nothing
+    if complete and ((not members) or len(foreign) < len(members)):
+        return True  # confirmed empty, or at least one member provably ours (#70716)
+    if not complete and members and len(foreign) < len(members):
+        why = (f"membership could not be fully read (unreadable or truncated cgroup walk): of "
+               f"the {len(members)} visible member(s) ({_pid_list_shape(foreign)}) "
+               f"{len(members) - len(foreign)} is/are provably ours, but the unseen remainder "
+               "of the cgroup may hide strangers")
+    elif members:
+        why = (f"none of its {len(members)} member(s) ({_pid_list_shape(foreign)}) can be proven "
+               "to descend from this session")
+    else:
+        why = ("membership could not be fully read (unreadable or truncated cgroup walk): "
+               "unknown members are unprovable members")
     logger.warning(
         "refusing blanket stop of systemd scope %s: %s (root pid %s, window %s..%s); "
         "leaving the scope running for the scope reaper",
-        unit,
-        (f"none of its {len(members)} member(s) ({_pid_list_shape(foreign)}) can be proven "
-         "to descend from this session" if members else
-         "membership could not be fully read (unreadable or truncated cgroup walk): "
-         "unknown members are unprovable members"),
-        root_pid, started_at or "?", exited_at or "?")
+        unit, why, root_pid, started_at or "?", exited_at or "?")
     return False
 
 
