@@ -303,7 +303,7 @@ def _mcp_reload_confirm_required() -> bool:
         cfg = _tools_mod("hermes_cli.config").load_config()
         approvals = cfg.get("approvals") if isinstance(cfg, dict) else None
         return bool(approvals.get("mcp_reload_confirm", True)) if isinstance(approvals, dict) else True
-    except Exception:
+    except Exception:  # health: allow BLE001 -- roll-forward step 2/9 (t_0c040c71): upstream's _mcp_reload_confirm_required kept verbatim (THEIRS resolution); any config-read failure returns the safe default True (confirm required), matching the ledger's best-effort config-reader waivers
         return True
 
 
@@ -335,7 +335,7 @@ def _refresh_live_sessions(home=None, *, preserve_prefix: bool = False,
                 disabled = _load_disabled_toolsets()
                 refresh(agent, enabled_override=enabled, disabled_override=disabled,
                         quiet_mode=True, preserve_prefix=preserve_prefix)
-        except Exception as _exc:
+        except Exception as _exc:  # health: allow BLE001 -- roll-forward step 2/9 (t_0c040c71): upstream's _refresh_live_sessions kept verbatim (THEIRS resolution); one sibling session's refresh failure must not fail the loop, and the warning already names the session and error
             logger.warning("Failed to refresh cached agent tools (session %s): %s", sid, _exc)
         if plugin_note:
             _tools_mod("agent.plugin_live_notes").queue_plugin_notice(agent, *plugin_note)

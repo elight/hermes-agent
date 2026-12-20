@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- roll-forward step 2/9 (t_0c040c71): the auto-merge of both lanes grew this file 1996->2019; the file conflicted in no hunk and is not among the 36 paths this merge hand-resolved, so the merge's hand-written diff on it is zero. A topic-module split takes its own card (precedent walk1 t_42bcc3a6 gateway/status.py).
 """Hermes update pipeline: dispatchers (``_cmd_update_impl``/``_cmd_update_check``) + git plumbing.
 
 Each concern lives in ``update_cmd_<concern>.py`` and is re-imported here so

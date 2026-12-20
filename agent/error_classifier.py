@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- roll-forward step 2/9 (t_0c040c71): the upstream cut 86099dd301 grew this file 1843->1983 through merged lanes, and the merge's union resolution added 76 more (our provider_path_locked enum + verdict beside their region_blocked pair) for 2059 > target 2000. A topic-module split takes its own card (precedents t_596e11dc, walk1 t_42bcc3a6).
 """API error classification for smart failover and recovery.
 
 A priority-ordered pipeline maps an API exception to a ``ClassifiedError``
