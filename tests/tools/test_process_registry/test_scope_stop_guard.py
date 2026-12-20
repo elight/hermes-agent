@@ -63,13 +63,15 @@ def test_scope_member_pids_walks_nested_cgroup_dirs(monkeypatch, tmp_path):
     sub.mkdir(parents=True)
     (root / "cgroup.procs").write_text("101\n102\n")
     (sub / "cgroup.procs").write_text("102\n103\n")
-    monkeypatch.setattr(cgroup, "scope_cgroup_dir", lambda unit: root)
+    monkeypatch.setattr(cgroup, "_locate_scope_cgroup_dir", lambda unit: (root, True))
     assert cgroup.scope_member_pids("hermes-worker-proc_x.scope") == [101, 102, 103]
 
 
 def test_scope_member_pids_empty_when_unit_has_no_cgroup(monkeypatch):
-    monkeypatch.setattr(cgroup, "scope_cgroup_dir", lambda unit: None)
+    # certain-absent: the unit's cgroup is confirmed collected, which IS empty.
+    monkeypatch.setattr(cgroup, "_locate_scope_cgroup_dir", lambda unit: (None, True))
     assert cgroup.scope_member_pids("hermes-worker-proc_gone.scope") == []
+    assert cgroup.scope_membership_complete("hermes-worker-proc_gone.scope") is True
 
 
 def test_stop_systemd_unit_warns_with_unit_and_members(monkeypatch, caplog):
@@ -219,6 +221,93 @@ def test_kill_exited_session_reaps_own_survivors(monkeypatch, registry):
 
 
 # --------------------------------------------------------------------------
+# 2b. greptile #534 round 2: a recycled root vouches for nothing, and an
+#     unreadable/truncated membership read is NOT "empty" (t_52020f03)
+# --------------------------------------------------------------------------
+
+def test_guard_refuses_when_root_pid_is_alive_but_recycled(monkeypatch):
+    """Finding 1: the root PID is alive, its start time does NOT match — every
+    "descendant" it now parents belongs to a recycled stranger. Liveness of the
+    root must not certify them."""
+    now = time.time()
+    unit = "hermes-worker-proc_recycled.scope"
+    monkeypatch.setattr(cgroup, "scope_member_pids", lambda u: [4000, 9001])
+    monkeypatch.setattr(cgroup, "_pid_alive", lambda p: True)          # root looks alive
+    monkeypatch.setattr(cgroup, "_recorded_start_time", lambda p: 2000)  # but is a stranger
+    monkeypatch.setattr(cgroup, "pid_is_descendant", lambda a, b: True)  # stranger IS its child now
+    monkeypatch.setattr(cgroup, "member_wall_start", lambda p: now + 10)  # joined after our death
+    s = _session(systemd_unit=unit, pid=4000, host_start_time=1000,
+                 started_at=now - 3600, exited=True, exited_at=now - 600)
+    assert cgroup.scope_stop_authorized(s) is False
+
+
+def test_guard_allows_descendants_of_fingerprint_verified_root(monkeypatch):
+    """Finding 1, other side: the same live root WITH a matching fingerprint still
+    vouches for its live descendants."""
+    unit = "hermes-worker-proc_ourtree.scope"
+    monkeypatch.setattr(cgroup, "scope_member_pids", lambda u: [4000, 4001])
+    monkeypatch.setattr(cgroup, "_pid_alive", lambda p: True)
+    monkeypatch.setattr(cgroup, "_recorded_start_time", lambda p: 1000)  # matches root_start
+    monkeypatch.setattr(cgroup, "pid_is_descendant", lambda a, b: True)
+    s = _session(systemd_unit=unit, pid=4000, host_start_time=1000, exited=False)
+    assert cgroup.scope_stop_authorized(s) is True
+
+
+def test_guard_refuses_when_membership_is_unknown(monkeypatch, caplog):
+    """Finding 2: an unreadable scope location reads as unknown, not empty — the
+    stop is refused (fail closed) and the WARNING says membership was unreadable."""
+    monkeypatch.setattr(cgroup, "_read_scope_members", lambda unit: None)
+    s = _session(systemd_unit="hermes-worker-proc_x.scope", pid=4000,
+                 host_start_time=1000, started_at=time.time() - 60, exited=True,
+                 exited_at=time.time())
+    with caplog.at_level(logging.WARNING):
+        assert cgroup.scope_stop_authorized(s) is False
+    assert any("could not be fully read" in r.getMessage() for r in caplog.records), caplog.text
+
+
+def test_guard_refuses_on_truncated_membership_with_only_strangers(monkeypatch):
+    """Finding 2: the walk hit its cap and what it DID see is unprovable — hidden
+    subgroups could hold members, so nothing here authorises the SIGKILL."""
+    now = time.time()
+    monkeypatch.setattr(cgroup, "_read_scope_members", lambda unit: ([9001], False))
+    monkeypatch.setattr(cgroup, "_pid_alive", lambda p: False)
+    monkeypatch.setattr(cgroup, "member_wall_start", lambda p: now + 10)
+    s = _session(systemd_unit="hermes-worker-proc_cap.scope", pid=4000,
+                 host_start_time=1000, started_at=now - 3600, exited=True, exited_at=now - 600)
+    assert cgroup.scope_stop_authorized(s) is False
+
+
+def test_guard_allows_truncated_membership_when_one_member_is_ours(monkeypatch):
+    """Finding 2, other side: an incomplete walk still permits the stop once a
+    visible member is provably ours (mixed-scope rule unchanged)."""
+    now = time.time()
+    monkeypatch.setattr(cgroup, "_read_scope_members", lambda unit: ([5150], False))
+    monkeypatch.setattr(cgroup, "_pid_alive", lambda p: False)
+    monkeypatch.setattr(cgroup, "member_wall_start", lambda p: now - 1800)
+    s = _session(systemd_unit="hermes-worker-proc_cap2.scope", pid=4000,
+                 host_start_time=None, started_at=now - 3600, exited=True, exited_at=now - 600)
+    assert cgroup.scope_stop_authorized(s) is True
+
+
+def test_read_scope_members_walk_cap_reports_incomplete(monkeypatch, tmp_path):
+    """A cgroup tree deeper than the bounded walk reports INCOMPLETE — never a
+    silent short list that could read as "all members seen"."""
+    root = tmp_path / "hermes-worker-proc_big.scope"
+    root.mkdir()
+    (root / "cgroup.procs").write_text("101\n")
+    for i in range(cgroup._MEMBER_DIR_CAP + 2):
+        sub = root / f"sub{i}"
+        sub.mkdir()
+        (sub / "cgroup.procs").write_text(f"{200 + i}\n")
+    monkeypatch.setattr(cgroup, "_locate_scope_cgroup_dir", lambda unit: (root, True))
+    read = cgroup._read_scope_members("hermes-worker-proc_big.scope")
+    assert read is not None
+    pids, complete = read
+    assert complete is False
+    assert 101 in pids  # what it could read is still reported
+
+
+# --------------------------------------------------------------------------
 # 3. identity-unprovable kills refuse instead of degrading to liveness
 # --------------------------------------------------------------------------
 
@@ -279,9 +368,10 @@ def test_terminate_host_pid_without_fingerprint_refuses_and_logs(caplog):
                for r in caplog.records), caplog.text
 
 
-def test_kill_unverified_recovered_process_is_refused_not_signalled(monkeypatch, registry):
+def test_kill_unverified_recovered_process_is_refused_not_signalled(monkeypatch, registry, caplog):
     """A recovered live PID whose identity cannot be proven: no signal, no scope
-    stop, no invented exit — supervise only, and say so."""
+    stop, no invented exit — supervise only, and say so (the refusal logs, too:
+    greptile #534 finding 6 — a silent refusal is invisible in gateway.log)."""
     s = _session(detached=True, pid_scope="host", pid=424242, host_start_time=None)
     registry._running[s.id] = s
     registry._is_host_pid_alive = lambda pid: True  # the pid is live but unidentifiable
@@ -290,12 +380,15 @@ def test_kill_unverified_recovered_process_is_refused_not_signalled(monkeypatch,
                         staticmethod(lambda pid, expected_start=None: terminated.append(pid)))
     monkeypatch.setattr(pr, "_stop_systemd_unit", lambda unit: stops.append(unit) or True)
 
-    result = registry.kill_process(s.id)
+    with caplog.at_level(logging.WARNING):
+        result = registry.kill_process(s.id)
     assert result["status"] == "error"
     assert "identity" in result["error"]
     assert terminated == []
     assert stops == []
     assert not s.exited  # stays supervised; no invented completion
+    assert any(r.levelno == logging.WARNING and s.id in r.getMessage() and "424242" in r.getMessage()
+               for r in caplog.records), caplog.text
 
 
 def test_reader_keeps_tailing_unverified_process():

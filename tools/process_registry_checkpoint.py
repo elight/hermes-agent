@@ -77,8 +77,15 @@ class ProcessCheckpointMixin:
                     if s.exited or s.sandbox_key:
                         continue
                     # Backfill the start time so recovery can detect PID recycling
-                    # even for sessions spawned before this field existed.
-                    if s.host_start_time is None and s.pid_scope == "host" and s.pid:
+                    # even for sessions spawned before this field existed — but
+                    # NEVER for adopted (detached) entries whose fingerprint the
+                    # checkpoint never carried: their PID may already name a
+                    # recycled stranger, and stamping the CURRENT holder's start
+                    # time would hand it our identity, turning the next probe into
+                    # a false ``running`` and the next kill into a signal against
+                    # an innocent process (t_52020f03, greptile #534 finding 4).
+                    if (s.host_start_time is None and s.pid_scope == "host"
+                            and s.pid and not s.detached):
                         s.host_start_time = self._safe_host_start_time(s.pid)
                     entry = {"session_id": s.id, **{f: getattr(s, f) for f in _CHECKPOINT_FIELDS}}
                     # Redact inline credentials before persisting (~/.hermes/processes.json).
@@ -126,6 +133,7 @@ class ProcessCheckpointMixin:
             ProcessSession, _CHECKPOINT_FIELDS, _checkpoint_path,
             _CHECKPOINT_DEFAULTS, _WATCHER_ROUTE_KEYS, _stop_systemd_unit,
         )
+        from tools.process_registry_cgroup import scope_stop_authorized_for
         from tools.process_registry_output_log import adoptable_log
 
         self._recover_ran = True  # satisfies ensure_recovered() for this process
@@ -176,6 +184,22 @@ class ProcessCheckpointMixin:
                 continue
             if fate not in ("running", "unverified"):
                 systemd_unit = entry.get("systemd_unit", "")
+                # A blanket scope stop from recovery is the same tree-wide SIGKILL
+                # the kill path guards: the wrapper is dead but its death time was
+                # never recorded, so no member's birth can be proven inside the
+                # session window, and a stranger that joined the scope shares the
+                # cgroup. Run the identical member authorization; on refusal (or
+                # an unreadable membership) retain the entry and leave the scope
+                # to the gateway scope reaper (t_52020f03, greptile #534 finding 5).
+                if systemd_unit and not scope_stop_authorized_for(
+                        systemd_unit,
+                        started_at=entry.get("started_at") or None,
+                        exited_at=None,
+                        session_exited=True,
+                        root_pid=pid,
+                        root_start=entry.get("host_start_time")):
+                    unresolved_scope_entries.append(entry)
+                    continue
                 if systemd_unit and not _stop_systemd_unit(systemd_unit):
                     logger.warning(
                         "Could not reap persisted scope %s for dead wrapper pid %s; "

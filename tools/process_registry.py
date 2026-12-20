@@ -906,8 +906,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             return session  # a log-backed adoption's reader collects the recorded exit itself
         fate = self._detached_host_fate(session.pid, session.host_start_time)
         if fate in ("running", "unverified"):
-            # A live child stays supervised even when its identity probe fails (closing
-            # would orphan it); unverified only removes its KILLABILITY (t_f9d1e6b0).
+            # A live child stays supervised even when its identity probe fails; unverified only removes KILLABILITY (t_f9d1e6b0).
             return session
         if fate == "gone":
             return self._prune_uncollected_detached(session)
@@ -2036,8 +2035,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         if session is None:
             return _not_found(session_id)
         if session.exited:
-            # Stop the whole unit: a double-forked descendant may still be alive there after
-            # the main process exited (#70716). _stop_scope skips foreign-only scopes (t_f9d1e6b0).
+            # Stop the whole unit: #70716 double-fork survivors may live there. _stop_scope skips foreign-only scopes.
             scope_stopped = self._stop_scope(session)
             with session._lock:
                 result = self._exit_snapshot(session, "already_exited")
@@ -2144,12 +2142,15 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         elif session.env_ref and session.pid:
             session.env_ref.execute(f"kill {session.pid} 2>/dev/null", cwd="/", timeout=5)
         elif session.detached and session.pid_scope == "host" and session.pid:
-            # Same fate as poll/list: gone or reused means our process is gone — never tree-kill
-            # the stranger. UNVERIFIED means identity is unprovable: neither signalled nor
-            # scope-stopped (t_f9d1e6b0 item 3). When the process is gone but an owned scope
-            # remains, stop it: a daemonized descendant may still be alive there (#70716).
+            # Same fate as poll/list: gone or reused means our process is gone — never tree-kill the
+            # stranger. UNVERIFIED means identity is unprovable: neither signalled nor scope-stopped
+            # (t_f9d1e6b0 item 3). A gone wrapper's owned scope may still hold a daemonized descendant (#70716).
             fate = self._detached_host_fate(session.pid, session.host_start_time)
             if fate == "unverified":
+                logger.warning(
+                    "Refusing to kill session %s: recovered host pid %s is alive but its identity cannot be "
+                    "proven (start-time fingerprint missing or unreadable) — never signalled, never "
+                    "scope-stopped; it stays supervised (t_f9d1e6b0 item 3).", session.id, session.pid)
                 return {"status": "error", "session_id": session.id,
                         "error": "Refusing to kill a recovered process whose identity cannot be proven"}
             if fate == "running":
@@ -2161,8 +2162,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                 output = _completion_output(session)
             if consume_output:
                 self._completion_consumed.add(session.id)
-            # Not a collected exit (no waitable handle): close the entry without queueing
-            # a completion; the mismatched PID is never signalled.
+            # No waitable handle (not a collected exit): close without queueing a completion; never signal the mismatched PID.
             self._close_reused_detached(session)
             result = {"status": "already_exited", "exit_code": session.exit_code, **output}
             if not scope_stopped:

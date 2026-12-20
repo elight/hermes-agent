@@ -186,12 +186,23 @@ class ProcessTerminationMixin:
             if pty_alive:
                 survivors.append(session.pid)
         if session.pid_scope == "host" and session.pid:
-            if self._detached_host_fate(session.pid, session.host_start_time) == "running":
+            fate = self._detached_host_fate(session.pid, session.host_start_time)
+            if fate == "running":
                 if session.pid not in survivors:
                     survivors.append(session.pid)
                 survivors.extend(
                     pid for pid in self._live_descendants(session.pid)
                     if pid not in survivors)
+            elif fate == "unverified":
+                # ``unverified`` implies the pid is alive; its identity is merely
+                # unprovable, which removes killability, not life. The refusal in
+                # ``_signal_kill``/``_terminate_host_pid`` then left the root
+                # running while this probe reported nothing — a killed receipt on
+                # a live process (t_52020f03, greptile #534 finding 3). Count the
+                # root; do NOT walk descendants of a pid we cannot vouch for —
+                # after recycling they are strangers' children.
+                if session.pid not in survivors:
+                    survivors.append(session.pid)
             # A dead/recycled root has no PID-scope descendants left to find:
             # reparented orphans are outside PID scope (systemd scope stop,
             # issued before this check, covers the cgroup case).
