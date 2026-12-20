@@ -170,6 +170,7 @@ _SENTINEL = {
     "cwd": "/sentinel", "git_branch": "sentinel/branch", "git_repo_root": "/sentinel/repo",
     "title": "sentinel-title", "title_source": "sentinel", "profile_name": "sentinel-profile",
     "archived": 1, "pinned": 1, "hidden": 1, "last_read_at": NOW + 3, "handoff_state": "sentinel",
+    "project_id": "sentinel-project",  # upstream's sessions.project_id (TEXT, indexed, no FK)
 }
 
 

@@ -757,7 +757,7 @@ DROP TRIGGER IF EXISTS sessions_projection_epoch_update;
 CREATE TRIGGER IF NOT EXISTS sessions_projection_epoch_update
 AFTER UPDATE OF id, source, session_key, display_name, model, parent_session_id, started_at, ended_at, end_reason,
     message_count, tool_call_count, cwd, git_branch, git_repo_root, title, title_source, profile_name, archived,
-    pinned, hidden, last_read_at, handoff_state ON sessions
+    pinned, hidden, last_read_at, handoff_state, project_id ON sessions
 FOR EACH ROW WHEN old.id IS NOT new.id OR old.source IS NOT new.source OR old.session_key IS NOT new.session_key
     OR old.display_name IS NOT new.display_name OR old.model IS NOT new.model
     OR old.parent_session_id IS NOT new.parent_session_id OR old.started_at IS NOT new.started_at
@@ -767,7 +767,7 @@ FOR EACH ROW WHEN old.id IS NOT new.id OR old.source IS NOT new.source OR old.se
     OR old.title IS NOT new.title OR old.title_source IS NOT new.title_source
     OR old.profile_name IS NOT new.profile_name OR old.archived IS NOT new.archived OR old.pinned IS NOT new.pinned
     OR old.hidden IS NOT new.hidden OR old.last_read_at IS NOT new.last_read_at
-    OR old.handoff_state IS NOT new.handoff_state
+    OR old.handoff_state IS NOT new.handoff_state OR old.project_id IS NOT new.project_id
 BEGIN
     -- UPDATE OF names (statement syntax) narrowed by WHEN (value semantics): the heartbeat
     -- restamps activity columns that are not projected, and a rewrite binding a value back to

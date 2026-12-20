@@ -997,7 +997,15 @@ t_42bcc3a6).
   is absorbed-not-kept: the sole upstream hunk to the flat
   `kanban_db_dispatch.py` (the `isinstance(kanban, dict)` narrowing) landed in
   the fork's package destination `spawnability.py` (byte-identical), verified by
-  diffing both sides.
+  diffing both sides. Two follow-up commits sit on the merge: a gate-fix commit
+  (22 code_health blockers + ruff S301: F811 dedup in `approval/detection/
+  parser_budget.py` — automerge artifact; 17 PLC0415 + 1 BLE001 allow-comments;
+  FILE_LINES moves `tests/_fixtures/network_fence.py` and `update_cmd_fleet/
+  gateway_probe.py`; TS CC allow-comment; all comment-only or pure relocations)
+  and a drift repair the fork's own parity pin caught: upstream added
+  `sessions.project_id` to `SESSION_PROJECTION_FIELDS`, so the fork's
+  projection-epoch UPDATE trigger and the parity test's `_SENTINEL` grew the
+  column (drift the DDL comment itself warns is pinned by test).
 
 ## How drop candidates were determined
 
