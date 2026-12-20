@@ -9,6 +9,8 @@ must match regardless of host OS (a Linux-hosted Hermes can still drive a
 Windows box over SSH).
 """
 
+import time
+
 import pytest
 
 from approval import gate as approval
@@ -227,6 +229,25 @@ class TestPowerShellPositionalScriptAndAbbreviatedSwitches:
     def test_repeated_launcher_words_scan_in_linear_time(self, build, n):
         # Growth rate, not a wall-clock budget: see tests/fixtures/linear_time.py.
         assert not assert_linear(_is_dangerous, build, n)
+
+    @pytest.mark.parametrize("command", [
+        'echo "' + "wmic shadowcopy " * 2000 + 'list"; echo ok',
+        'echo "' + "ssh -x " * 2000 + 'cat"; echo ok',
+        "; ssh -x" * 3000,
+        "\n ssh -x" * 3000,
+    ])
+    def test_repeated_launcher_words_warm_scan_under_the_eight_second_pin(self, command):
+        # Fork pin (0f92c6f3bb): warm the scanner (pattern caches) first: this pin catches
+        # super-linear stalls — quadratic behavior here costs minutes, the whole approval
+        # family budgets in seconds — not one-off compile cost. tools.approval_parser_budget
+        # bounds the scan itself to ~1s + a linear per-char allowance, so 8s still fails any
+        # stall, while a cold 2s wall loses to -j4 contention (t_8723b1b9: measured 3.1s
+        # warm-cold mixed). Upstream's assert_linear test above pins growth rate; this one
+        # pins the warm absolute bound.
+        _is_dangerous(command)
+        start = time.perf_counter()
+        assert not _is_dangerous(command)
+        assert time.perf_counter() - start < 8, command[:30]
 
 
 class TestDriveLetterRoots:

@@ -6,6 +6,12 @@ sibling threads each route cost a GIL handoff and a 10k-route save held the writ
 to tens of seconds (#156978, #159886). The contract is unchanged: keys absent from the save go,
 retired routes are skipped and their keys returned, empty keys/entries are dropped, other scopes are
 untouched. The one deliberate difference: a row the save does not change keeps its ``updated_at``.
+
+Fork rows (65be77ea95, t_a02fffcd #375) keep the whole-index pins that first established this
+contract: an unchanged save rewrites nothing, a changed entry rewrites only its own row, a key
+leaving the index is deleted and reported, and the case a delta must not break — a fenced route is
+still dropped even when its payload is unchanged ("unchanged" must never become "unchecked",
+#156978 ``WriterMutexTimeout``). These run through the shared ``backend``/``scope_a`` fixtures.
 """
 
 from __future__ import annotations
@@ -100,6 +106,26 @@ def _fence(store, ids):
 
 def _sweep(store, ids):
     store.routing.sweep_routing_entries_for_sessions(ids[2:])
+
+
+# --- Fork-side whole-index pins (65be77ea95): seeded through the public save, read back raw.
+# The fork's helper was named `_seed`; upstream's `_seed` above writes a crafted corpus, so the
+# fork one carries the name `_seed_index`. Bodies are the fork's verbatim.
+
+def _entry(session_id: str) -> str:
+    return json.dumps({"session_id": session_id})
+
+
+def _seed_index(store, scope: str, count: int) -> dict[str, tuple[str, float]]:
+    """Seed *count* routes through the public save, then read back payload + timestamp per key."""
+    store.routing.replace_routing_entries(
+        {f"agent:main:cron:job:{i}": _entry(f"s{i}") for i in range(count)}, routing_scope=scope)
+    return _stored(store, scope)
+
+
+def _stored(store, scope: str) -> dict[str, tuple[str, float]]:
+    return {row["session_key"]: (row["entry_json"], row["updated_at"]) for row in store.holder()._read_all(
+        "SELECT session_key, entry_json, updated_at FROM gateway_routing WHERE scope = ?", (scope,))}
 
 
 # Two stores whose save spans three statement batches (5,000 routes each), kept/changed/retired on every side.
@@ -198,3 +224,49 @@ def test_save_round_trips_do_not_grow_with_the_index(open_store):
         return len(seen)
 
     assert trips(3_000) == trips(50)
+
+
+def test_an_unchanged_save_rewrites_no_row(backend, scope_a):
+    store = backend.open(scope_a)
+    before = _seed_index(store, "work", 200)
+    store.routing.replace_routing_entries(
+        {key: payload for key, (payload, _) in before.items()}, routing_scope="work")
+    assert _stored(store, "work") == before
+
+
+def test_a_changed_entry_rewrites_only_its_own_row(backend, scope_a):
+    store = backend.open(scope_a)
+    before = _seed_index(store, "work", 200)
+    changed = "agent:main:cron:job:7"
+    store.routing.replace_routing_entries(
+        {key: (_entry("s7-moved") if key == changed else payload) for key, (payload, _) in before.items()},
+        routing_scope="work")
+    after = _stored(store, "work")
+    assert set(after) == set(before)
+    assert after[changed][0] == _entry("s7-moved")
+    assert after[changed][1] >= before[changed][1]
+    # Every other row keeps payload and timestamp: they were never written.
+    assert {key: row for key, row in after.items() if key != changed} == {
+        key: row for key, row in before.items() if key != changed}
+
+
+def test_a_key_leaving_the_index_is_deleted_and_reported(backend, scope_a):
+    store = backend.open(scope_a)
+    before = _seed_index(store, "work", 3)
+    gone = "agent:main:cron:job:1"
+    kept = {key: payload for key, (payload, _) in before.items() if key != gone}
+    assert store.routing.replace_routing_entries(kept, routing_scope="work") == set()
+    assert set(_stored(store, "work")) == set(kept)
+
+
+def test_a_fence_drops_a_route_whose_payload_never_changed(backend, scope_a):
+    # The delta must not turn "unchanged" into "unchecked": a fence landing between two saves still
+    # retires the route on the next save, even though the payload the caller re-sends is identical.
+    store = backend.open(scope_a)
+    before = _seed_index(store, "work", 3)
+    store.routing.fence_retired_routes(["s2"], namespace="main")
+    skipped = store.routing.replace_routing_entries(
+        {key: payload for key, (payload, _) in before.items()}, routing_scope="work")
+    assert skipped == {"agent:main:cron:job:2"}
+    assert "agent:main:cron:job:2" not in _stored(store, "work")
+    assert store.routing.route_retired("agent:main:cron:job:2", _entry("s2")) is True
