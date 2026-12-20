@@ -354,7 +354,7 @@ def main(argv: list[str] | None = None) -> int:
     roots = args.root or _default_roots()
     baseline = []
     if args.baseline.is_file():
-        baseline = json.loads(args.baseline.read_text(encoding="utf-8")).get("findings", [])
+        baseline = json.loads(args.baseline.read_text(encoding="utf-8-sig")).get("findings", [])
     fresh, suppressed = run_gate(roots, baseline)
 
     if args.write_baseline:
