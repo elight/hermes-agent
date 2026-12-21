@@ -423,10 +423,16 @@ class SQLiteSessionMaintenance(SessionPortability):
                                 conn.execute(f"UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id IN ({ph})", chunk)
                                 conn.execute(f"DELETE FROM messages WHERE session_id IN ({ph})", chunk)
                                 conn.execute(f"DELETE FROM sessions WHERE id IN ({ph})", chunk)
+                            # 8915 v3 membership tap (retention prune): INSIDE the
+                            # armed transaction. note_list_mutation is a documented
+                            # no-op once _execute_write has drained and disarmed
+                            # after its commit, and _execute_write re-arms per
+                            # lock-retry attempt so a replayed attempt re-drives
+                            # these declarations with its own transaction.
+                            for sid in retired:
+                                holder.note_list_mutation(sid)
                             return retired
                         deleted = holder._execute_write(_do_batch)
-                        for sid in deleted:  # 8915 v3 membership tap (retention prune)
-                            holder.note_list_mutation(sid)
                         removed_ids.extend(deleted)
                 except sqlite3.OperationalError as exc:
                     if not removed_ids or not is_sqlite_lock_error(exc):
@@ -481,10 +487,12 @@ class SQLiteSessionMaintenance(SessionPortability):
                             cph = _placeholders(chunk)
                             conn.execute(f"UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id IN ({cph})", chunk)
                             conn.execute(f"DELETE FROM sessions WHERE id IN ({cph})", chunk)
+                        # 8915 v3 membership tap (ghost purge): inside the armed
+                        # transaction, same law as the retention prune above.
+                        for sid in retired:
+                            holder.note_list_mutation(sid)
                         return retired
                     deleted = holder._execute_write(_do_batch)
-                    for sid in deleted:  # 8915 v3 membership tap (ghost purge)
-                        holder.note_list_mutation(sid)
                     removed_ids.extend(deleted)
             except sqlite3.OperationalError as exc:
                 if not removed_ids or not is_sqlite_lock_error(exc):
