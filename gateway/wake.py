@@ -204,6 +204,7 @@ async def deliver_wake(adapter: Any, *, text: str, session_id: str = "", source:
                                       permanent=refusal_proven_permanent(exc)) from exc
         synth_event = MessageEvent(text=text, message_type=MessageType.TEXT, source=source, internal=True,
                                    metadata={"notification_category": notification_category})
+        synth_event.set_turn_origin("kanban_wake")
         await admit_internal_event(adapter, synth_event)
         return
     if not session_id:

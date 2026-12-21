@@ -199,7 +199,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         wall_s: Optional[float] = None
 
         def elapsed(self) -> float:
-            return time.monotonic() - self.started_at
+            return 0.0 if self.started_at is None else time.monotonic() - self.started_at
 
     # Active-work accounting
     def _active_work_count(self) -> int:

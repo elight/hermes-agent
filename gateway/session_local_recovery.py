@@ -18,6 +18,8 @@ from persistence.core.errors import AuthorityRefusal
 # gateway restarted with exit 75, dropping every client. The writers moved their
 # I/O outside the lock; this deadline is the belt-and-braces half: a loop-thread
 # caller would rather answer ``runtime_busy`` (retryable) than freeze the loop.
+# Acquisition stays inline in ``publish_local_session`` so MemoryLock attributes the
+# critical section to that function (the IO-guard allowlist names it).
 _LOOP_STORE_LOCK_TIMEOUT_S = 2.0
 
 
@@ -209,6 +211,8 @@ def _checked_entry(authority, receipt, source, route):
     # Older local receipts omitted the served profile from the origin. The receipt's
     # route already matched this authority; fill only that absent field,
     # never accept an explicitly different profile or change the durable route.
+    if entry.origin is None:
+        raise ValueError('entry mismatch')
     if 'profile' not in receipt['entry']['origin']:
         entry.origin.profile = source.profile
     if (entry.session_key != route
@@ -346,7 +350,13 @@ def publish_local_session(authority, sid, prepared, *, route_proof=None):
     from gateway.session_history_mount import is_history_mount
     if live is None or is_history_mount(live):
         source = adapter.kept_source(source)
-        with _store_lock_or_busy(store, route_proof is None):
+        acquire = route_proof is None
+        if acquire and not store._lock.acquire(timeout=_LOOP_STORE_LOCK_TIMEOUT_S):
+            raise AuthorityRefusal(
+                'runtime_busy',
+                detail=f'SessionStore._lock held >{_LOOP_STORE_LOCK_TIMEOUT_S}s; retry',
+            )
+        try:
             if route_proof is None:
                 store._ensure_loaded_locked()
             current = store._entries.get(route)
@@ -362,6 +372,9 @@ def publish_local_session(authority, sid, prepared, *, route_proof=None):
                 entry.yolo = current.yolo
             entry.origin = source
             store._entries[route] = entry
+        finally:
+            if acquire:
+                store._lock.release()
         adapter.policies[chat_id] = policy
         if live is None:
             authority.sessions[sid] = LiveSession(source, route)
@@ -378,7 +391,13 @@ def publish_local_session(authority, sid, prepared, *, route_proof=None):
     elif _route_already_restored(store, route, target, receipt.get('lineage', [sid])):
         pass  # every claim of a live session lands here: no write, so no wait on the store lock
     else:
-        with _store_lock_or_busy(store, route_proof is None):
+        acquire = route_proof is None
+        if acquire and not store._lock.acquire(timeout=_LOOP_STORE_LOCK_TIMEOUT_S):
+            raise AuthorityRefusal(
+                'runtime_busy',
+                detail=f'SessionStore._lock held >{_LOOP_STORE_LOCK_TIMEOUT_S}s; retry',
+            )
+        try:
             current = store._entry_locked(route) if route_proof is None else store._entries.get(route)
             if current is None:
                 # A route the loaded store cannot see (an older release's scope, a pruned row) is the
@@ -391,6 +410,9 @@ def publish_local_session(authority, sid, prepared, *, route_proof=None):
                 raise AuthorityRefusal('admission_conflict')
             else:
                 current.session_id = target
+        finally:
+            if acquire:
+                store._lock.release()
     return SessionRef(authority.profile_id, sid)
 
 
@@ -408,6 +430,13 @@ def transcript_target(authority, ref):
     live = authority.sessions[ref.session_id]
     if live.source is not None and live.source.platform == Platform.LOCAL:
         restore_local_session(authority, ref.session_id)
+    return stored_transcript_target(authority, ref, live)
+
+
+def stored_transcript_target(authority, ref, live):
+    """``transcript_target`` of an already restored *live* session: storage reads only, so a worker may
+    call it."""
+    if live.source is not None and live.source.platform == Platform.LOCAL:
         return authority_persistence(authority).bindings.receipt(ref.session_id).current_target
     return authority.physical_target(ref)
 
@@ -503,7 +532,7 @@ def _merge_live_in_stored_order(display, live):
     return rows + pending
 
 
-def local_history(authority, ref, prepared=None):
+def local_history(authority, ref, prepared=None, *, target=None):
     """Display history of logical *ref*: every stored row the user saw, in display order.
 
     A row outside the current physical transcript's active set (summarized away by a compression)
@@ -517,10 +546,11 @@ def local_history(authority, ref, prepared=None):
     addresses its ``target_message_id`` by it, so a snapshot without it leaves no way to undo/retry.
     *prepared* (``prepare_history``) is kept while every row it read as live still is; a rewind or
     compaction since then re-reads the lineage here. When the byte budget left older archived rows out
-    (``display_rows``), the first row carries ``archived_truncated: true``.
+    (``display_rows``), the first row carries ``archived_truncated: true``. *target*: the physical
+    transcript the caller already resolved (a worker's ``stored_transcript_target``).
     """
     store = authority_persistence(authority)
-    target = transcript_target(authority, ref)
+    target = transcript_target(authority, ref) if target is None else target
     read_live, display, truncated = (prepared[1] if prepared is not None and prepared[0] == target
                                      else display_rows(store, target))
     live = _live_rows(store, target)
@@ -675,12 +705,8 @@ def recover_local_sessions(authority, *, schedule=False):
             logging.getLogger(__name__).warning('Local session %s paused: %s', sid, _refused_check(exc))
     if schedule:
         # A last-viewer close the previous owner stopped before completing (#134889 LC-6b).
-        from gateway.session_viewer_close import rearm_persisted_closes, settle_viewer_close
-        from gateway.session_runtime_workers import track_mutation
+        from gateway.session_viewer_close import rearm_persisted_closes, resume_stored_close
         for sid in rearm_persisted_closes(authority):
-            authority._schedule(SessionRef(authority.profile_id, sid))
-            if any(row.status == 'unknown' for row in authority_persistence(authority).admissions.list(session_id=sid)):
-                # A hard-killed owner's turn: the drain pauses on it, so the close resolves it.
-                track_mutation(authority, settle_viewer_close(authority, sid))
+            resume_stored_close(authority, sid, authority_persistence(authority).admissions.list(session_id=sid))
         from gateway.session_viewer_close import arm_startup_orphan_closes
         arm_startup_orphan_closes(authority, orphans)

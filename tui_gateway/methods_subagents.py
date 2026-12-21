@@ -4,7 +4,6 @@ Async projection adapted from JoaoMarcos44's PR #70899; controls reuse the
 existing subagent.steer RPC rather than introducing a second steering runtime.
 """
 
-from .contracts.common import SubagentStatus
 from .method_ctx import HandlerRegistry, bind_module
 
 _registry = HandlerRegistry()
@@ -15,8 +14,6 @@ _SUBAGENT_SNAPSHOT_FIELDS = (
     "started_at", "status", "tool_count", "last_tool", "accepting_steer",
 )
 _SUBAGENT_TAIL_BYTES = 16384
-_VALID_SUBAGENT_STATUSES = frozenset(status.value for status in SubagentStatus)
-_DEFAULT_SUBAGENT_STATUS = SubagentStatus.running.value
 
 
 def _owned_subagent_records(session_id, transport, owner):
@@ -73,18 +70,6 @@ def _child_session_id(record):
     return child if isinstance(child, str) and child else None
 
 
-def _roster_status(raw) -> str:
-    return raw if isinstance(raw, str) and raw in _VALID_SUBAGENT_STATUSES else _DEFAULT_SUBAGENT_STATUS
-
-
-def _roster_started_at(raw) -> float | None:
-    import math
-
-    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw):
-        return float(raw)
-    return None
-
-
 def _live_work_snapshot():
     """Immutable snapshot of live top-level children and running background processes in this process.
     Children carry their stamped ``owner_profile_home`` and ``goal_preview`` (computed at registration
@@ -100,7 +85,7 @@ def _live_work_snapshot():
                 str(r.get("subagent_id") or sid),
                 r.get("goal_preview") if isinstance(r.get("goal_preview"), str) else "",
                 r.get("status"),
-                r.get("started_at"),
+                float(r["started_at"]),
             )
             for sid, r in _active_subagents.items()
             if not r.get("depth")
@@ -221,11 +206,11 @@ def _(rid, params):
                 row["tasks"].append({
                     "subagent_id": sub_id,
                     "goal": goal_preview,
-                    "status": _roster_status(raw_status),
-                    "started_at": _roster_started_at(raw_started_at),
+                    "status": raw_status,
+                    "started_at": raw_started_at,
                 })
     for row in counts.values():
-        row["tasks"].sort(key=lambda t: (t["started_at"] is None, t["started_at"] or 0.0, t["subagent_id"]))
+        row["tasks"].sort(key=lambda t: (t["started_at"], t["subagent_id"]))
     return _ok(rid, {"sessions": [{"session_id": sid, **c} for sid, c in counts.items()]})
 
 

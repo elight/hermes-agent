@@ -48,6 +48,7 @@ export const zhHantChat = {
     stopDictation: '停止聽寫',
     transcribingDictation: '正在轉寫聽寫',
     voiceControls: '語音',
+    sessionControls: '工作階段控制',
     voiceDictation: '語音聽寫',
     speakReplies: '朗讀回覆',
     stopSpeakingReplies: '停止朗讀回覆',
@@ -361,6 +362,7 @@ export const zhHantChat = {
       branchOffFrom: base => `從 ${base} 建立新分支`,
       switchTo: branch => `切換到 ${branch}`,
       switchFailed: branch => `無法切換到 ${branch}`,
+      branchInFolder: (branch, folder) => `${folder} 中簽出的 ${branch}`,
       worktrees: '工作樹'
     }
   },
@@ -419,6 +421,7 @@ export const zhHantChat = {
     emptySlashCommand: '空的斜線指令',
     slashCommandIgnoredTitle: '指令未傳送',
     slashCommandIgnoredBody: '斜線指令不能與附件同時使用。請移除附件或單獨傳送指令。',
+    steerAttachmentsIgnoredBody: '引導訊息無法攜帶附件；請使用 /queue，或在本輪結束後傳送。',
     desktopCommands: '桌面端指令',
     skillCommandsAvailable: count => `${count} 個技能指令可用。`,
     warningLine: message => `警告：${message}`,

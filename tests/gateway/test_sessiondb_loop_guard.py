@@ -28,6 +28,12 @@ KEPT_ON_LOOP = {
     ('gateway/session_local_recovery.py', 'prepare_local_session'),
     # Compression-lineage lookups used by the synchronous route helpers.
     ('gateway/session_authority.py', 'logical_owner'), ('gateway/session_authority.py', 'physical_target'),
+    # Recovery's once-only routing merge (80cec2785da): after a fallback-only startup load the
+    # first locked operation folds the authoritative routing rows back in. Flag-gated
+    # (_routing_db_loaded) to one run per process — the same bounded read class as the startup
+    # load it replaces. Carried in by roll-forward step 3/9 (t_06846e9e), which made the
+    # deferred-load boot path reach it during the guard's live turn.
+    ('gateway/session_persistence.py', '_reconcile_recovered_routing_locked'),
     # Registered in the same step as the delivery waiter: an await here lets a settled drain hand the
     # reply to that waiter and the read then drop it (``admit_message``).
     ('gateway/session_ingress.py', 'admit_message'),
