@@ -364,8 +364,8 @@ def completion_retry_state(project_root: Path, *, now=None) -> tuple[bool, int, 
     """
     import time as _time
 
-    record = _completion_attempts_path(project_root)
     try:
+        record = _completion_attempts_path(project_root)
         attempts, inputs = _read_completion_attempts(record)
     except (OSError, ValueError):
         return True, 0, 0

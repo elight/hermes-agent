@@ -206,8 +206,8 @@ def _(rid, params):
                 row["tasks"].append({
                     "subagent_id": sub_id,
                     "goal": goal_preview,
-                    "status": _roster_status(raw_status),
-                    "started_at": _roster_started_at(raw_started_at),
+                    "status": raw_status,
+                    "started_at": raw_started_at,
                 })
     for row in counts.values():
         row["tasks"].sort(key=lambda t: (t["started_at"], t["subagent_id"]))

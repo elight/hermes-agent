@@ -18,6 +18,8 @@ from persistence.core.errors import AuthorityRefusal
 # gateway restarted with exit 75, dropping every client. The writers moved their
 # I/O outside the lock; this deadline is the belt-and-braces half: a loop-thread
 # caller would rather answer ``runtime_busy`` (retryable) than freeze the loop.
+# Acquisition stays inline in ``publish_local_session`` so MemoryLock attributes the
+# critical section to that function (the IO-guard allowlist names it).
 _LOOP_STORE_LOCK_TIMEOUT_S = 2.0
 
 
@@ -348,7 +350,13 @@ def publish_local_session(authority, sid, prepared, *, route_proof=None):
     from gateway.session_history_mount import is_history_mount
     if live is None or is_history_mount(live):
         source = adapter.kept_source(source)
-        with _store_lock_or_busy(store, route_proof is None):
+        acquire = route_proof is None
+        if acquire and not store._lock.acquire(timeout=_LOOP_STORE_LOCK_TIMEOUT_S):
+            raise AuthorityRefusal(
+                'runtime_busy',
+                detail=f'SessionStore._lock held >{_LOOP_STORE_LOCK_TIMEOUT_S}s; retry',
+            )
+        try:
             if route_proof is None:
                 store._ensure_loaded_locked()
             current = store._entries.get(route)
@@ -364,6 +372,9 @@ def publish_local_session(authority, sid, prepared, *, route_proof=None):
                 entry.yolo = current.yolo
             entry.origin = source
             store._entries[route] = entry
+        finally:
+            if acquire:
+                store._lock.release()
         adapter.policies[chat_id] = policy
         if live is None:
             authority.sessions[sid] = LiveSession(source, route)
@@ -380,7 +391,13 @@ def publish_local_session(authority, sid, prepared, *, route_proof=None):
     elif _route_already_restored(store, route, target, receipt.get('lineage', [sid])):
         pass  # every claim of a live session lands here: no write, so no wait on the store lock
     else:
-        with _store_lock_or_busy(store, route_proof is None):
+        acquire = route_proof is None
+        if acquire and not store._lock.acquire(timeout=_LOOP_STORE_LOCK_TIMEOUT_S):
+            raise AuthorityRefusal(
+                'runtime_busy',
+                detail=f'SessionStore._lock held >{_LOOP_STORE_LOCK_TIMEOUT_S}s; retry',
+            )
+        try:
             current = store._entry_locked(route) if route_proof is None else store._entries.get(route)
             if current is None:
                 # A route the loaded store cannot see (an older release's scope, a pruned row) is the
@@ -393,6 +410,9 @@ def publish_local_session(authority, sid, prepared, *, route_proof=None):
                 raise AuthorityRefusal('admission_conflict')
             else:
                 current.session_id = target
+        finally:
+            if acquire:
+                store._lock.release()
     return SessionRef(authority.profile_id, sid)
 
 
