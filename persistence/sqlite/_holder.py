@@ -760,9 +760,9 @@ class StoreHolder:
         writer (an optional reader must not hold a home that is being deleted). Inside this thread's
         ``transcript_read_snapshot``: its connection, so every read there sees one generation.
         ``pooled_only``: None instead of the writer connection when no pooled reader is
-        available. A read-only holder (the serve browse pool's one shared handle per
-        store) keeps uncontended reads on its own connection and ESCALATES to the read
-        pool once a second read is in flight on it (t_61a77c18)."""
+        available. The serve browse pool's read-only holder escalates ordinary reads
+        under contention (t_61a77c18); snapshot-only reads stay unpooled so rewrites
+        remain visible to the timeline retry (cb8bb97d9d5)."""
         return self._read_ctx_gen(reopen=reopen, pooled_only=pooled_only)
 
     def _release_thread_read_conn(self) -> None:
@@ -824,7 +824,7 @@ class StoreHolder:
                             or not self._read_pool.empty())
         try:
             conn = None
-            if not tracked or escalate:
+            if not tracked or (escalate and not pooled_only):
                 if pooled_only:
                     self._thread_read_conn.no_wait = True
                     try:
@@ -908,12 +908,11 @@ class StoreHolder:
         """Every read this thread makes through this holder inside the block sees ONE generation: one
         read transaction on one pooled connection, which ``_read_ctx`` hands to each nested read. Yields
         ``consistent()``: false when the transaction ended early (a transient I/O error rolled it back),
-        so the caller reads again. Without a pooled reader (not WAL, a read-only store, or the pool's
-        ceiling: reads use the writer connection under the write lock) nothing is pinned, since a write
-        from inside would wait on its own lock, and no lock is held across the block; each read is its
-        own, and ``consistent()`` is false when any write landed between the block's start and the call
-        (``_write_generation``), so the reads saw one generation exactly when it is true. ``.pinned``
-        tells the two apart. Re-entrant."""
+        so the caller reads again. Without a pooled reader (not WAL, the pool's ceiling, or a read-only
+        snapshot request) nothing is pinned, since a write from inside would wait on its own lock, and no
+        lock is held across the block; each read is its own, and ``consistent()`` is false when any write
+        landed between the block's start and the call (``_write_generation``), so the reads saw one
+        generation exactly when it is true. ``.pinned`` tells the two apart. Re-entrant."""
         pinned = self._pinned_read_conn()
         if pinned is not None:
             yield ReadCheck(lambda: pinned.in_transaction, pinned=True)

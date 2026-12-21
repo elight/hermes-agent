@@ -238,6 +238,7 @@ def test_agent_error_surface_clears_on_rebuild_and_non_auth_failure(monkeypatch,
     from tui_gateway import entry
 
     emitted = _turn_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(server, "threading", _threading_shim_with_inline_builds())
     monkeypatch.setattr(entry, "ensure_mcp_discovery_started", lambda: None)
 
     failures = iter([
