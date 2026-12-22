@@ -10,7 +10,9 @@ import asyncio
 import contextlib
 import contextvars
 import functools
+import hashlib
 import json
+import os
 import re
 import sqlite3
 import time
@@ -18,9 +20,11 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Annotated, Any, Callable, List, Optional
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import StreamingResponse
+
+from tui_gateway import git_probe
 
 from hermes_cli.session_listing import subagent_listing_scope
 from hermes_cli.web_deps import late
@@ -34,7 +38,7 @@ from hermes_cli.web_routers._common import (
 )
 from persistence.conversation.messages import TranscriptCursor, TranscriptRead, TranscriptView
 from persistence.conversation.sessions import SessionCountQuery, SessionOrder, SessionQuery, SessionWindow
-from persistence.core.errors import CorruptStoreError, PersistenceError, SearchIndexCorrupt, StoreReplaced
+from persistence.core.errors import AuthorityRefusal, CorruptStoreError, PersistenceError, SearchIndexCorrupt, StoreReplaced
 from persistence.core.health import StorageState
 from persistence.housekeeping.maintenance import PruneCriteria
 from persistence_assembly import profile_scope, storage_health, store_location
@@ -168,9 +172,53 @@ def _csv(value: Optional[str]) -> list[str]:
 
 
 def _is_active(row: dict, now: float) -> bool:
+    if row.get("ended_at") is not None:
+        return False
+    last_active = row["last_active"] if "last_active" in row else row.get("started_at")
     return (
-        row.get("ended_at") is None
-        and (now - row.get("last_active", row.get("started_at", 0))) < _ACTIVE_WINDOW_S)
+        isinstance(last_active, (int, float))
+        and not isinstance(last_active, bool)
+        and (now - last_active) < _ACTIVE_WINDOW_S)
+
+
+def _conditional_list_response(request: Optional[Request], payload: dict) -> Response:
+    """Serialize a list payload with a content ETag; honor If-None-Match (#165247).
+
+    A reconnect refreshes session lists even when nothing moved. The ETag covers
+    the EXACT response bytes — every volatile field (rows, totals, ``is_active``,
+    storage flags) is inside the hashed body, so a 304 can never hide a change —
+    and a matching conditional GET answers 304 with no body: zero JSON crosses
+    the wire and the client keeps its list.
+
+    ``no-cache`` (store, but always revalidate) is the deliberate pairing: this
+    is private per-profile state that any session mutation can change, so a
+    heuristic browser freshness window is wrong for it, while revalidation with
+    the saved ETag is exactly the cheap path this route offers. The body is
+    encoded exactly as FastAPI's default JSON response would encode it.
+    """
+    body = json.dumps(jsonable_encoder(payload), ensure_ascii=False, allow_nan=False,
+                      indent=None, separators=(",", ":")).encode("utf-8")
+    etag = f'"{hashlib.sha256(body).hexdigest()}"'
+    headers = {"ETag": etag, "Cache-Control": "no-cache"}
+
+    if _if_none_match_hits(request, etag):
+        return Response(status_code=304, headers=headers)
+
+    return Response(content=body, media_type="application/json", headers=headers)
+
+
+def _if_none_match_hits(request: Optional[Request], etag: str) -> bool:
+    """RFC 9110 If-None-Match: ``*`` always hits; otherwise any listed
+    entity-tag matching our current one hits (weak comparison, so ``W/`` is ignored)."""
+    header = request.headers.get("if-none-match") if request is not None else None
+
+    if not header:
+        return False
+
+    if header.strip() == "*":
+        return True
+
+    return any(token.strip().removeprefix("W/") == etag for token in header.split(","))
 
 
 @contextlib.contextmanager
@@ -243,6 +291,7 @@ def _resolve_session_id(store, session_id: str) -> Optional[str]:
 # row (plus correlated-subquery preview work) out of SQLite in a single hit.
 @list_router.get("/api/sessions")
 def get_sessions(
+    request: Request,
     limit: int = Query(20, ge=0, le=100), offset: int = Query(0, ge=0), min_messages: int = 0,
     archived: str = "exclude", order: str = "created", source: str | None = None, sources: str | None = None,
     exclude_sources: str | None = None, cwd_prefix: str | None = None, full: bool = False,
@@ -332,8 +381,10 @@ def _api_sessions_scan(db_path, *, profile, profile_name, limit, offset, min_mes
             # ``{profile: "corrupt"}`` shape as the /api/profiles/sessions* lists.
             health = storage_health(profile_scope(home=home))
             storage = {row_profile: StorageState.CORRUPT.value} if health.storage_state() is StorageState.CORRUPT else {}
-            return {"sessions": sessions, "total": total, "limit": limit, "offset": offset,
-                    "storage": storage}
+            return _conditional_list_response(
+                request,
+                {"sessions": sessions, "total": total, "limit": limit, "offset": offset,
+                 "storage": storage})
         finally:
             store.close()
     except HTTPException:
@@ -848,10 +899,15 @@ async def get_session_stats(profile: Optional[str] = None):
 async def get_session_detail(session_id: str, profile: Optional[str] = None):
     def _detail(store):
         sid = _resolve_session_id(store, session_id)
-        record = store.sessions.get(sid) if sid else None
-        if record is None:
-            raise HTTPException(status_code=404, detail=_NOT_FOUND)
-        session = record.as_session_row()
+        entry = store.sessions.summary(sid) if sid and hasattr(store.sessions, "summary") else None
+        if entry is not None:
+            session = entry.as_list_row()
+            session["is_active"] = _is_active(session, time.time())
+        else:
+            record = store.sessions.get(sid) if sid else None
+            if record is None:
+                raise HTTPException(status_code=404, detail=_NOT_FOUND)
+            session = record.as_session_row()
         # Always stamp the owner: unowned default-profile rows made multi-profile
         # clients resolve them to whichever gateway happened to be active.
         session["profile"] = _serving_profile(profile)
@@ -868,7 +924,19 @@ async def get_session_detail(session_id: str, profile: Optional[str] = None):
             session["scheduler_owned"] = owned
         return session
 
-    return await asyncio.to_thread(_with_db, profile, _detail, read_only=True)
+    def _detail_with_repo_root():
+        session = _with_db(profile, _detail, read_only=True)
+        cwd = (session.get("cwd") or "").strip()
+        if cwd and "\x00" not in cwd and os.path.isabs(cwd):
+            # Mirror `tui_gateway/project_tree.py:_session_repo_root` outside the
+            # SQLite connection so single-row S5 delta reads on linked worktrees
+            # carry the common repo root even when SQLite `git_repo_root` is NULL.
+            info = git_probe.resolve(cwd)
+            if info and info.get("repo_root"):
+                session["git_repo_root"] = info["repo_root"]
+        return session
+
+    return await asyncio.to_thread(_detail_with_repo_root)
 
 
 @manage_router.get("/api/sessions/{session_id}/mutation-snapshot")
@@ -1065,6 +1133,40 @@ def _parse_before_cursor(
     return parsed
 
 
+def _bound_local_target(store, sid: str, owner: str) -> Optional[str]:
+    """The validated physical transcript, or None if unbound.
+
+    Reset ends the logical row, so the generic resume resolver does not follow it.
+    An invalid creation receipt must never fall back to that parent's old history.
+    """
+    try:
+        if not store.bindings.binding_marks(sid).policy:
+            return None
+        receipt = store.bindings.receipt(sid)
+        if receipt.session_id != sid:
+            raise AuthorityRefusal("storage_unavailable")
+        target = store.bindings.restorable(receipt).current_target
+    except (AuthorityRefusal, ValueError, KeyError, TypeError) as exc:
+        _log.warning("invalid local-owner receipt for session %s: %s", sid, exc)
+        raise HTTPException(status_code=503, detail="storage_unavailable") from exc
+    for segment in store.lineage.resume_lineage_ids(target):
+        row = store.sessions.get(segment)
+        if row is None or row.profile_name not in (None, owner):
+            raise HTTPException(status_code=404, detail=_NOT_FOUND)
+    return target
+
+
+def _history_session_id(store, sid: str, owner: str) -> tuple[str, str]:
+    row = store.sessions.get(sid)
+    if row is None or row.profile_name not in (None, owner):
+        raise HTTPException(status_code=404, detail=_NOT_FOUND)
+    target = _bound_local_target(store, sid, owner)
+    if target is not None:
+        return sid, target
+    sid = store.lineage.resolve_resume_target(sid)
+    return sid, sid
+
+
 @manage_router.get("/api/sessions/{session_id}/messages")
 async def get_session_messages(
     session_id: str, profile: Optional[str] = None, limit: Optional[int] = Query(None, ge=0),
@@ -1081,7 +1183,8 @@ async def get_session_messages(
         sid = _resolve_session_id(store, session_id)
         if not sid:
             return None
-        sid = store.lineage.resolve_resume_target(sid)
+        # Keep the logical owner in responses while reading its current transcript.
+        sid, read_sid = _history_session_id(store, sid, _serving_profile(profile))
         # Always page (an omitted limit used to load whole transcripts). Explicit
         # pagination anchors at the start; the default view is the latest page.
         default_page = limit is None and parsed_cursor is None
@@ -1093,7 +1196,7 @@ async def get_session_messages(
         # prefetch only shows the child continuation's messages after a
         # compression rotation, hiding the pre-compaction transcript
         # (#51058).
-        page = store.messages.read_transcript_page(sid, TranscriptRead(
+        page = store.messages.read_transcript_page(read_sid, TranscriptRead(
             view=view, limit=_limit, offset=offset, latest=latest_page,
             before_cursor=parsed_cursor, include_lineage=True,
             tool_preview_chars=tool_preview_chars))
@@ -1128,7 +1231,8 @@ async def get_session_messages(
     }
 
 
-def _timeline_session_id(store, session_id: str, owner: str) -> str:
+def _timeline_session_id(store, session_id: str, owner: str) -> tuple[str, str]:
+    """Return the IDs to report and read, respectively."""
     # Durable jump addresses are exact ids, never title/prefix guesses. A NULL
     # legacy owner belongs to this profile's store, just like /messages pages.
     def owned(sid):
@@ -1137,10 +1241,15 @@ def _timeline_session_id(store, session_id: str, owner: str) -> str:
 
     if not owned(session_id):
         raise HTTPException(status_code=404, detail=_NOT_FOUND)
+    target = _bound_local_target(store, session_id, owner)
+    if target is not None:
+        if not owned(target):
+            raise HTTPException(status_code=404, detail=_NOT_FOUND)
+        return session_id, target
     sid = store.lineage.resolve_resume_target(session_id)
     if not owned(sid):
         raise HTTPException(status_code=404, detail=_NOT_FOUND)
-    return sid
+    return sid, sid
 
 
 @manage_router.get("/api/sessions/{session_id}/timeline")
@@ -1156,8 +1265,8 @@ async def get_session_timeline(
     owner = _serving_profile(profile)
 
     def _read(store):
-        sid = _timeline_session_id(store, session_id, owner)
-        timeline = store.messages.read_session_timeline(sid, limit=limit, after_row_id=after_row_id)
+        sid, read_sid = _timeline_session_id(store, session_id, owner)
+        timeline = store.messages.read_session_timeline(read_sid, limit=limit, after_row_id=after_row_id)
         return {"session_id": sid, "profile": owner,
                 "entries": [{"row_id": e.row_id, "preview": e.preview, "timestamp": e.timestamp}
                             for e in timeline.entries],
@@ -1178,9 +1287,9 @@ async def get_session_messages_around(
     owner = _serving_profile(profile)
 
     def _read(store):
-        sid = _timeline_session_id(store, session_id, owner)
+        sid, read_sid = _timeline_session_id(store, session_id, owner)
         page = store.messages.read_prompt_page(
-            sid, row_id, limit=limit, tool_preview_chars=tool_preview_chars)
+            read_sid, row_id, limit=limit, tool_preview_chars=tool_preview_chars)
         if page is None:
             raise HTTPException(status_code=404, detail="Prompt not found")
         return {"session_id": sid, "profile": owner,
@@ -1210,8 +1319,8 @@ async def get_session_message(
         sid = _resolve_session_id(store, session_id)
         if not sid:
             return None
-        sid = store.lineage.resolve_resume_target(sid)
-        row = store.messages.read_display_message(sid, message_id, include_lineage=True)
+        sid, read_sid = _history_session_id(store, sid, _serving_profile(profile))
+        row = store.messages.read_display_message(read_sid, message_id, include_lineage=True)
         if row is None:
             return None
         return sid, row.as_wire_row()
@@ -1236,13 +1345,15 @@ async def get_session_message(
 @_invalidates_session_lists
 async def delete_session_endpoint(session_id: str, request: Request, profile: Optional[str] = None,
                                   request_id: Optional[str] = None, expected_revision: Optional[int] = None,
-                                  expected_generation: Optional[int] = None):
+                                  expected_generation: Optional[int] = None, keep_pinned: bool = False):
+    """``keep_pinned``: a bulk clean-up's delete, refused (409 ``session_pinned``) when any row it would remove is pinned."""
     from hermes_cli.web_server_sessions import _mutate_session_request
     from session_retention import remove_session_files
     try:
         result = await _mutate_session_request(request, profile, session_id,
             request_id=request_id, expected_revision=expected_revision,
-            expected_generation=expected_generation, operation='delete', payload={})
+            expected_generation=expected_generation, operation='delete',
+            payload={'keep_pinned': True} if keep_pinned else {})
     except HTTPException as exc:
         # Already-absent is an idempotent success: the desktop optimistically removes the row
         # and RESTORES it on any error, so a 404 resurrected ghost rows (a row deleted by

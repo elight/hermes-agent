@@ -192,7 +192,7 @@ export const zhHantAssistant = {
         },
         free_tier_rate_limited: {
           title: '免費額度已用完',
-          body: '額度很快就會恢復。使用 Nous 帳戶登入可獲得更多額度，完全免費。'
+          body: '登入或註冊 Nous Portal 以繼續，或連接其他服務商。'
         },
         free_tier_at_capacity: {
           title: '免費方案忙碌中',
@@ -263,6 +263,7 @@ export const zhHantAssistant = {
       errorRetryScheduledCancel: '取消',
       errorStartNewSession: '開始新工作階段',
       errorSwitchProvider: '切換服務商',
+      errorConnectProvider: '使用其他服務商',
       errorSignInAgain: provider => `重新登入 ${provider}`,
       errorOauthExpired: provider => `你的 ${provider} 登入已過期或被撤銷。請重新登入以繼續聊天。`,
       errorOpenLogs: '開啟日誌',
@@ -278,6 +279,11 @@ export const zhHantAssistant = {
       copyFullResponse: '複製完整回覆',
       readAloudFullResponseHint: '按住 Shift 點擊：朗讀完整回覆',
       contentRefusedNotice: '此訊息被模型的安全篩選器拒絕 — 請改用其他問題重試。',
+      failedTurnRetry: {
+        before: '你的請求未被處理。',
+        action: '再次傳送',
+        after: '，如果你仍希望我執行它。'
+      },
       editMessage: '編輯訊息',
       pinPrompts: '固定提示',
       unpinPrompts: '取消固定提示',
@@ -325,6 +331,15 @@ export const zhHantAssistant = {
         timedOut: site => `要求已逾時 — 未授予 ${site} 的存取權。請讓 Hermes 重試。`,
         alwaysTitle: '一律允許此網站？',
         alwaysDescription: '此網站將加入此設定檔的允許網站。Hermes 在任何對話中都不會再詢問。'
+      },
+      device: {
+        title: '在你的電腦上執行？',
+        allowOnce: '允許一次',
+        allowSession: '在此對話中允許',
+        deny: '拒絕',
+        badge: '你的電腦',
+        badgeHint: '此操作在你的電腦上執行，而不是在代理的機器上。',
+        sendFailed: '無法傳送你的回答'
       }
     },
     clarify: {

@@ -351,6 +351,10 @@ class SessionMaintenance(Protocol):
         """Delete the stored receipts of *terminal* worker executions written more than ``retention_days`` ago and return the row count (ADR-284 leak 2: ``worker_receipts`` grew unbounded with no age at all). ``retention_days <= 0`` means never: returns 0 without store access. Receipts of live (registered/running/unknown) executions are never touched — their replay semantics depend on the rows. Rows with no recorded age are never deleted; receipts written before the age column existed age from the upgrade, never earlier."""
         ...
 
+    def compact_settled_results(self) -> int:
+        """Compact one bounded batch of the stored results of live sessions' admissions settled more than ``RETRY_HORIZON_S`` ago, as session retirement compacts a deleted session's, in one write: the final response, outcome flags and usage stay, the turn's transcript copies go. A result ages from the first call after its settlement and an admission that is not settled is never touched. Returns the number compacted; 0 without a write when nothing is due."""
+        ...
+
     def auto_archive_lineage(self, session_id: SessionId) -> bool:
         """The idle sweep's archive of one match: archive the session's compression lineage in one write, stamping ``auto_archived`` only on rows this call archives. True when the lineage exists."""
         ...

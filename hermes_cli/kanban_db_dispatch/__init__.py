@@ -2372,6 +2372,52 @@ def _retag_legacy_worker_sessions(workspaces_root_path: str) -> None:
         _kb._log.debug("kanban worker: legacy session retag skipped (%s)", exc)
 
 
+def _worker_argv(task: Task, profile_arg: str, hermes_home: Optional[str]) -> list[str]:
+    """The profile owner executes; this subprocess only waits for its receipt. ``-P``: cwd is the
+    task workspace, and a Hermes worktree there must not shadow the tree pinned on PYTHONPATH."""
+    return [sys.executable, "-P", "-m", "hermes_cli.kanban_worker_client"]
+
+
+def _restart_safe_worker_argv(task: Task, command: list[str]) -> list[str]:
+    """Wrap a systemd-hosted dispatcher's worker in the shared restart-safe scope.
+
+    Kanban workers are long-lived agentic runs that outlive the dispatcher
+    tick, so they never take cron's degraded mode under the managed gateway:
+    ``require_restart_safe_scope=True`` makes the helper raise
+    ``RestartSafeScopeUnavailable`` there (an infrastructure spawn failure the
+    dispatcher does not charge to the card). Under any other systemd unit
+    (``Type=oneshot`` dispatch timers, #113612) ``outlives_parent=True`` gets the
+    worker its own scope so the unit's cgroup teardown cannot kill it.
+    """
+    from gateway.systemd_scope import restart_safe_gateway_child_argv
+
+    if task.current_run_id is None:
+        # Outside managed systemd this is harmless, but a managed dispatch must
+        # never mint an untraceable worker.  Check topology through the shared
+        # helper first, using a placeholder suffix that cannot be launched.
+        dispatch = restart_safe_gateway_child_argv(
+            command,
+            unit_suffix=f"kanban-{task.id}-run-missing",
+            require_restart_safe_scope=True,
+            outlives_parent=True,
+        )
+        if dispatch.mode != "in_process":
+            raise RuntimeError(
+                "cannot create restart-safe systemd scope for Kanban worker: "
+                "the claimed task has no current run id"
+            )
+        return command
+
+    return restart_safe_gateway_child_argv(
+        command,
+        unit_suffix=f"kanban-{task.id}-run-{task.current_run_id}",
+        require_restart_safe_scope=True,
+        outlives_parent=True,
+    ).argv
+
+
+
+
 def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -> Optional[int]:
     """Fire-and-forget worker client (``-m hermes_cli.kanban_worker_client``) for the claim.
 

@@ -11,6 +11,7 @@ from functools import partial
 
 from gateway.session_messaging_picks import CHAT_PICKS, is_chat_pick
 from gateway.session_persistence import authority_persistence, owner_rule
+from gateway.user_device_bridge import release_session_devices
 # The authority's metadata taxonomy, one copy: the store exempts exactly these operations
 # from the mutation revision fence (persistence.authority.runtime.METADATA_OPERATIONS).
 from persistence.authority.runtime import METADATA_OPERATIONS as _METADATA
@@ -497,5 +498,6 @@ def retire_live_sessions(authority, session_ids, *, require_fence=False):
     release_editor_mcp(authority, session_ids)
     from gateway.session_worker_construct import release_session_prefill
     release_session_prefill(authority, session_ids)
+    release_session_devices(authority, session_ids)
     if fence_error is not None and require_fence:
         raise AuthorityRefusal('storage_unavailable') from fence_error

@@ -88,17 +88,34 @@ def _pin_pythonpath(worker_env: dict, repo_root: Path) -> None:
     dependency = _committed_dependency_site_packages(Path(root))
     pinned = [root, *([str(dependency)] if dependency is not None else [])]
     worker_env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys([*pinned, *existing]))
+def anchor_pythonpath(worker_env: dict) -> dict:
+    """Drop empty PYTHONPATH entries and make relative ones absolute against this process's cwd.
+
+    For a child started in another directory (a Kanban worker runs in its task workspace): an
+    empty or relative entry would otherwise resolve against the child's cwd instead of ours.
+    """
+    entries = [os.path.abspath(e) for e in worker_env.pop("PYTHONPATH", "").split(os.pathsep) if e]
+    if entries:
+        worker_env["PYTHONPATH"] = os.pathsep.join(entries)
+    return worker_env
+
+
+def pin_hermes_tree_on_pythonpath(worker_env: dict, repo_root: Path) -> dict:
+    """Public pin entry point retained for upstream callers."""
+    _pin_pythonpath(worker_env, repo_root)
+    return worker_env
 
 
 def finalize_worker_env(worker_env: dict, repo_root: Path) -> dict:
-    """The env exactly as a restart-safe worker receives it: tree pinned, then the
-    opt-in ``op`` daemon guard (``process.op_daemon_guard``, t_7ecb3de3) applied.
+    """The env exactly as a restart-safe worker receives it: tree pinned, paths anchored, then
+    the opt-in ``op`` daemon guard (``process.op_daemon_guard``, t_7ecb3de3) applied.
 
     The guard keeps ``op`` calls inside the worker off its session-cache daemon, so a
     call can never spawn ``op daemon`` into the worker's transient scope and hold the
     unit alive after the worker exits. Unset config returns the env byte-identical.
     """
     _pin_pythonpath(worker_env, repo_root)
+    anchor_pythonpath(worker_env)
     from tools.process_registry_cgroup import op_daemon_guard_env
 
     guarded = op_daemon_guard_env(worker_env)  # a dict in is always a dict out; None only mirrors a None env
