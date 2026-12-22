@@ -583,6 +583,9 @@ def main() -> int:
                 host, worktree, venv_info["venv"], head, unit, workers, quota, memory,
                 arguments, extra_env, log=log,
             )
+        except SystemExit as error:
+            rc = error.code if isinstance(error.code, int) else 2
+            raise
         except (OSError, SuiteError, subprocess.SubprocessError, ValueError) as error:
             print(f"hermes-agent-suite: {error}", file=sys.stderr)
             log.write(f"wrapper error: {error}\n")

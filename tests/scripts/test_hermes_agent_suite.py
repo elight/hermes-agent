@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import os
 from pathlib import Path
 import signal
@@ -204,6 +205,37 @@ def test_main_turns_fetch_timeout_into_refusal(tmp_path, monkeypatch, capsys):
     captured = capsys.readouterr()
     assert "hermes-agent-suite:" in captured.err
     assert "Traceback" not in captured.err
+
+
+def test_cancelled_run_records_its_signal_exit_code(tmp_path, monkeypatch):
+    repo, _, _ = _make_repo(tmp_path)
+    ledger = tmp_path / "runs.jsonl"
+    monkeypatch.setenv("HERMES_SUITE_REPO", str(repo))
+    monkeypatch.setenv("HERMES_SUITE_HOST", "gozer")
+    monkeypatch.setenv("HERMES_SUITE_LOG_DIR", str(tmp_path / "logs"))
+    monkeypatch.setenv("HERMES_SUITE_LEDGER", str(ledger))
+    monkeypatch.setattr(suite, "validate_caller", lambda *args: None)
+    monkeypatch.setattr(suite, "host_readback", lambda host: "test")
+    monkeypatch.setattr(suite, "create_worktree", lambda *args: None)
+    monkeypatch.setattr(suite, "lock_sha256", lambda *args: "0" * 64)
+    monkeypatch.setattr(
+        suite, "ensure_venv", lambda *args: {
+            "venv": "/tmp/venv", "kind": "cache-hit", "lock_sha256": "0" * 64, "uv_bin": "/bin/false",
+        },
+    )
+
+    def cancel(*args, **kwargs):
+        raise SystemExit(143)
+
+    monkeypatch.setattr(suite, "run_suite", cancel)
+    monkeypatch.setattr(suite, "cleanup_worktree", lambda *args, **kwargs: {"removed": True})
+    monkeypatch.setattr(suite, "fetch_remote_log", lambda *args: False)
+    with pytest.raises(SystemExit) as error:
+        suite.main()
+    assert error.value.code == 143
+    record = json.loads(ledger.read_text(encoding="utf-8"))
+    assert record["exit_code"] == 143
+    assert record["worktree_removed"] is True
 
 
 def test_each_worktree_is_created_at_the_requested_head_and_removed(tmp_path):
