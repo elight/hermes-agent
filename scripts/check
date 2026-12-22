@@ -22,6 +22,7 @@ honours the ``ENFORCEMENT`` switch in ``scripts/code_health/config.py`` (blockin
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import subprocess
 import sys
@@ -43,7 +44,11 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
 from scripts.code_health import gitio  # noqa: E402
-from scripts.code_health.guard_runner import IN_PROCESS_GUARDS, run_guards  # noqa: E402
+from scripts.code_health.guard_runner import (  # noqa: E402
+    DEFAULT_TIMEOUT_S,
+    IN_PROCESS_GUARDS,
+    run_guards,
+)
 from scripts.code_health.ruff_runner import resolve_ruff  # noqa: E402
 
 _HOOK_MARK = "# hermes-agent scripts/check hook"
@@ -164,13 +169,17 @@ class _Job:
     cwd: Path = REPO
     env: dict[str, str] | None = None
     in_process: str | None = None
+    timeout_s: float = DEFAULT_TIMEOUT_S
 
 
 def _run(job: _Job) -> tuple[int, str]:
-    proc = subprocess.run(
-        job.argv, cwd=job.cwd, env=job.env, capture_output=True, text=True, encoding="utf-8",
-        errors="replace", stdin=subprocess.DEVNULL, timeout=900, check=False,
-    )
+    try:
+        proc = subprocess.run(
+            job.argv, cwd=job.cwd, env=job.env, capture_output=True, text=True, encoding="utf-8",
+            errors="replace", stdin=subprocess.DEVNULL, timeout=job.timeout_s, check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return 124, f"command timed out after {job.timeout_s:g}s: {' '.join(job.argv)}"
     return proc.returncode, (proc.stdout + proc.stderr).strip()
 
 
@@ -205,7 +214,8 @@ def _tree_snapshot(tree: str) -> Iterator[tuple[Path, dict[str, str]]]:
 
 
 def _jobs(names: list[str], base: str | None, head: str | None,
-          root: Path = REPO, env: dict[str, str] | None = None) -> dict[str, _Job]:
+          root: Path = REPO, env: dict[str, str] | None = None,
+          timeout_s: float = DEFAULT_TIMEOUT_S) -> dict[str, _Job]:
     use_in_process = root == REPO and env is None
     jobs: dict[str, _Job] = {}
     for name in names:  # built only when selected: `--only shebangs` needs no ruff
@@ -227,10 +237,13 @@ def _jobs(names: list[str], base: str | None, head: str | None,
             health += ["--base", base] if base else []
             health += ["--head", head] if head else []
             jobs[name] = _Job(health, root, env)
+    for job in jobs.values():
+        job.timeout_s = timeout_s
     return jobs
 
 
 def _run_jobs(jobs: dict[str, _Job], root: Path = REPO) -> dict[str, tuple[int, str]]:
+    timeout_s = max((job.timeout_s for job in jobs.values()), default=DEFAULT_TIMEOUT_S)
     in_proc = [name for name, job in jobs.items() if job.in_process is not None]
     external = {name: job for name, job in jobs.items() if job.in_process is None}
     ext_results: dict[str, tuple[int, str]] = {}
@@ -241,7 +254,7 @@ def _run_jobs(jobs: dict[str, _Job], root: Path = REPO) -> dict[str, tuple[int, 
         with ThreadPoolExecutor(max_workers=len(external)) as pool:
             ext_results.update(dict(zip(external, pool.map(_run, external.values()), strict=True)))
 
-    guard_results = run_guards(in_proc, root, on_started=_run_external) if in_proc else {}
+    guard_results = run_guards(in_proc, root, on_started=_run_external, timeout_s=timeout_s) if in_proc else {}
     if not in_proc:
         _run_external()
     combined = {**guard_results, **ext_results}
@@ -250,7 +263,7 @@ def _run_jobs(jobs: dict[str, _Job], root: Path = REPO) -> dict[str, tuple[int, 
 
 def _run_all(args: argparse.Namespace) -> dict[str, tuple[int, str]]:
     if not (args.staged or args.commit):
-        return _run_jobs(_jobs(args.only, args.base, None))
+        return _run_jobs(_jobs(args.only, args.base, None, timeout_s=args.timeout_seconds))
     # Hooks judge the bytes being committed or pushed, never the working tree. Without --base the
     # ratchet derives the base from the head (a commit's own merge-base) and the switch from main.
     if args.staged:
@@ -259,7 +272,9 @@ def _run_all(args: argparse.Namespace) -> dict[str, tuple[int, str]]:
         head = gitio.resolve_rev(REPO, args.commit)
         tree = gitio.resolve_tree(REPO, head)
     with _tree_snapshot(tree) as (root, env):
-        return _run_jobs(_jobs(args.only, args.base, head, root, env))
+        return _run_jobs(
+            _jobs(args.only, args.base, head, root, env, timeout_s=args.timeout_seconds)
+        )
 
 
 def _hooks_dir() -> Path:
@@ -328,6 +343,10 @@ def main(argv: list[str] | None = None) -> int:
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--only", help=f"comma list of: {', '.join(_CHECKS)}")
     parser.add_argument("--base", help="base revision for the code-health ratchet and blob-size")
+    parser.add_argument(
+        "--timeout-seconds", type=float, default=DEFAULT_TIMEOUT_S,
+        help=f"wall-clock budget for each check lane (default: {DEFAULT_TIMEOUT_S:g}s)",
+    )
     target = parser.add_mutually_exclusive_group()
     target.add_argument("--staged", action="store_true",
                         help="check the index (what `git commit` records), not the working tree")
@@ -336,6 +355,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="run on every commit (default) or every push")
     parser.add_argument("--uninstall-hook", action="store_true", help="remove our git hooks")
     args = parser.parse_args(argv)
+    if not math.isfinite(args.timeout_seconds) or args.timeout_seconds <= 0:
+        parser.error("--timeout-seconds must be a positive finite number")
     args.only = _selected(parser, args.only)
     if args.install_hook:
         return install_hook(args.install_hook)
