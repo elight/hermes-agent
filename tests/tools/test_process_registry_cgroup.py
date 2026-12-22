@@ -260,8 +260,8 @@ def test_env_override_still_only_tightens(monkeypatch):
 
 def test_config_yaml_knob_is_read_without_seeded_default(monkeypatch):
     """terminal.local_memory_max_mb has no seeded DEFAULT_CONFIG entry
-    (config_defaults.py is at its FILE_LINES cap; the schema treats unseeded
-    runtime knobs as valid) — config.yaml still drives the cap."""
+    (config_defaults was over its FILE_LINES cap when this knob landed; the
+    schema treats unseeded runtime knobs as valid) — config.yaml still drives it."""
     import hermes_cli.config as cfgmod
 
     monkeypatch.setattr(
