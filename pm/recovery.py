@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+from collections.abc import Mapping
 import shutil
 import subprocess
 import sys
@@ -26,10 +27,13 @@ STARTUP_IMPORTS = (
 REBUILD_HEADROOM_BYTES = 256 * 1024 ** 2
 
 
-def validate_environment(python: Path | list[str], *, env: dict, cwd: Path) -> None:
+def validate_environment(python: Path | list[str], *, env: Mapping[str, str] | None,
+                         cwd: Path) -> None:
     """Run startup import checks in the candidate, never the repairing process.
 
-    *python* is the candidate's interpreter or its argv prefix (``venv_command``)."""
+    *python* is the candidate's interpreter or its argv prefix (``venv_command``).
+    *env* is the build environment -- ``None`` means the ambient one, the same
+    contract as ``managed_environment`` and ``subprocess.run``."""
     script = (
         "import importlib, importlib.metadata, pathlib, re, tomllib\n"
         "project = tomllib.loads(pathlib.Path('pyproject.toml').read_text(encoding='utf-8-sig'))['project']\n"
