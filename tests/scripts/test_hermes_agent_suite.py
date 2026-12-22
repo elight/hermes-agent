@@ -5,6 +5,7 @@ import hashlib
 import io
 import os
 from pathlib import Path
+import signal
 import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -168,6 +169,12 @@ def test_execute_streams_output_without_buffering(monkeypatch):
     log = io.StringIO()
     assert host.execute("true", log) == 0
     assert log.getvalue() == "first line\nsecond line\n"
+
+
+def test_termination_handler_exits_with_signal_status():
+    with pytest.raises(SystemExit) as error:
+        suite._termination_exit(signal.SIGTERM, None)
+    assert error.value.code == 128 + signal.SIGTERM
 
 
 def test_cleanup_stops_unit_before_removing_worktree():

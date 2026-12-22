@@ -12,6 +12,7 @@ import datetime as dt
 import json
 import os
 import re
+import signal
 import shlex
 import subprocess
 import sys
@@ -37,6 +38,11 @@ REMOTE_TMP = "/tmp"  # no-tmp: ok — remote wrappers use the host tmpdir; logs 
 
 class SuiteError(RuntimeError):
     """A refusal or remote operation failure with an operator-readable message."""
+
+
+def _termination_exit(signum: int, _frame: object) -> None:
+    """Raise SystemExit so the run's finally block stops and removes its worktree."""
+    raise SystemExit(128 + signum)
 
 
 @dataclass(frozen=True)
@@ -74,13 +80,19 @@ class HostSpec:
         process = subprocess.Popen(
             self.command(script), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         )
-        assert process.stdout is not None
-        for line in process.stdout:
-            if log is not None:
-                log.write(line)
-                log.flush()
-            print(line, end="", flush=True)
-        return process.wait()  # health: allow HX006 -- full suites have no default cap; cleanup stops the unit
+        try:
+            assert process.stdout is not None
+            for line in process.stdout:
+                if log is not None:
+                    log.write(line)
+                    log.flush()
+                print(line, end="", flush=True)
+            return process.wait()  # health: allow HX006 -- full suites have no default cap; cleanup stops the unit
+        except BaseException:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            raise
 
 
 def gozer_host() -> HostSpec:
@@ -616,4 +628,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, _termination_exit)
+    signal.signal(signal.SIGINT, _termination_exit)
     raise SystemExit(main())
