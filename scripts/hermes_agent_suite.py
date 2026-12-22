@@ -74,17 +74,13 @@ class HostSpec:
         process = subprocess.Popen(
             self.command(script), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         )
-        try:
-            output, _ = process.communicate(timeout=10800)
-        except subprocess.TimeoutExpired as error:
-            process.kill()
-            process.wait()
-            raise SuiteError("remote suite exceeded 10800 seconds") from error
-        if log is not None:
-            log.write(output)
-            log.flush()
-        print(output, end="")
-        return process.returncode
+        assert process.stdout is not None
+        for line in process.stdout:
+            if log is not None:
+                log.write(line)
+                log.flush()
+            print(line, end="", flush=True)
+        return process.wait()  # health: allow HX006 -- full suites have no default cap; cleanup stops the unit
 
 
 def gozer_host() -> HostSpec:
@@ -139,6 +135,29 @@ def _git_output(repo: Path, *args: str) -> str:
     return result.stdout.strip()
 
 
+def _fetch_origin(repo: Path) -> subprocess.CompletedProcess[str]:
+    """Fetch while other suite users of this common git dir are excluded."""
+    import fcntl
+
+    common = Path(_git_output(repo, "rev-parse", "--git-common-dir"))
+    if not common.is_absolute():
+        common = repo / common
+    lock_path = common / "hermes-agent-suite.fetch.lock"
+    with lock_path.open("a", encoding="utf-8") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            attempt = 0
+            while True:
+                result = _git(repo, "fetch", "origin")
+                locked = "cannot lock ref" in result.stdout or "unable to update local ref" in result.stdout
+                if result.returncode == 0 or not locked or attempt == 4:
+                    return result
+                attempt += 1
+                time.sleep(0.2 * attempt)
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
 def validate_caller(repo: Path, head: str) -> None:
     """Refuse a dirty caller or a commit that no origin ref contains."""
     status = _git(repo, "status", "--porcelain", "--untracked-files=all")
@@ -149,10 +168,10 @@ def validate_caller(repo: Path, head: str) -> None:
     actual = _git_output(repo, "rev-parse", "HEAD")
     if actual != head:
         raise SuiteError(f"caller HEAD changed during validation: {actual} != {head}")
-    fetched = _git(repo, "fetch", "origin")
+    fetched = _fetch_origin(repo)
     if fetched.returncode:
         raise SuiteError(f"cannot fetch origin: {fetched.stdout.strip()}")
-    contained = _git(repo, "branch", "-r", "--contains", head)
+    contained = _git(repo, "for-each-ref", "--contains", head, "refs/remotes/origin")
     if contained.returncode or not contained.stdout.strip():
         raise SuiteError(f"HEAD {head} is not on origin; commit and push the caller branch first")
 
@@ -170,7 +189,33 @@ def create_worktree(host: HostSpec, head: str, unit: str) -> str:
     script = f"""
 set -euo pipefail
 cd {shlex.quote(host.base_dir)}
-git fetch origin
+common_dir="$(git rev-parse --git-common-dir)"
+case "$common_dir" in
+  /*) git_common="$common_dir" ;;
+  *) git_common="$PWD/$common_dir" ;;
+esac
+exec 8>"$git_common/hermes-agent-suite.fetch.lock"
+flock 8
+fetch_attempt=0
+while true; do
+  fetch_attempt=$((fetch_attempt + 1))
+  if fetch_output="$(git fetch origin 2>&1)"; then
+    echo "$fetch_output"
+    break
+  else
+    fetch_rc=$?
+    echo "$fetch_output"
+    case "$fetch_output" in
+      *"cannot lock ref"*)
+        if [ "$fetch_attempt" -ge 5 ]; then
+          exit "$fetch_rc"
+        fi
+        sleep 1
+        ;;
+      *) exit "$fetch_rc" ;;
+    esac
+  fi
+done
 mkdir -p {shlex.quote(host.runs_dir)}
 git worktree prune
 git worktree add --detach {shlex.quote(destination)} {shlex.quote(head)}
@@ -247,24 +292,22 @@ final="$cache/$lock_sha"
 if [ -x "$final/bin/python" ] && [ -f "$final/{LOCK_MARKER}" ] && [ "$(cat "$final/{LOCK_MARKER}")" = "$lock_sha" ] && "$final/bin/python" -c 'import pytest, acp' >/dev/null 2>&1; then
   kind=cache-hit
 else
-  tmp="$cache/.building-$lock_sha-$$"
-  rm -rf "$tmp"
-  (
+  rm -rf "$final"
+  if ! (
     cd "${{TMPDIR:-/tmp}}"
-    "$uv" venv "$tmp"
-  )
-  (
+    "$uv" venv "$final"
+  ); then
+    rm -rf "$final"
+    exit 1
+  fi
+  if ! (
     cd "$worktree"
-    VIRTUAL_ENV="$tmp" PATH="$tmp/bin:$PATH" "$uv" sync --frozen --group dev --group test --extra acp --no-install-project --active
-  )
-  printf '%s\\n' "$lock_sha" > "$tmp/{LOCK_MARKER}"
-  if [ -e "$final" ]; then
-    mv "$final" "$final.stale-$$"
+    VIRTUAL_ENV="$final" PATH="$final/bin:$PATH" "$uv" sync --frozen --group dev --group test --extra acp --no-install-project --active
+  ); then
+    rm -rf "$final"
+    exit 1
   fi
-  if [ -e "$final.stale-$$" ]; then
-    rm -rf "$final.stale-$$"
-  fi
-  mv "$tmp" "$final"
+  printf '%s\\n' "$lock_sha" > "$final/{LOCK_MARKER}"
   kind=cache-built
 fi
 printf 'SUITE_VENV=%s\\nSUITE_VENV_KIND=%s\\nSUITE_LOCK_SHA256=%s\\nSUITE_UV_BIN=%s\\n' "$final" "$kind" "$lock_sha" "$uv"
@@ -282,13 +325,19 @@ printf 'SUITE_VENV=%s\\nSUITE_VENV_KIND=%s\\nSUITE_LOCK_SHA256=%s\\nSUITE_UV_BIN
     }
 
 
-def cleanup_worktree(host: HostSpec, worktree: str) -> dict[str, int | bool | str]:
-    """Remove a run worktree and prune its registration without touching the base clone."""
-    unit = re.sub(r"[^A-Za-z0-9_.-]", "_", Path(worktree).name)
-    marker = f"{REMOTE_TMP}/hermes-suite-{unit}-local-cleanup.meta"
+def cleanup_worktree(host: HostSpec, worktree: str, unit: str | None = None) -> dict[str, int | bool | str]:
+    """Stop the run unit, then remove its worktree and prune the registration."""
+    stop = ""
+    if unit is not None:
+        stop = f"""
+systemctl {host.systemd_scope} stop {shlex.quote(unit)}
+stop_rc=$?
+"""
     script = f"""
 set +e
 cd {shlex.quote(host.base_dir)} || exit 1
+stop_rc=0
+{stop}
 remove_rc=0
 prune_rc=0
 if [ -e {shlex.quote(worktree)} ]; then
@@ -298,15 +347,20 @@ fi
 git worktree prune
 prune_rc=$?
 if [ -e {shlex.quote(worktree)} ]; then removed=0; else removed=1; fi
-printf 'remove_rc=%s\\nprune_rc=%s\\nremoved=%s\\n' "$remove_rc" "$prune_rc" "$removed" > {shlex.quote(marker)}
-cat {shlex.quote(marker)}
+printf 'stop_rc=%s\\nremove_rc=%s\\nprune_rc=%s\\nremoved=%s\\n' "$stop_rc" "$remove_rc" "$prune_rc" "$removed"
 """
     rc, output = host.capture(script)
-    values = _prefixed(output.replace("remove_rc=", "SUITE_REMOVE_RC=").replace("prune_rc=", "SUITE_PRUNE_RC=").replace("removed=", "SUITE_REMOVED="))
+    values = _prefixed(
+        output.replace("stop_rc=", "SUITE_STOP_RC=")
+        .replace("remove_rc=", "SUITE_REMOVE_RC=")
+        .replace("prune_rc=", "SUITE_PRUNE_RC=")
+        .replace("removed=", "SUITE_REMOVED=")
+    )
     if rc or "SUITE_REMOVED" not in values:
-        return {"removed": False, "remove_rc": rc, "prune_rc": rc, "error": output.strip()}
+        return {"removed": False, "stop_rc": rc, "remove_rc": rc, "prune_rc": rc, "error": output.strip()}
     return {
         "removed": values["SUITE_REMOVED"] == "1",
+        "stop_rc": int(values.get("SUITE_STOP_RC", rc)),
         "remove_rc": int(values.get("SUITE_REMOVE_RC", rc)),
         "prune_rc": int(values.get("SUITE_PRUNE_RC", rc)),
     }
@@ -323,6 +377,7 @@ def remote_paths(unit: str) -> tuple[str, str, str]:
 def run_suite(
     host: HostSpec, worktree: str, venv: str, head: str, unit: str, workers: int,
     quota: str, memory: str, arguments: list[str], extra_env: list[str],
+    log: TextIO | None = None,
 ) -> int:
     """Run the canonical runner under the host's explicit resource limits."""
     remote_log, remote_rc, remote_script = remote_paths(unit)
@@ -331,22 +386,6 @@ def run_suite(
     if rc:
         raise SuiteError(f"could not write the remote log header: {output.strip()}")
     service_script = f"""set +e
-cleanup() {{
-  saved=$?
-  trap - EXIT
-  cd {shlex.quote(host.base_dir)} || exit "$saved"
-  remove_rc=0
-  prune_rc=0
-  if [ -e {shlex.quote(worktree)} ]; then
-    git worktree remove --force {shlex.quote(worktree)} >/dev/null 2>&1
-    remove_rc=$?
-  fi
-  git worktree prune >/dev/null 2>&1
-  prune_rc=$?
-  printf 'remove_rc=%s\\nprune_rc=%s\\n' "$remove_rc" "$prune_rc" > {REMOTE_TMP}/hermes-suite-{unit}-remote-cleanup.meta
-  exit "$saved"
-}}
-trap cleanup EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
 cd {shlex.quote(worktree)} || exit 2
@@ -370,7 +409,7 @@ exit "$rc"
         *extra_env, "/bin/bash", remote_script,
     ]
     remote = "cd " + shlex.quote(worktree) + " && " + shlex.join(command)
-    service_rc = host.execute(remote)
+    service_rc = host.execute(remote, log)
     marker_rc, marker_output = host.capture(f"cat {shlex.quote(remote_rc)}")
     if marker_rc:
         print(f"hermes-agent-suite: remote completion marker missing: {remote_rc}", file=sys.stderr)
@@ -462,7 +501,7 @@ def main() -> int:
         )).resolve()
         head = _git_output(repo, "rev-parse", "HEAD")
         validate_caller(repo, head)
-    except (OSError, SuiteError) as error:
+    except (OSError, SuiteError, subprocess.SubprocessError) as error:
         print(f"hermes-agent-suite: {error}", file=sys.stderr)
         return 2
 
@@ -528,13 +567,16 @@ def main() -> int:
             ):
                 if os.environ.get(name):
                     extra_env.append(name + "=" + os.environ[name])
-            rc = run_suite(host, worktree, venv_info["venv"], head, unit, workers, quota, memory, arguments, extra_env)
+            rc = run_suite(
+                host, worktree, venv_info["venv"], head, unit, workers, quota, memory,
+                arguments, extra_env, log=log,
+            )
         except (OSError, SuiteError, subprocess.SubprocessError, ValueError) as error:
             print(f"hermes-agent-suite: {error}", file=sys.stderr)
             log.write(f"wrapper error: {error}\n")
             rc = 2
         finally:
-            cleanup = cleanup_worktree(host, worktree)
+            cleanup = cleanup_worktree(host, worktree, unit=unit)
             log.write(f"cleanup={cleanup}\n")
             if not cleanup.get("removed") and rc == 0:
                 rc = 2

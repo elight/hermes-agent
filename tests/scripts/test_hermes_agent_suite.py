@@ -2,9 +2,13 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import os
 from pathlib import Path
 import subprocess
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import pytest
 
@@ -48,6 +52,15 @@ def _commit(repo: Path, name: str, content: str, *, push: bool = False) -> str:
     return head
 
 
+def _move_origin_branches(repo: Path, head: str, prefix: str, count: int = 20) -> None:
+    for index in range(count):
+        _git(repo, "commit", "--allow-empty", "-q", "-m", f"{prefix}-{index}")
+        branch = f"{prefix}-{index}"
+        _git(repo, "push", "-q", "origin", f"HEAD:refs/heads/{branch}")
+        _git(repo, "update-ref", "-d", f"refs/remotes/origin/{branch}")
+    _git(repo, "reset", "--hard", "-q", head)
+
+
 def _local_host(repo: Path, runs_dir: Path, uv_bin: str = "/bin/false") -> suite.HostSpec:
     return suite.HostSpec(
         name="local",
@@ -71,6 +84,22 @@ def _fake_python(path: Path) -> None:
     path.chmod(0o755)
 
 
+def _fake_uv(path: Path) -> None:
+    path.write_text(
+        "#!/bin/sh\n"
+        "printf '%s\\n' \"$*\" >> \"$UV_LOG\"\n"
+        "if [ \"$1\" = venv ]; then\n"
+        "  for target do :; done\n"
+        "  mkdir -p \"$target/bin\"\n"
+        "  printf '#!/bin/sh\\nexit 0\\n' > \"$target/bin/python\"\n"
+        "  printf '#!%s/bin/python\\nexit 0\\n' \"$target\" > \"$target/bin/pytest\"\n"
+        "  chmod +x \"$target/bin/python\" \"$target/bin/pytest\"\n"
+        "fi\n",
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+
+
 def test_dirty_caller_is_refused_before_a_run(tmp_path):
     repo, _, head = _make_repo(tmp_path)
     (repo / "uncommitted.txt").write_text("not committed\n", encoding="utf-8")
@@ -88,6 +117,88 @@ def test_head_must_be_contained_by_an_origin_ref(tmp_path):
         suite.validate_caller(repo, unpushed_head)
 
 
+def test_commit_contained_only_by_another_remote_is_refused(tmp_path):
+    repo, _, _ = _make_repo(tmp_path)
+    upstream = tmp_path / "upstream.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(upstream)], check=True)
+    _git(repo, "remote", "add", "upstream", str(upstream))
+    upstream_head = _commit(repo, "upstream-only.txt", "upstream only\n")
+    _git(repo, "push", "-q", "upstream", "HEAD:main")
+    _git(repo, "fetch", "-q", "upstream")
+
+    with pytest.raises(suite.SuiteError, match="not on origin"):
+        suite.validate_caller(repo, upstream_head)
+
+
+def test_fetch_retries_a_ref_lock_collision(tmp_path, monkeypatch):
+    repo, _, head = _make_repo(tmp_path)
+    real_git = suite._git
+    fetch_calls = 0
+
+    def flaky_git(repo: Path, *args: str):
+        nonlocal fetch_calls
+        if args == ("fetch", "origin"):
+            fetch_calls += 1
+            if fetch_calls == 1:
+                return subprocess.CompletedProcess(
+                    ["git", *args], 1, "cannot lock ref 'refs/remotes/origin/main'",
+                )
+        return real_git(repo, *args)
+
+    monkeypatch.setattr(suite, "_git", flaky_git)
+    monkeypatch.setattr(suite.time, "sleep", lambda _: None)
+    suite.validate_caller(repo, head)
+    assert fetch_calls == 2
+
+
+def test_execute_streams_output_without_buffering(monkeypatch):
+    class FakeProcess:
+        def __init__(self):
+            self.stdout = iter(["first line\n", "second line\n"])
+            self.returncode = 0
+
+        def communicate(self, timeout):
+            raise AssertionError("execute buffered the whole process")
+
+        def wait(self):
+            return 0
+
+    monkeypatch.setattr(suite.subprocess, "Popen", lambda *args, **kwargs: FakeProcess())
+    host = _local_host(Path("/tmp"), Path("/tmp/runs"))
+    log = io.StringIO()
+    assert host.execute("true", log) == 0
+    assert log.getvalue() == "first line\nsecond line\n"
+
+
+def test_cleanup_stops_unit_before_removing_worktree():
+    scripts = []
+
+    def capture(script: str):
+        scripts.append(script)
+        return 0, "stop_rc=0\nremove_rc=0\nprune_rc=0\nremoved=1\n"
+
+    host = SimpleNamespace(base_dir="/tmp", systemd_scope="--user", capture=capture)
+    result = suite.cleanup_worktree(host, "/tmp/run", unit="unit-one")
+    script = scripts[0]
+    assert result["removed"] is True
+    assert script.index("systemctl --user stop unit-one") < script.index("git worktree remove")
+    assert "local-cleanup.meta" not in script
+
+
+def test_main_turns_fetch_timeout_into_refusal(tmp_path, monkeypatch, capsys):
+    repo, _, _ = _make_repo(tmp_path)
+    monkeypatch.setenv("HERMES_SUITE_REPO", str(repo))
+
+    def timeout(repo: Path, head: str):
+        raise subprocess.TimeoutExpired(["git", "fetch", "origin"], 120)
+
+    monkeypatch.setattr(suite, "validate_caller", timeout)
+    assert suite.main() == 2
+    captured = capsys.readouterr()
+    assert "hermes-agent-suite:" in captured.err
+    assert "Traceback" not in captured.err
+
+
 def test_each_worktree_is_created_at_the_requested_head_and_removed(tmp_path):
     repo, _, head = _make_repo(tmp_path)
     host = _local_host(repo, tmp_path / "runs")
@@ -102,6 +213,29 @@ def test_each_worktree_is_created_at_the_requested_head_and_removed(tmp_path):
     assert str(worktree) not in _git(repo, "worktree", "list", "--porcelain")
 
 
+def test_concurrent_worktree_creation_survives_origin_ref_updates(tmp_path):
+    repo, _, head = _make_repo(tmp_path)
+    host = _local_host(repo, tmp_path / "runs")
+    _move_origin_branches(repo, head, "race-branches")
+    barrier = threading.Barrier(4)
+
+    def create(index: int):
+        barrier.wait()
+        try:
+            return suite.create_worktree(host, head, f"race-unit-{index}")
+        except suite.SuiteError as error:
+            return error
+
+    try:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(create, range(4)))
+        errors = [result for result in results if isinstance(result, suite.SuiteError)]
+        assert not errors, errors
+    finally:
+        for index in range(4):
+            suite.cleanup_worktree(host, str(tmp_path / "runs" / f"race-unit-{index}"))
+
+
 def test_shared_venv_is_used_only_when_its_lock_marker_matches(tmp_path):
     repo, _, head = _make_repo(tmp_path)
     host = _local_host(repo, tmp_path / "runs")
@@ -114,6 +248,42 @@ def test_shared_venv_is_used_only_when_its_lock_marker_matches(tmp_path):
         result = suite.ensure_venv(host, str(worktree), lock_sha)
         assert result["venv"] == str(shared)
         assert result["kind"] == "shared"
+    finally:
+        suite.cleanup_worktree(host, str(worktree))
+
+
+def test_shared_venv_with_a_mismatched_lock_builds_a_cache_venv(tmp_path, monkeypatch):
+    repo, _, head = _make_repo(tmp_path)
+    fake_uv = tmp_path / "fake-uv"
+    _fake_uv(fake_uv)
+    host = _local_host(repo, tmp_path / "runs", str(fake_uv))
+    monkeypatch.setenv("UV_LOG", str(tmp_path / "uv-calls.log"))
+    worktree = Path(suite.create_worktree(host, head, "mismatched-shared"))
+    shared = repo / ".venv"
+    _fake_python(shared / "bin" / "python")
+    (shared / ".hermes-suite-uv-lock.sha256").write_text("0" * 64 + "\n", encoding="utf-8")
+    try:
+        result = suite.ensure_venv(host, str(worktree), _lock_sha(worktree))
+        assert result["venv"] != str(shared)
+        assert result["kind"] == "cache-built"
+    finally:
+        suite.cleanup_worktree(host, str(worktree))
+
+
+def test_cache_built_environment_has_a_working_console_script(tmp_path, monkeypatch):
+    repo, _, head = _make_repo(tmp_path)
+    fake_uv = tmp_path / "fake-uv"
+    _fake_uv(fake_uv)
+    host = _local_host(repo, tmp_path / "runs", str(fake_uv))
+    monkeypatch.setenv("UV_LOG", str(tmp_path / "uv-calls.log"))
+    worktree = Path(suite.create_worktree(host, head, "console-script"))
+    try:
+        result = suite.ensure_venv(host, str(worktree), _lock_sha(worktree))
+        console_script = Path(result["venv"]) / "bin" / "pytest"
+        completed = subprocess.run(
+            [str(console_script), "--version"], capture_output=True, text=True, check=False,
+        )
+        assert completed.returncode == 0, completed.stderr
     finally:
         suite.cleanup_worktree(host, str(worktree))
 
