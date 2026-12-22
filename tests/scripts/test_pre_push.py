@@ -181,6 +181,80 @@ def test_judge_commit_snapshot_runs_pushed_commits_own_checker(tmp_path):
     assert marker.read_text(encoding="utf-8-sig") == f"--commit {pushed_sha}"
 
 
+def test_snapshot_check_uses_shared_timeout_budget(tmp_path, monkeypatch):
+    repo = _init_repo(tmp_path)
+    (repo / "scripts/check").write_text(
+        "#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n", encoding="utf-8",
+    )
+    _git(repo, "add", "scripts/check")
+    _git(repo, "commit", "-q", "-m", "checker")
+    pushed_sha = _git(repo, "rev-parse", "HEAD")
+    real_run = pre_push.subprocess.run
+    timeouts = []
+
+    def recording_run(*args, **kwargs):
+        result = real_run(*args, **kwargs)
+        timeouts.append(kwargs.get("timeout"))
+        return result
+
+    monkeypatch.setattr(pre_push.subprocess, "run", recording_run)
+    assert pre_push._judge_commit_snapshot(repo, pushed_sha) == 0
+    assert max(timeouts) > pre_push.DEFAULT_TIMEOUT_S
+
+
+def test_run_job_uses_shared_timeout_budget(monkeypatch):
+    job = pre_push.CheckJob("health", ("health",), Path("/"))
+    seen = {}
+
+    def fake_run(*args, **kwargs):
+        seen.update(kwargs)
+        return subprocess.CompletedProcess(args[0], 0, "", "")
+
+    monkeypatch.setattr(pre_push.subprocess, "run", fake_run)
+    pre_push._run_job(job)
+    assert seen["timeout"] == pre_push.DEFAULT_TIMEOUT_S
+
+
+def test_run_job_reports_timeout_as_failed_check(monkeypatch):
+    job = pre_push.CheckJob("health", ("health",), Path("/"))
+
+    def fake_run(*args, **kwargs):
+        raise subprocess.TimeoutExpired(args[0], kwargs["timeout"])
+
+    monkeypatch.setattr(pre_push.subprocess, "run", fake_run)
+    try:
+        result = pre_push._run_job(job)
+    except subprocess.TimeoutExpired:
+        result = None
+    assert result is not None
+    _, code, output, _ = result
+    assert code == 124
+    assert "timed out" in output
+
+
+def test_snapshot_check_reports_timeout(tmp_path, monkeypatch):
+    repo = _init_repo(tmp_path)
+    (repo / "scripts/check").write_text(
+        "#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n", encoding="utf-8",
+    )
+    _git(repo, "add", "scripts/check")
+    _git(repo, "commit", "-q", "-m", "checker")
+    pushed_sha = _git(repo, "rev-parse", "HEAD")
+    real_run = pre_push.subprocess.run
+
+    def expiring_run(*args, **kwargs):
+        if "--commit" in args[0]:
+            raise subprocess.TimeoutExpired(args[0], kwargs["timeout"])
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr(pre_push.subprocess, "run", expiring_run)
+    try:
+        rc = pre_push._judge_commit_snapshot(repo, pushed_sha)
+    except subprocess.TimeoutExpired:
+        rc = None
+    assert rc == 124
+
+
 def test_from_stdin_checks_actual_push_range_using_remote_sha(tmp_path):
     repo = _init_repo(tmp_path)
     (repo / "scripts/check").write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n", encoding="utf-8")

@@ -41,7 +41,7 @@ from scripts.check_detached_spawns import (
 )
 from scripts.ci.check_dockerfile_downloads import matches_dockerfile
 from scripts.code_health import gitio
-from scripts.code_health.guard_runner import SCOPED_PY_GUARD_SCRIPTS
+from scripts.code_health.guard_runner import DEFAULT_TIMEOUT_S, SCOPED_PY_GUARD_SCRIPTS
 from scripts.code_health.ruff_runner import resolve_ruff
 
 _JS_EXTS = frozenset({".js", ".jsx", ".cjs", ".mjs", ".ts", ".tsx", ".cts", ".mts"})
@@ -656,18 +656,23 @@ def plan_checks(
 
 def _run_job(job: CheckJob, env: dict[str, str] | None = None) -> tuple[CheckJob, int, str, float]:
     t0 = time.monotonic()
-    proc = subprocess.run(
-        list(job.argv),
-        cwd=job.cwd,
-        env=env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        stdin=subprocess.DEVNULL,
-        timeout=300,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            list(job.argv),
+            cwd=job.cwd,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stdin=subprocess.DEVNULL,
+            timeout=DEFAULT_TIMEOUT_S,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        elapsed = time.monotonic() - t0
+        output = f"command timed out after {DEFAULT_TIMEOUT_S:g}s: {' '.join(job.argv)}"
+        return job, 124, output, elapsed
     elapsed = time.monotonic() - t0
     return job, proc.returncode, (proc.stdout + proc.stderr).strip(), elapsed
 
@@ -873,15 +878,21 @@ def _judge_commit_snapshot(
         else:
             run_env = {k: v for k, v in os.environ.items() if k not in ("GIT_INDEX_FILE", "GIT_WORK_TREE")}
             run_env["GIT_DIR"] = git_dir
-            proc = subprocess.run(
-                check_argv,
-                cwd=tree_dir,
-                env=run_env,
-                stdin=subprocess.DEVNULL,
-                timeout=900,
-                check=False,
-            )
-            check_rc = proc.returncode
+            snapshot_timeout = DEFAULT_TIMEOUT_S + 300
+            try:
+                proc = subprocess.run(
+                    check_argv,
+                    cwd=tree_dir,
+                    env=run_env,
+                    stdin=subprocess.DEVNULL,
+                    timeout=snapshot_timeout,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                print(f"pre-push: checker timed out after {snapshot_timeout:g}s", file=sys.stderr)
+                check_rc = 124
+            else:
+                check_rc = proc.returncode
         js_rc = _run_snapshot_js_lane(repo, tree_dir, git_dir, index_file, effective_base, changed, dry_run=dry_run)
         return check_rc if check_rc != 0 else js_rc
 

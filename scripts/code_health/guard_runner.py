@@ -23,6 +23,9 @@ from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
 
+# 3,600 s exceeds the 2,087 s roll-forward measurement by 1,513 s.
+DEFAULT_TIMEOUT_S = 3600.0
+
 _IMPORT_LOCK = threading.Lock()
 _LOADED_MODULES: dict[tuple[Path, str], ModuleType] = {}
 
@@ -267,7 +270,9 @@ _COST_RANK = {name: i for i, name in enumerate(_COST_ORDER)}
 
 _FORK_ROOT: Path | None = None
 _FORK_INDEX: RepoIndex | None = None
-_GUARD_TIMEOUT_S = 900.0
+# Each fork inherits a large AST cache; small worker scopes OOM with CPU-count-sized pools.
+_MAX_PARALLEL_GUARDS = 2
+_GUARD_TIMEOUT_S = DEFAULT_TIMEOUT_S
 
 
 def _invoke_guard(name: str, root: Path, index: RepoIndex) -> tuple[int, str]:
@@ -283,11 +288,13 @@ def _invoke_guard(name: str, root: Path, index: RepoIndex) -> tuple[int, str]:
         return 1, traceback.format_exc().strip()
 
 
-def _invoke_guard_bounded(name: str, root: Path, index: RepoIndex, deadline: float) -> tuple[int, str]:
+def _invoke_guard_bounded(
+    name: str, root: Path, index: RepoIndex, deadline: float, timeout_s: float,
+) -> tuple[int, str]:
     """Run one guard under an overall wall-clock ``deadline`` (mirrors subprocess/pool timeout)."""
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        return 1, f"guard '{name}' timed out after {_GUARD_TIMEOUT_S:g}s"
+        return 1, f"guard '{name}' timed out after {timeout_s:g}s"
     box: list[tuple[int, str]] = []
 
     def _target() -> None:
@@ -300,7 +307,7 @@ def _invoke_guard_bounded(name: str, root: Path, index: RepoIndex, deadline: flo
         return _invoke_guard(name, root, index)
     worker.join(timeout=remaining)
     if worker.is_alive() or not box:
-        return 1, f"guard '{name}' timed out after {_GUARD_TIMEOUT_S:g}s"
+        return 1, f"guard '{name}' timed out after {timeout_s:g}s"
     return box[0]
 
 
@@ -334,8 +341,10 @@ def run_guards(
     root: Path,
     *,
     on_started: Callable[[], None] | None = None,
+    timeout_s: float | None = None,
 ) -> dict[str, tuple[int, str]]:
     """Run ``names`` (all in ``IN_PROCESS_GUARDS``) with a shared index, across CPUs when safe."""
+    budget = _GUARD_TIMEOUT_S if timeout_s is None else timeout_s
     root = root.resolve()
     ordered = sorted(names, key=lambda n: _COST_RANK.get(n, len(_COST_ORDER)))
     index = RepoIndex(root)
@@ -355,24 +364,30 @@ def run_guards(
                 index = RepoIndex(root)
             global _FORK_ROOT, _FORK_INDEX
             _FORK_ROOT, _FORK_INDEX = root, index
-            workers = min(len(ordered), _available_cpus())
+            workers = min(len(ordered), _available_cpus(), _MAX_PARALLEL_GUARDS)
             ctx = multiprocessing.get_context("fork")
             try:
                 with ctx.Pool(processes=workers) as pool:
                     async_res = pool.map_async(_fork_worker, ordered, chunksize=1)
                     if on_started is not None:
                         on_started()
-                    pairs = async_res.get(timeout=_GUARD_TIMEOUT_S)
+                    try:
+                        pairs = async_res.get(timeout=budget)
+                    except multiprocessing.TimeoutError:
+                        return {
+                            name: (1, f"guard '{name}' timed out after {budget:g}s")
+                            for name in names
+                        }
             finally:
                 _FORK_ROOT, _FORK_INDEX = None, None
             by_name = dict(pairs)
             return {name: by_name[name] for name in names}
         if on_started is not None:
             on_started()
-        deadline = time.monotonic() + _GUARD_TIMEOUT_S
+        deadline = time.monotonic() + budget
         out: dict[str, tuple[int, str]] = {}
         for name in ordered:
-            out[name] = _invoke_guard_bounded(name, root, index, deadline)
+            out[name] = _invoke_guard_bounded(name, root, index, deadline, budget)
         return {name: out[name] for name in names}
     finally:
         if gc_was_enabled:
