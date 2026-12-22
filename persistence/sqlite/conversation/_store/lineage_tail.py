@@ -37,6 +37,7 @@ from __future__ import annotations
 import json
 from typing import Any, Optional
 
+from persistence.conversation.messages import TranscriptCursor
 from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite.conversation._store.identity import _uid_list
 from persistence.sqlite.conversation._store.sql_common import _in_one_read, _placeholders
@@ -119,6 +120,25 @@ def _latest_page_slice(rows: list[Any], *, limit: int, offset: int) -> tuple[lis
     return rows[start:end], start > 0
 
 
+def _cursor_page_slice(
+    rows: list[Any], first_ids: dict[int, int], *, limit: Optional[int], before_cursor: TranscriptCursor,
+) -> Optional[tuple[list[Any], bool]]:
+    """Slice immediately before a cursor when its durable row is in this stable suffix.
+
+    A missing durable row is deliberately not guessed from ``position``: compaction may have removed the
+    row and changed the whole-lineage boundary.  The caller then tries a larger suffix or the whole read.
+    """
+    durable_target = int(before_cursor.durable_id)
+    exact = next(
+        (idx for idx, row in enumerate(rows) if first_ids.get(row["id"], row["id"]) == durable_target),
+        None,
+    )
+    if exact is None:
+        return None
+    start = 0 if limit is None else max(0, exact - limit)
+    return rows[start:exact], start > 0
+
+
 def read_lineage_tail_page(
     holder: StoreHolder,
     session_ids: list[str],
@@ -128,10 +148,16 @@ def read_lineage_tail_page(
     limit: Optional[int],
     offset: int,
     latest: bool,
+    first_ids: Optional[dict[int, int]] = None,
+    sort_positions: Optional[dict[int, int]] = None,
+    before_cursor: Optional[TranscriptCursor] = None,
 ) -> Optional[list[Any]]:
     """The newest page (``limit`` rows, skipping the newest ``offset``) read from the newest segments
     (module docstring), or None when only the whole-lineage read can answer it (an oldest-first or
-    unbounded read, a page reaching the root, a legacy timestamp)."""
+    unbounded read, a page reaching the root, a legacy timestamp).  When supplied, *first_ids* and
+    *sort_positions* receive the successful suffix's dedupe metadata for transcript cursor construction.
+    *before_cursor* uses the same durable-row boundary as the whole-lineage cursor slice.
+    """
     if not latest or limit is None or limit < 0 or offset < 0:
         return None
     from persistence.sqlite.conversation._store import messages as _messages  # late: get_messages calls here
@@ -142,14 +168,30 @@ def read_lineage_tail_page(
         if snapshot is None:
             return None
         rows, prefix_max, shared, shared_uids = snapshot
-        sort_positions: dict[int, int] = {}
+        tail_first_ids: dict[int, int] = {}
+        tail_sort_positions: dict[int, int] = {}
         members: dict = {}
-        deduped = _messages._dedupe_display_generations(holder, rows, drop_removed=display,
-                                                        sort_positions=sort_positions, members=members)
+        deduped = _messages._dedupe_display_generations(
+            holder, rows, drop_removed=display, first_ids=tail_first_ids,
+            sort_positions=tail_sort_positions, members=members,
+        )
         reach = _reach(rows, prefix_max, shared, shared_uids, members)
-        tail = [row for row in deduped if sort_positions[row["id"]] > reach]
-        selected, has_more = _latest_page_slice(tail, limit=limit, offset=offset)
+        tail = [row for row in deduped if tail_sort_positions[row["id"]] > reach]
+        if before_cursor is None:
+            selected, has_more = _latest_page_slice(tail, limit=limit, offset=offset)
+        else:
+            cursor_page = _cursor_page_slice(
+                tail, tail_first_ids, limit=limit, before_cursor=before_cursor,
+            )
+            if cursor_page is None:
+                take *= 2
+                continue
+            selected, has_more = cursor_page
         if has_more:
+            if first_ids is not None:
+                first_ids.update(tail_first_ids)
+            if sort_positions is not None:
+                sort_positions.update(tail_sort_positions)
             return selected
         take *= 2
     return None

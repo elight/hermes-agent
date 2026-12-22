@@ -16,6 +16,7 @@ from contextlib import contextmanager
 import pytest
 
 from persistence.sqlite._holder import StoreHolder
+from persistence.conversation.messages import TranscriptView
 from persistence.sqlite.conversation._store import lineage_tail
 from persistence.sqlite.conversation._store.compression import publish_compression_child
 from persistence.sqlite.conversation._store.messages import (
@@ -24,6 +25,7 @@ from persistence.sqlite.conversation._store.messages import (
     get_messages,
 )
 from persistence.sqlite.conversation._store.sessions import create_session
+from persistence.sqlite.conversation._store.transcript_paging import get_messages_page
 
 SEGMENTS = 6
 TIP_ROWS = 40
@@ -110,6 +112,112 @@ def test_latest_page_does_not_run_the_whole_lineage_read(lineage):
     whole = _vm_steps(db, lambda: _whole(db, tip))
     # The earlier segments are probed for shared timestamps and uids only, never read and deduped.
     assert _vm_steps(db, latest_page) < 0.5 * whole
+
+
+def test_canonical_latest_page_does_not_run_the_whole_lineage_read(lineage):
+    db, tip = lineage
+
+    def canonical_page():
+        rows, _has_more, _next_cursor = get_messages_page(
+            db, tip, view=TranscriptView.DISPLAY, limit=PAGE, latest=True,
+            include_ancestors=True, with_pagination=False,
+        )
+        assert len(rows) == PAGE
+
+    def canonical_whole():
+        get_messages_page(
+            db, tip, view=TranscriptView.DISPLAY, include_ancestors=True, with_pagination=False,
+        )
+
+    whole = _vm_steps(db, canonical_whole)
+    assert _vm_steps(db, canonical_page) < 0.5 * whole
+
+
+def test_canonical_latest_page_preserves_whole_lineage_cursor(lineage, monkeypatch):
+    db, tip = lineage
+
+    def read_page():
+        return get_messages_page(
+            db, tip, view=TranscriptView.DISPLAY, limit=PAGE, latest=True,
+            include_ancestors=True, with_pagination=True,
+        )
+
+    original = lineage_tail.read_lineage_tail_page
+    calls = []
+
+    def spy(*args, **kwargs):
+        calls.append(kwargs)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(lineage_tail, "read_lineage_tail_page", spy)
+    fast = read_page()
+    assert calls
+    monkeypatch.setattr(lineage_tail, "read_lineage_tail_page", lambda *_args, **_kwargs: None)
+    whole = read_page()
+    assert fast[0] == whole[0]
+    assert fast[1] == whole[1] is True
+    assert fast[2] is not None and whole[2] is not None
+    assert fast[2].encode() == whole[2].encode()
+
+
+def test_canonical_cursor_page_uses_tail_fast_path(lineage, monkeypatch):
+    db, tip = lineage
+
+    def read_page(before_cursor=None):
+        return get_messages_page(
+            db, tip, view=TranscriptView.DISPLAY, limit=PAGE, latest=True,
+            include_ancestors=True, before_cursor=before_cursor, with_pagination=True,
+        )
+
+    original = lineage_tail.read_lineage_tail_page
+    calls = []
+
+    def spy(*args, **kwargs):
+        calls.append(kwargs)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(lineage_tail, "read_lineage_tail_page", spy)
+    first = read_page()
+    assert first[2] is not None
+    calls.clear()
+    fast = read_page(first[2])
+    assert calls
+    monkeypatch.setattr(lineage_tail, "read_lineage_tail_page", lambda *_args, **_kwargs: None)
+    whole = read_page(first[2])
+    assert fast[0] == whole[0]
+    assert fast[1] == whole[1]
+    assert fast[2] is not None and whole[2] is not None
+    assert fast[2].encode() == whole[2].encode()
+
+
+def test_canonical_latest_page_keeps_tool_preview_reread(lineage, monkeypatch):
+    db, tip = lineage
+    timestamp = db._read_one("SELECT MAX(timestamp) FROM messages")[0] + 1.0
+    append_messages_batch(db, tip, [{
+        "role": "tool", "content": "Z" * 10000 + "PREVIEW_TAIL", "tool_name": "terminal",
+        "tool_call_id": "lineage-preview", "timestamp": timestamp,
+    }])
+
+    def read_page():
+        return get_messages_page(
+            db, tip, view=TranscriptView.DISPLAY, limit=PAGE, latest=True,
+            include_ancestors=True, tool_preview_chars=32, with_pagination=False,
+        )
+
+    original = lineage_tail.read_lineage_tail_page
+    calls = []
+
+    def spy(*args, **kwargs):
+        calls.append(kwargs)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(lineage_tail, "read_lineage_tail_page", spy)
+    fast = read_page()
+    assert calls
+    monkeypatch.setattr(lineage_tail, "read_lineage_tail_page", lambda *_args, **_kwargs: None)
+    whole = read_page()
+    assert fast == whole
+    assert any(row.get("content_truncated") for row in fast[0])
 
 
 def test_offset_walk_from_the_tip_is_the_whole_lineage_display(lineage):

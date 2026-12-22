@@ -114,17 +114,30 @@ def _read_lineage_page(
     tool_preview_chars: Optional[int],
     extra_whole_tool_names: frozenset[str],
 ) -> tuple[list[Any], bool, Optional[TranscriptCursor]]:
-    sql = _lineage_rows_sql("*", session_ids, active_clause)
-    fetched = _display_set(holder, sql, session_ids) if display else holder._read_all(sql, session_ids)
     first_ids: dict[int, int] = {}
     sort_positions: dict[int, int] = {}
-    deduped = _dedupe_display_generations(
-        holder, fetched, drop_removed=display, first_ids=first_ids, sort_positions=sort_positions,
-    )
-    selected, has_more = _slice_lineage_rows(
-        deduped, first_ids, sort_positions,
-        limit=limit, offset=offset, latest=latest, before_cursor=before_cursor,
-    )
+    selected: Optional[list[Any]] = None
+    has_more = False
+    if latest:
+        # The suffix reader proves offset and durable-cursor boundaries; unstable cursors fall back to
+        # the whole-lineage read below.
+        from persistence.sqlite.conversation._store import lineage_tail  # late: no import cycle
+        selected = lineage_tail.read_lineage_tail_page(
+            holder, session_ids, display=display, active_clause=active_clause,
+            limit=limit, offset=offset, latest=latest, before_cursor=before_cursor,
+            first_ids=first_ids, sort_positions=sort_positions,
+        )
+        has_more = selected is not None
+    if selected is None:
+        sql = _lineage_rows_sql("*", session_ids, active_clause)
+        fetched = _display_set(holder, sql, session_ids) if display else holder._read_all(sql, session_ids)
+        deduped = _dedupe_display_generations(
+            holder, fetched, drop_removed=display, first_ids=first_ids, sort_positions=sort_positions,
+        )
+        selected, has_more = _slice_lineage_rows(
+            deduped, first_ids, sort_positions,
+            limit=limit, offset=offset, latest=latest, before_cursor=before_cursor,
+        )
     next_cursor: Optional[TranscriptCursor] = None
     if with_pagination and latest and has_more and selected:
         oldest_id = int(selected[0]["id"])
