@@ -144,14 +144,18 @@ def test_canonical_latest_page_preserves_whole_lineage_cursor(lineage, monkeypat
 
     original = lineage_tail.read_lineage_tail_page
     calls = []
+    results = []
 
     def spy(*args, **kwargs):
         calls.append(kwargs)
-        return original(*args, **kwargs)
+        result = original(*args, **kwargs)
+        results.append(result)
+        return result
 
     monkeypatch.setattr(lineage_tail, "read_lineage_tail_page", spy)
     fast = read_page()
     assert calls
+    assert results[-1] is not None
     monkeypatch.setattr(lineage_tail, "read_lineage_tail_page", lambda *_args, **_kwargs: None)
     whole = read_page()
     assert fast[0] == whole[0]
@@ -171,17 +175,22 @@ def test_canonical_cursor_page_uses_tail_fast_path(lineage, monkeypatch):
 
     original = lineage_tail.read_lineage_tail_page
     calls = []
+    results = []
 
     def spy(*args, **kwargs):
         calls.append(kwargs)
-        return original(*args, **kwargs)
+        result = original(*args, **kwargs)
+        results.append(result)
+        return result
 
     monkeypatch.setattr(lineage_tail, "read_lineage_tail_page", spy)
     first = read_page()
     assert first[2] is not None
+    assert results[-1] is not None
     calls.clear()
     fast = read_page(first[2])
     assert calls
+    assert results[-1] is not None
     monkeypatch.setattr(lineage_tail, "read_lineage_tail_page", lambda *_args, **_kwargs: None)
     whole = read_page(first[2])
     assert fast[0] == whole[0]
@@ -206,14 +215,18 @@ def test_canonical_latest_page_keeps_tool_preview_reread(lineage, monkeypatch):
 
     original = lineage_tail.read_lineage_tail_page
     calls = []
+    results = []
 
     def spy(*args, **kwargs):
         calls.append(kwargs)
-        return original(*args, **kwargs)
+        result = original(*args, **kwargs)
+        results.append(result)
+        return result
 
     monkeypatch.setattr(lineage_tail, "read_lineage_tail_page", spy)
     fast = read_page()
     assert calls
+    assert results[-1] is not None
     monkeypatch.setattr(lineage_tail, "read_lineage_tail_page", lambda *_args, **_kwargs: None)
     whole = read_page()
     assert fast == whole
