@@ -2372,8 +2372,6 @@ def _retag_legacy_worker_sessions(workspaces_root_path: str) -> None:
         _kb._log.debug("kanban worker: legacy session retag skipped (%s)", exc)
 
 
-# Upstream's worker-argv conflict resolves into worker_argv.py; this facade keeps the
-# re-export while cron/scheduler_worker_env.py owns the shared environment finalization.
 def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -> Optional[int]:
     """Fire-and-forget worker client (``-m hermes_cli.kanban_worker_client``) for the claim.
 
