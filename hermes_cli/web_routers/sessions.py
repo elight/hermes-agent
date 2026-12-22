@@ -310,8 +310,8 @@ def get_sessions(
     profile_name = _cron_profile_home(profile)[0] if profile else None
     db_path = _session_db_path_for_profile(profile)
 
-    # Bounded-staleness response cache (8919): a repeat poll inside the TTL with a
-    # provably-unchanged store signature copies the assembled response and opens no
+    # Bounded-staleness payload cache (8919): a repeat poll inside the TTL with a
+    # provably-unchanged store signature copies the assembled payload and opens no
     # store; a settled write invalidates immediately; a racy write serves bounded-stale
     # until the crossing. Errors never reach the cache: _api_sessions_scan raises past
     # it (validation raised above before any entry existed).
@@ -325,16 +325,17 @@ def get_sessions(
     data = session_list_cache.API_SESSIONS.get_or_compute(
         key, signature,
         lambda: _api_sessions_scan(
-            db_path, request=request, profile=profile, profile_name=profile_name, limit=limit,
+            db_path, profile=profile, profile_name=profile_name, limit=limit,
             offset=offset, min_messages=min_messages, archived=archived, order=order,
             source=source, sources=sources, exclude_sources=exclude_sources,
             cwd_prefix=cwd_prefix, full=full))
     for s in data.get("sessions") or []:
         s["is_active"] = _is_active(s, time.time())
-    return data
+    # If-None-Match belongs to this request; a 304 must not enter the shared cache.
+    return _conditional_list_response(request, data)
 
 
-def _api_sessions_scan(db_path, request, *, profile, profile_name, limit, offset, min_messages,
+def _api_sessions_scan(db_path, *, profile, profile_name, limit, offset, min_messages,
                        archived, order, source, sources, exclude_sources, cwd_prefix, full):
     """The uncached read behind the cache: open the store, project rows, map failures."""
     try:
@@ -381,10 +382,8 @@ def _api_sessions_scan(db_path, request, *, profile, profile_name, limit, offset
             # ``{profile: "corrupt"}`` shape as the /api/profiles/sessions* lists.
             health = storage_health(profile_scope(home=home))
             storage = {row_profile: StorageState.CORRUPT.value} if health.storage_state() is StorageState.CORRUPT else {}
-            return _conditional_list_response(
-                request,
-                {"sessions": sessions, "total": total, "limit": limit, "offset": offset,
-                 "storage": storage})
+            return {"sessions": sessions, "total": total, "limit": limit, "offset": offset,
+                    "storage": storage}
         finally:
             store.close()
     except HTTPException:

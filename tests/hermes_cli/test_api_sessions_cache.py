@@ -139,6 +139,22 @@ def test_distinct_params_get_distinct_entries(client, home, open_counts):
     assert len(slc.API_SESSIONS._entries) == 2
 
 
+def test_conditional_response_is_not_shared_cache_payload(client, home):
+    """A request's 304 is not the payload other requests receive."""
+    _seed(home, "chat-conditional")
+    first = client.get("/api/sessions")
+    assert first.status_code == 200
+    etag = first.headers["etag"]
+
+    not_modified = client.get("/api/sessions", headers={"If-None-Match": etag})
+    assert not_modified.status_code == 304
+    assert not_modified.content == b""
+
+    later = client.get("/api/sessions")
+    assert later.status_code == 200
+    assert "chat-conditional" in _ids(later.json())
+
+
 def test_error_response_not_cached(client, home, open_counts):
     _seed(home, "chat-1")
     # Validation failures raise before any read; nothing lands in the cache.

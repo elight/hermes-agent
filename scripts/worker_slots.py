@@ -188,8 +188,17 @@ def describe_holders(pool_dir: Path, size: int) -> str:
     """One line per run holding slots, from the owner line each holder writes into its slots."""
     counts: dict[str, int] = {}
     for index in range(size):
+        path = pool_dir / f"slot-{index}"
         try:
-            owner = (pool_dir / f"slot-{index}").read_text(encoding="utf-8-sig").strip()
+            fd = _try_lock(path)
+        except OSError:
+            continue
+        if fd is not None:
+            # The kernel drops the lock when a holder exits, but its owner text remains.
+            os.close(fd)
+            continue
+        try:
+            owner = path.read_text(encoding="utf-8-sig").strip()
         except OSError:
             continue
         if owner:
