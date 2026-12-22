@@ -129,7 +129,7 @@ def test_bare_programming_error_keeps_the_traceback(logged):
 
 def test_attribute_error_on_stream_delta_keeps_the_traceback(logged):
     with pytest.raises(AttributeError) as caught:
-        None.delta  # type: ignore[attr-defined]
+        _ = None.delta  # type: ignore[attr-defined]
     try:
         raise caught.value
     except AttributeError as e:
