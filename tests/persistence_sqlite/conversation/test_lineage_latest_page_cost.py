@@ -6,9 +6,9 @@ keeping one page, so a 34-segment chat took seconds per page and a burst of open
 default executor for minutes. The latest page is now read from the newest segments only
 (``lineage_tail``), and it must still be the page the whole-lineage read cuts.
 
-Port of upstream 32ca0c45/5e0384bc's cost test, adapted to this tree: lineage pages are walked by
-offset (this fork has no transcript cursors), and the read is ``get_messages`` rather than upstream's
-``transcript_paging.get_messages_page``.
+Port of upstream 32ca0c45/5e0384bc's cost test, adapted to this tree: the legacy ``get_messages`` arm is
+walked by offset, while the canonical ``transcript_paging.get_messages_page`` arm also covers durable
+cursors and tool previews.
 """
 
 from contextlib import contextmanager
@@ -270,8 +270,21 @@ def _walk(db: StoreHolder) -> list:
         offset += 2
 
 
+def _canonical_walk(db: StoreHolder) -> list:
+    pages, cursor = [], None
+    while True:
+        rows, has_more, cursor = get_messages_page(
+            db, "child", view=TranscriptView.DISPLAY, limit=2, latest=True,
+            include_ancestors=True, before_cursor=cursor,
+        )
+        pages.append(([row["content"] for row in rows], has_more, cursor and cursor.encode()))
+        if not has_more or len(pages) > 8:  # a cursor that steps back never ends the walk
+            return pages
+
+
+@pytest.mark.parametrize("reader", ["legacy", "canonical"])
 @pytest.mark.parametrize("shape", [_carrier_on_a_parent_uid, _copies_of_a_rewound_row])
-def test_a_latest_page_walk_is_the_whole_lineage_reads_walk(tmp_path, monkeypatch, shape):
+def test_a_latest_page_walk_is_the_whole_lineage_reads_walk(tmp_path, monkeypatch, shape, reader):
     """Rows the whole-lineage dedupe links across segments by uid, or by a durable id, not by a timestamp."""
     db = StoreHolder(tmp_path / "lineage.db")
     try:
@@ -281,8 +294,9 @@ def test_a_latest_page_walk_is_the_whole_lineage_reads_walk(tmp_path, monkeypatc
                                   messages=[{"role": "assistant", "content": "child1", "timestamp": 101.0}],
                                   require_compression_lease=False)
         shape(db)
-        walked = _walk(db)
+        walk = _canonical_walk if reader == "canonical" else _walk
+        walked = walk(db)
         monkeypatch.setattr(lineage_tail, "read_lineage_tail_page", lambda *_args, **_kwargs: None)
-        assert walked == _walk(db)
+        assert walked == walk(db)
     finally:
         db.close()

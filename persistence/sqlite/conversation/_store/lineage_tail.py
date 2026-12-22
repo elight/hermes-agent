@@ -19,18 +19,17 @@ of its uids.
 message whose first row is past the reach has the same rows, copy, position and durable id in the suffix
 dedupe and in the whole-lineage one, and so does the order of all such messages. The page is kept when it
 lies entirely inside them with at least one more message before it (so the whole-lineage read would report
-more rows before it too); otherwise the next, larger suffix is read, and once that would be the whole
-lineage the caller runs the whole-lineage read.
+more rows before it too) and, for a cursor read, the cursor's durable id is past the reach (a copy's durable
+id can be an earlier removed row's, and the slicer stops at the first message holding it); otherwise the
+next, larger suffix is read, and once that would be the whole lineage the caller runs the whole-lineage read.
 
 Cost: the timestamp check and ``MAX(id)`` are index seeks; no index holds an inactive row's uid, so the
 uid check reads the earlier segments' ``message_uid`` / ``absorbed_message_uids`` columns in SQL (no
 decode, no hash), a cost that grows with the earlier segments.
 
-Port of upstream NousResearch/hermes-agent 32ca0c45 + 5e0384bc (#164919, card 8916), adapted to this
-fork's ``get_messages`` display read (upstream's cursor-paging arms live in a ``transcript_paging``
-generation this tree does not have): ``read_merged_display_page`` owns the tail arm and the verbatim
-whole-lineage fallback so ``get_messages`` keeps one seam, and the page is cut by the same slice the
-whole-lineage read uses."""
+Port of upstream NousResearch/hermes-agent 32ca0c45 + 5e0384bc (#164919, card 8916). The legacy
+``get_messages`` display read and the canonical ``transcript_paging`` cursor reader share this tail arm;
+each keeps its own whole-lineage fallback and page cursor construction."""
 
 from __future__ import annotations
 
@@ -177,6 +176,11 @@ def read_lineage_tail_page(
         )
         reach = _reach(rows, prefix_max, shared, shared_uids, members)
         tail = [row for row in deduped if tail_sort_positions[row["id"]] > reach]
+        # A durable id at or below the reach can belong to an earlier removed copy. The whole-lineage
+        # slicer stops at that first copy, which is absent from this suffix; use the larger suffix instead.
+        if before_cursor is not None and int(before_cursor.durable_id) <= reach:
+            take *= 2
+            continue
         if before_cursor is None:
             selected, has_more = _latest_page_slice(tail, limit=limit, offset=offset)
         else:
