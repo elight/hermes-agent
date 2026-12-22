@@ -488,4 +488,3 @@ def test_assemble_gives_a_commit_claim_no_windows_autoupdate_record(tmp_path: Pa
     )
     assert {row["platform"] for row in manifest["packages"]} == {"windows"}
     assert "windowsAutoUpdate" not in manifest
-
