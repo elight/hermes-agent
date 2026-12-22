@@ -168,6 +168,7 @@ def test_wake_with_open_parent_lands_todo_then_promotes(kanban_home):
         assert kb.schedule_task(conn, child, until=PAST)
         kb.recompute_ready(conn)
         assert kb.get_task(conn, child).status == "todo"
+        kb.add_comment(conn, parent, "worker", "deliverable: none")
         assert kb.complete_task(conn, parent, result="done")
         kb.recompute_ready(conn)
         assert kb.get_task(conn, child).status == "ready"

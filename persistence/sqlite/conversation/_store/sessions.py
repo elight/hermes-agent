@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- roll-forward step 4/9: additive upstream union; topic-module split takes its own card.
 """Session rows: create, end and reopen, metadata and model config, lifecycle flags, listing and counting, delete."""
 
 

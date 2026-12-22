@@ -948,6 +948,7 @@ export function LocalFilePreview({ autoReloadKey = 0, onClose, onSelectRendered,
   useEffect(() => {
     let active = true
 
+    // health: allow CC -- roll-forward step 4/9: upstream's preview loader keeps its branches together; extraction takes its own card.
     async function load() {
       if (blockedByTarget) {
         setState({ loading: false })

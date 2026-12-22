@@ -37,6 +37,9 @@ def profiles_on_disk(tmp_path, monkeypatch, _isolate_hermes_home):
     monkeypatch.setattr(profiles, "_get_default_hermes_home", lambda: default_home)
     monkeypatch.setattr(profiles, "_get_profiles_root", lambda: profiles_root)
     monkeypatch.setattr(profiles_routes, "_SIDEBAR_CACHE_TTL_SECONDS", 5.0)
+    # These legacy contracts pin synchronous invalidation; the shared-cache suites
+    # pin the bounded-stale window separately with their own scheduler.
+    monkeypatch.setattr(profiles_routes, "_SIDEBAR_BUDGET_S", 0.0)
     profiles_routes._sidebar_profile_cache_clear()
     yield {"default": default_home, "worker": worker_home, "profiles_root": profiles_root}
     profiles_routes._sidebar_profile_cache_clear()
@@ -89,6 +92,15 @@ def _rename_project(home: Path, project_id: str, new_name: str) -> None:
 
     with projects_db.connect_closing(db_path=home / "projects.db") as conn:
         projects_db.update_project(conn, project_id, name=new_name)
+    # The shared file-signature gate intentionally ignores same-tick writes. These
+    # legacy tests pin a settled write, so back-date the projects files like the
+    # shared-cache suites do instead of weakening that gate's message-storm rule.
+    import os
+    import time
+    past = time.time_ns() - 60 * 10**9
+    for path in (home / "projects.db", Path(f"{home / 'projects.db'}-wal")):
+        if path.exists():
+            os.utime(path, ns=(past, past))
 
 
 def _recent_ids(payload: dict) -> set[str]:

@@ -466,11 +466,14 @@ def _sidebar_singleflight_cache(
 
         bound = signature.bind(*args, **kwargs)
         bound.apply_defaults()
-        # Direct in-process callers retain the legacy single-flight contract; HTTP
-        # requests use the shared cache so both cache generations can coexist.
-        if bound.arguments.get("request") is not None:
+        # Direct in-process callers and the synchronous (budget-off) contract retain
+        # the legacy single-flight cache; normal HTTP polls use the shared cache.
+        if bound.arguments.get("request") is not None and _SIDEBAR_BUDGET_S > 0:
             return func(*args, **kwargs)
-        key = tuple(bound.arguments.items())
+        key = tuple(
+            (name, value) for name, value in bound.arguments.items()
+            if name != "request" or bound.arguments.get("request") is None
+        )
         current_fp = fingerprint(bound.arguments) if fingerprint is not None else None
         cached = _lookup(key, current_fp)
         if cached is not miss:
@@ -491,7 +494,7 @@ def _sidebar_singleflight_cache(
                 return result
             try:
                 snapshot = copy.deepcopy(result)
-            except Exception:
+            except Exception:  # health: allow BLE001 -- deepcopy is a best-effort cache boundary; the uncached result is returned
                 _log.exception("sidebar response could not be cached")
                 return result
             with cache_lock:
@@ -1317,7 +1320,11 @@ def _profile_tree_slice(name: str, home, preview_limit: int, session_limit: int,
         from hermes_cli import projects_db as pdb
         with _hermes_home_scope(home):
             projects_sig = session_list_cache.file_signature(pdb.projects_db_path())
-        return (_sidebar_profile_structural_fingerprint(name, home), _profile_gate_sig(home), projects_sig)
+            projects_fp = (
+                _sidebar_db_fingerprint(pdb.projects_db_path())
+                if _SIDEBAR_BUDGET_S <= 0 else None
+            )
+        return (_sidebar_profile_structural_fingerprint(name, home), _profile_gate_sig(home), projects_sig, projects_fp)
 
     return session_list_cache.PROJECTS_TREE.get_or_compute(
         (str(home), preview_limit, session_limit), _signature(), _build,

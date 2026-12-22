@@ -325,7 +325,7 @@ def get_sessions(
     data = session_list_cache.API_SESSIONS.get_or_compute(
         key, signature,
         lambda: _api_sessions_scan(
-            db_path, profile=profile, profile_name=profile_name, limit=limit,
+            db_path, request=request, profile=profile, profile_name=profile_name, limit=limit,
             offset=offset, min_messages=min_messages, archived=archived, order=order,
             source=source, sources=sources, exclude_sources=exclude_sources,
             cwd_prefix=cwd_prefix, full=full))
@@ -334,7 +334,7 @@ def get_sessions(
     return data
 
 
-def _api_sessions_scan(db_path, *, profile, profile_name, limit, offset, min_messages,
+def _api_sessions_scan(db_path, request, *, profile, profile_name, limit, offset, min_messages,
                        archived, order, source, sources, exclude_sources, cwd_prefix, full):
     """The uncached read behind the cache: open the store, project rows, map failures."""
     try:
