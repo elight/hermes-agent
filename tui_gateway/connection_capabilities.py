@@ -37,7 +37,14 @@ def apply_client_capabilities(transport, params: dict) -> dict:
         from gateway.session_client import client_problem, normalized_client
         if problem := client_problem(params["client"]):
             raise ClientCapabilitiesRefused(problem)
-        transport.client_identity = normalized_client(params["client"])
+        identity = normalized_client(params["client"])
+        note_identity = getattr(transport, "note_client_identity", None)
+        if callable(note_identity):
+            # WSTransport owns the attribution log as well as the stored label. Other
+            # transports only need the upstream assignment, so keep that fallback.
+            note_identity(identity)
+        else:
+            transport.client_identity = identity
     if "server_requests" in params:
         server_requests.advertise(transport, bool(params.get("server_requests")))
     if "device" in params and hasattr(transport, "auth_identity"):

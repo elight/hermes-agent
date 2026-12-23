@@ -2340,10 +2340,12 @@ updates:
   # What non-interactive updates do with local source edits in the Hermes repo.
   # Interactive terminal updates always prompt before restoring the autostash.
   #
-  #   stash   - auto-stash before pull, then auto-restore after success (default)
+  #   refuse (default) = abort before anything moves and name the edits: a dirty
+  #                      install checkout is a hot-patch that belongs in the source clone
+  #   stash   - auto-stash before pull, then auto-restore after success
   #   discard - drop the update-created stash after success; use only on managed
   #             installs where local source edits should not persist
-  non_interactive_local_changes: "stash"
+  non_interactive_local_changes: "refuse"
 
 
 # =============================================================================

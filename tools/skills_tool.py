@@ -70,6 +70,7 @@ def _walk_dir_tree_signature(
         return
     names: list[str] = []
     skill_md_stamp: tuple[int, int, int, int] | None = None
+    usage_stamp: tuple[int, int, int, int] | None = None
     for entry in entries:
         entry_name = entry.name
         if entry_name in _EXCLUDED_SKILL_DIRS:
@@ -80,11 +81,22 @@ def _walk_dir_tree_signature(
                 skill_md_stamp = (
                     skill_st.st_mtime_ns, skill_st.st_size, skill_st.st_ino, skill_st.st_ctime_ns,
                 )
+            elif entry_name == ".usage.json":
+                usage_st = entry.stat()
+                usage_stamp = (
+                    usage_st.st_mtime_ns, usage_st.st_size, usage_st.st_ino, usage_st.st_ctime_ns,
+                )
             elif entry.is_dir():
                 names.append(entry_name)
     is_skill = skill_md_stamp is not None
     names.sort()
-    sig.append((rel, skill_md_stamp, tuple(names)))
+    signature_entry = (rel, skill_md_stamp, tuple(names))
+    if usage_stamp is not None:
+        # The usage sidecar is catalog content even though it is not a SKILL.md. Keep the
+        # original three-item shape when it is absent, and add its stamp when present so
+        # creation, atomic replacement and deletion all invalidate the catalog signature.
+        signature_entry += (usage_stamp,)
+    sig.append(signature_entry)
     if depth <= 0:
         return
     next_ancestors = ancestors | {inode}

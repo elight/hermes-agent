@@ -75,7 +75,11 @@ def _stub_turn(runner, monkeypatch, ctx, result):
     disp = SimpleNamespace(needs_progress_queue=False, log_mode_enabled=False, _native_slack_task_cards=False)
     runner._get_proxy_url = lambda: None
     runner._run_agent_display_settings = lambda source: disp
-    runner._run_agent_build_turn_context = MagicMock(return_value=(ctx, SimpleNamespace(run_sync=lambda: None), None))
+    turn_runner = SimpleNamespace(
+        run_sync=lambda: None,
+        start_turn_liveness_notices=lambda *args: (None, None),
+    )
+    runner._run_agent_build_turn_context = MagicMock(return_value=(ctx, turn_runner, None))
     runner._run_agent_bind_turn_wiring = MagicMock()
     runner._run_agent_start_streaming_tts = MagicMock()
     for name in ("stream_consumer_task", "track_agent", "monitor_for_interrupt", "notify_long_running"):
