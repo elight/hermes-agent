@@ -108,6 +108,11 @@ entries:
     intent: spawnability/parked-profile gates live behind one dispatch choke point
     area: kanban-dispatch
     date: 2026-12-06
+  - path: hermes_cli/kanban_db_dispatch/hermes_argv.py
+    card: t_52020f03
+    intent: the dispatcher's hermes-CLI argv resolution lives behind one seam ($HERMES_BIN, then sys.executable -m hermes_cli.main, then PATH only when not importable)
+    area: kanban-dispatch
+    date: 2026-12-20
   - path: hermes_cli/kanban_db_dispatch/suppression.py
     card: t_7dcb7881
     intent: spawns deferred while the assignee profile is parked (no doomed worker burns)

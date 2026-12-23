@@ -528,6 +528,11 @@ def test_collect_fleet_versions_falls_back_to_state_file(tmp_path: Path, monkeyp
                 "pid": os.getpid(),  # a live pid so _pid_exists passes
                 "code_sha": "OLDSHA",
                 "kind": "hermes-gateway",
+                # A real gateway records the source it runs. Give this in-process
+                # fake the same evidence instead of trusting its venv's location.
+                "argv": [
+                    str(Path(__file__).resolve().parents[2] / "hermes_cli" / "main.py")
+                ],
             }
         )
     )
