@@ -8,7 +8,8 @@ the scheduler every 60 seconds; a file lock prevents duplicate execution across 
 # unless ``_launch_external_cron_worker`` marked this process. See cron/worker_bootstrap.py.
 # This call stays EAGER and FIRST: #122222/#122290 — the first dependency import must already
 # run under the leased generation. Everything below it is deferred.
-from cron.worker_bootstrap import worker_bootstrap as _boot_external_worker
+import os
+from cron.worker_bootstrap import WORKER_MARKER, worker_bootstrap as _boot_external_worker
 
 _boot_external_worker()
 
@@ -17,6 +18,10 @@ _boot_external_worker()
 # worker paid that import on every fire before reading its payload (t_3adfb2f2). The names and
 # their types are unchanged; only their import time moves to first use.
 import importlib as _importlib
+
+# Marked workers retain upstream's eager jobs import; unmarked importers keep the lazy path.
+if os.environ.get(WORKER_MARKER):
+    _importlib.import_module("cron.jobs")
 from pathlib import Path
 from typing import Callable
 
