@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import signal
 import subprocess
 import threading
@@ -59,7 +60,7 @@ def _move_origin_branches(repo: Path, head: str, prefix: str, count: int = 20) -
         _git(repo, "commit", "--allow-empty", "-q", "-m", f"{prefix}-{index}")
         branch = f"{prefix}-{index}"
         _git(repo, "push", "-q", "origin", f"HEAD:refs/heads/{branch}")
-        _git(repo, "update-ref", "-d", f"refs/remotes/origin/{branch}")
+        _git(repo, "update-ref", f"refs/remotes/origin/{branch}", head)
     _git(repo, "reset", "--hard", "-q", head)
 
 
@@ -80,16 +81,28 @@ def _lock_sha(worktree: Path) -> str:
     return hashlib.sha256((worktree / "uv.lock").read_bytes()).hexdigest()
 
 
-def _fake_python(path: Path) -> None:
+def _fake_python(path: Path, *, import_rc: int = 0) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    path.write_text(
+        "#!/bin/sh\n"
+        "case \"${2:-}\" in\n"
+        f"  *hermes_cli*) exit {import_rc} ;;\n"
+        "esac\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
     path.chmod(0o755)
 
 
-def _fake_uv(path: Path) -> None:
+def _fake_uv(path: Path, *, check_rc: int = 0) -> None:
     path.write_text(
         "#!/bin/sh\n"
-        "printf '%s\\n' \"$*\" >> \"$UV_LOG\"\n"
+        "printf '%s\\n' \"$*\" >> \"${UV_LOG:-/dev/null}\"\n"
+        "if [ \"$1\" = sync ]; then\n"
+        "  case \" $* \" in\n"
+        f"    *\" --check \"*) exit {check_rc} ;;\n"
+        "  esac\n"
+        "fi\n"
         "if [ \"$1\" = venv ]; then\n"
         "  for target do :; done\n"
         "  mkdir -p \"$target/bin\"\n"
@@ -100,6 +113,29 @@ def _fake_uv(path: Path) -> None:
         encoding="utf-8",
     )
     path.chmod(0o755)
+
+
+def _fake_console(path: Path, *, rc: int = 0) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"#!/bin/sh\nexit {rc}\n", encoding="utf-8")
+    path.chmod(0o755)
+
+
+def _shared_venv_case(
+    tmp_path: Path, *, check_rc: int = 0, import_rc: int = 0, console_rc: int = 0, marked: bool = True,
+):
+    repo, _, head = _make_repo(tmp_path)
+    fake_uv = tmp_path / "fake-uv"
+    _fake_uv(fake_uv, check_rc=check_rc)
+    host = _local_host(repo, tmp_path / "runs", str(fake_uv))
+    worktree = Path(suite.create_worktree(host, head, "shared-validation"))
+    shared = repo / ".venv"
+    _fake_python(shared / "bin" / "python", import_rc=import_rc)
+    _fake_console(shared / "bin" / "pytest", rc=console_rc)
+    lock_sha = _lock_sha(worktree)
+    if marked:
+        (shared / suite.LOCK_MARKER).write_text(lock_sha + "\n", encoding="utf-8")
+    return repo, host, worktree, shared, lock_sha
 
 
 def test_dirty_caller_is_refused_before_a_run(tmp_path):
@@ -193,6 +229,40 @@ def test_cleanup_stops_unit_before_removing_worktree():
     assert "local-cleanup.meta" not in script
 
 
+def test_remote_exit_trap_removes_worktree_without_local_cleanup(tmp_path, monkeypatch):
+    repo, _, head = _make_repo(tmp_path)
+    host = _local_host(repo, tmp_path / "runs")
+    unit = "remote-trap-" + str(os.getpid())
+    worktree = Path(suite.create_worktree(host, head, unit))
+    (worktree / "scripts" / "run_tests.sh").chmod(0o755)
+    remote_log, remote_rc, remote_script = suite.remote_paths(unit)
+
+    def execute_without_systemd(self, remote, log=None):
+        parts = shlex.split(remote)
+        script = parts[parts.index("/bin/bash") + 1]
+        completed = subprocess.run(
+            ["bash", script], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, check=False,
+        )
+        if log is not None:
+            log.write(completed.stdout)
+        return completed.returncode
+
+    monkeypatch.setattr(suite.HostSpec, "execute", execute_without_systemd)
+    try:
+        rc = suite.run_suite(
+            host, str(worktree), str(repo / ".venv"), head, unit, 1, "100%", "1G", [], [],
+        )
+        assert rc == 0
+        assert not worktree.exists()
+        assert str(worktree) not in _git(repo, "worktree", "list", "--porcelain")
+        assert "remote_cleanup" in Path(remote_log).read_text(encoding="utf-8")
+    finally:
+        suite.cleanup_worktree(host, str(worktree))
+        for path in (remote_log, remote_rc, remote_script):
+            Path(path).unlink(missing_ok=True)
+
+
 def test_main_turns_fetch_timeout_into_refusal(tmp_path, monkeypatch, capsys):
     repo, _, _ = _make_repo(tmp_path)
     monkeypatch.setenv("HERMES_SUITE_REPO", str(repo))
@@ -255,38 +325,82 @@ def test_each_worktree_is_created_at_the_requested_head_and_removed(tmp_path):
 def test_concurrent_worktree_creation_survives_origin_ref_updates(tmp_path):
     repo, _, head = _make_repo(tmp_path)
     host = _local_host(repo, tmp_path / "runs")
-    _move_origin_branches(repo, head, "race-branches")
-    barrier = threading.Barrier(4)
+    failures = []
 
-    def create(index: int):
-        barrier.wait()
+    for trial in range(10):
+        _move_origin_branches(repo, head, f"race-{trial}-", count=3)
+        barrier = threading.Barrier(2)
+
+        def create(index: int):
+            barrier.wait()
+            try:
+                return suite.create_worktree(host, head, f"race-unit-{trial}-{index}")
+            except suite.SuiteError as error:
+                return error
+
         try:
-            return suite.create_worktree(host, head, f"race-unit-{index}")
-        except suite.SuiteError as error:
-            return error
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(create, range(2)))
+            failures.extend(
+                f"trial {trial}: {result}" for result in results
+                if isinstance(result, suite.SuiteError)
+            )
+        finally:
+            for index in range(2):
+                suite.cleanup_worktree(host, str(tmp_path / "runs" / f"race-unit-{trial}-{index}"))
 
-    try:
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            results = list(pool.map(create, range(4)))
-        errors = [result for result in results if isinstance(result, suite.SuiteError)]
-        assert not errors, errors
-    finally:
-        for index in range(4):
-            suite.cleanup_worktree(host, str(tmp_path / "runs" / f"race-unit-{index}"))
+    assert not failures, f"{len(failures)} concurrent creations failed: {failures}"
 
 
 def test_shared_venv_is_used_only_when_its_lock_marker_matches(tmp_path):
-    repo, _, head = _make_repo(tmp_path)
-    host = _local_host(repo, tmp_path / "runs")
-    worktree = Path(suite.create_worktree(host, head, "shared-unit"))
-    shared = repo / ".venv"
-    _fake_python(shared / "bin" / "python")
-    lock_sha = _lock_sha(worktree)
-    (shared / ".hermes-suite-uv-lock.sha256").write_text(lock_sha + "\n", encoding="utf-8")
+    _, host, worktree, shared, lock_sha = _shared_venv_case(tmp_path)
     try:
         result = suite.ensure_venv(host, str(worktree), lock_sha)
         assert result["venv"] == str(shared)
         assert result["kind"] == "shared"
+    finally:
+        suite.cleanup_worktree(host, str(worktree))
+
+
+def test_shared_venv_with_dead_console_script_builds_a_cache_venv(tmp_path):
+    _, host, worktree, shared, lock_sha = _shared_venv_case(tmp_path, console_rc=127)
+    try:
+        result = suite.ensure_venv(host, str(worktree), lock_sha)
+        assert result["venv"] != str(shared)
+        assert result["kind"] == "cache-built"
+    finally:
+        suite.cleanup_worktree(host, str(worktree))
+
+
+def test_shared_venv_with_outdated_environment_builds_a_cache_venv(tmp_path):
+    _, host, worktree, shared, lock_sha = _shared_venv_case(tmp_path, check_rc=1)
+    try:
+        result = suite.ensure_venv(host, str(worktree), lock_sha)
+        assert result["venv"] != str(shared)
+        assert result["kind"] == "cache-built"
+    finally:
+        suite.cleanup_worktree(host, str(worktree))
+
+
+def test_shared_venv_with_project_import_outside_worktree_builds_a_cache_venv(tmp_path):
+    _, host, worktree, shared, lock_sha = _shared_venv_case(tmp_path, import_rc=1)
+    try:
+        result = suite.ensure_venv(host, str(worktree), lock_sha)
+        assert result["venv"] != str(shared)
+        assert result["kind"] == "cache-built"
+    finally:
+        suite.cleanup_worktree(host, str(worktree))
+
+
+def test_unmarked_shared_venv_with_dead_console_script_is_not_adopted(tmp_path):
+    _, host, worktree, shared, lock_sha = _shared_venv_case(
+        tmp_path, console_rc=127, marked=False,
+    )
+    try:
+        result = suite.ensure_venv(host, str(worktree), lock_sha)
+        assert result["venv"] != str(shared)
+        assert result["kind"] == "cache-built"
+        assert not (shared / suite.LOCK_MARKER).exists()
     finally:
         suite.cleanup_worktree(host, str(worktree))
 

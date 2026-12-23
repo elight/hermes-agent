@@ -280,22 +280,32 @@ shared="$base_dir/.venv"
 cache="$base_dir/.venvs"
 shared_marker="$shared/{LOCK_MARKER}"
 shared_python="$shared/bin/python"
+shared_venv_valid() {{
+  [ -x "$shared_python" ] || return 1
+  (
+    cd "$worktree" || exit 1
+    VIRTUAL_ENV="$shared" PATH="$shared/bin:$PATH" "$uv" sync --frozen --check --group dev --group test --extra acp --no-install-project --active >/dev/null 2>&1 || exit 1
+    "$shared/bin/pytest" --version >/dev/null 2>&1 || exit 1
+    "$shared_python" -c 'import pathlib, pytest, acp, hermes_cli; root = pathlib.Path.cwd().resolve(); module = pathlib.Path(hermes_cli.__file__).resolve(); raise SystemExit(0 if module.is_relative_to(root) else 1)' >/dev/null 2>&1
+  )
+}}
 shared_lock=
 if [ -f "$shared_marker" ]; then
   shared_lock="$(cat "$shared_marker")"
 fi
+if [ "$shared_lock" = "$lock_sha" ] && shared_venv_valid; then
+  printf 'SUITE_VENV=%s\\nSUITE_VENV_KIND=shared\\nSUITE_LOCK_SHA256=%s\\nSUITE_UV_BIN=%s\\n' "$shared" "$lock_sha" "$uv"
+  exit 0
+fi
 if [ -z "$shared_lock" ] && [ -x "$shared_python" ]; then
   if git -C "$base_dir" diff --quiet && git -C "$base_dir" diff --cached --quiet; then
     base_lock="$(sha256sum "$base_dir/uv.lock" | awk '{{print $1}}')"
-    if [ "$base_lock" = "$lock_sha" ]; then
+    if [ "$base_lock" = "$lock_sha" ] && shared_venv_valid; then
       printf '%s\\n' "$lock_sha" > "$shared_marker"
-      shared_lock="$lock_sha"
+      printf 'SUITE_VENV=%s\\nSUITE_VENV_KIND=shared\\nSUITE_LOCK_SHA256=%s\\nSUITE_UV_BIN=%s\\n' "$shared" "$lock_sha" "$uv"
+      exit 0
     fi
   fi
-fi
-if [ "$shared_lock" = "$lock_sha" ] && [ -x "$shared_python" ] && "$shared_python" -c 'import pytest, acp' >/dev/null 2>&1; then
-  printf 'SUITE_VENV=%s\\nSUITE_VENV_KIND=shared\\nSUITE_LOCK_SHA256=%s\\nSUITE_UV_BIN=%s\\n' "$shared" "$lock_sha" "$uv"
-  exit 0
 fi
 mkdir -p "$cache/.locks"
 exec 9>"$cache/.locks/$lock_sha.lock"
@@ -398,6 +408,23 @@ def run_suite(
     if rc:
         raise SuiteError(f"could not write the remote log header: {output.strip()}")
     service_script = f"""set +e
+cleanup() {{
+  saved=$?
+  trap - EXIT
+  cd {shlex.quote(host.base_dir)} || exit "$saved"
+  remove_rc=0
+  prune_rc=0
+  if [ -e {shlex.quote(worktree)} ]; then
+    git worktree remove --force {shlex.quote(worktree)} >/dev/null 2>&1
+    remove_rc=$?
+  fi
+  git worktree prune >/dev/null 2>&1
+  prune_rc=$?
+  if [ -e {shlex.quote(worktree)} ]; then removed=0; else removed=1; fi
+  printf 'remote_cleanup remove_rc=%s prune_rc=%s removed=%s\\n' "$remove_rc" "$prune_rc" "$removed" >> {shlex.quote(remote_log)}
+  exit "$saved"
+}}
+trap cleanup EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
 cd {shlex.quote(worktree)} || exit 2
