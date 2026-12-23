@@ -11,12 +11,15 @@ which gateway each profile home runs (``get_running_pid``), so no process is spa
 from __future__ import annotations
 
 import time
+from pathlib import Path
 
 import pytest
 
 from gateway import status
 from hermes_cli import gateway_windows, update_cmd_windows
 from hermes_cli.update_cmd_windows import _READY_CONFIRM_S, _verify_relaunched_gateways_alive
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 @pytest.fixture
@@ -68,7 +71,9 @@ def test_one_gateway_never_retires_two_unmapped_debts(running, monkeypatch, tmp_
     entry = tmp_path / "bin" / "hermes"
     entry.parent.mkdir()
     entry.write_text("import time\ntime.sleep(60)\n", encoding="utf-8")
-    argv = [sys.executable, str(entry), "gateway", "run"]
+    # Name the checkout under test in argv as a real gateway's source path
+    # would; the sleeping script itself does not import Hermes.
+    argv = [sys.executable, str(entry), str(_REPO_ROOT), "gateway", "run"]
     # Pre-home entries (an older updater's token): argv is all that identifies them.
     debts = [{"pid": 40011, "argv": argv}, {"pid": 40012, "argv": argv}]
     child = subprocess.Popen(argv, env=dict(os.environ))
