@@ -8,8 +8,11 @@ import signal
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import pytest
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 @pytest.fixture
@@ -71,7 +74,8 @@ def test_update_signals_proven_stale_gateway_survivor(cron_home, tmp_path):
 
     marker = tmp_path / "got_sigusr1"
     child = subprocess.Popen(
-        [sys.executable, "-c",
+        [sys.executable, "-I", "-c",
+         f"import sys; sys.path.insert(0, {str(_REPO_ROOT)!r})\n"
          "import signal, sys, time\n"
          f"signal.signal(signal.SIGUSR1, lambda *_: (open({str(marker)!r}, 'w').write('x'), sys.exit(75)))\n"
          "print('ready', flush=True)\n"

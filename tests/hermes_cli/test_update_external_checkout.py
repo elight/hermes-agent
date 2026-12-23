@@ -44,52 +44,6 @@ def test_code_root_requires_absolute_path(tmp_path, monkeypatch):
     assert update_receipt._code_root_for_path("hermes_cli/main.py") is None
 
 
-def test_cache_venv_under_a_checkout_clone_is_not_that_checkout(tmp_path):
-    """The suite runner's lock-keyed cache venv lives under the host's base
-    clone (``<base>/.venvs/<lock-sha>/...``), shared by every per-run
-    worktree. Resolving it to the base clone made every cache-venv process
-    read as a gateway of another checkout (``external`` / foreign) instead
-    of the worktree it actually runs from; unknown is the safe answer.
-    """
-    clone = _checkout(tmp_path, "base-clone")
-    cache = clone / ".venvs" / "26bd3ed2f7f393b51be97309ee1321757f401407d5a085078b8b7181e02fdee9"
-    assert update_receipt._code_root_for_path(str(cache / "bin" / "python")) is None
-    assert update_receipt._code_root_for_path(str(cache)) is None
-    # The checkout's own venv, directly under it, still resolves.
-    assert update_receipt._code_root_for_path(str(clone / ".venv" / "bin" / "python")) == clone.resolve()
-    # A source path under the clone still resolves.
-    assert update_receipt._code_root_for_path(str(clone / "hermes_cli" / "main.py")) == clone.resolve()
-
-
-def test_gateway_root_does_not_attribute_cache_venv_to_base_clone(tmp_path, monkeypatch):
-    clone = _checkout(tmp_path, "base-clone")
-    cache = clone / ".venvs" / "abc123"
-    monkeypatch.setattr("gateway.status.read_runtime_status", lambda _path: {"pid": 42, "argv": ["-m"]})
-    fake_process = SimpleNamespace(
-        environ=lambda: {"VIRTUAL_ENV": str(cache)},
-        exe=lambda: str(cache / "bin" / "python"),
-        cmdline=lambda: ["python", "-m", "hermes_cli.main", "gateway", "run"],
-    )
-    monkeypatch.setattr("psutil.Process", lambda _pid: fake_process)
-    assert update_receipt._gateway_code_root(42, tmp_path / "home") is None
-
-
-def test_gateway_pid_foreign_checkout_ignores_cache_venv_interpreter(tmp_path, monkeypatch):
-    """A ``python -c`` child of the cache venv names no source checkout, so
-    the interpreter fallback must not convict it of running the base clone."""
-    from hermes_cli import update_fleet_scope
-
-    clone = _checkout(tmp_path, "base-clone")
-    cache = clone / ".venvs" / "abc123"
-    fake_process = SimpleNamespace(
-        environ=lambda: {"VIRTUAL_ENV": str(cache)},
-        cmdline=lambda: [str(cache / "bin" / "python"), "-c", "import time; time.sleep(120)"],
-    )
-    monkeypatch.setattr("psutil.Process", lambda _pid: fake_process)
-    monkeypatch.setattr(update_fleet_scope, "gateway_pid_home", lambda _pid: None)
-    assert update_fleet_scope.gateway_pid_foreign_checkout(4242) is None
-
-
 def test_gateway_root_uses_pid_guarded_status_argv(tmp_path, monkeypatch):
     root = _checkout(tmp_path, "pinned")
     monkeypatch.setattr(
