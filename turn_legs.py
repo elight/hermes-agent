@@ -61,6 +61,7 @@ UNBOUND = "unknown"
 _MAX_SECONDS = 1800.0
 
 _labels: ContextVar[tuple[str, str, str] | None] = ContextVar("turn_leg_labels", default=None)
+_active_legs: ContextVar[frozenset[str]] = ContextVar("turn_leg_active_legs", default=frozenset())
 _bag: dict[str, float] = {}
 _bag_lock = threading.Lock()
 
@@ -118,8 +119,17 @@ def legged(name: str) -> Callable:
     def wrap(fn: Callable) -> Callable:
         @functools.wraps(fn)
         def call(*args, **kwargs):
-            with leg(name):
+            active = _active_legs.get()
+            if name in active:
+                # A module imported by the wrapped step can call the same step again while
+                # discovery is still in progress. That is one logical leg, not two observations.
                 return fn(*args, **kwargs)
+            token = _active_legs.set(active.union((name,)))
+            try:
+                with leg(name):
+                    return fn(*args, **kwargs)
+            finally:
+                _active_legs.reset(token)
         return call
     return wrap
 
@@ -171,5 +181,6 @@ def _seconds(value: Any) -> float | None:
 def reset() -> None:
     """Drop per-turn state (test/diagnostic seam; production never calls it)."""
     _labels.set(None)
+    _active_legs.set(frozenset())
     with _bag_lock:
         _bag.clear()

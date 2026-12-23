@@ -23,10 +23,8 @@ def isolated_kanban_home_with_profiles(monkeypatch):
             fh.write("{}\n")  # identity marker: a bare dir is not a profile
     monkeypatch.setenv("HERMES_HOME", test_home)
     from hermes_cli import kanban_db
-    from hermes_cli import kanban_db_dispatch
-    # Redundant with the conftest's autouse memory-sample neutralizer, pinned
-    # here anyway so the host's live memory pressure can never cap this tick.
-    monkeypatch.setattr(kanban_db_dispatch, "_system_memory_sample", dict)
+    # The autouse conftest neutralizer owns the memory guard for this fixture;
+    # keep the module purge out as upstream did, without dropping that protection.
     yield kanban_db
 
 

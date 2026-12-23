@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from .method_ctx import bind_module
+from .methods_projects import _TREE_RPC_METHODS, _tree_pool
 
 
 def handle_request(req: dict) -> dict | None:
@@ -116,7 +117,10 @@ def dispatch(req: dict, transport: Optional[Transport] = None) -> dict | None:
                 finally:
                     # run_ms includes the response write: that is what occupies a pool worker.
                     rpc_metrics.record(_method, "pool", _t_start - _t_submit, time.monotonic() - _t_start)
-            future = _pool.submit(lambda: ctx.run(run))
+            # `_pool` is server.py's, bound onto this module by bind_module. Tree RPCs use
+            # upstream's dedicated pool while the fork's telemetry wraps either pool.
+            pool = _tree_pool if normalized[1] in _TREE_RPC_METHODS else _pool  # ty: ignore[unresolved-reference]
+            future = pool.submit(lambda: ctx.run(run))
         except BaseException:
             retirement.release()
             raise

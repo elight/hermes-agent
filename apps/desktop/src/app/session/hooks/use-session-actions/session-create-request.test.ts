@@ -141,7 +141,7 @@ describe('createGatewaySession', () => {
       createGatewaySession(null, withProject, gwLegacy, { onFieldDropped: f => dropped.push(f) })
     ).resolves.toEqual({ session_id: 's4' })
     expect(dropped).toEqual(['project_id'])
-    expect(gwLegacy.mock.calls.map(c => c[1])).toEqual([withProject, params])
+    expect(gwLegacy.mock.calls.map(c => c[1])).toEqual([keyed(withProject), keyed(params)])
 
     // Canonical 4001 invalid_params naming project_id as unknown create field also drops cleanly.
     dropped.length = 0
