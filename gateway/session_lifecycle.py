@@ -7,7 +7,7 @@ import os
 import time
 import uuid
 from datetime import datetime, timedelta, timezone, UTC
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from gateway.session_persistence import _apply_to_held_row, _held_row_entry
 from persistence.conversation.sessions import parse_model_config
@@ -79,6 +79,22 @@ def auto_continue_freshness_window() -> float:
 
 class SessionLifecycleMixin:
     """SessionStore explicit boundaries and crash-recovery markers."""
+
+    if TYPE_CHECKING:
+        _lock: Any
+        _entries: dict[str, Any]
+        _rows_pending: set[str]
+        def _lazy(self, name: str, factory: Any) -> Any: ...
+        def _ensure_loaded(self) -> None: ...
+        def _ensure_loaded_locked(self) -> None: ...
+        def _save(self) -> None: ...
+        def _save_entry(self, session_key: str, *, entry_data: Optional[dict[str, Any]] = None, lock_held: bool = False, revision: Optional[int] = None) -> bool: ...
+        def _persist_entry_candidate(self, session_key: str, prepare_locked: Any, publish_locked: Any) -> bool: ...
+        def _routing_data_locked(self) -> dict[str, Any]: ...
+        def _next_full_snapshot_generation_locked(self) -> int: ...
+        def _persist_routing_data(self, data: dict[str, Any], generation: int) -> bool: ...
+        def _drop_routes_locked(self, keys: list[str]) -> None: ...
+        def _has_active_processes_safe(self, session_key: str, *, context: str) -> bool: ...
 
     def _is_session_ended_in_db(self, session_id: str, session_key: Optional[str] = None) -> bool:
         """True iff state.db says the session is gone: ended (non-null end_reason), hard-deleted
@@ -187,11 +203,28 @@ class SessionLifecycleMixin:
         the whole-index SQLite rewrite then held ``_lock`` for the duration, the
         owner loop blocked taking it in ``publish_local_session``, and the liveness
         watchdog restarted the gateway."""
+        """Apply ``mutate(entry)`` under ``_lock`` and full-save outside ``_lock``; False when the
+        entry is missing or *mutate* returned False (nothing to persist)."""
+        self._ensure_loaded()
         with self._lock:
-            entry = self._entry_locked(session_key)
+            entry = self._entries.get(session_key)
             if entry is None or mutate(entry) is False:
                 return False
             data, generation = self._snapshot_routing_locked()
+            needs_reconcile = (
+                not getattr(self, "_routing_db_loaded", False)
+                and getattr(self, "_routing_fallback_baseline", None) is not None
+            )
+            data = None if needs_reconcile else self._routing_data_locked()
+            generation = 0 if needs_reconcile else self._next_full_snapshot_generation_locked()
+        if needs_reconcile:
+            # Reconcile recovered state.db off-lock before a full-index write so DB-only routes
+            # are never erased if state.db recovered after startup fallback.
+            self._ensure_loaded()
+            with self._lock:
+                data = self._routing_data_locked()
+                generation = self._next_full_snapshot_generation_locked()
+        assert data is not None
         self._persist_routing_data(data, generation)
         return True
 
@@ -201,8 +234,9 @@ class SessionLifecycleMixin:
         full-rewrite fallback (no state.db, failed upsert) can refresh it. A failed save raises. If a
         reset replaced the entry before the save, the replacement's row is saved; if the key is
         gone, nothing is."""
+        self._ensure_loaded()
         with self._lock:
-            entry = self._entry_locked(session_key)
+            entry = self._entries.get(session_key)
             if entry is None or mutate(entry) is False:
                 return False
         self._save_entry(session_key)
@@ -237,22 +271,18 @@ class SessionLifecycleMixin:
     _UNCHANGED = object()  # sentinel: "no expected pre-image for the fenced publish"
 
     def _set_turn_marker(self, session_key: str, token, started_at, expected=_UNCHANGED):
-        """Candidate-before-publish write of the active-turn pair, OFF ``_lock``.
+        """Fork's turn-marker seam, backed by the shared candidate protocol."""
+        expected_token = expected if expected is None or isinstance(expected, str) else None
+        return self._persist_turn_marker(session_key, token, started_at, expected_token=expected_token)
 
-        ``None`` when the key is gone; ``False`` when the CAS expectation failed
-        or a concurrent reset/marker change fenced the publish out. The gate
-        write is durable before the memory publish, but runs after releasing
-        ``_lock`` — the single-row UPSERT queues behind the state.db writer
-        mutex and must not hold the loop's lock (protocol:
-        ``SessionPersistenceMixin._persist_entry_save``, t_29986836).
-        """
-        with self._lock:
-            entry = self._entry_locked(session_key)
-            if entry is None:
-                return None
-            before = entry.active_turn_token
-            if expected is not self._UNCHANGED and before != expected:
-                return False
+    def _persist_turn_marker(
+        self, session_key: str, token: Optional[str], started_at: Optional[datetime],
+        *, expected_token: Optional[str] = None,
+    ) -> bool:
+        """Persist the active-turn pair outside ``_lock`` BEFORE publishing it in memory."""
+        def _prepare(entry: SessionEntry):
+            if expected_token is not None and entry.active_turn_token != expected_token:
+                return ("abort", None, None)
             candidate = entry.to_dict()
             candidate["active_turn_token"] = token
             candidate["active_turn_started_at"] = _iso(started_at)
@@ -261,23 +291,18 @@ class SessionLifecycleMixin:
                 # Keeps the legacy 120s startup heuristic working for an older binary during a rolling
                 # downgrade/upgrade window.
                 candidate["updated_at"] = touched.isoformat()
-            staged = self._stage_entry_save_locked(session_key, candidate)
-        self._persist_entry_save(session_key, staged, candidate)
-        revision = staged[1] if staged is not None else -1
-        published = False
-        with self._lock:
-            if (self._entries.get(session_key) is entry
-                    and entry.active_turn_token == before):
-                entry.active_turn_token = token
-                entry.active_turn_started_at = started_at
-                if touched is not None:
-                    entry.updated_at = touched
-                published = True
-        if published and self._routing_generation != revision:
-            # A newer snapshot was allocated inside the window; its data cannot
-            # contain this marker, so converge the DB on the live entry.
-            self._save_entry(session_key)
-        return published
+            return ("write", candidate, touched)
+
+        def _publish(current: SessionEntry, touched: Optional[datetime]) -> bool:
+            if expected_token is not None and current.active_turn_token != expected_token:
+                return False
+            current.active_turn_token = token
+            current.active_turn_started_at = started_at
+            if touched is not None:
+                current.updated_at = touched
+            return True
+
+        return self._persist_entry_candidate(session_key, _prepare, _publish)
 
     def mark_turn_active(self, session_key: str) -> Optional[str]:
         """Persist exact ownership of the running agent turn; returns the opaque token for
@@ -286,7 +311,7 @@ class SessionLifecycleMixin:
         token = uuid.uuid4().hex
         # Aware UTC, unlike the local wall clock elsewhere: the next process compares it with
         # epoch transcript timestamps and may run in another zone (DST, container vs unit TZ).
-        if self._set_turn_marker(session_key, token, datetime.now(UTC)) is None:
+        if not self._set_turn_marker(session_key, token, datetime.now(UTC)):
             return None
         return token
 

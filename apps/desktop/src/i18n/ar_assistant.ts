@@ -6,6 +6,16 @@ export const arAssistant = {
     mcpSetup: {
       launchCommand: target => `يشغّل: ${target}`,
       launchRemote: target => `يتصل بـ: ${target}`,
+      updateTitle: 'تحديث خوادم MCP',
+      updated: server => `تم تحديث ${server}`,
+      disableTitle: 'تعطيل خوادم MCP',
+      removeTitle: 'إزالة خوادم MCP',
+      updateAction: 'تحديث',
+      disableAction: 'تعطيل',
+      removeAction: 'إزالة',
+      disabled: server => `تم تعطيل ${server}`,
+      removed: server => `تمت إزالة ${server}`,
+      launchPrevious: target => `سابقاً: ${target}`,
       launchEnv: keys => `متغيرات البيئة: ${keys}`,
       launchCwd: dir => `مجلد العمل: ${dir}`
     },
@@ -43,6 +53,8 @@ export const arAssistant = {
       thought: 'فكّر',
       thoughtBriefly: 'فكّر قليلاً',
       thoughtFor: duration => `فكّر لمدة ${duration}`,
+      worked: 'عمل',
+      workedFor: duration => `عمل لمدة ${duration}`,
       turnDuration: duration => `استغرقت هذه الجولة ${duration}`,
       today: time => `اليوم ${time}`,
       yesterday: time => `أمس ${time}`,
@@ -122,6 +134,11 @@ export const arAssistant = {
         model_not_found: {
           title: (_provider, model) => `${model || 'هذا النموذج'} غير متاح`,
           body: (provider, model) => `لا يوفّر ${provider} ${model || 'هذا النموذج'} في حسابك. اختر نموذجًا آخر.`
+        },
+        data_policy_denied: {
+          title: 'تحتاج هذه المحادثة إلى نموذج لا يتدرّب على بياناتك',
+          body: (provider, model) =>
+            `تحتوي هذه المحادثة على نتيجة من تطبيق متصل. قد يتدرّب ${model || 'هذا النموذج'} لدى ${provider} على بياناتك، لذا لم يرسلها Hermes. اختر نموذجًا لا يفعل ذلك، أو ابدأ محادثة جديدة.`
         },
         provider_policy_blocked: {
           title: (provider, model) => `إعدادات ${provider} تحظر ${model || 'هذا النموذج'}`,
@@ -255,6 +272,12 @@ export const arAssistant = {
       errorRetryScheduledCancel: 'إلغاء',
       errorStartNewSession: 'بدء جلسة جديدة',
       errorSwitchProvider: 'تبديل المزوّد',
+      errorUpgradePlan: 'ترقية الخطة',
+      errorChooseCompressionModel: 'اختيار نموذج الضغط',
+      errorDataPolicyFreeModel: {
+        title: 'لا يمكن للنماذج المجانية قراءة هذه المحادثة',
+        body: 'تحتوي هذه المحادثة على نتيجة من تطبيق متصل، وقد تتدرّب النماذج المجانية على بياناتك. قم بترقية الخطة لاستخدام نموذج لا يفعل ذلك، أو ابدأ محادثة جديدة دون تلك النتيجة.'
+      },
       errorConnectProvider: 'استخدام مزوّد آخر',
       errorSignInAgain: provider => `تسجيل الدخول إلى ${provider} مجدداً`,
       errorOauthExpired: provider =>

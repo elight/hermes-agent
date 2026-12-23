@@ -8,6 +8,7 @@ import dataclasses
 from typing import Any, Optional
 from agent.auxiliary_client import AuxiliaryExplicitCancellation
 from agent.conversation_compression_telemetry import _emit_aborted_attempt_telemetry
+from agent.session_activity import compaction_persists_session_activity
 from storage_user_copy import error_type_name
 from agent.conversation_compression.boundary import (
     _resolve_compress_call,
@@ -94,7 +95,7 @@ def _run_summary_phase(
         messages_before_compression = copy.deepcopy(messages)
         _activity_heartbeat = _CompressionActivityHeartbeat(
             agent, commit_fence=commit_fence, emit_client_status=lease.status_emitted,
-        ).start()
+            persist_activity=compaction_persists_session_activity(agent, attempt.seed.get("trigger_source"))).start()
         # Start this attempt's telemetry clean (#118580) only now, under the lease: done at entry, a call that stops
         # at a gate or the lease erased a running attempt's record and seed.
         for _name, _value in zip(_ATTEMPT_TELEMETRY_FIELDS, (None, None, dict(attempt.seed))):

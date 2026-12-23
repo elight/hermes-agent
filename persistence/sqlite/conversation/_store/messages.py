@@ -1150,6 +1150,7 @@ def _dedupe_display_generations(holder: StoreHolder, rows, *, drop_removed: bool
     its message's first durable row id, a removed copy's included (a carried tail's superseded original):
     the key no compaction or rotation moves. *members* gets, per logical message (a hidden one included),
     the ids of every row folded into it; *sort_positions* each kept row's id -> its message's first row."""
+
     seen: dict[tuple[Any, ...], Any] = {}
     first_id: dict[tuple[Any, ...], int] = {}
     uid_key: dict[Any, tuple[Any, ...]] = {}  # message_uid -> the display key of its first copy

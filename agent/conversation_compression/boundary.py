@@ -11,6 +11,7 @@ from agent.conversation_compression_scaffolding import (
     _todo_snapshot_is_only_content, close_todo_snapshot, strip_stale_todo_snapshot_from_merge_prefix,
 )
 from agent.conversation_compression_telemetry import _emit_aborted_attempt_telemetry
+from agent.manual_compression_feedback import compression_aborted_warning
 from agent.model_metadata import estimate_messages_tokens_rough
 from agent.usage_anchor import set_usage_anchor
 from session_rules.session_ids import new_session_id as mint_session_id
@@ -625,11 +626,7 @@ def _candidate_rejected(
         _err = _summary_error or "unknown error"
         if getattr(agent, "_last_compression_summary_warning", None) != _err:
             agent._last_compression_summary_warning = _err
-            agent._emit_warning(
-                f"⚠ Compression aborted: {_err}. "
-                "No messages were dropped — conversation continues unchanged. "
-                "Run /compress to retry, or /new to start a fresh session."
-            )
+            agent._emit_warning(compression_aborted_warning(_summary_error))
         _emit_aborted_attempt_telemetry(
             agent, attempt.started_at, _summary_error and "summary_generation_aborted", attempt.seed
         )

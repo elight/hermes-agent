@@ -38,7 +38,7 @@ _NON_MIRROR_DIRS = {
     "ci", "conformance", "dashboard", "desktop", "docker", "e2e", "evals",
     "fakes", "fixtures", "install", "integration", "manual",
     "monitoring", "perf_guards", "scripts", "secret_sources",
-    "security", "skills", "verify", "website", "computer_use",
+    "security", "skills", "verify", "website", "docs_site", "computer_use",
     # Cross-cutting unit suites with no single source package (perf-telemetry's
     # package landed here when the flat file crossed the 2,000-line cap).
     "unit",

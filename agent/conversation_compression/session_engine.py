@@ -226,10 +226,9 @@ class _CompressionActivityHeartbeat:
 
     def __init__(
         self, agent: Any, interval_seconds: float | None = None, *, emit_client_status: bool = False,
-        commit_fence: Optional[CompressionCommitFence] = None,
+        commit_fence: Optional[CompressionCommitFence] = None, persist_activity: bool = True,
     ) -> None:
-        self._agent = agent
-        self._commit_fence = commit_fence
+        self._agent, self._commit_fence, self._persist_activity = agent, commit_fence, persist_activity
         # Latched once host cancel/timeout wins or a terminal stamp is observed,
         # so a later UNKNOWN rewrite cannot re-arm a detached zombie heartbeat.
         self._suppressed = False
@@ -289,7 +288,8 @@ class _CompressionActivityHeartbeat:
                 # TIMEOUT between the earlier guard and the write.
                 if not allow_terminal_overwrite and self._should_suppress():
                     return
-                touch(desc, provenance=ActivityProvenance.AGENT_COMPRESSION, force_persist=force_persist)
+                touch(desc, provenance=ActivityProvenance.AGENT_COMPRESSION, force_persist=force_persist,
+                      **({} if self._persist_activity else {"persist": False}))
 
     def _emit_progress_status(self) -> None:
         """Re-publish the compacting status so remote transports see progress.

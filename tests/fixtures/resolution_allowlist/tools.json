@@ -123,5 +123,15 @@
     "path": "tools/file_operations_lint.py",
     "symbol": "LintMixin._run_managed_node_linter",
     "kind": "bare_which"
+  },
+  {
+    "path": "tools/bot_desktop/browser.py",
+    "symbol": "_system_executable",
+    "kind": "bare_which"
+  },
+  {
+    "path": "tools/environments/local.py",
+    "symbol": "LocalEnvironment._force_kill_process",
+    "kind": "bare_which"
   }
 ]
