@@ -331,7 +331,10 @@ def _run_worker_turns(agent, frame, history):
             import logging
             logging.getLogger(__name__).debug(
                 "run-job reap at attempt end failed", exc_info=True)
-        _record_worker_result(context, code, last_output, steer)
+        if steer:
+            _record_worker_result(context, code, last_output, steer)
+        else:
+            _record_worker_result(context, code, last_output)
 
 
 def record_start_failure(frame, exc):
@@ -502,8 +505,6 @@ def _run_task_turns(agent, frame, history, context):
     note = '' if not degraded else (
         f"[kanban] Advisory guidance skill(s) {', '.join(degraded)} could not be resolved for "
         f"profile {context.get('profile')!r}: this run proceeds WITHOUT them.")
-    if missing and not loaded:
-        raise ValueError('kanban_skills_unavailable')
     prompt = '\n\n'.join(p for p in (skills, note, context['context'], frame['text']) if p)
     result = _run_card_turn(agent, context, prompt, history, turn_author=KANBAN_TURN_AUTHOR)
 
