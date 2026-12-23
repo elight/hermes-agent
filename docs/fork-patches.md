@@ -1040,6 +1040,11 @@ t_42bcc3a6).
 - The prior suite result and solo base/head/cut attribution are attached to the card. The six affected files now pass together (51 tests); related signature-settling and user-device families also pass. `scripts/check --only ruff` is green, and the worktree code-health run reports 0 blocking / 1 advisory.
 - Ledger fixup verdicts name `eb482f701593` on rows `b9af4d6aa8`, `b08c8fb4d4`, `06dc3ead02`, and `01ce445a443`. The final head also carries this ledger update; exact-head gates and the replacement detached suite are evidenced on the card and PR.
 
+### Step 5/9 - cut `8bef4ccb93` ledger note
+
+- `432a7a534f`: `upstream has it` (`32ca0c45`, `5e0384bc`); the row is deleted.
+- The other 197 candidate rows carry their `walk5 8bef4ccb93` verdicts in the table rows above.
+
 ## How drop candidates were determined
 
 Three checks, measured 2026-12-17 against the live tips named above:
