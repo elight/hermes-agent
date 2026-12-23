@@ -1060,6 +1060,14 @@ def _code_root_for_path(raw: Any) -> Optional[Path]:
         if not candidate.is_absolute():
             return None
         for parent in [candidate, *candidate.parents][:_CODE_ROOT_MAX_DEPTH]:
+            # A lock-keyed cache venv (``<base>/.venvs/<lock-sha>/...``) is shared
+            # by every run from that base clone; the checkout above ``.venvs``
+            # is the suite host's base clone, not the checkout this process
+            # runs. Attributing it would read every cache-venv process as a
+            # gateway of another checkout. A checkout's own ``.venv`` sits
+            # directly under it and still resolves.
+            if parent.name == ".venvs":
+                return None
             if (parent / "hermes_cli" / "main.py").is_file():
                 return parent.resolve()
     return None
