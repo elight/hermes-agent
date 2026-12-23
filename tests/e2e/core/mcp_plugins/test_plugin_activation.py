@@ -32,7 +32,7 @@ from typing import Any
 
 import pytest
 
-from tests.e2e.core._pm_dependencies import select_test_dependencies
+from tests.e2e.core._pm_dependencies import has_pm_tool_store, select_test_dependencies
 from tests.e2e.core.mcp_plugins._helpers import (
     FINAL,
     REPO_ROOT,
@@ -131,6 +131,11 @@ def _toggle_on(host, key: str) -> list[dict[str, Any]]:
     return ((result.get("activation") or {}).get("live_now") or {}).get("mcp_servers") or []
 
 
+@pytest.mark.skipif(
+    not has_pm_tool_store(),
+    reason="test interpreter is not from the PM tool store: no facts.json beside "
+           "its base prefix (uv-built / system interpreter), so no PM tools to select",
+)
 def test_plugin_sandbox_selects_real_pm_tools_offline(tmp_path: Path) -> None:
     """The same isolated home used by activation can resolve PM's pinned toolchain without downloads."""
     eh = build_home(tmp_path, "http://127.0.0.1:1")

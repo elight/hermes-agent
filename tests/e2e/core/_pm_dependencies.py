@@ -17,14 +17,37 @@ from pm.paths import lockfile_path
 from pm.store import current_target
 
 
-def _prepare_test_tools() -> tuple[Path, dict] | None:
-    """Verify the PM store before per-test home-I/O guards, then isolate its contents."""
-    test_venv = Path(sys.prefix)
-    if not (test_venv / "pyvenv.cfg").is_file():
+def _pm_store_root() -> Path | None:
+    """Store root beside the base interpreter, or None when there is none.
+
+    A venv built on a PM-selected interpreter has a ``facts.json`` beside
+    its base prefix naming the selected tool store. A venv built by
+    ``uv venv`` (the suite runner's cache environments) or a system/Nix
+    interpreter has no such file, so no PM tools can be selected from it.
+    """
+    if not (Path(sys.prefix) / "pyvenv.cfg").is_file():
         return None
     source = Path(sys.base_prefix).resolve().parent
     if not (source / "facts.json").is_file():
-        return None  # A system/Nix test interpreter has no selected PM tool store.
+        return None
+    return source
+
+
+def has_pm_tool_store() -> bool:
+    """Whether this interpreter was built on a PM-selected interpreter.
+
+    Tests that assert a sandbox can resolve PM's pinned toolchain offline
+    can only run when this is true; elsewhere the absence of a store is a
+    property of the environment, not a product failure.
+    """
+    return _pm_store_root() is not None
+
+
+def _prepare_test_tools() -> tuple[Path, dict] | None:
+    """Verify the PM store before per-test home-I/O guards, then isolate its contents."""
+    source = _pm_store_root()
+    if source is None:
+        return None
     facts = Facts(source / "facts.json", strict=True)
     # node runs the TUI behind the dashboard's /api/pty; carry it when the
     # runner's store has it, or PM in the sandbox reports it not installed.
