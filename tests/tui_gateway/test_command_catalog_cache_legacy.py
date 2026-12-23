@@ -298,8 +298,9 @@ def test_rpc_handler_requests_the_cache(hermetic_home, monkeypatch):
     captured = {}
     import tui_gateway.command_discovery as discovery
 
-    def fake_catalog(load_cfg=None, module_loader=None, scope=None, cache=False):
+    def fake_catalog(load_cfg=None, module_loader=None, scope=None, cache=False, on_refresh=None):
         captured["cache"] = cache
+        captured["on_refresh"] = on_refresh
         return {"pairs": [], "sub": {}, "canon": {}, "commands": {}, "categories": [],
                 "skills": {}, "skill_count": 0, "warning": "", "plugin_discovery_error": "",
                 "plugin_commands": {}}
@@ -308,3 +309,4 @@ def test_rpc_handler_requests_the_cache(hermetic_home, monkeypatch):
     res = server._methods["commands.catalog"](1, {})
     assert "result" in res, res
     assert captured.get("cache") is True
+    assert captured.get("on_refresh") is not None

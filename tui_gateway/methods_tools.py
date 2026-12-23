@@ -452,7 +452,8 @@ def _(rid, params: dict) -> dict:
     scope = _session_home_scope(_sessions.get(params.get("session_id", "")), cwd=_completion_cwd(params),
                                 profile=params.get("profile"))
     return _ok(rid, command_catalog(
-        load_cfg=_load_cfg, module_loader=_tools_mod, scope=scope, on_refresh=_notify_catalog_refreshed))
+        load_cfg=_load_cfg, module_loader=_tools_mod, scope=scope, cache=True,
+        on_refresh=_notify_catalog_refreshed))
 
 
 @method("cli.exec")
