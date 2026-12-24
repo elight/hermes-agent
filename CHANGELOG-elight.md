@@ -18,6 +18,30 @@ earlier history.
 
 ### Added
 
+- **The Claude subscription picker now exposes only the requested
+  models: Opus 5.6, Sonnet 5.6, and the retained Opus 5.5 route.**
+  gpud's `/v1/models` previously exposed five other aliases, so the
+  Hermes and Pi pickers now match the requested set.
+  `services/claude-subscription.json` serves exactly those three routes;
+  bare `sonnet` and `opus` resolve to 5.6, and both 5.6 models use
+  adaptive thinking always on. The other old aliases remain
+  translation-only. Verification: `tests/unit/test_claude_sub.py` 41
+  tests passed, affected fast selection 3/3, and the rung registry
+  reported no drift across 6 artifacts.
+  (Card `t_04f43cff`; PR
+  [elight/llmbox#477](https://github.com/elight/llmbox/pull/477),
+  merged as `cbb3208b6363f4a05f48d32872d5a075edddb77e` on 2026-12-23.)
+
+- **llmbox keep-warm now uses Muse Glimmer 1.5-30B NVFP4 on the
+  existing `llamamoe` tenant.** The measured vLLM TP2 configuration has
+  no drafter and a 1,048,576-token window; Pi and Hermes routes now use
+  the `glimmer-1.5` id while GPU scheduling and card placement stay
+  unchanged. Focused unit scripts passed, and `tools/rung_registry.py
+  generate --check` rendered all 6 artifacts clean.
+  (Cards `t_ed1f1373` and `t_a9986097`; PR
+  [elight/llmbox#471](https://github.com/elight/llmbox/pull/471),
+  merged as `b3cde048f268b3d8b11c58a504f7249006f6471d` on 2026-12-22.)
+
 - **eBay data had no sanctioned fetch path: the self-hosted eBay
   provider now ships a written contract, one client, and a wired
   reference caller.** In the satellite repo elight/firecrawl-ebay.
