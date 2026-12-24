@@ -4,7 +4,7 @@ sidebar_label: "Smoke Test Authoring"
 description: "Write user-facing smoke tests from spec and test plan only"
 ---
 
-{/* This page is auto-generated from the skill's SKILL.md by website/scripts/generate-skill-docs.py. Edit the source SKILL.md, not this page. */}
+<!-- This page is auto-generated from the skill's SKILL.md by apps/docs/scripts/generate-skill-docs.py. Edit the source SKILL.md, not this page. -->
 
 # Smoke Test Authoring
 

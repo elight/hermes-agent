@@ -1045,6 +1045,17 @@ t_42bcc3a6).
 - `432a7a534f`: `upstream has it` (`32ca0c45`, `5e0384bc`); the row is deleted.
 - The other 197 candidate rows carry their `walk5 8bef4ccb93` verdicts in the table rows above.
 
+### Step 5/9 regression repair — post-suite conflict fixes
+
+- `b7059a1ef5`: `conflict fixed` (`cron/__init__.py`, `cron/scheduler_external_launch.py`; `tests/cron/test_package_import_lazy.py`, `test_restart_safe_worker.py`, `test_worker_adoption_contention.py`). Chose upstream's eager marked-worker `cron.jobs` import because the restart-safe worker needs the committed-generation sentinel before its first third-party import; unmarked importers retain the lazy path, and the fork test now pins that exception.
+- `e574caf824`: `conflict fixed` (`hermes_cli/default_plugins.py`, `tests/hermes_cli/test_settled_sig_stability.py`; boot recheck and settled-signature tests).
+- `c4a6544a54`: `conflict fixed` (`hermes_cli/kanban_worker_client.py`; owner-wire-loss and socket-recovery tests).
+- `18a67f6b34`, `8890abb5b3`: `conflict fixed` (`gateway/session_persistence.py`, `tests/gateway/test_active_turn_recovery.py`, `test_routing_entry_origin_heal.py`; active-turn and routing-recovery tests).
+- `5a193e5bc4`, `0ddf6693e4`, `e47a479de8`, `1000bbde53`, `74824c312b`: `conflict fixed` (`tui_gateway/methods_config.py`; projects RPC and projects-tree cache tests).
+- `842481cfba`: `conflict fixed` (`tests/gateway/test_memory_guard.py`; the documentation-relocation path).
+- `59f19d1fd1`, `4b149ca705`: `conflict fixed` (`tests/hermes_cli/test_kanban_feature_tag.py`; the documentation-relocation path).
+- Documentation-only resolutions: normalized `apps/docs/content/en/user-guide/messaging/matrix.md` and `apps/docs/content/en/user-guide/skills/optional/software-development/software-development-smoke-test-authoring.md`; regenerated the four review pages under `apps/docs/content/en/user-guide/skills/optional/review/` and removed their stale `website/docs` copies. `test_content_syntax.py`, `test_generate_llms_txt.py`, and `test_skill_docs_contract.py` pass.
+
 ## How drop candidates were determined
 
 Three checks, measured 2026-12-17 against the live tips named above:

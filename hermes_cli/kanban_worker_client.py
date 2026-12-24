@@ -171,7 +171,11 @@ def _register_worker(params, board_db) -> bool:
     Returns False when the run is already reclaimed/closed so the caller exits without
     contacting the owner or appending a trailer to the replacement run's log.
     """
-    path = Path(board_db).resolve(strict=True)
+    path = Path(board_db).resolve()
+    if not path.is_file():
+        # A missing board is a startup error for the owner to answer, not proof that this run
+        # was reclaimed. Keep the owner's refusal and its exit-code classification visible.
+        return True
     from hermes_cli import kanban_db_connect as kbc
     from hermes_cli import kanban_db_dispatch as kbd
     with kbc.connect_closing(path) as conn:

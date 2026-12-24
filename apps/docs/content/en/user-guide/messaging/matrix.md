@@ -131,11 +131,11 @@ MATRIX_DELIVER_NON_CONVERSATIONAL=false
 `MATRIX_REACTIONS=false` turns off the processing-lifecycle emoji reactions (👀/✅/❌) the bot posts on inbound messages. Useful for rooms where reaction events are noisy or aren't supported by all participating clients.
 :::
 
-:::tip Room-wide mentions
+:::tip[Room-wide mentions]
 Hermes sends structured Matrix user mentions for explicit Matrix IDs such as `@alice:example.org`. A whole-room `@room` from someone else (`m.mentions.room=true`, MSC3952) counts as a mention of the bot and wakes it wherever the room's mention rules would otherwise require one; set `MATRIX_ROOM_MENTION_WAKE=false` to ignore the room flag inbound. Outbound room-wide `@room` notifications are disabled by default; set `MATRIX_ALLOW_ROOM_MENTIONS=true` only in rooms where the bot is allowed to notify everyone.
 :::
 
-:::tip Lifecycle status messages
+:::tip[Lifecycle status messages]
 Gateway lifecycle bumps — background self-improvement reviews (`💾 Self-improvement review: …`), update results (`✅ Hermes update finished …`), and restart/online notices (`♻️ Gateway restarted …`) — are not conversation, so they are **not posted** to Matrix rooms by default; shared rooms stay free of machine chatter. Set `deliver_non_conversational: true` (or `MATRIX_DELIVER_NON_CONVERSATIONAL=true`) to see them. The gate never touches anything another switch already governs: a turn's final answer always arrives; tool progress and the `⏳ Working — N min` heartbeat follow `display.tool_progress` / `display.long_running_notifications`; background-process completions follow `display.background_process_notifications`; streamed update output and interactive update prompts still post, as do storage-failure warnings. `gateway_restart_notification: false` keeps suppressing the restart/online notice itself, upstream of this gate.
 :::tip[Room-wide mentions]
 Hermes sends structured Matrix user mentions for explicit Matrix IDs such as `@alice:example.org`. Room-wide `@room` notifications are disabled by default; set `MATRIX_ALLOW_ROOM_MENTIONS=true` only in rooms where the bot is allowed to notify everyone.

@@ -820,13 +820,16 @@ def _refresh_settled_sig(root: Path) -> None:
     the slow path forever (only a real install pass rewrites the marker). Only a marker already valid
     for this revision is refreshed; concurrent writers rename atomically and converge on the same value.
     """
+    from hermes_cli.plugin_catalog import _live_cache_path
     path = _state(root, "settled")
     rec = _read_settled_record(path)
     sig = _live_cache_signature()
-    if sig is None or sig == rec["live_cache_sig"] or rec["defaults_hash"] is None or rec["identity"] != _identity():
+    signatures = rec["live_cache_sig"]
+    current = str(_live_cache_path())
+    if sig is None or signatures.get(current) == sig or rec["defaults_hash"] is None or rec["identity"] != _identity():
         return
     _write_settled(path, rec["identity"], rec["defaults_hash"],
-                   default_names=rec["defaults"], live_cache_sig=sig)
+                   default_names=rec["defaults"], live_cache_sig=sig, other_sigs=signatures)
 
 
 def step_install_default_plugins() -> dict:

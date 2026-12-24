@@ -13,13 +13,11 @@ from cron.worker_bootstrap import WORKER_MARKER, worker_bootstrap as _boot_exter
 
 _boot_external_worker()
 
-# Package attributes resolve lazily (PEP 562). ``from cron import tick`` used to boot
-# cron.jobs (3.4k lines) plus the whole cron.scheduler tree for EVERY importer — the external
-# worker paid that import on every fire before reading its payload (t_3adfb2f2). The names and
-# their types are unchanged; only their import time moves to first use.
+# Package attributes resolve lazily (PEP 562): the first attribute use imports its module.
 import importlib as _importlib
 
-# Marked workers retain upstream's eager jobs import; unmarked importers keep the lazy path.
+# Marked external workers retain upstream's eager jobs import so the committed-generation
+# sentinel is present before the worker's first third-party import. Unmarked importers stay lazy.
 if os.environ.get(WORKER_MARKER):
     _importlib.import_module("cron.jobs")
 from pathlib import Path

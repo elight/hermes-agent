@@ -565,12 +565,14 @@ class SessionPersistenceMixin:
                 parsed_entries.append(durable_entry)
         self._heal_missing_origins(parsed_entries)
         durable_rows = self._parsed_routing_rows(durable)
-        with self._lock:
-            self._ensure_loaded_locked()
+        # Do not call _ensure_loaded_locked here: it re-enters the locked reconciliation and
+        # performs another durable read while _lock is held. This pass already read outside the
+        # lock; only the fork's deferred writes remain to be drained.
         # Boot writes (mirror retire, stale prune) queued themselves rather than
         # hold ``_lock`` across I/O (t_7c5ed02d); land them now that it is released.
         self._persist_deferred_routing_saves()
-        missing_entries = [(k, e.session_id, e) for k, e in self._entries.items() if e.origin is None]
+        with self._lock:
+            missing_entries = [(k, e.session_id, e) for k, e in self._entries.items() if e.origin is None]
         healed_fallback: dict[str, tuple[str, Any]] = {}
         for key, sid, entry in missing_entries:
             origin = self._stored_origin(entry)

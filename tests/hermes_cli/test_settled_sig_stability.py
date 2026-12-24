@@ -98,7 +98,9 @@ def test_verified_slow_pass_refreshes_marker_and_next_start_is_fast(home, tmp_pa
     assert default_plugins.step_install_default_plugins() == {"ok": True}
 
     rec = default_plugins._read_settled_record(home / "cache" / "default-plugins.settled")
-    assert rec["live_cache_sig"] == pc.live_cache_signature()
+    assert rec["live_cache_sig"] == {
+        str(pc._live_cache_path()): pc.live_cache_signature(),
+    }
     assert rec["identity"] == "aaaa1111" and rec["defaults"] == []
 
     # The next start is fast and touches neither the network nor the spawner.

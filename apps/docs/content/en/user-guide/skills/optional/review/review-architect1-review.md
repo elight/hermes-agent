@@ -4,7 +4,7 @@ sidebar_label: "Architect1 Review"
 description: "Judge architecture, conventions, and patterns; never taste"
 ---
 
-{/* This page is auto-generated from the skill's SKILL.md by website/scripts/generate-skill-docs.py. Edit the source SKILL.md, not this page. */}
+<!-- This page is auto-generated from the skill's SKILL.md by apps/docs/scripts/generate-skill-docs.py. Edit the source SKILL.md, not this page. -->
 
 # Architect1 Review
 
