@@ -178,7 +178,8 @@ def _attach_built_agent(sid: str, current: dict, agent) -> bool:
     _register_session_cwd(current)
     _session_todo_state(current)
     # Baseline for the per-turn config sync (profile home override still active).
-    current["config_model_seen"] = _config_model_target()
+    from tui_gateway.agent_factory import _record_agent_model_baseline
+    _record_agent_model_baseline(current, agent, _config_model_target())
     return True
 
 

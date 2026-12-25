@@ -64,7 +64,14 @@ class GatewayBackgroundMixin:
             reasoning_config = self._resolve_session_reasoning_config(source=source, model=model)
             self._reasoning_config = reasoning_config
             service_tier = self._resolve_session_service_tier(source=source)
-            turn_route = self._resolve_turn_agent_config(prompt, model, runtime_kwargs, tier=service_tier)
+            # Warm resolution performs blocking HTTP.  /bg runs on the gateway's
+            # event-loop thread, so keep the lookup (and its profile context) in
+            # the same executor used for the rest of this background task.
+            turn_route = await self._run_in_executor_with_context(
+                lambda: self._resolve_turn_agent_config(
+                    prompt, model, runtime_kwargs, tier=service_tier
+                )
+            )
 
             # Enrich the prompt with image descriptions (same as the main flow).
             enriched_prompt = prompt

@@ -761,3 +761,125 @@ def test_aux_down_primary_uses_named_custom_default(monkeypatch):
     provider, model, _base_url, _api_key, _api_mode = _resolve_task_provider_model(task="compression")
 
     assert (provider, model) == ("custom:gpud", "custom-model")
+
+
+def test_agent_init_accepts_primary_box_provider_for_cross_box_fallback(monkeypatch):
+    from hermes_cli import warm_resolution as warm
+
+    cachyos_route = WarmRoute(
+        "cachyos", "custom:gpud-cachyos", "cachy-A",
+        "http://cachyos.test/v1", "http://cachyos.test/gpu/warm",
+    )
+    providers = {
+        "llmbox": ("custom:gpud", {"base_url": "http://llmbox.test/v1"}),
+        "cachyos": ("custom:gpud-cachyos", {"base_url": "http://cachyos.test/v1"}),
+    }
+    monkeypatch.setattr(warm, "_default_provider_lookup", lambda box: providers[box])
+
+    def resolve_own_box(identifier, **kwargs):
+        if identifier == "llmbox:warm":
+            raise warm.WarmUnavailableError("llmbox is down")
+        if identifier == "cachyos:warm":
+            return cachyos_route
+        raise AssertionError(identifier)
+
+    monkeypatch.setattr(warm, "resolve_warm_route", resolve_own_box)
+    monkeypatch.setattr("hermes_cli.config.load_config_readonly", dict)
+    monkeypatch.setattr(
+        "hermes_cli.fallback_config.get_fallback_chain",
+        lambda _config: [{"model": "cachyos:warm"}],
+    )
+
+    def runtime_resolver(**kwargs):
+        return {
+            "provider": "custom",
+            "requested_provider": kwargs["requested"],
+            "base_url": kwargs["explicit_base_url"],
+            "api_key": "box-key",
+            "api_mode": "chat_completions",
+            "command": None,
+            "args": [],
+            "credential_pool": None,
+            "request_overrides": {},
+            "capabilities": {},
+        }
+
+    resolved = warm.resolve_warm_agent_init(
+        {"model": "llmbox:warm", "provider": "custom:gpud"},
+        runtime_resolver=runtime_resolver,
+    )
+
+    assert resolved["model"] == "cachy-A"
+    assert resolved["requested_provider"] == "custom:gpud-cachyos"
+    assert resolved["base_url"] == "http://cachyos.test/v1"
+
+    with pytest.raises(warm.WarmResolutionError, match="does not match warm box"):
+        warm.resolve_warm_agent_init(
+            {"model": "llmbox:warm", "provider": "openrouter"},
+            runtime_resolver=runtime_resolver,
+        )
+
+
+def test_hindsight_down_primary_copies_the_complete_ordinary_backup_route():
+    from hermes_cli.warm_resolution import WarmUnavailableError, resolve_hindsight_config
+
+    def down(_identifier, **kwargs):
+        raise WarmUnavailableError("primary box is down")
+
+    resolved = resolve_hindsight_config(
+        {
+            "llm_provider": "openai_compatible",
+            "llm_api_key": "PRIMARY-KEY",
+            "llm_model": "gozer:warm",
+            "llm_base_url": "http://primary.test/v1",
+            "llm_members": [{
+                "provider": "openrouter",
+                "model": "paid-model",
+                "base_url": "https://openrouter.ai/api/v1",
+                "api_key": "BACKUP-KEY",
+            }],
+        },
+        route_resolver=down,
+    )
+
+    assert resolved["llm_provider"] == "openrouter"
+    assert resolved["llm_model"] == "paid-model"
+    assert resolved["llm_base_url"] == "https://openrouter.ai/api/v1"
+    assert resolved["llm_api_key"] == "BACKUP-KEY"
+
+
+def test_hindsight_down_primary_copies_the_complete_warm_backup_route():
+    from hermes_cli.warm_resolution import WarmRoute, WarmUnavailableError, resolve_hindsight_config
+
+    backup_route = WarmRoute(
+        "llmbox", "custom:gpud", "glimmer-1.5",
+        "http://backup.test/v1", "http://backup.test/gpu/warm",
+    )
+
+    def resolve(identifier, **kwargs):
+        if identifier == "gozer:warm":
+            raise WarmUnavailableError("primary box is down")
+        if identifier == "llmbox:warm":
+            return backup_route
+        raise AssertionError(identifier)
+
+    resolved = resolve_hindsight_config(
+        {
+            "llm_provider": "primary-provider",
+            "llm_api_key": "PRIMARY-KEY",
+            "llm_model": "gozer:warm",
+            "llm_base_url": "http://primary.test/v1",
+            "llm_members": [{
+                "provider": "backup-provider",
+                "model": "llmbox:warm",
+                "base_url": "http://old-backup.test/v1",
+                "api_key": "BACKUP-KEY",
+            }],
+        },
+        route_resolver=resolve,
+    )
+
+    assert resolved["llm_provider"] == "backup-provider"
+    assert resolved["llm_model"] == "glimmer-1.5"
+    assert resolved["llm_base_url"] == "http://backup.test/v1"
+    assert resolved["llm_api_key"] == "BACKUP-KEY"

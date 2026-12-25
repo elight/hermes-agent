@@ -163,7 +163,16 @@ def _provider_names_box(provider: Any, box: str) -> bool:
     if not provider or not box:
         return False
     value = str(provider).strip().lower().removeprefix("custom:")
-    return value == box or value.endswith("-" + box) or value.endswith("_" + box) or value.startswith(box + "-") or value.startswith(box + "_")
+    if value == box or value.endswith("-" + box) or value.endswith("_" + box) or value.startswith(box + "-") or value.startswith(box + "_"):
+        return True
+    # A fallback can select a different box.  The explicit provider on the
+    # original warm identifier still has to be validated against that box's
+    # own configured provider, not against the provider name's spelling.
+    try:
+        configured_provider, _entry = _default_provider_lookup(box)
+    except WarmResolutionError:
+        return False
+    return value == str(configured_provider).strip().lower().removeprefix("custom:")
 
 
 def warm_explicit_api_key(requested, explicit_base_url, explicit_api_key, route: WarmRoute):
@@ -450,8 +459,13 @@ def resolve_hindsight_config(
             for member in members:
                 member_model = member.get("model")
                 if _warm_box(member_model) is None:
+                    # Select the backup as one complete route.  Keeping the
+                    # primary's provider or key would send the backup's model
+                    # to the wrong endpoint with the wrong credential.
+                    resolved["llm_provider"] = member.get("provider") or ""
                     resolved["llm_model"] = member_model
                     resolved["llm_base_url"] = member.get("base_url")
+                    resolved["llm_api_key"] = member.get("api_key") or ""
                     primary_fallback_selected = True
                     primary_error = None
                     break
@@ -466,6 +480,11 @@ def resolve_hindsight_config(
                     )
                     continue
                 primary_route = member_route
+                # A warm backup is also a complete route.  The final update below
+                # replaces its model and URL; provider and key must come from the
+                # same member rather than leak from the unavailable primary.
+                resolved["llm_provider"] = member.get("provider") or ""
+                resolved["llm_api_key"] = member.get("api_key") or ""
                 break
             if primary_route is None and not primary_fallback_selected:
                 if primary_error is not None:

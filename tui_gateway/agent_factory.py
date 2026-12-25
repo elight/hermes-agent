@@ -54,6 +54,29 @@ def _config_model_target() -> tuple[str, str]:
     return (cfg_model.strip() if isinstance(cfg_model, str) else ""), ""
 
 
+def _record_agent_model_baseline(session: dict, agent, raw_target: tuple[str, str]) -> None:
+    """Remember both the configured target and the route the built agent actually uses.
+
+    A warm model's concrete id can change while its config text stays fixed.  The
+    resolved baseline belongs with the agent attach/rebuild, not with a later
+    turn, so a new chat does not invent a switch and a rebuild cannot leave a
+    stale route looking current.  Ordinary models keep the existing raw-target
+    behavior and do not need a second baseline.
+    """
+    session["config_model_seen"] = raw_target
+    if raw_target[0].strip().lower().endswith(":warm"):
+        session["config_model_resolved_seen"] = (
+            str(getattr(agent, "model", "") or ""),
+            str(
+                getattr(agent, "requested_provider", "")
+                or getattr(agent, "provider", "")
+                or ""
+            ),
+        )
+    else:
+        session.pop("config_model_resolved_seen", None)
+
+
 def _resolve_startup_runtime() -> tuple[str, str | None]:
     model = _resolve_model()
     if explicit_provider := os.environ.get("HERMES_TUI_PROVIDER", "").strip():
