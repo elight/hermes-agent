@@ -57,7 +57,7 @@ def resolve_route_entry_client(entry: dict[str, Any], provider: str, model: str,
         # resolve_warm_route_with_fallback replace a down box with another
         # entry from the global chain; WarmUnavailableError must reach the
         # caller so it can advance to the next user-listed entry.
-        resolved_provider, resolved_model, resolved_base_url, resolved_api_key, _resolved_api_mode = (
+        resolved_provider, resolved_model, resolved_base_url, resolved_api_key, resolved_api_mode = (
             resolve_warm_aux_route(
                 provider=provider,
                 model=model,
@@ -73,9 +73,11 @@ def resolve_route_entry_client(entry: dict[str, Any], provider: str, model: str,
         model = resolved_model
         base_url_hint = resolved_base_url
         api_key_hint = resolved_api_key
-        # Keep the original fallback API-mode hint. An explicit mode always
-        # wins, and the original URL's wire signal must survive resolver
-        # rewrites such as /anthropic -> /v1.
+        # Preserve an explicit mode and an inferred non-chat hint (notably an
+        # original /anthropic URL). Only a default chat hint may be replaced
+        # by the resolved provider's mode.
+        if not api_mode_explicit and api_mode == "chat_completions":
+            api_mode = resolved_api_mode or api_mode
     choice = PoolChoice(model) if provider != "moa" else None  # MoA keys stay with the preset's own resolution
     client, _resolved_model = resolve_provider_client(
         provider, model=model, raw_codex=raw_codex, explicit_base_url=base_url_hint, explicit_api_key=api_key_hint,

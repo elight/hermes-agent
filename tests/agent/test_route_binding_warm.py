@@ -166,3 +166,34 @@ def test_warm_entry_preserves_original_url_api_mode_hint(monkeypatch):
 
     assert route.api_mode == "anthropic_messages"
     assert seen["api_mode"] == "anthropic_messages"
+
+
+def test_warm_entry_uses_resolved_mode_when_hint_is_default(monkeypatch):
+    import agent.auxiliary_client as aux
+    import hermes_cli.warm_resolution as warm
+
+    monkeypatch.setattr(
+        warm, "resolve_warm_aux_route",
+        lambda *args, **kwargs: (
+            "custom:gozer", "mistral-5-nano", "http://192.168.1.97:8080/v1",
+            "no-key-required", "anthropic_messages",
+        ),
+    )
+    seen = {}
+
+    def fake_resolve_provider_client(provider, model=None, **kwargs):
+        seen.update(kwargs)
+        return _fake_client(), model
+
+    monkeypatch.setattr(aux, "resolve_provider_client", fake_resolve_provider_client)
+
+    from agent.route_binding import resolve_route_entry_client
+
+    route = resolve_route_entry_client(
+        {"provider": "custom:gozer", "model": "gozer:warm"},
+        "custom:gozer",
+        "gozer:warm",
+    )
+
+    assert route.api_mode == "anthropic_messages"
+    assert seen["api_mode"] == "anthropic_messages"
