@@ -166,3 +166,27 @@ def test_provider_only_fallback_entry_without_default_is_skipped(monkeypatch):
     monkeypatch.setattr(ac, "resolve_provider_client", unexpected_resolve)
 
     assert ac._resolve_fallback_entry({"provider": "openrouter"}) == (None, None)
+
+
+def test_named_custom_provider_only_fallback_uses_configured_model(monkeypatch):
+    client = MagicMock()
+    seen = {}
+    monkeypatch.setattr(ac, "_get_aux_model_for_provider", lambda provider: "")
+    monkeypatch.setattr(
+        "hermes_cli.runtime_provider._get_named_custom_provider",
+        lambda provider, resolve_credentials=True: (
+            {"model": "custom-model"} if provider == "custom:gpud" else None
+        ),
+    )
+
+    def resolve(provider, model=None, **kwargs):
+        seen["model"] = model
+        return client, model
+
+    monkeypatch.setattr(ac, "resolve_provider_client", resolve)
+
+    resolved_client, model = ac._resolve_fallback_entry({"provider": "custom:gpud"})
+
+    assert resolved_client is client
+    assert model == "custom-model"
+    assert seen["model"] == "custom-model"

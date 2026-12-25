@@ -4268,6 +4268,16 @@ def _fallback_entry_api_key(entry: dict[str, Any]) -> Optional[str]:
     return resolve_entry_api_key(entry)
 
 
+def _fallback_default_model(provider: str) -> Optional[str]:
+    """Return a named custom or registered aux default, never the main chat model."""
+    from hermes_cli.runtime_provider import _get_named_custom_provider
+
+    named = _get_named_custom_provider(provider, resolve_credentials=False)
+    if named and str(named.get("model") or "").strip():
+        return str(named["model"]).strip()
+    return _get_aux_model_for_provider(provider) or None
+
+
 def _resolve_fallback_entry(entry: dict[str, Any]) -> tuple[Optional[Any], Optional[str]]:
     """Resolve one fallback entry through the central provider router."""
     provider = str(entry.get("provider") or "").strip()
@@ -4275,9 +4285,7 @@ def _resolve_fallback_entry(entry: dict[str, Any]) -> tuple[Optional[Any], Optio
     if not provider:
         return None, None
     if not model:
-        # Provider-only fallback entries are valid only when the provider has a
-        # registered auxiliary default.  Never borrow the main chat model here.
-        model = _get_aux_model_for_provider(provider)
+        model = _fallback_default_model(provider)
         if not model:
             return None, None
     client, resolved_model = resolve_provider_client(
@@ -6067,7 +6075,7 @@ def _resolve_task_provider_model(
     from hermes_cli.warm_resolution import resolve_warm_aux_route, warm_aux_fallback_entries
 
     fallback_entries = warm_aux_fallback_entries(
-        resolved_model, task_config, default_model_resolver=_get_aux_model_for_provider
+        resolved_model, task_config, default_model_resolver=_fallback_default_model
     )
 
     provider, resolved_model, base_url, api_key, resolved_api_mode = resolve_warm_aux_route(

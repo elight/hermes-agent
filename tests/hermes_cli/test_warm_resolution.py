@@ -730,3 +730,34 @@ def test_aux_ordinary_fallback_uses_env_key(monkeypatch):
     )
 
     assert api_key == "env-key"
+
+
+def test_aux_down_primary_uses_named_custom_default(monkeypatch):
+    from agent.auxiliary_client import _resolve_task_provider_model
+    from hermes_cli import warm_resolution as warm
+
+    def down(identifier, **kwargs):
+        raise warm.WarmUnavailableError("gozer is down")
+
+    monkeypatch.setattr(warm, "resolve_warm_route", down)
+    monkeypatch.setattr(warm, "resolve_warm_route_with_fallback", down)
+    monkeypatch.setattr(
+        "agent.auxiliary_client._get_auxiliary_task_config",
+        lambda task: {
+            "provider": "gozer",
+            "model": "gozer:warm",
+            "fallback_chain": [{"provider": "custom:gpud"}],
+        },
+    )
+    monkeypatch.setattr("hermes_cli.config.load_config_readonly", dict)
+    monkeypatch.setattr("agent.auxiliary_client._get_aux_model_for_provider", lambda provider: "")
+    monkeypatch.setattr(
+        "hermes_cli.runtime_provider._get_named_custom_provider",
+        lambda provider, resolve_credentials=True: (
+            {"model": "custom-model"} if provider == "custom:gpud" else None
+        ),
+    )
+
+    provider, model, _base_url, _api_key, _api_mode = _resolve_task_provider_model(task="compression")
+
+    assert (provider, model) == ("custom:gpud", "custom-model")
