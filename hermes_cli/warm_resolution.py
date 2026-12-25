@@ -194,14 +194,30 @@ def _resolve_warm_fallback_model(
     entries = fallback_model if isinstance(fallback_model, list) else [fallback_model]
     resolved_entries = []
     seen_keys = {_route_key(selected_route)} if selected_route is not None else set()
+    # The primary may search the global warm chain when its own box is down.
+    # A fallback list entry is one route: with the default primary resolver,
+    # use the own-box resolver instead. Custom resolvers remain explicit seams.
+    entry_resolver = (
+        resolve_warm_route
+        if resolve_route is resolve_warm_route_with_fallback
+        else resolve_route
+    )
     for entry in entries:
         if not isinstance(entry, dict):
             continue
         model = entry.get("model")
-        if not isinstance(model, str) or _warm_box(model) is None:
+        if not isinstance(model, str) or not model.strip():
+            continue
+        if _warm_box(model) is None:
+            # Ordinary entries are explicit user choices, not silent substitutions:
+            # keep them unchanged and in their original order.
+            resolved_entries.append(entry)
             continue
         try:
-            route = resolve_route(model)
+            # A fallback entry denotes one box, not a request to search the
+            # global warm chain. A down box is dropped here so the next
+            # user-listed entry keeps its original position.
+            route = entry_resolver(model)
         except WarmUnavailableError:
             continue
         if route is None or _route_key(route) in seen_keys:
