@@ -11,6 +11,10 @@ children via ``hermes_cli.fallback_config.scoped_fallback_chain``):
 Unpinned jobs (which store no provider/model since jobs follow the main model) keep inheriting
 the chain at both points. Drives the real ``run_job`` with AIAgent and
 ``resolve_runtime_provider`` mocked.
+
+A job may declare its OWN backup list (``fallback_providers`` on the job record). That list is the
+explicit ask, so a pinned job walks it — the global-chain ban is untouched. ``[]`` is an explicit
+never, either way. See the selection table in ``test_chain_selection_table``.
 """
 
 import asyncio
@@ -77,16 +81,17 @@ def _runtime(provider):
             "api_mode": "chat_completions"}
 
 
-def _run(tmp_path, job, *, primary_error=None):
-    """Run *job*; the primary resolve raises *primary_error* (if any), fallback entries succeed.
-    Returns ``(success, error, requested providers, AIAgent kwargs — {} when never built)``."""
+def _run(tmp_path, job, *, primary_error=None, ok_providers=("openrouter",)):
+    """Run *job*; the primary resolve raises *primary_error* (if any), entries on
+    *ok_providers* succeed. Returns ``(success, error, requested providers, AIAgent kwargs —
+    {} when never built)``."""
     (tmp_path / "config.yaml").write_text(_CONFIG, encoding="utf-8")
     requested = []
 
     def resolve(**kwargs):
         requested.append(kwargs.get("requested"))
-        if kwargs.get("requested") == "openrouter":
-            return _runtime("openrouter")
+        if kwargs.get("requested") in ok_providers:
+            return _runtime(kwargs["requested"])
         if primary_error is not None:
             raise primary_error
         return _runtime(kwargs.get("requested") or "openai-codex")
@@ -215,3 +220,82 @@ def test_pinned_job_failure_notice_does_not_promise_a_backup(monkeypatch):
     assert "pinned" in phrase and "--unpin" in phrase
     assert "succeeded" not in phrase
     assert scheduler._fallback_chain_phrase(_job()) == "No backup provider succeeded either."
+
+
+# ---------------------------------------------------------------------------
+# Per-job backup list: a job may declare its OWN chain, and a pinned job walks
+# exactly that list (the operator's explicit ask). The global-chain ban for
+# pinned jobs (#100437) is untouched; ``[]`` is an explicit never either way.
+# Semantics live in ``scoped_fallback_chain``; the table below pins them all.
+# ---------------------------------------------------------------------------
+
+_OWN = [{"provider": "backup-ai", "model": "backup-model"}]
+
+
+def _chain_of(job, cfg=None):
+    return scheduler._job_fallback_chain(
+        job, {"fallback_providers": list(_CHAIN)} if cfg is None else cfg)
+
+
+def test_chain_selection_table():
+    """The whole rule table at the shared chokepoint."""
+    pinned = {"provider": "anthropic", "model": "claude-sonnet-5"}
+    assert _chain_of(_job(**pinned)) is None                          # pinned, no list: no chain
+    assert _chain_of(_job(**pinned, fallback_providers=[])) is None   # explicit never
+    assert _chain_of(_job(**pinned, fallback_providers=list(_OWN))) == _OWN
+    assert _chain_of(_job()) == _CHAIN                                # unpinned: inherits global
+    assert _chain_of(_job(fallback_providers=[])) is None             # explicit never, unpinned too
+    assert _chain_of(_job(fallback_providers=list(_OWN))) == _OWN     # own list beats global
+
+
+def test_resolve_job_runtime_walks_the_own_list_for_a_pinned_job():
+    """Resolver lane (#100437's second vector): the own entry, never the global one."""
+    jc = _CronJobConfig(cfg={"fallback_providers": list(_CHAIN)}, model="opus-5.5",
+                        model_cfg={}, cron_default_provider="")
+
+    def resolve(**kwargs):
+        if kwargs.get("requested") == "backup-ai":
+            return _runtime("backup-ai")
+        raise AuthError("No credentials stored")
+
+    job = _job(provider="gpud", model="opus-5.5", fallback_providers=list(_OWN))
+    with patch("hermes_cli.runtime_provider.resolve_runtime_provider", side_effect=resolve):
+        runtime, model = _resolve_job_runtime(job, "pin-job", jc)
+    assert (runtime["provider"], model) == ("backup-ai", "backup-model")
+
+
+def test_pinned_job_with_own_list_lands_on_the_list_not_the_global_chain(tmp_path):
+    """Full run_job lane: gpud/opus primary AuthErrors; the own backup entry saves the run while
+    the global openrouter entry (identical shape, different route) is never touched."""
+    job = _job(provider="gpud", model="opus-5.5", fallback_providers=list(_OWN))
+    success, error, requested, agent_kwargs = _run(
+        tmp_path, job, primary_error=AuthError("No credentials stored"), ok_providers=("backup-ai",))
+    assert (success, error) == (True, None)
+    assert "openrouter" not in requested  # the global chain stays off-limits for a pinned job
+    assert (agent_kwargs["provider"], agent_kwargs["model"]) == ("backup-ai", "backup-model")
+
+
+def test_pinned_job_own_list_is_the_runtime_fallback_ladder(tmp_path):
+    """Mid-run lane: AIAgent gets the job's own list, not None and not the global chain."""
+    job = _job(provider="gpud", model="opus-5.5", fallback_providers=list(_OWN))
+    success, error, _requested, agent_kwargs = _run(tmp_path, job)
+    assert (success, error) == (True, None)
+    assert agent_kwargs["fallback_model"] == _OWN
+
+
+def test_unpinned_job_with_empty_list_does_not_walk_the_global_chain(tmp_path):
+    """``--no-fallback`` on an unpinned job: explicit never beats the inherited chain."""
+    success, _error, requested, agent_kwargs = _run(
+        tmp_path, _job(fallback_providers=[]),
+        primary_error=AuthError("No Codex credentials stored"))
+    assert success is False
+    assert "openrouter" not in requested
+    assert agent_kwargs == {}
+
+
+def test_failure_notice_names_the_jobs_own_backup_list(monkeypatch):
+    monkeypatch.setattr(scheduler, "load_config", lambda: {"fallback_providers": list(_CHAIN)})
+    phrase = scheduler._fallback_chain_phrase(
+        _job(provider="anthropic", model="claude-sonnet-5", fallback_providers=list(_OWN)))
+    assert "own backup list" in phrase and "backup-ai/backup-model" in phrase
+    assert "--unpin" not in phrase  # unpinning would change the job's route; the list is its own

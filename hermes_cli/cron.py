@@ -786,9 +786,48 @@ _JOB_ARG_FIELDS = (("name", "name"), ("deliver", "deliver"), ("failure_deliver",
                    ("wrap_response", "wrap_response"))
 
 
+def _fallback_api_value(args) -> tuple[Any, bool]:
+    """Translate --fallback/--no-fallback into (value, field_present) for the cronjob API.
+
+    Grammar: ``--fallback provider=model`` repeatable (walk order = flag order);
+    ``--fallback ''`` clears the list back to the default rule (pinned = no fallback,
+    unpinned = global chain); ``--no-fallback`` stores the explicit never ``[]``; absent
+    leaves the field untouched. Entries carry provider+model only — no base_url: each
+    provider is used at its configured endpoint (the origin rules would otherwise have
+    to be re-implemented per entry for no benefit).
+    """
+    specs = getattr(args, "fallback", None) or []
+    if getattr(args, "no_fallback", False):
+        if specs:
+            raise ValueError("--no-fallback cannot be combined with --fallback.")
+        return [], True
+    if not specs:
+        return None, False
+    if any(not str(spec).strip() for spec in specs):
+        if len(specs) > 1:
+            raise ValueError("--fallback '' (clear) cannot be combined with other --fallback values.")
+        return "", True
+    entries = []
+    for spec in specs:
+        provider, sep, model = str(spec).partition("=")
+        provider, model = provider.strip(), model.strip()
+        if not sep or not provider or not model:
+            raise ValueError(
+                f"--fallback expects provider=model (e.g. custom:gozer=flashnext), got {spec!r}")
+        entries.append({"provider": provider, "model": model})
+    return entries, True
+
+
 def _job_api_kwargs(args) -> dict[str, Any]:
     """Collect the create/update kwargs shared by ``cron create`` and ``cron edit``."""
-    return {api_key: getattr(args, attr, None) for api_key, attr in _JOB_ARG_FIELDS}
+    kwargs = {api_key: getattr(args, attr, None) for api_key, attr in _JOB_ARG_FIELDS}
+    try:
+        fallback_value, fallback_present = _fallback_api_value(args)
+    except ValueError as exc:
+        raise SystemExit(f"hermes cron: {exc}")
+    if fallback_present:
+        kwargs["fallback_providers"] = fallback_value
+    return kwargs
 
 
 _JOB_DETAIL_LINES = (
@@ -807,6 +846,11 @@ def _print_job_details(job_data: dict[str, Any]) -> None:
     for key, template in _JOB_DETAIL_LINES:
         if job_data.get(key):
             print(template.format(job_data[key]))
+    backups = job_data.get("fallback_providers")
+    if isinstance(backups, list) and backups:
+        print("  Backups: " + ", ".join(
+            f"{entry.get('provider')}/{entry.get('model')}"
+            for entry in backups if isinstance(entry, dict)))
 
 
 def cron_create(args):
