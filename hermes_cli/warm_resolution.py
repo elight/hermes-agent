@@ -42,6 +42,20 @@ def _warm_box(value: Any) -> Optional[str]:
     return box
 
 
+def _known_warm_box(value: Any) -> Optional[str]:
+    """Return a supported warm box, or None for ordinary/unknown names.
+
+    Unknown names are rejected by ``_warm_box`` when the fallback walker actually
+    uses them; an unused bad backup must not prevent an ordinary primary from
+    starting.
+    """
+    raw = str(value or "").strip()
+    if not raw.endswith(":warm"):
+        return None
+    box = raw[:-len(":warm")].strip().lower()
+    return box if box in _WARM_BOXES else None
+
+
 def _default_provider_lookup(box: str) -> tuple[str, dict[str, Any]]:
     from hermes_cli.runtime_provider_custom import _get_named_custom_provider
 
@@ -288,9 +302,13 @@ def resolve_warm_agent_init(
         resolved = dict(init_kwargs)
         if fallback_model:
             entries = fallback_model if isinstance(fallback_model, list) else [fallback_model]
-            if any(
-                isinstance(entry, dict) and _warm_box(entry.get("model")) is not None
-                for entry in entries
+            warm_entries = [
+                entry for entry in entries
+                if isinstance(entry, dict)
+                and str(entry.get("model") or "").strip().endswith(":warm")
+            ]
+            if warm_entries and all(
+                _known_warm_box(entry.get("model")) is not None for entry in warm_entries
             ):
                 resolved["fallback_model"] = _resolve_warm_fallback_model(
                     fallback_model,

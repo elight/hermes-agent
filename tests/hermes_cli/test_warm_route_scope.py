@@ -74,6 +74,18 @@ def test_runtime_provider_forwards_explicit_fallback_chain(monkeypatch):
     assert seen == [("cachyos:warm", own)]
 
 
+def test_agent_init_ordinary_primary_leaves_unknown_unused_fallback_for_walker():
+    resolved = warm.resolve_warm_agent_init(
+        {
+            "model": "ordinary-model",
+            "fallback_model": [{"provider": "custom:gpud", "model": "llm-box:warm"}],
+        },
+        runtime_resolver=_runtime,
+    )
+
+    assert resolved["fallback_model"][0]["model"] == "llm-box:warm"
+
+
 def test_agent_init_explicit_empty_fallback_does_not_read_global_chain(monkeypatch):
     _routes(monkeypatch)
     monkeypatch.setattr(

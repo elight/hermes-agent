@@ -201,6 +201,7 @@ def _profile_route(home: Path) -> TaskRoute:
     """The profile's own primary route, resolved inside its scope (its config.yaml + secrets). The
     child never borrows the launching profile's key, pool, fallback chain or reasoning level."""
     from hermes_cli.config import load_config_readonly
+    from hermes_cli.fallback_config import get_fallback_chain
     from hermes_cli.runtime_provider import resolve_runtime_provider
     from hermes_constants import resolve_reasoning_config
     from tools.delegate_tool_config import ResolvedReasoning, _credential_bundle, _require_pinned_command
@@ -208,9 +209,7 @@ def _profile_route(home: Path) -> TaskRoute:
     with delegated_profile_scope(home):
         cfg = load_config_readonly() or {}
         request = _profile_model_request(cfg)
-        fallback = cfg.get("fallback_providers")
-        if not isinstance(fallback, list):
-            fallback = []
+        fallback = get_fallback_chain(cfg)
         warm_request = dict(request)
         if str(request.get("target_model") or "").strip().lower().endswith(":warm"):
             warm_request["fallback_entries"] = fallback
@@ -232,7 +231,7 @@ def _profile_route(home: Path) -> TaskRoute:
         rt.get("api_key") or "no-key-required", rt.get("api_mode"), dict(rt.get("request_overrides") or {}),
         command=rt.get("command"), args=list(rt.get("args") or []),
     )
-    return TaskRoute(creds, {"fallback_providers": fallback if isinstance(fallback, list) else []},
+    return TaskRoute(creds, {"fallback_providers": fallback},
                      ResolvedReasoning(resolve_reasoning_config(cfg, model or "")), home)
 
 
