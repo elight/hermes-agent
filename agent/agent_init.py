@@ -174,6 +174,8 @@ def _custom_provider_model_matches(agent_model: str, entry: dict[str, Any]) -> b
     if catalog and agent_model_norm in catalog:
         return True
     provider_model = str(entry.get("model", "") or "").strip().lower()
+    if provider_model.endswith(":warm"):
+        return True
     return (not provider_model and not catalog) or provider_model == agent_model_norm
 
 

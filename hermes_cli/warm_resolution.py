@@ -1,0 +1,340 @@
+"""Resolve ``<box>:warm`` names against gpud's durable warm seat."""
+from __future__ import annotations
+
+import http.client
+import json
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from typing import Any, Callable, Optional
+
+_WARM_BOXES = frozenset({"llmbox", "gozer", "cachyos"})
+_WARM_STATES = frozenset({"ready", "swap", "start"})
+_WARM_TIMEOUT_SECONDS = 5.0
+
+
+class WarmResolutionError(ValueError):
+    """A warm identifier or its provider configuration is invalid."""
+
+
+class WarmUnavailableError(WarmResolutionError):
+    """A warm box cannot currently serve its durable warm model."""
+
+
+@dataclass(frozen=True)
+class WarmRoute:
+    box: str
+    provider: str
+    model: str
+    base_url: str
+    warm_url: str
+
+
+def _warm_box(value: Any) -> Optional[str]:
+    raw = str(value or "").strip()
+    if not raw.endswith(":warm"):
+        return None
+    box = raw[:-len(":warm")].strip().lower()
+    if box not in _WARM_BOXES:
+        raise WarmResolutionError(
+            f"unknown warm box {box or raw!r}; expected one of {sorted(_WARM_BOXES)}"
+        )
+    return box
+
+
+def _default_provider_lookup(box: str) -> tuple[str, dict[str, Any]]:
+    from hermes_cli.runtime_provider_custom import _get_named_custom_provider
+
+    candidates = {
+        "llmbox": ("custom:gpud", "gpud", "custom:llmbox", "llmbox"),
+        "cachyos": ("custom:gpud-cachyos", "gpud-cachyos", "custom:cachyos", "cachyos"),
+        "gozer": ("custom:gozer", "gozer"),
+    }[box]
+    for candidate in candidates:
+        entry = _get_named_custom_provider(candidate, resolve_credentials=False)
+        if entry and str(entry.get("base_url") or entry.get("api") or entry.get("url") or "").strip():
+            return candidate, entry
+    raise WarmResolutionError(
+        f"no configured provider for warm box {box!r}; add its gpud providers: entry"
+    )
+
+
+def _warm_url(base_url: str) -> str:
+    root = base_url.rstrip("/").removesuffix("/v1")
+    return root + "/gpu/warm"
+
+
+def _read_warm_payload(warm_url: str, opener: Callable) -> dict[str, Any]:
+    request = urllib.request.Request(warm_url, headers={"Accept": "application/json"})
+    try:
+        with opener(request, timeout=_WARM_TIMEOUT_SECONDS) as response:
+            status = getattr(response, "status", 200)
+            if status != 200:
+                raise WarmUnavailableError(f"gpud warm endpoint returned HTTP {status}: {warm_url}")
+            payload = json.load(response)
+    except WarmUnavailableError:
+        raise
+    except (urllib.error.URLError, http.client.HTTPException, OSError,
+            json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise WarmUnavailableError(f"gpud warm endpoint is unavailable: {warm_url}: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise WarmUnavailableError(f"gpud warm endpoint returned a non-object: {warm_url}")
+    return payload
+
+
+def resolve_warm_route(
+    identifier: Any,
+    *,
+    provider_lookup: Optional[Callable[[str], tuple[str, dict[str, Any]] | None]] = None,
+    opener: Optional[Callable] = None,
+) -> Optional[WarmRoute]:
+    """Resolve one warm identifier, or return None for an ordinary model id."""
+    box = _warm_box(identifier)
+    if box is None:
+        return None
+    lookup = provider_lookup or _default_provider_lookup
+    found = lookup(box)
+    if not found:
+        raise WarmResolutionError(f"no provider found for warm box {box!r}")
+    provider, entry = found
+    base_url = str(entry.get("base_url") or entry.get("api") or entry.get("url") or "").strip()
+    if not base_url:
+        raise WarmResolutionError(f"provider {provider!r} for {box!r} has no base_url")
+    warm_url = _warm_url(base_url)
+    payload = _read_warm_payload(warm_url, opener or urllib.request.urlopen)
+    model = str(payload.get("warm_model") or "").strip()
+    warm = payload.get("warm")
+    if not model:
+        raise WarmUnavailableError(f"gpud warm endpoint named no warm_model: {warm_url}")
+    if not isinstance(warm, dict) or warm.get("model") != model or warm.get("state") not in _WARM_STATES:
+        raise WarmUnavailableError(f"gpud warm model is not ready: {warm_url}")
+    return WarmRoute(box=box, provider=provider, model=model, base_url=base_url, warm_url=warm_url)
+
+
+def resolve_warm_route_with_fallback(
+    identifier: Any,
+    *,
+    fallback_entries: Optional[list[dict[str, Any]]] = None,
+    provider_lookup: Optional[Callable[[str], tuple[str, dict[str, Any]] | None]] = None,
+    opener: Optional[Callable] = None,
+) -> Optional[WarmRoute]:
+    """Resolve a warm primary, then only warm fallbacks when that box is down."""
+    if _warm_box(identifier) is None:
+        return None
+    if fallback_entries is None:
+        from hermes_cli.config import load_config_readonly
+        from hermes_cli.fallback_config import get_fallback_chain
+
+        fallback_entries = get_fallback_chain(load_config_readonly())
+    last_unavailable: Optional[WarmUnavailableError] = None
+    for entry in [{"model": identifier}, *(fallback_entries or [])]:
+        model = entry.get("model") if isinstance(entry, dict) else None
+        if not isinstance(model, str) or not model.strip():
+            continue
+        try:
+            route = resolve_warm_route(model, provider_lookup=provider_lookup, opener=opener)
+        except WarmUnavailableError as exc:
+            last_unavailable = exc
+            continue
+        if route is not None:
+            return route
+    if last_unavailable is not None:
+        raise last_unavailable
+    return None
+
+
+def _default_runtime_resolver(**kwargs):
+    from hermes_cli.runtime_provider import resolve_runtime_provider
+
+    return resolve_runtime_provider(**kwargs)
+
+
+def _provider_matches_route(provider: Any, route: WarmRoute) -> bool:
+    if not provider:
+        return True
+    value = str(provider).strip().lower()
+    if value in {"auto", "custom"}:
+        return True
+    target = str(route.provider).strip().lower()
+    return value == target or value.removeprefix("custom:") == target.removeprefix("custom:")
+
+
+def _provider_names_box(provider: Any, box: str) -> bool:
+    if not provider or not box:
+        return False
+    value = str(provider).strip().lower().removeprefix("custom:")
+    return value == box or value.endswith("-" + box) or value.endswith("_" + box) or value.startswith(box + "-") or value.startswith(box + "_")
+
+
+def warm_explicit_api_key(requested, explicit_base_url, explicit_api_key, route: WarmRoute):
+    if not explicit_api_key:
+        return None
+    requested_norm = str(requested or "").strip().lower().removeprefix("custom:")
+    route_norm = str(route.provider).strip().lower().removeprefix("custom:")
+    if requested_norm and requested_norm == route_norm:
+        return explicit_api_key
+    if explicit_base_url and explicit_base_url.rstrip("/") == route.base_url.rstrip("/"):
+        return explicit_api_key
+    return None
+
+
+def _route_key(route: WarmRoute) -> tuple[str, str, str, str]:
+    return (route.box, str(route.provider).lower(), route.model, route.base_url.rstrip("/"))
+
+
+def _resolve_warm_fallback_model(
+    fallback_model,
+    *,
+    resolve_route: Callable,
+    resolve_runtime: Callable,
+    selected_route: Optional[WarmRoute] = None,
+):
+    if not fallback_model:
+        return fallback_model
+    entries = fallback_model if isinstance(fallback_model, list) else [fallback_model]
+    resolved_entries = []
+    seen_keys = {_route_key(selected_route)} if selected_route is not None else set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        model = entry.get("model")
+        if not isinstance(model, str) or _warm_box(model) is None:
+            continue
+        try:
+            route = resolve_route(model)
+        except WarmUnavailableError:
+            continue
+        if route is None or _route_key(route) in seen_keys:
+            continue
+        seen_keys.add(_route_key(route))
+        runtime = resolve_runtime(
+            requested=route.provider,
+            target_model=route.model,
+            explicit_base_url=route.base_url,
+        )
+        resolved_entry = dict(entry)
+        resolved_entry.update({
+            "provider": runtime.get("provider") or route.provider,
+            "requested_provider": route.provider,
+            "model": route.model,
+            "base_url": runtime.get("base_url") or route.base_url,
+            "api_key": runtime.get("api_key"),
+            "api_mode": runtime.get("api_mode") or entry.get("api_mode"),
+            "credential_pool": runtime.get("credential_pool"),
+            "request_overrides": runtime.get("request_overrides"),
+        })
+        resolved_entries.append(resolved_entry)
+    return resolved_entries
+
+
+def resolve_warm_agent_init(
+    init_kwargs: dict[str, Any],
+    *,
+    route_resolver: Optional[Callable] = None,
+    runtime_resolver: Optional[Callable] = None,
+) -> dict[str, Any]:
+    """Replace warm constructor values with the currently serving route."""
+    resolve_route = route_resolver or resolve_warm_route_with_fallback
+    route = resolve_route(init_kwargs.get("model"))
+    if route is None:
+        return init_kwargs
+    original_box = _warm_box(init_kwargs.get("model"))
+    for key in ("provider", "requested_provider"):
+        if not _provider_matches_route(init_kwargs.get(key), route) and not _provider_names_box(
+            init_kwargs.get(key), original_box or ""
+        ):
+            raise WarmResolutionError(
+                f"explicit provider {init_kwargs.get(key)!r} does not match warm box {route.box!r}"
+            )
+    resolve_runtime = runtime_resolver or _default_runtime_resolver
+    runtime = resolve_runtime(
+        requested=route.provider,
+        target_model=route.model,
+        explicit_base_url=route.base_url,
+    )
+    resolved = dict(init_kwargs)
+    resolved.update({
+        "model": route.model,
+        "provider": runtime.get("provider") or route.provider,
+        "requested_provider": route.provider,
+        "base_url": runtime.get("base_url") or route.base_url,
+        "api_key": runtime.get("api_key"),
+        "api_mode": runtime.get("api_mode"),
+        "command": runtime.get("command"),
+        "args": list(runtime.get("args") or []),
+        "credential_pool": runtime.get("credential_pool"),
+        "request_overrides": init_kwargs.get("request_overrides") or runtime.get("request_overrides"),
+        "capabilities": runtime.get("capabilities"),
+    })
+    if "fallback_model" in init_kwargs:
+        resolved["fallback_model"] = _resolve_warm_fallback_model(
+            init_kwargs.get("fallback_model"),
+            resolve_route=resolve_route,
+            resolve_runtime=resolve_runtime,
+            selected_route=route,
+        )
+    return resolved
+
+
+def resolve_warm_aux_route(
+    provider: Optional[str],
+    model: Optional[str],
+    base_url: Optional[str] = None,
+    api_key: Optional[str] = None,
+    api_mode: Optional[str] = None,
+    *,
+    route_resolver: Optional[Callable] = None,
+    runtime_resolver: Optional[Callable] = None,
+) -> tuple[Optional[str], Optional[str], Optional[str], Optional[str], Optional[str]]:
+    """Resolve a warm auxiliary route into the existing provider/model tuple."""
+    resolved = resolve_warm_agent_init(
+        {
+            "model": model,
+            "provider": provider,
+            "base_url": base_url,
+            "api_key": api_key,
+            "api_mode": api_mode,
+        },
+        route_resolver=route_resolver,
+        runtime_resolver=runtime_resolver,
+    )
+    return (
+        resolved.get("requested_provider") or resolved.get("provider"),
+        resolved.get("model"),
+        resolved.get("base_url"),
+        resolved.get("api_key"),
+        resolved.get("api_mode"),
+    )
+
+
+def resolve_hindsight_config(
+    config: dict[str, Any],
+    *,
+    route_resolver: Optional[Callable] = None,
+) -> dict[str, Any]:
+    """Materialize warm Hindsight primary and failover routes for its env loader."""
+    resolve = route_resolver or resolve_warm_route
+    resolve_chain = route_resolver or resolve_warm_route_with_fallback
+    members = config.get("llm_members") or []
+    primary = resolve_chain(config.get("llm_model"), fallback_entries=members)
+    if primary is None:
+        return config
+    resolved = dict(config)
+    resolved["llm_model"] = primary.model
+    resolved["llm_base_url"] = primary.base_url
+    resolved_members = []
+    for member in members:
+        if not isinstance(member, dict):
+            continue
+        try:
+            route = resolve(member.get("model"))
+        except WarmUnavailableError:
+            continue
+        if route is None:
+            continue
+        updated_member = dict(member)
+        updated_member["model"] = route.model
+        updated_member["base_url"] = route.base_url
+        resolved_members.append(updated_member)
+    resolved["llm_members"] = resolved_members
+    return resolved
