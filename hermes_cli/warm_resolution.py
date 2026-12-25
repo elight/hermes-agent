@@ -255,3 +255,36 @@ def resolve_warm_aux_route(
         resolved.get("api_key"),
         resolved.get("api_mode"),
     )
+
+
+def resolve_hindsight_config(
+    config: dict[str, Any],
+    *,
+    route_resolver: Optional[Callable] = None,
+) -> dict[str, Any]:
+    """Materialize warm Hindsight primary and failover routes for its env loader."""
+    resolve = route_resolver or resolve_warm_route
+    resolve_chain = route_resolver or resolve_warm_route_with_fallback
+    members = config.get("llm_members") or []
+    primary = resolve_chain(config.get("llm_model"), fallback_entries=members)
+    if primary is None:
+        return config
+    resolved = dict(config)
+    resolved["llm_model"] = primary.model
+    resolved["llm_base_url"] = primary.base_url
+    resolved_members = []
+    for member in members:
+        if not isinstance(member, dict):
+            continue
+        try:
+            route = resolve(member.get("model"))
+        except WarmUnavailableError:
+            continue
+        if route is None:
+            continue
+        updated_member = dict(member)
+        updated_member["model"] = route.model
+        updated_member["base_url"] = route.base_url
+        resolved_members.append(updated_member)
+    resolved["llm_members"] = resolved_members
+    return resolved

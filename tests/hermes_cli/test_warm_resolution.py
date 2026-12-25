@@ -290,3 +290,35 @@ def test_agent_init_resolves_warm_fallbacks_and_drops_paid_entries():
     assert len(resolved["fallback_model"]) == 1
     assert resolved["fallback_model"][0]["model"] == "glimmer-1.5"
     assert resolved["fallback_model"][0]["requested_provider"] == "custom:gpud"
+
+
+def test_hindsight_config_resolves_warm_primary_and_members():
+    from hermes_cli.warm_resolution import WarmRoute, resolve_hindsight_config
+
+    routes = {
+        "cachyos:warm": WarmRoute("cachyos", "custom:gpud-cachyos", "qwen4-35b-a3b",
+                                  "http://192.168.1.164:8080/v1", "http://192.168.1.164:8080/gpu/warm"),
+        "llmbox:warm": WarmRoute("llmbox", "custom:gpud", "glimmer-1.5",
+                                 "http://192.168.1.97:8080/v1", "http://192.168.1.97:8080/gpu/warm"),
+    }
+
+    def route_resolver(identifier, **kwargs):
+        return routes.get(identifier)
+
+    resolved = resolve_hindsight_config(
+        {
+            "llm_model": "cachyos:warm",
+            "llm_base_url": "http://old.example/v1",
+            "llm_members": [
+                {"provider": "openai", "model": "llmbox:warm", "base_url": "http://old.example/v1"},
+                {"provider": "openrouter", "model": "gpt-5", "base_url": "https://openrouter.ai/v1"},
+            ],
+        },
+        route_resolver=route_resolver,
+    )
+
+    assert resolved["llm_model"] == "qwen4-35b-a3b"
+    assert resolved["llm_base_url"] == "http://192.168.1.164:8080/v1"
+    assert len(resolved["llm_members"]) == 1
+    assert resolved["llm_members"][0]["model"] == "glimmer-1.5"
+    assert resolved["llm_members"][0]["base_url"] == "http://192.168.1.97:8080/v1"
