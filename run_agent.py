@@ -285,6 +285,9 @@ class AIAgent(
         if session_db is None and persistence is not None and not persistence.read_only:
             # A writer's storage interface handle passed alone is the agent's store as well.
             init_kwargs["session_db"] = persistence
+        from hermes_cli.warm_resolution import resolve_warm_agent_init
+
+        init_kwargs = resolve_warm_agent_init(init_kwargs)
         if tool_delay is not None:
             warnings.warn("tool_delay is deprecated and ignored; sequential tool calls "
                           "no longer sleep between executions.", DeprecationWarning, stacklevel=2)

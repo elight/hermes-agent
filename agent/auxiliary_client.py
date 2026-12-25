@@ -5253,6 +5253,15 @@ def resolve_provider_client(
     "anthropic_messages" instead of auto-detect. ``pool_choice`` (a ``PoolChoice``): a registry API-key
     provider takes its key from its credential pool the way a direct pick does, and the pick is left
     on it. Returns (client, resolved_model) or (None, None)."""
+    from hermes_cli.warm_resolution import resolve_warm_aux_route
+
+    provider, model, explicit_base_url, explicit_api_key, api_mode = resolve_warm_aux_route(
+        provider=provider,
+        model=model,
+        base_url=explicit_base_url,
+        api_key=explicit_api_key,
+        api_mode=api_mode,
+    )
     _validate_proxy_env_urls()
     # Keep the pre-alias name so a custom_providers entry named like a built-in alias
     # (e.g. "kimi" → "kimi-coding") is still reachable via the named-custom branch.
@@ -6048,6 +6057,15 @@ def _resolve_task_provider_model(
         base_url = cfg_base_url
         if not api_key:
             api_key = cfg_api_key
+    from hermes_cli.warm_resolution import resolve_warm_aux_route
+
+    provider, resolved_model, base_url, api_key, resolved_api_mode = resolve_warm_aux_route(
+        provider=provider or cfg_provider,
+        model=resolved_model,
+        base_url=base_url or cfg_base_url,
+        api_key=api_key or cfg_api_key,
+        api_mode=resolved_api_mode,
+    )
     if base_url:
         kept = provider if _preserve_provider_with_base_url(provider) else "custom"
         return kept, resolved_model, base_url, api_key, resolved_api_mode
