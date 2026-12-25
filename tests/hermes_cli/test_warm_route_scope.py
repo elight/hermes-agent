@@ -86,6 +86,46 @@ def test_agent_init_ordinary_primary_leaves_unknown_unused_fallback_for_walker()
     assert resolved["fallback_model"][0]["model"] == "llm-box:warm"
 
 
+def test_agent_init_skips_known_warm_fallback_with_missing_provider(monkeypatch):
+    _routes(monkeypatch)
+
+    def missing_provider(identifier, **kwargs):
+        if identifier == "llmbox:warm":
+            raise warm.WarmResolutionError("no configured provider for llmbox")
+
+    monkeypatch.setattr(warm, "resolve_warm_route", missing_provider)
+    ordinary = {"provider": "openrouter", "model": "paid-model"}
+    resolved = warm.resolve_warm_agent_init(
+        {
+            "model": "ordinary-model",
+            "fallback_model": [{"provider": "custom:gpud", "model": "llmbox:warm"}, ordinary],
+        },
+        runtime_resolver=_runtime,
+    )
+
+    assert resolved["model"] == "ordinary-model"
+    assert resolved["fallback_model"] == [ordinary]
+
+
+def test_agent_init_warm_primary_unknown_fallback_fails_loudly(monkeypatch):
+    def resolve(identifier, **kwargs):
+        if identifier == "llm-box:warm":
+            raise warm.WarmResolutionError("unknown warm box 'llm-box'")
+        if identifier == "cachyos:warm":
+            raise warm.WarmUnavailableError("cachyos is down")
+
+    monkeypatch.setattr(warm, "resolve_warm_route", resolve)
+
+    with pytest.raises(warm.WarmResolutionError, match="unknown warm box"):
+        warm.resolve_warm_agent_init(
+            {
+                "model": "cachyos:warm",
+                "fallback_model": [{"provider": "custom:gpud", "model": "llm-box:warm"}],
+            },
+            runtime_resolver=_runtime,
+        )
+
+
 def test_agent_init_explicit_empty_fallback_does_not_read_global_chain(monkeypatch):
     _routes(monkeypatch)
     monkeypatch.setattr(

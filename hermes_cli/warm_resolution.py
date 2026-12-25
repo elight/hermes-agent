@@ -247,21 +247,27 @@ def _resolve_warm_fallback_model(
             # keep them unchanged and in their original order.
             resolved_entries.append(entry)
             continue
+        # A fallback entry denotes one box, not a request to search the
+        # global warm chain. A down box is dropped here so the next
+        # user-listed entry keeps its original position.
         try:
-            # A fallback entry denotes one box, not a request to search the
-            # global warm chain. A down box is dropped here so the next
-            # user-listed entry keeps its original position.
             route = entry_resolver(model)
+            if route is None or _route_key(route) in seen_keys:
+                continue
+            runtime = resolve_runtime(
+                requested=route.provider,
+                target_model=route.model,
+                explicit_base_url=route.base_url,
+            )
         except WarmUnavailableError:
             continue
-        if route is None or _route_key(route) in seen_keys:
+        except WarmResolutionError:
+            # A known box with broken provider configuration is an unavailable
+            # fallback; an unknown identifier still fails loudly when used.
+            if _known_warm_box(model) is None:
+                raise
             continue
         seen_keys.add(_route_key(route))
-        runtime = resolve_runtime(
-            requested=route.provider,
-            target_model=route.model,
-            explicit_base_url=route.base_url,
-        )
         resolved_entry = dict(entry)
         resolved_entry.update({
             "provider": runtime.get("provider") or route.provider,
