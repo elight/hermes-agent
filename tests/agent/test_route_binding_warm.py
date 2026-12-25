@@ -43,14 +43,22 @@ def test_bind_route_entry_sends_resolved_warm_model(monkeypatch):
 
     swapped = []
 
-    def fake_resolve_provider_client(provider, model=None, **kwargs):
+    def fake_resolve_warm_aux_route(provider, model=None, **kwargs):
         assert model == "gozer:warm"
+        return (
+            "custom:gozer", "mistral-5-nano", "http://192.168.1.97:8080/v1",
+            "no-key-required", "chat_completions",
+        )
+
+    def fake_resolve_provider_client(provider, model=None, **kwargs):
+        assert model in {"gozer:warm", "mistral-5-nano"}
         return _fake_client(), "mistral-5-nano"
 
     def fake_swap(agent, fb_client, fb_provider, fb_model, fb_base_url, fb_api_mode):
         swapped.append((fb_provider, fb_model, fb_base_url, fb_api_mode))
         agent.client, agent.api_key = fb_client, fb_client.api_key
 
+    monkeypatch.setattr("hermes_cli.warm_resolution.resolve_warm_aux_route", fake_resolve_warm_aux_route)
     monkeypatch.setattr(aux, "resolve_provider_client", fake_resolve_provider_client)
     monkeypatch.setattr(lifecycle, "_swap_fallback_clients", fake_swap)
     monkeypatch.setattr(helpers, "_rebind_fallback_credential_pool", lambda *args, **kwargs: None)
