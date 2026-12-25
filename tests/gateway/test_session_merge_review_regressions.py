@@ -11,9 +11,12 @@ import threading
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
+from gateway import session_persistence as persistence_module
 from gateway.config import GatewayConfig, Platform
 from gateway.session import SessionEntry, SessionSource, SessionStore
+from gateway.session_persistence import SessionPersistenceMixin
 
 
 class _TrackLock:
@@ -303,3 +306,74 @@ def test_update_entry_fallback_avoids_locked_db_reads_and_duplicate_snapshots(
     assert fallback["db_only_route_kept"] is True
     assert healthy["db_loads_under_lock"] == 0
     assert healthy["index_serializations"] == 1
+
+
+class _DeferredStore:
+    _persist_deferred_routing_saves = SessionPersistenceMixin._persist_deferred_routing_saves
+
+    def __init__(self, pending: tuple[dict[str, Any], int]):
+        self._lock = threading.RLock()
+        self._pending_mirror_strip = False
+        self._pending_routing_save: tuple[dict[str, Any], int] = pending
+        self.persisted: list[tuple[dict[str, Any], int]] = []
+
+    def _persist_routing_data(self, data, generation):
+        self.persisted.append((data, generation))
+
+
+def test_deferred_drain_claims_newer_snapshot_atomically(monkeypatch):
+    older = ({"route": "old"}, 1)
+    newer = ({"route": "new"}, 2)
+    store = _DeferredStore(older)
+    read_paused = threading.Event()
+    allow_drain = threading.Event()
+    drain_done = threading.Event()
+    attempt_settled = threading.Event()
+    real_getattr = getattr
+
+    def fake_getattr(obj, name, default=None):
+        value = real_getattr(obj, name, default)
+        if (
+            obj is store
+            and name == "_pending_routing_save"
+            and threading.current_thread().name == "drain"
+            and not read_paused.is_set()
+        ):
+            read_paused.set()
+            if not allow_drain.wait(timeout=5):
+                raise RuntimeError("drain was not released")
+        return value
+
+    monkeypatch.setattr(persistence_module, "getattr", fake_getattr, raising=False)
+
+    def drain():
+        store._persist_deferred_routing_saves()
+        drain_done.set()
+
+    def queue_newer():
+        if store._lock.acquire(timeout=0.2):
+            try:
+                store._pending_routing_save = newer
+            finally:
+                store._lock.release()
+            attempt_settled.set()
+            return
+        attempt_settled.set()
+        if not drain_done.wait(timeout=5):
+            raise RuntimeError("drain did not finish")
+        with store._lock:
+            store._pending_routing_save = newer
+
+    drain_thread = threading.Thread(target=drain, name="drain")
+    queue_thread = threading.Thread(target=queue_newer, name="queue")
+    drain_thread.start()
+    assert read_paused.wait(timeout=5)
+    queue_thread.start()
+    assert attempt_settled.wait(timeout=5)
+    allow_drain.set()
+    drain_thread.join(timeout=5)
+    queue_thread.join(timeout=5)
+    assert not drain_thread.is_alive()
+    assert not queue_thread.is_alive()
+    assert store._pending_routing_save is newer
+    assert store.persisted == [older]

@@ -1024,19 +1024,25 @@ class SessionPersistenceMixin:
         self._pending_routing_save = self._snapshot_routing_locked()
 
     def _persist_deferred_routing_saves(self) -> None:
-        """Do whatever ``_defer_routing_save_locked`` and the boot mirror-strip queued.
-        Call AFTER releasing ``_lock``. Raises only what ``_persist_routing_data`` raises."""
-        if getattr(self, "_pending_mirror_strip", False):
-            self._pending_mirror_strip = False
+        """Atomically claim deferred writes, then persist them after releasing ``_lock``.
+
+        The claim is atomic with ``_defer_routing_save_locked`` so a newer snapshot cannot be
+        cleared without being persisted. The caller must not hold ``_lock`` across the disk write.
+        """
+        with self._lock:
+            strip_mirror = getattr(self, "_pending_mirror_strip", False)
+            if strip_mirror:
+                self._pending_mirror_strip = False
+            pending = getattr(self, "_pending_routing_save", None)
+            if pending is not None:
+                self._pending_routing_save = None
+        if strip_mirror:
             try:
                 self.strip_retired_mirror_routes()
             except Exception:
                 logger.warning("gateway.session: could not strip retired routes from sessions.json", exc_info=True)
-        pending = getattr(self, "_pending_routing_save", None)
-        if pending is None:
-            return
-        self._pending_routing_save = None
-        self._persist_routing_data(*pending)
+        if pending is not None:
+            self._persist_routing_data(*pending)
 
     def _next_routing_generation_locked(self) -> int:
         """Bump and return the shared routing counter (lock held). Full snapshots AND single-entry
