@@ -87,16 +87,26 @@ class TestTUIPerModelReasoningConfig:
         assert tui_result == gw_result
 
 
-def _read_config_reasoning(monkeypatch, cfg, *, model="", sessions=None, session_id=""):
-    """Read the public config.get reasoning payload with a selected launch or session route."""
+def _patch_config_reasoning(monkeypatch, cfg, *, model="", sessions=None):
     monkeypatch.setattr(tui_server, "_load_cfg", lambda: cfg)
     monkeypatch.setattr(tui_server, "_resolve_model", lambda: model)
     monkeypatch.setattr(tui_server, "_sessions", sessions or {})
+
+
+def _read_config_reasoning(monkeypatch, cfg, *, model="", sessions=None, session_id=""):
+    """Read the public config.get reasoning payload with a selected launch or session route."""
+    _patch_config_reasoning(monkeypatch, cfg, model=model, sessions=sessions)
     response = tui_server._methods["config.get"](
         "rid-reasoning", {"key": "reasoning", "session_id": session_id}
     )
     assert "error" not in response, response
     return response["result"]
+
+
+def _read_cfg_get_reasoning(monkeypatch, cfg, *, model="", sessions=None, session_id=""):
+    """Call the rebound _cfg_get_reasoning handler directly for unset-shape regressions."""
+    _patch_config_reasoning(monkeypatch, cfg, model=model, sessions=sessions)
+    return vars(tui_server)["_cfg_get_reasoning"]({"session_id": session_id})
 
 
 class TestConfigGetReasoning:
@@ -205,4 +215,62 @@ class TestConfigGetReasoning:
         )
 
         assert result["value"] == "Turbo"
+
+    @pytest.mark.parametrize(
+        "reasoning_config",
+        [
+            {"enabled": True},
+            {"enabled": True, "effort": ""},
+            {"enabled": True, "effort": None},
+            {"enabled": True, "effort": " "},
+        ],
+    )
+    def test_live_agent_without_effort_reads_as_default(
+        self, monkeypatch, reasoning_config
+    ):
+        agent = SimpleNamespace(
+            model="other/model",
+            provider="other",
+            reasoning_config=reasoning_config,
+        )
+
+        result = _read_cfg_get_reasoning(
+            monkeypatch,
+            {"agent": {}},
+            sessions={"s1": {"agent": agent}},
+            session_id="s1",
+        )
+
+        assert result["value"] == "default"
+
+    @pytest.mark.parametrize(
+        "reasoning_config",
+        [
+            {"enabled": True},
+            {"enabled": True, "effort": ""},
+            {"enabled": True, "effort": None},
+            {"enabled": True, "effort": " "},
+        ],
+    )
+    def test_session_override_without_effort_reads_as_default(
+        self, monkeypatch, reasoning_config
+    ):
+        agent = SimpleNamespace(
+            model="other/model",
+            provider="other",
+            reasoning_config={"enabled": True, "effort": "high"},
+        )
+        session = {
+            "agent": agent,
+            "create_reasoning_override": reasoning_config,
+        }
+
+        result = _read_cfg_get_reasoning(
+            monkeypatch,
+            {"agent": {}},
+            sessions={"s1": session},
+            session_id="s1",
+        )
+
+        assert result["value"] == "default"
 

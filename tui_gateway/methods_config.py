@@ -303,8 +303,14 @@ def _cfg_get_reasoning(params):
         # truthy, so /reasoning can display the unknown/provider-default state.
         effort = "default"
     else:
-        enabled = reasoning_config.get("enabled") is not False
-        effort = str(reasoning_config.get("effort") or "medium") if enabled else "none"
+        from hermes_constants import parse_reasoning_effort
+        parsed = parse_reasoning_effort(reasoning_config)
+        if parsed is None:
+            effort = "default"
+        elif parsed.get("enabled") is False:
+            effort = "none"
+        else:
+            effort = str(reasoning_config.get("effort") or "")
     display = "show" if (cfg.get("display") or {}).get("show_reasoning", True) else "hide"
     return {"value": effort, "display": display}
 

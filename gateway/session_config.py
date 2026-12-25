@@ -198,7 +198,7 @@ def _service_tier(connection, ref, policy):
 
 
 def _reasoning(agent, policy, cfg, connection=None, ref=None):
-    from hermes_constants import resolve_reasoning_config
+    from hermes_constants import parse_reasoning_effort, resolve_reasoning_config
     value = getattr(agent, 'reasoning_config', None)
     if not isinstance(value, dict) and policy is not None:
         # The next turn's level: a typed session /reasoning, else the frozen (or followed) one.
@@ -212,7 +212,13 @@ def _reasoning(agent, policy, cfg, connection=None, ref=None):
         # truthy, so /reasoning can display the unknown/provider-default state.
         effort = 'default'
     else:
-        effort = 'none' if value.get('enabled') is False else value.get('effort', 'medium')
+        parsed = parse_reasoning_effort(value)
+        if parsed is None:
+            effort = 'default'
+        elif parsed.get('enabled') is False:
+            effort = 'none'
+        else:
+            effort = value.get('effort')
     from gateway.display_config import local_display_config
     shown = local_display_config(cfg.get('display')).get('show_reasoning', True)
     return {'value': effort, 'display': 'show' if shown else 'hide'}

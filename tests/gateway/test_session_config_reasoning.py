@@ -2,6 +2,8 @@
 
 from types import SimpleNamespace
 
+import pytest
+
 from gateway import session_config
 
 
@@ -44,3 +46,49 @@ def test_native_read_preserves_custom_tier_verbatim():
     )
 
     assert result["value"] == "Turbo"
+
+
+@pytest.mark.parametrize(
+    "reasoning_config",
+    [
+        {"enabled": True},
+        {"enabled": True, "effort": ""},
+        {"enabled": True, "effort": None},
+        {"enabled": True, "effort": " "},
+    ],
+)
+def test_native_live_agent_without_effort_reads_as_default(reasoning_config):
+    agent = SimpleNamespace(model="other/model", reasoning_config=reasoning_config)
+
+    result = session_config._reasoning(agent, None, {"agent": {}})
+
+    assert result["value"] == "default"
+
+
+@pytest.mark.parametrize(
+    "reasoning_config",
+    [
+        {"enabled": True},
+        {"enabled": True, "effort": ""},
+        {"enabled": True, "effort": None},
+        {"enabled": True, "effort": " "},
+    ],
+)
+def test_native_session_override_without_effort_reads_as_default(reasoning_config):
+    agent = SimpleNamespace(model="selected/model", reasoning_config=None)
+    policy = SimpleNamespace(
+        current_reasoning_config=lambda runner, route: reasoning_config
+    )
+    connection = SimpleNamespace(
+        authority=SimpleNamespace(
+            runner=object(),
+            sessions={"s1": SimpleNamespace(route="selected/route")},
+        )
+    )
+    ref = SimpleNamespace(session_id="s1")
+
+    result = session_config._reasoning(
+        agent, policy, {"agent": {}}, connection, ref
+    )
+
+    assert result["value"] == "default"
