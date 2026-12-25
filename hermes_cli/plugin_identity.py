@@ -67,6 +67,23 @@ def plugin_listed(identity: frozenset[str], entries: Any) -> bool:
 
 
 def _manifest_name(child: Path) -> Optional[str]:
+    """The ``name:`` discovery gives the tree at *child*, from the cross-process declaration cache.
+
+    Discovery derives the same few hundred names on every currency probe (25 profiles
+    re-walk the bundled trees), so the parse is worth skipping. The cache validates
+    against the stat identity of the manifest files themselves and fails open to
+    ``_read_manifest_name`` on any doubt.
+    """
+    from pm import declaration_cache
+    cached = declaration_cache.get_manifest_name(child)
+    if cached is not declaration_cache.MISS:
+        return cached
+    name = _read_manifest_name(child)
+    declaration_cache.put_manifest_name(child, name)
+    return name
+
+
+def _read_manifest_name(child: Path) -> Optional[str]:
     """The ``name:`` discovery gives the tree at *child* (``plugin.yaml``, else portable ``plugin.json``), ``""``
     when it has neither manifest, ``None`` when its manifest is not a plugin discovery loads. Raises
     ``ValueError`` on an unreadable tree."""

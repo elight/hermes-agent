@@ -363,6 +363,9 @@ class SessionPersistenceMixin:
         """Load sessions index from disk if not already loaded."""
         with self._lock:
             self._ensure_loaded_locked()
+        # Boot writes (mirror retire, stale prune) queued themselves rather than
+        # hold ``_lock`` across I/O (t_7c5ed02d); land them now that it is released.
+        self._persist_deferred_routing_saves()
 
     def _entry_locked(self, session_key: str) -> Optional[SessionEntry]:
         """Load the index and return the entry for *session_key*. Lock held."""
@@ -491,15 +494,14 @@ class SessionPersistenceMixin:
         self._routing_fallback_baseline = None if db_load_succeeded else self._routing_data_locked()
         if mirror_retired and db_load_succeeded:
             # Rewrite the mirror while the fences that kept those routes out still hold: a prune's
-            # ages out, and the import would then restore the retired route.
-            self._save()
+            # ages out, and the import would then restore the retired route. The write itself is
+            # queued and lands once ``_ensure_loaded`` releases ``_lock`` (t_7c5ed02d).
+            self._defer_routing_save_locked()
             if not getattr(self, "_write_sessions_json", True):
-                # That save left an existing mirror as it was: strip the routes from it directly,
-                # or every later start imports them again.
-                try:
-                    self.strip_retired_mirror_routes()
-                except Exception:
-                    logger.warning("gateway.session: could not strip retired routes from sessions.json", exc_info=True)
+                # That save left an existing mirror as it was: strip the routes from it
+                # directly (queued — the boot strip is I/O too, t_7c5ed02d), or every
+                # later start imports them again.
+                self._pending_mirror_strip = True
         # A hard crash skips graceful shutdown and leaves sessions.json pointing at ended sessions.
         self._prune_stale_sessions_locked()
 
@@ -598,7 +600,7 @@ class SessionPersistenceMixin:
             return
         self._drop_routes_locked(stale_keys)
         if stale_keys or recovered_keys:
-            self._save()
+            self._defer_routing_save_locked()
 
     def _stale_entry_verdict(self, key: str, entry, row):
         """For a routing entry whose row has ended: ``"prune"``, a replacement entry (repoint), or
@@ -664,8 +666,42 @@ class SessionPersistenceMixin:
         return {key: entry.to_dict() for key, entry in self._entries.items()}
 
     def _save(self) -> None:
-        """Persist the routing index while the caller holds ``_lock``."""
+        """Persist the routing index while the caller holds ``_lock``.
+
+        LEGACY / test path only. This holds ``_lock`` across the whole disk write,
+        which is precisely the loop stall that killed the gateway on 2026-12-06
+        (t_7c5ed02d: the owner loop blocked on ``_lock`` in ``publish_local_session``
+        while a turn thread sat inside ``replace_routing_entries``; the liveness
+        watchdog fired, exit 75). Production code snapshots under ``_lock``
+        (``_snapshot_routing_locked``) and persists after releasing it, or queues via
+        ``_defer_routing_save_locked`` when a caller higher up holds the lock.
+        """
         self._persist_routing_data(*self._snapshot_routing_locked())
+
+    def _defer_routing_save_locked(self) -> None:
+        """Queue a routing-index save from a site that holds ``_lock`` but cannot
+        persist before releasing it — a ``*_locked`` helper whose caller acquires
+        further up. The write belongs after ``_lock`` is released (t_7c5ed02d). The
+        single queue slot holds the latest snapshot, and any snapshot-then-persist
+        acquirer supersedes it: the newer generation contains everything an older
+        snapshot contained, because entries are mutated in place under ``_lock``.
+        Lock held."""
+        self._pending_routing_save = self._snapshot_routing_locked()
+
+    def _persist_deferred_routing_saves(self) -> None:
+        """Do whatever ``_defer_routing_save_locked`` and the boot mirror-strip queued.
+        Call AFTER releasing ``_lock``. Raises only what ``_persist_routing_data`` raises."""
+        if getattr(self, "_pending_mirror_strip", False):
+            self._pending_mirror_strip = False
+            try:
+                self.strip_retired_mirror_routes()
+            except Exception:
+                logger.warning("gateway.session: could not strip retired routes from sessions.json", exc_info=True)
+        pending = getattr(self, "_pending_routing_save", None)
+        if pending is None:
+            return
+        self._pending_routing_save = None
+        self._persist_routing_data(*pending)
 
     def _next_routing_generation_locked(self) -> int:
         """Bump and return the shared routing counter (lock held). Full snapshots AND single-entry
@@ -774,25 +810,68 @@ class SessionPersistenceMixin:
             data, generation = self._snapshot_routing_locked()
         self._persist_routing_data(data, generation)
 
-    def _save_entry(
-        self, session_key: str, *, entry_data: Optional[dict[str, Any]] = None,
-        lock_held: bool = False) -> None:
-        """Persist ONE routing entry via UPSERT — the per-turn fast path (a full rewrite fsyncs a
-        multi-MB sessions.json). The key -> session_id mapping never changes here: structural
-        transitions use the full rewrite (which also refreshes the sessions.json mirror; it may lag
-        in metadata only). The revision comes from the shared routing generation counter; under
-        ``_save_lock`` the upsert is skipped if a full snapshot or a newer fast save of this key
-        already persisted (the reverse case lives in ``_persist_routing_data``). No DB or a failed
-        upsert falls back to the full rewrite. ``entry_data`` persists a candidate BEFORE it is
-        published to the live entry (failure-atomic transitions); the fallback carries it too."""
-        guard = contextlib.nullcontext() if lock_held else self._lock
-        with guard:
-            entry = self._entries.get(session_key)
-            if entry is None:
-                return
-            serialized = dict(entry_data) if entry_data is not None else entry.to_dict()
-            # The O(n) full snapshot is deferred to the fallback branch.
-            entry_json, revision = json.dumps(serialized), self._next_routing_generation_locked()
+    def _stage_entry_save_locked(
+        self, session_key: str, entry_data: Optional[dict[str, Any]],
+    ) -> Optional[tuple[str, int]]:
+        """Under ``_lock``: serialize the fast-path value and allocate its revision.
+
+        Returns ``(entry_json, revision)`` (None when the key is gone). Pair with
+        :meth:`_persist_entry_save`, which runs AFTER releasing ``_lock``: the
+        single-row UPSERT queues behind the state.db writer mutex, so a caller
+        that kept ``_lock`` across it could stall the owner loop for exactly the
+        reason the full-index shape did (t_7c5ed02d; incident 2026-12-06 17:53).
+        """
+        entry = self._entries.get(session_key)
+        if entry is None:
+            return None
+        serialized = dict(entry_data) if entry_data is not None else entry.to_dict()
+        # The O(n) full snapshot is deferred to the fallback branch.
+        return json.dumps(serialized), self._next_routing_generation_locked()
+
+    def _persist_entry_save(
+        self, session_key: str, staged: Optional[tuple[str, int]],
+        candidate: Optional[dict[str, Any]] = None,
+    ) -> None:
+        """Persist a staged fast-path save OFF ``_lock`` (never call holding it).
+
+        The revision comes from the shared routing generation counter; under
+        ``_save_lock`` the upsert is skipped if a full snapshot or a newer fast
+        save of this key already persisted (the reverse case lives in
+        ``_persist_routing_data``). No DB or a failed upsert falls back to the
+        full rewrite. ``candidate`` is the still-unpublished transition the
+        fallback must carry. A raise here means NOTHING was published: the
+        candidate-before-publish callers treat it as "abort, memory untouched".
+
+        FAST-PATH PUBLISH PROTOCOL (t_29986836) — the ordering guarantee the
+        candidate-before-publish sites (``mark_turn_active``,
+        ``clear_turn_active``, ``set_prompt_pin``) rely on, now that the gate
+        write runs off ``_lock``:
+
+        1. STAGE under ``_lock`` (snapshot + revision allocation; total order
+           shared with full saves, so out-of-order persists stay safe — newer
+           generation wins, fast upserts never advance
+           ``_persisted_routing_generation``).
+        2. PERSIST the staged value here, off the lock. This is the "durable
+           before visible" half: a crash between 2 and 3 leaves a DB marker
+           with no memory publish, which is the pre-existing safe direction
+           (recovery re-derives from the DB; nothing invisible is served).
+        3. REPUBLISH under ``_lock``, fenced: only when the live entry is
+           still the staged object AND its guarded field still holds the
+           pre-stage value. A concurrent reset/mark/pin fences the stale
+           publish out — the same no-op contract ``expected_session_id``
+           gives on the durable write itself.
+        4. REFRESH off the lock: if any generation was allocated between stage
+           and publish, a newer snapshot exists whose data cannot contain the
+           just-published value, so re-persist the live entry (convergence:
+           the newest revision always carries the published truth).
+
+        Steps 1+2 replace what used to be one lock-held ``_save_entry`` call;
+        the observable contract (raise = not durable = nothing published;
+        durable-before-visible) is unchanged.
+        """
+        if staged is None:
+            return
+        entry_json, revision = staged
         store = self._routing_persistence
         if store is not None:
             try:
@@ -809,12 +888,29 @@ class SessionPersistenceMixin:
             except Exception as exc:
                 logger.warning(
                     "gateway.session: single-entry routing save failed for %r (%s); falling back "
-                    "to full index rewrite", session_key, exc)
-        if entry_data is not None:
+                    "to full index rewrite", session_key, exc, exc_info=True)
+        if candidate is not None:
             # Full-snapshot fallback carrying the candidate transition.
-            with guard:
+            with self._lock:
                 fallback_data = self._routing_data_locked()
-            fallback_data[session_key] = dict(entry_data)
+            fallback_data[session_key] = dict(candidate)
             self._persist_routing_data(fallback_data, revision)
         else:
             self._save_entries()
+
+    def _save_entry(
+        self, session_key: str, *, entry_data: Optional[dict[str, Any]] = None,
+    ) -> None:
+        """Persist ONE routing entry via UPSERT — the per-turn fast path (a full rewrite fsyncs a
+        multi-MB sessions.json). The key -> session_id mapping never changes here: structural
+        transitions use the full rewrite (which also refreshes the sessions.json mirror; it may lag
+        in metadata only).
+
+        Never call while holding ``_lock``: the write queues behind the state.db
+        writer mutex (t_29986836). Sites that mutate the entry under ``_lock``
+        stage first — see :meth:`_stage_entry_save_locked` and the protocol on
+        :meth:`_persist_entry_save`.
+        """
+        with self._lock:
+            staged = self._stage_entry_save_locked(session_key, entry_data)
+        self._persist_entry_save(session_key, staged, entry_data)

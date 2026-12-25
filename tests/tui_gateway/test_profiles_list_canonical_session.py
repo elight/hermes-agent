@@ -27,6 +27,7 @@ Contract under test:
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -41,10 +42,28 @@ from tests.fixtures.storage_seed import seed_messages, seed_session
 
 @pytest.fixture
 def home(tmp_path, monkeypatch):
-    """Temp HERMES_HOME with the default profile plus one named profile."""
+    """Temp HERMES_HOME with the default profile plus one named profile.
+
+    ``Path.home`` is redirected to tmp_path alongside HERMES_HOME: once a named
+    profile is LIVE, ``profiles.list`` reverse-scans the alias wrapper dir
+    (``~/.local/bin``, derived from ``Path.home()`` because wrappers must sit on
+    PATH). With the real home that scan reads the developer's ``~/.local/bin`` —
+    and any file there whose realpath lands under ``~/.hermes`` (e.g. a
+    Hermes-managed ``node`` symlink) trips the hermetic-home guard, which the
+    handler's catch-all turns into a code-5061 error envelope.
+    ``Path.home`` (not the HOME env) is the repo's isolation seam here: the
+    state-db live-system guard resolves the REAL root via ``expanduser`` and
+    treats a patched HOME's tmpdir as production (see
+    persistence/sqlite/_state/guard.py).
+    """
     h = tmp_path / ".hermes"
     (h / "profiles" / "ops").mkdir(parents=True)
     monkeypatch.setenv("HERMES_HOME", str(h))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    # Floor zeroed: this file pins immediate visibility; the bounded-staleness
+    # contract lives in test_profile_roster_recompute_floor.py.
+    from tui_gateway import profile_roster_cache as _cache
+    monkeypatch.setattr(_cache, "_MIN_RECOMPUTE_SECONDS", 0.0)
     return h
 
 
@@ -80,6 +99,9 @@ def _add_session(db, sid, *, source="cli", title="", ts, text, hidden=False,
 
 def _profiles(params):
     envelope = srv._methods["profiles.list"](1, params)
+    # Assert-before-index so an envelope regression names itself instead of
+    # surfacing as a bare KeyError: 'result' (the code-5061 shape above).
+    assert "result" in envelope, envelope
     return envelope["result"]["profiles"]
 
 

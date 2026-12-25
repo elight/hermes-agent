@@ -17,30 +17,74 @@ import pytest
     ("missing_identity", "service_identity_unverified"),
     ("omitted_empty_exec_lists", "deadline"),
     ("env_file", "service_identity_unverified"), ("dynamic_user", "service_identity_unverified"),
+    ("flap_identity", "deadline"),
+    ("stale_parse", "deadline"),
+    ("stale_parse_still_dirty", "service_identity_unverified"),
+    ("stale_parse_reload_fails", "service_identity_unverified"),
     ("wrong_command", "service_identity_unverified"), ("command_profile", "profile_mismatch"),
     ("dropin_home", "profile_mismatch"), ("manager_home", "profile_mismatch"),
 ])
 def test_ensure_checks_effective_service_binding_before_start(tmp_path, monkeypatch, case, reason):
     from hermes_cli import gateway_runtime as runtime
-    from hermes_cli.gateway_runtime_service import service_suffix
 
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    home, configured, unit, command = _identity_unit_fixture(tmp_path, case)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "runtime"))  # keep the disk scan inside tmp_path
+    props, props_list, manager_env, original = _identity_loaded_props(case, tmp_path, home, configured, unit, command)
+    definition = tmp_path / "effective.json"
+    definition.write_text(json.dumps({'props': props, 'system': False, 'env': manager_env,
+                                      'props_list': props_list,
+                                      'reload_fails': case == "stale_parse_reload_fails"}), encoding="utf-8")
+    calls = tmp_path / 'calls.jsonl'
+    executable = tmp_path / 'inert-supervisor'
+    executable.write_text('#!' + sys.executable + '\nimport json,sys\nfrom pathlib import Path\n'
+        + f'p=Path({str(tmp_path)!r})\nd=json.loads((p/"effective.json").read_text())\n'
+        + 'with (p/"calls.jsonl").open("a") as f: f.write(json.dumps(sys.argv[1:])+"\\n")\n'
+        + 'if "show-environment" in sys.argv: print(d["env"])\n'
+        + 'elif "daemon-reload" in sys.argv: sys.exit(1 if d.get("reload_fails") else 0)\n'
+        + 'elif "show" in sys.argv:\n'
+        + ' ls=d.get("props_list")\n'
+        + ' if ls:\n'
+        + '  cs=[json.loads(line) for line in (p/"calls.jsonl").read_text().splitlines()]\n'
+        + '  n=sum(1 for c in cs[:-1] if "show" in c and "show-environment" not in c)\n'
+        + '  d=dict(d, props=ls[min(n, len(ls)-1)])\n'
+        + ' if ("--user" not in sys.argv) == d["system"]: print("\\n".join(k+"="+v for k,v in d["props"].items()))\n'
+        + ' else: print("LoadState=not-found")\n'
+        + 'elif "start" not in sys.argv: sys.exit(91)\n', encoding='utf-8')
+    executable.chmod(0o700)
+    monkeypatch.setenv('PATH', str(tmp_path) + os.pathsep + os.environ['PATH'])
+    from hermes_cli import gateway as gw
+    monkeypatch.setattr(gw, "_systemctl_cmd", lambda system=False: [str(executable)] + ([] if system else ["--user"]))
+    result = runtime.ensure_gateway_runtime(home, timeout=3.0)
+    assert result.reason_code == reason
+    commands = [json.loads(line) for line in calls.read_text().splitlines()]
+    starts = [cmd for cmd in commands if 'start' in cmd]
+    assert len(starts) == (1 if reason == 'deadline' else 0)
+    assert all('--no-ask-password' in cmd for cmd in starts)
+    _assert_identity_verdict(case, reason, commands, result.detail)
+    assert unit.read_bytes() == original
+    assert not (home / 'logs').exists()
+
+
+def _identity_unit_fixture(tmp_path, case):
+    """The on-disk half of the identity fixtures: home layout, unit file, drop-in/alias/wrong-home
+    variants, and the ExecStart command the loaded unit will advertise."""
+    from hermes_cli.gateway_runtime_service import service_suffix
+
     home = tmp_path / (".hermes" if case == "default" else "custom root")
     if case == "named":
         home = home / "profiles" / "worker"
     home.mkdir(mode=0o700, parents=True)
-    monkeypatch.setenv("HERMES_HOME", str(home))
     suffix = service_suffix(home)
     unit = tmp_path / ".config/systemd/user" / f"hermes-gateway{'-' + suffix if suffix else ''}.service"
     unit.parent.mkdir(parents=True)
     unit.write_text(f'[Service]\nExecStart={sys.executable} -m hermes_cli.main gateway run\nEnvironment="HERMES_HOME={home}"\n', encoding="utf-8")
-    original = unit.read_bytes()
     configured = home
     if case in {"wrong_home", "dropin_home"}:
         configured = tmp_path / "unrequested"
     if case == "wrong_home":
         unit.write_text(f'[Service]\nEnvironment="HERMES_HOME={configured}"\n', encoding="utf-8")
-        original = unit.read_bytes()
     if case == "dropin_home":
         override = unit.parent / (unit.name + '.d') / 'override.conf'
         override.parent.mkdir()
@@ -55,6 +99,14 @@ def test_ensure_checks_effective_service_binding_before_start(tmp_path, monkeypa
         command += " --profile stranger"
     if case == "wrong_command":
         command = '/bin/echo hermes_cli.main gateway run'
+    return home, configured, unit, command
+
+
+def _identity_loaded_props(case, tmp_path, home, configured, unit, command):
+    """The manager-loaded half: one `systemctl show` baseline with per-case identity mutations
+    plus the scripted read sequences for the flap and stale-parse storms. env_file/dynamic_user
+    declare the property ON DISK (the durable class), so they rewrite the unit and the
+    must-not-change bytes travel back with the props."""
     props = dict(LoadState="loaded", ActiveState="inactive", SubState="dead", UnitFileState="enabled",
                  User=str(os.getuid()), DynamicUser="no", Environment=f'"HERMES_HOME={configured}" "HERMES_SUPERVISED_CHILD=1"',
                  EnvironmentFiles="", PassEnvironment="", UnsetEnvironment="", PAMName="",
@@ -62,6 +114,8 @@ def test_ensure_checks_effective_service_binding_before_start(tmp_path, monkeypa
                  ExecStart=f'{{ path={command.split()[0]} ; argv[]={command} ; ignore_errors=no ; }}',
                  DropInPaths=str(unit.parent / (unit.name + '.d') / 'override.conf') if case == "dropin_home" else "")
     manager_env = ""
+    props_list = None
+    original = unit.read_bytes()
     if case == "wrong_user":
         props['User'] = str(os.getuid() + 1)
     if case == "missing_identity":
@@ -75,8 +129,12 @@ def test_ensure_checks_effective_service_binding_before_start(tmp_path, monkeypa
         env_file = tmp_path / "override.env"
         env_file.write_text(f'HERMES_HOME={tmp_path / "other"}\n', encoding="utf-8")
         props['EnvironmentFiles'] = f'{env_file} (ignore_errors=no)'
+        unit.write_text(unit.read_text(encoding="utf-8") + f'EnvironmentFiles={env_file}\n', encoding="utf-8")
+        original = unit.read_bytes()
     if case == "dynamic_user":
         props['DynamicUser'] = 'yes'
+        unit.write_text(unit.read_text(encoding="utf-8") + 'DynamicUser=yes\n', encoding="utf-8")
+        original = unit.read_bytes()
     if case == "manager_home":
         props['Environment'] = 'HERMES_SUPERVISED_CHILD=1'
         manager_env = f'HERMES_HOME={tmp_path / "other"}\n'
@@ -84,30 +142,92 @@ def test_ensure_checks_effective_service_binding_before_start(tmp_path, monkeypa
         # An older default install may rely on the user manager's HOME.
         props['Environment'] = 'HERMES_SUPERVISED_CHILD=1'
         manager_env = f'HOME={tmp_path}\n'
-    definition = tmp_path / "effective.json"
-    definition.write_text(json.dumps({'props': props, 'system': False, 'env': manager_env}), encoding="utf-8")
-    calls = tmp_path / 'calls.jsonl'
-    executable = tmp_path / 'inert-supervisor'
-    executable.write_text('#!' + sys.executable + '\nimport json,sys\nfrom pathlib import Path\n'
-        + f'p=Path({str(tmp_path)!r})\nd=json.loads((p/"effective.json").read_text())\n'
-        + 'with (p/"calls.jsonl").open("a") as f: f.write(json.dumps(sys.argv[1:])+"\\n")\n'
-        + 'if "show-environment" in sys.argv: print(d["env"])\n'
-        + 'elif "show" in sys.argv:\n'
-        + ' if ("--user" not in sys.argv) == d["system"]: print("\\n".join(k+"="+v for k,v in d["props"].items()))\n'
-        + ' else: print("LoadState=not-found")\n'
-        + 'elif "start" not in sys.argv: sys.exit(91)\n', encoding='utf-8')
-    executable.chmod(0o700)
-    monkeypatch.setenv('PATH', str(tmp_path) + os.pathsep + os.environ['PATH'])
-    from hermes_cli import gateway as gw
-    monkeypatch.setattr(gw, "_systemctl_cmd", lambda system=False: [str(executable)] + ([] if system else ["--user"]))
-    result = runtime.ensure_gateway_runtime(home, timeout=3.0)
-    assert result.reason_code == reason
-    commands = [json.loads(line) for line in calls.read_text().splitlines()]
-    starts = [cmd for cmd in commands if 'start' in cmd]
-    assert len(starts) == (1 if reason == 'deadline' else 0)
-    assert all('--no-ask-password' in cmd for cmd in starts)
-    assert unit.read_bytes() == original
-    assert not (home / 'logs').exists()
+    if case == "flap_identity":
+        # 2026-11-30 storm: drop-in churn (`systemctl set-property`/`edit`, a backend-migration
+        # env drop-in appearing then disappearing) can leave an identity-mutating property on the
+        # LOADED unit for only an instant. One dirty sample is not a verdict; the second read decides.
+        props_list = [dict(props, EnvironmentFiles=f'{tmp_path / "10-lcm.env"} (ignore_errors=no)'), props]
+    if case.startswith("stale_parse"):
+        # The storm's real class: the unit and its drop-ins declare nothing on disk (the fixture's
+        # unit stays clean), yet the manager's LOADED parse carries an identity property across
+        # both reads — a stale parse agrees with itself, so the refusal must be corroborated
+        # against disk and repaired by one daemon-reload before it can be final.
+        dirty = dict(props, EnvironmentFiles=f'{tmp_path / "ghost.env"} (ignore_errors=no)')
+        # show #1 and #2 serve `dirty`; show #3 (after the reload) serves `props`.
+        props_list = [dirty, dirty, dirty if case == "stale_parse_still_dirty" else props]
+    return props, props_list, manager_env, original
+
+
+def _assert_identity_verdict(case, reason, commands, detail):
+    """Storm-class verdict assertions: the refusal names the fired property, the identity verdict
+    rests on two manager reads, and disk-vs-loaded divergence repairs with exactly one reload
+    while the durable and flapping classes never touch the manager."""
+    if reason == "service_identity_unverified" and case in {"env_file", "dynamic_user",
+                                                            "stale_parse_still_dirty",
+                                                            "stale_parse_reload_fails"}:
+        # The refusal must name the property that actually fired (it used to carry only a static
+        # candidate list), and an identity-at-start refusal must be re-confirmed before it is final.
+        assert {"env_file": "EnvironmentFiles=", "dynamic_user": "DynamicUser=yes",
+                "stale_parse_still_dirty": "EnvironmentFiles=",
+                "stale_parse_reload_fails": "EnvironmentFiles="}[case] in (detail or "")
+    if case in {"env_file", "dynamic_user", "flap_identity", "stale_parse",
+                "stale_parse_still_dirty", "stale_parse_reload_fails"}:
+        shows = [cmd for cmd in commands if 'show' in cmd and 'show-environment' not in cmd]
+        assert len(shows) >= 2, f"the identity verdict must rest on two manager reads: {commands}"
+    reloads = [cmd for cmd in commands if 'daemon-reload' in cmd]
+    if case.startswith("stale_parse"):
+        # The storm class: disk declares nothing, both manager reads carry the property. That
+        # divergence is repaired by exactly one daemon-reload; the refusal is only final after it.
+        assert len(reloads) == 1, f"divergence between disk and loaded state reloads once: {commands}"
+    if case in {"env_file", "dynamic_user", "flap_identity"}:
+        assert not reloads, f"no reload when disk declares the mutation or the re-read is clean: {commands}"
+
+
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize("fragment,fired,declared", [
+    ("[Service]\nExecStartPre=/bin/sh -c 'id'\n", ("ExecStartPre",), True),
+    ("[Service]\nEnvironmentFile=/x/10-lcm.env\n", ("EnvironmentFiles",), True),
+    ("[Service]\nEnvironmentFiles=/x/10-lcm.env\n", ("EnvironmentFiles",), True),
+    ("[Service]\nExecStartPre=/bin/sh \\\n    -c 'id'\n", ("ExecStartPre",), True),
+    ("[Unit]\nExecStartPre=/bin/echo\n[Service]\nExecStart=/bin/true\n", ("ExecStartPre",), False),
+    ("[Service]\n# ExecStartPre=/bin/echo\n; EnvironmentFiles=/x/1.env\n",
+     ("ExecStartPre", "EnvironmentFiles"), False),
+    ("[Service]\nDynamicUser=no\n", ("DynamicUser",), False),
+    ("[Service]\nEnvironmentFiles=\n", ("EnvironmentFiles",), False),
+    ("[Service]\nMemoryHigh=2G\n", ("ExecStartPre",), False),
+    ("\ufeff[Service]\nExecStartPre=/bin/sh -c 'id'\n", ("ExecStartPre",), True),
+])
+def test_declared_on_disk_reads_service_section_of_fragments(fragment, fired, declared, tmp_path):
+    """The divergence repair trusts disk, so disk is parsed the way systemd loads: real
+    directives in [Service] only (continuations joined, comments and other sections inert),
+    the fired property under either spelling, and a declaration equal to the default or an
+    empty-list reset is not a mutation."""
+    from hermes_cli.gateway_runtime_service_identity import identity_mutations_declared_on_disk
+    path = tmp_path / "50-proof.conf"
+    path.write_text(fragment, encoding="utf-8")
+    assert identity_mutations_declared_on_disk(fired, [path]) is declared
+
+
+@pytest.mark.platforms("linux")
+def test_unit_fragments_cover_every_manager_load_root(tmp_path, monkeypatch):
+    """Corroboration reads disk as the manager does: the unit file plus drop-ins from EVERY
+    load root — app-installed ``~/.local/share/systemd/user`` and generator/runtime dirs
+    included — or a real drop-in outside the set would buy a reload that cannot help."""
+    from hermes_cli.gateway_runtime_service import _unit_fragments
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    runtime = tmp_path / "run"
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
+    unit = "hermes-gateway-abcd.service"
+    unit_file = tmp_path / "home/.config/systemd/user" / unit
+    app_dropin = tmp_path / f"home/.local/share/systemd/user/{unit}.d/50-app.conf"
+    generated = runtime / f"systemd/user/{unit}.d/60-generator.conf"
+    for path in (unit_file, app_dropin, generated):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("[Service]\n", encoding="utf-8")
+    (tmp_path / "home/.local/share/systemd/user/other.service.d/50-x.conf").parent.mkdir(
+        parents=True, exist_ok=True)
+    found = set(_unit_fragments(unit, system=False))
+    assert found == {unit_file, app_dropin, generated}
 
 
 @pytest.mark.parametrize("configured,command,reason", [

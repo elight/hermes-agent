@@ -634,4 +634,11 @@ def build_listener_server(served_app, host: str, port: int, *, auth_required: bo
         timeout_graceful_shutdown=timeout_graceful_shutdown,
         lifespan=lifespan,
     )
-    return config, uvicorn.Server(config)
+    server = uvicorn.Server(config)
+    # Kernel half-open reaper (dashboard.tcp_user_timeout_s): a peer that vanishes mid-transfer had
+    # its leg held ESTABLISHED for minutes, retransmitting to nobody (t_c026612c). Linux-only, no-op
+    # when 0; see hermes_cli/tcp_user_timeout.py.
+    from hermes_cli.tcp_user_timeout import install as _install_tcp_user_timeout
+
+    _install_tcp_user_timeout(config, server, dash_cfg)
+    return config, server

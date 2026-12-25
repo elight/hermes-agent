@@ -310,6 +310,11 @@ async def ensure_hosted_service(runner):
 
 
 async def _ensure_hosted_service(runner, authority):
+    service = getattr(authority, 'hosted_room_service', None)
+    if service is not None and getattr(service, '_transport_installed', False):
+        # Fast path for the 1 s watcher tick: a fully prepared service needs no scope rebuild.
+        # Entering owner_scope per authority per second measured 54.6% of MainThread samples.
+        return
     with owner_scope(authority):
         service = getattr(authority, 'hosted_room_service', None)
         if service is None:

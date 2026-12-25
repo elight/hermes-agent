@@ -90,7 +90,10 @@ class TestTickReapsDeadOwnerClaims:
 
         record = executions.latest_execution("orphaned-job")
         assert record["id"] == execution_id
-        assert record["status"] == "unknown"
+        # Terminal either way — that is what unblocks the reclaim. A never-started claim
+        # (started_at NULL) is ``missed`` now, not ``unknown``: nothing ran, so there is no
+        # side-effect doubt to preserve (card t_2c353f83).
+        assert record["status"] == "missed"
         assert record["finished_at"]
 
     def test_running_row_from_dead_owner_is_also_reclaimed(self, executions):

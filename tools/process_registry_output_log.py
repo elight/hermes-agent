@@ -79,7 +79,8 @@ def recorded_exit_code(log) -> Optional[int]:
 
 class ProcessOutputLogMixin:
     """The subclass supplies ``_ingest_output``, ``_clean_shell_noise``, ``_finish_reader``,
-    ``_finish_exited`` and ``_detached_host_fate``. See ProcessRegistry."""
+    ``_finish_exited``, ``_detached_host_fate``, ``_scope_oom_watch`` and
+    ``_scope_oom_verdict``. See ProcessRegistry."""
 
     def _log_reader_loop(self, session) -> None:
         """Tail ``session.output_log`` until its process ends. The spawner decides the exit from
@@ -110,6 +111,10 @@ class ProcessOutputLogMixin:
                 while True:
                     # Decided BEFORE the read: once the process is gone every byte it wrote is readable.
                     alive = running()
+                    if not session._oom_seen:
+                        # Sample the scope's OOM counter while its cgroup directory is
+                        # still up; --collect reaps it shortly after death (t_0deb97a1).
+                        self._scope_oom_watch(session)
                     chunk = stream.read(65536)
                     if chunk:
                         if text := decoder.decode(chunk):
@@ -129,7 +134,13 @@ class ProcessOutputLogMixin:
             ingest(tail)
         code = recorded_exit_code(session.output_log)
         if code is None:
-            # SIGKILL / exec past the trap: the spawner is gone and no status was recorded.
-            self._finish_exited(session, -1, reason="lost", source="backend_lost")
+            verdict = self._scope_oom_verdict(session, None)
+            if verdict[1] == "killed":
+                # Whole-scope OOM stop killed the shell before its exit trap ran:
+                # name the cap instead of a mysterious ``lost`` (t_0deb97a1).
+                self._finish_exited(session, *verdict)
+            else:
+                # SIGKILL / exec past the trap: spawner gone, nothing recorded.
+                self._finish_exited(session, -1, reason="lost", source="backend_lost")
         else:
-            self._finish_exited(session, code)
+            self._finish_exited(session, *self._scope_oom_verdict(session, code))

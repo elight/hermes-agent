@@ -68,6 +68,7 @@ If a skill is missing from this list but present in the repo, the catalog is reg
 | Skill | Description | Path |
 |-------|-------------|------|
 | [`obsidian`](../user-guide/skills/bundled/note-taking/note-taking-obsidian.md) | Read, search, create, and edit notes in the Obsidian vault. | `note-taking/obsidian` |
+| [`wiki-curator`](../user-guide/skills/bundled/note-taking/note-taking-wiki-curator.md) | Gate wiki promotions with forget_sweep curator-check. | `note-taking/wiki-curator` |
 
 ## productivity
 

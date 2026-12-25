@@ -26,7 +26,7 @@ STALE_TOKEN = "review_stale"
 
 # The review clock starts at the newest of these; if the newest is a human
 # reopen rather than a request, a person already acted — not stale yet.
-_REQUEST_KINDS = ("review_requested", "reopened_review")
+_REQUEST_KINDS = ("review_requested", "review_reopened")
 # Any of these after the clock start means the reviewer engaged.
 _ACTIVITY_KINDS = ("changes_requested", "review_approved", "completed")
 

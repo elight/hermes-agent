@@ -46,9 +46,17 @@ class _InlineThread:
 
 @pytest.fixture
 def fake_session():
-    """A minimal session carrying a non-default ``profile_home``."""
+    """A minimal session carrying a non-default ``profile_home`` and a COMPLETED
+    agent build (the side-agent admissions are ``_sess_building`` now, and the
+    spawner's optional build wait resolves against ``agent_ready``/``agent_error``
+    at the head of the body thread)."""
+    import threading
+
     agent = MagicMock()
-    return {"agent": agent, "session_key": "sess_k", "profile_home": PROFILE_HOME}
+    ready = threading.Event()
+    ready.set()
+    return {"agent": agent, "agent_ready": ready, "agent_error": None,
+            "session_key": "sess_k", "profile_home": PROFILE_HOME}
 
 @pytest.fixture
 def override_calls():
@@ -85,9 +93,13 @@ def override_calls():
         }
 
 def _run(method_name, params, session):
-    """Invoke a registered RPC handler with ``_sess`` patched to our session."""
+    """Invoke a registered RPC handler with ``_sess_building`` patched to our session.
+
+    The side-agent family (background/btw/preview) admits via ``_sess_building``:
+    it starts the agent build but never waits for it on the caller's lane.
+    """
     handler = srv._methods[method_name]
-    with patch("tui_gateway.server._sess", return_value=(session, None)):
+    with patch("tui_gateway.server._sess_building", return_value=(session, None)):
         return handler("rid1", params)
 
 class TestBackgroundProfileOverride:

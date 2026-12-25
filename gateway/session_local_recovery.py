@@ -11,6 +11,41 @@ from gateway.session_persistence import authority_persistence
 from persistence.authority.bindings import local_session_id
 from persistence.core.errors import AuthorityRefusal
 
+# t_7c5ed02d: ``SessionStore._lock`` used to be held across whole-index state.db
+# writes; when the owner loop reached for it in ``publish_local_session`` it stalled
+# for as long as the writer stalled, the liveness watchdog fired (3 x 10 s), and the
+# gateway restarted with exit 75, dropping every client. The writers moved their
+# I/O outside the lock; this deadline is the belt-and-braces half: a loop-thread
+# caller would rather answer ``runtime_busy`` (retryable) than freeze the loop.
+_LOOP_STORE_LOCK_TIMEOUT_S = 2.0
+
+
+@contextlib.contextmanager
+def _store_lock_or_busy(store, acquire: bool = True):
+    """``with store._lock`` for the owner loop, with a deadline.
+
+    Replaces the bare ``with store._lock`` in :func:`publish_local_session`
+    (``acquire=False`` reproduces the old ``contextlib.nullcontext()`` branch used
+    when a locked route proof was supplied). A worker thread parked on disk can no
+    longer hold the lock (t_7c5ed02d moved those writes out), so a timeout means
+    something pathological: refuse retryably instead of stalling the loop and
+    letting the watchdog kill the process. The refusal is an
+    ``AuthorityRefusal('runtime_busy')`` — clients/callers such as ``cron.submit``
+    retry it.
+    """
+    if not acquire:
+        yield
+        return
+    if not store._lock.acquire(timeout=_LOOP_STORE_LOCK_TIMEOUT_S):
+        raise AuthorityRefusal(
+            'runtime_busy',
+            detail=f'SessionStore._lock held >{_LOOP_STORE_LOCK_TIMEOUT_S}s; retry',
+        )
+    try:
+        yield
+    finally:
+        store._lock.release()
+
 
 def local_adapter_map(authority):
     """The adapter map a LOCAL session of *authority* lives in: ``runner.adapters`` for the launch
@@ -65,7 +100,13 @@ def _refused_check(exc):
 
 
 class _ReceiptRefused(AuthorityRefusal):
-    """A refused receipt ``restore_local_session`` already logged with its failing check."""
+    """A refused receipt ``restore_local_session`` already logged with its failing check.
+
+    ``refused_check`` names the check that proved the refusal FINAL (set when
+    ``wake.permanent_receipt_check`` matches), so the mark stays visible to wake producers
+    when the exception is re-raised from the process-wide record."""
+
+    refused_check: str | None = None
 
 
 class _CatchUpPending(AuthorityRefusal):
@@ -200,8 +241,22 @@ def prepare_local_session(authority, sid, *, catch_up=True):
 
 
 def restore_local_session(authority, sid):
-    prepared = prepare_local_session(authority, sid)
-    return publish_local_session(authority, sid, prepared)
+    cached = _permanent_receipt_refusals.get(sid)
+    if cached is not None:
+        # Refused by a FINAL check earlier in this process (t_a4202026): re-running the restore
+        # would read the same immutable rows to the same answer, and re-logging it produced
+        # 15k WARNINGs/day behind one dead receipt. The stored exception carries the original
+        # raise-site, so every consumer's log and permanence proof sees the check that fired.
+        raise cached
+    try:
+        prepared = prepare_local_session(authority, sid)
+        return publish_local_session(authority, sid, prepared)
+    except _ReceiptRefused as refused:
+        from gateway.wake import permanent_receipt_check
+        if (check := permanent_receipt_check(refused)) is not None:
+            refused.refused_check = check  # the proof survives for the producer's log
+            _permanent_receipt_refusals[sid] = refused
+        raise
 
 
 def publish_local_session(authority, sid, prepared, *, route_proof=None):
@@ -217,7 +272,7 @@ def publish_local_session(authority, sid, prepared, *, route_proof=None):
     from gateway.session_history_mount import is_history_mount
     if live is None or is_history_mount(live):
         source = adapter.kept_source(source)
-        with store._lock if route_proof is None else contextlib.nullcontext():
+        with _store_lock_or_busy(store, route_proof is None):
             if route_proof is None:
                 store._ensure_loaded_locked()
             current = store._entries.get(route)
@@ -249,7 +304,7 @@ def publish_local_session(authority, sid, prepared, *, route_proof=None):
     elif _route_already_restored(store, route, target, receipt.get('lineage', [sid])):
         pass  # every claim of a live session lands here: no write, so no wait on the store lock
     else:
-        with store._lock if route_proof is None else contextlib.nullcontext():
+        with _store_lock_or_busy(store, route_proof is None):
             current = store._entry_locked(route) if route_proof is None else store._entries.get(route)
             if current is None:
                 # A route the loaded store cannot see (an older release's scope, a pruned row) is the
@@ -433,6 +488,15 @@ def reopen_local_session(authority, ref):
 
 
 def reset_local_session(store, old_entry, session_id, now, display_name):
+    """Local reset: authority transaction OFF ``_lock``, then a fenced route publish.
+
+    ``reset_target`` is a state.db transaction (it queues behind the writer
+    mutex), so ``reset_session`` releases ``_lock`` before calling this (t_29986836).
+    The publish lands only while the route still points at the parent this reset
+    replaced: the committed transaction moved the authority's target to the child,
+    so the route must follow — unless a concurrent heal already moved it, in which
+    case that value wins and this call does not graft a stale route back over it.
+    """
     entry = SessionEntry(old_entry.session_key, session_id, now, now,
         origin=old_entry.origin, platform=old_entry.platform, chat_type=old_entry.chat_type,
         display_name=display_name if display_name is not None else old_entry.display_name,
@@ -442,19 +506,47 @@ def reset_local_session(store, old_entry, session_id, now, display_name):
     epoch = (epochs.get(handle.scope.hermes_home_key, store._local_authority_epoch) if handle is not None
              else store._local_authority_epoch)
     handle.bindings.reset_target(epoch=epoch, parent_session_id=old_entry.session_id, entry=entry.to_dict())
-    store._entries[old_entry.session_key] = entry
+    with store._lock:
+        current = store._entries.get(old_entry.session_key)
+        if current is old_entry or (current is not None and current.session_id == old_entry.session_id):
+            store._entries[old_entry.session_key] = entry
     return entry
+
+
+# Receipts this process has seen refused by a FINAL lineage check (t_a4202026). The store rows
+# behind such a refusal do not change on their own, so a second restore would answer identically:
+# the background completion path keeps the marked refusal here and answers every later wake from
+# it — one WARNING per session per process, then quiet. A gateway restart clears it and may
+# re-check once. Direct callers (a viewer's touch, startup recovery) still get the refusal raised.
+_permanent_receipt_refusals: dict = {}
+
+
+def permanent_receipt_refusal(session_id):
+    """The marked permanent refusal recorded for *session_id* in this process, else None.
+    Read-only and cheap: wake producers consult it before falling through to a path that
+    rewinds forever. The stored exception keeps its original raise-site traceback, so the
+    producer's log names the same check the first refusal did."""
+    return _permanent_receipt_refusals.get(session_id)
 
 
 def restore_completion_route(runner, session_key):
     """Background work that outlived its local session reports after a restart: boot left that ended
     session unrestored, so restore it first, as ``authorize`` does on a viewer's first touch, and its
-    completion is noted on it as before. Anything else is left to the delivery's own checks."""
+    completion is noted on it as before. Anything else is left to the delivery's own checks.
+
+    A receipt refused by a FINAL check (``wake.PERMANENT_RECEIPT_CHECKS``) is recorded and never
+    re-attempted in this process: the stored rows behind it do not change on their own, and the old
+    suppress-without-record turned one dead receipt into ~36 restores and WARNINGs a minute, forever
+    (t_a4202026). One WARNING per session per process, then quiet — ADR-239's ``announce()`` pattern
+    on the llmbox side; a gateway restart clears the record and may re-check once. Transient refusals
+    are NOT recorded: they may clear, and stay today's suppress-and-let-the-producer-retry."""
     from gateway.run import _parse_session_key
     from gateway.session_authorities import active_authority
     authority, parsed = active_authority(runner), _parse_session_key(session_key) or {}
     if authority is None or parsed.get('platform') != Platform.LOCAL.value or parsed['chat_id'] in authority.sessions:
         return
+    if parsed['chat_id'] in _permanent_receipt_refusals:
+        return  # the restore and its WARNING ran once in this process, not once per producer wake
     with contextlib.suppress(AuthorityRefusal):
         restore_local_session(authority, parsed['chat_id'])
 

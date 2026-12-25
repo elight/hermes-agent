@@ -646,6 +646,7 @@ gateway:
     smart_deny_heading: "⚠️ **スマート DENY — 1 回の操作に限ったオーナーの上書き:**"
     timed_out_notice: "⌛ 承認は {window} でタイムアウトしました — コマンドは実行されていません。必要であれば再度お知らせください。または config.yaml の approvals.timeout を増やしてください。"
     timed_out_card_body: "{notice}\n```\n{command}\n```"
+    restart_cancelled_notice: "⚠️ 前回の実行で保留中だった承認リクエスト `{request_id}` はキャンセルされました — 待機中に Hermes が再起動し、コマンドは実行されていません。保留中のものはありません。必要でしたら改めてご依頼ください。"
     action_once: "今回のみ許可"
     action_session: "セッション中許可"
     action_always: "常に許可"
@@ -1396,6 +1397,7 @@ platform:
       legend_session: "🌀 = このセッション中は承認"
       legend_always: "♾️ = 常に承認"
       legend_deny: "❎ = 拒否"
+      vanished_notice: "⚠️ リクエスト `{request_id}` の承認カードがこのルームに見つかりません（受け入れられた後、読めなくなっています）。コマンドはまだ実行されていません。引き続き `!approve`（1 回だけ実行）または `!deny` で応答できます。応答がなくてもこのゲートは自動的にタイムアウトします。"
       invalid_reaction: "そのリアクションはこの承認プロンプトでは無効です。"
       expired: "この承認プロンプトの有効期限が切れました。承認する場合は、コマンドをもう一度実行してください。"
     picker:

@@ -1,3 +1,4 @@
+# house: t_fce58510 — the exit-79 path: an owner-wire loss is booked as infrastructure loss
 """Dispatcher subprocess: submit one claim to its profile owner; never run an agent."""
 # Spawned as a bare ``sys.executable -m``: in a PM install that interpreter carries no dependencies
 # until hermes_bootstrap selects the committed environment, so it must be the first import.
@@ -14,6 +15,22 @@ from pathlib import Path
 import sys
 import time
 from typing import Optional
+
+from hermes_cli.gateway_client import GatewayClientError
+# Leaf module (4 ms): the owner-wire-loss marker every reader shares. The exit-code constant is NOT
+# imported here — it lives under ``hermes_cli.kanban_db``, whose package init costs ~1.3 s in this
+# bare ``-m`` spawn, so the one handler that needs it imports it lazily.
+from hermes_cli.owner_wire_loss import OwnerWireLoss
+
+
+class OwnerAdmissionUnknown(OwnerWireLoss, GatewayClientError):
+    """The owner settled this attempt's admission as ``unknown``: the result can no longer be reported.
+
+    Derived from ``GatewayClientError`` so every handler written for the older raise keeps seeing
+    exactly that (``_submit``'s ``ValueError`` branch, and the retry loop's owner-silent catch).
+    What changes is only what the worker EXITS with: 79 instead of 1, which is how the dispatcher
+    learns this death was the host's and not the card's (t_fce58510)."""
+
 
 # A worker that loses its owner (a dropped socket, a restart, `hermes update` draining it or a new
 # owner still starting) waits for it instead of exiting: the condition is the host's, not the card's,
@@ -126,9 +143,12 @@ async def _await_receipt(client, params, board_db, claim):
 
 
 def _exit_code(receipt, params, board_db):
-    from hermes_cli.gateway_client import GatewayClientError
     if receipt['status'] == 'unknown':
-        raise GatewayClientError('Kanban execution unknown; retained by owner')
+        # Named death (t_fce58510): the owner admitted the run, then the answer stopped arriving, so
+        # the result is unknown by construction and the card never had a chance to be wrong. The
+        # message is unchanged — it is what the census shows on the board today — only the exit code
+        # it turns into changes, from 1 (a card failure) to 79 (infrastructure).
+        raise OwnerAdmissionUnknown('Kanban execution unknown; retained by owner')
     from gateway.session_kanban import worker_result
     result = worker_result(board_db, params)
     # The attempt's reply ends the log, as a one-shot worker's did: crash diagnostics quote it.
@@ -166,6 +186,14 @@ def _submit():
         for key in ('HERMES_SESSION_SOURCE', 'HERMES_TENANT', 'TERMINAL_CWD'):
             os.environ.pop(key, None)
         return asyncio.run(run(params, board_db))
+    except OwnerWireLoss as exc:
+        # Same visible line as before (the board quotes it), different exit code: 79 tells the
+        # dispatcher this was the host losing the wire, so the card is requeued without spending a
+        # failure and the respawn guard spaces the retry. Import stays local — see the note at the
+        # top of this module about the cost of ``hermes_cli.kanban_db`` in a bare ``-m`` spawn.
+        from hermes_cli.worker_exit_codes import KANBAN_OWNER_WIRE_LOSS_EXIT_CODE
+        print(f'Kanban owner refused: {exc}', file=sys.stderr)
+        return KANBAN_OWNER_WIRE_LOSS_EXIT_CODE
     except (KeyError, ValueError, OSError) as exc:
         print(f'Kanban owner refused: {exc}', file=sys.stderr)
         return 1

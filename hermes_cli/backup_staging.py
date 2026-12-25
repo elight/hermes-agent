@@ -12,9 +12,9 @@ import os
 import re
 import stat
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import BinaryIO, Generator
+from typing import BinaryIO, Generator, Optional
 
 from hermes_cli.termination_guard import unwind_on_termination
 
@@ -129,6 +129,28 @@ def reclaim_backup_staging(directory: Path) -> None:
         _reclaim_one(stage)
 
 
+def reclaim_backup_staging_after_update(
+        hermes_root: Optional[Path] = None, backups_subdir: str = "backups") -> None:
+    """Reclaim abandoned backup staging on every backup destination (update epilogue).
+
+    A clean run removes its own stage; this sweeps stages left by updates that were killed
+    mid-write, so a stage on the configured volume never outlives the update that made it.
+    Only kernel-lease-dead marked stages are touched, so a concurrent backup is never
+    disturbed, and nothing here may fail an update that already finished.
+    """
+    from hermes_constants import get_default_hermes_root
+    root = hermes_root or get_default_hermes_root()
+    destinations = [root / backups_subdir]
+    configured = configured_backup_staging_dir()
+    if configured is not None and configured not in destinations:
+        destinations.append(configured)
+    for directory in destinations:
+        try:
+            reclaim_backup_staging(directory)
+        except Exception as exc:  # health: allow BLE001 -- cleanup after a finished update never fails it
+            logger.warning("Could not reclaim backup staging in %s: %s", directory, exc)
+
+
 def warn_legacy_backup_file(path: Path) -> None:
     """Identify possible pre-protocol residue without inferring ownership."""
     if _LEGACY_NAME.fullmatch(path.name):
@@ -206,3 +228,59 @@ def staged_backup_file(directory: Path, name: str) -> Generator[Path]:
                     logger.warning(
                         "Could not remove backup staging directory %s: %s", stage, exc
                     )
+
+
+class BackupStagingUnavailable(RuntimeError):
+    """The explicitly configured ``updates.backup_staging_dir`` cannot be used.
+
+    Ordinary backup failures never raise: a missing backup is survivable and the update
+    continues. This one is different by design — the operator pointed backup bytes at a
+    dedicated volume precisely because the Hermes-home volume cannot hold them, so an
+    unusable destination aborts the update instead of silently writing to the very disk
+    the configuration exists to protect.
+    """
+
+
+def configured_backup_staging_dir() -> Optional[Path]:
+    """``updates.backup_staging_dir`` as a Path, or ``None`` when unset/blank (legacy behavior).
+
+    An unreadable config reads as unset (mirrors ``update_cmd_maint._load_updates_cfg``):
+    the legacy home-volume path then keeps its old never-raises contract."""
+    try:
+        from hermes_cli.config import load_config  # late: keeps this module's imports light
+        updates = (load_config() or {}).get("updates") or {}
+    except Exception:  # health: allow BLE001 -- unreadable config reads as "unset"
+        return None
+    raw = updates.get("backup_staging_dir") if isinstance(updates, dict) else None
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    return Path(raw.strip()).expanduser()
+
+
+def require_usable_backup_staging_dir(directory: Path) -> Path:
+    """Validate a configured backup volume; raise ``BackupStagingUnavailable`` when unusable.
+
+    The directory must already exist: a stale mount point or a missing NFS export presents
+    exactly as a missing directory, and silently creating one there would hide that. The
+    write probe catches read-only exports (NFS root_squash included). Owner-only mode is
+    best-effort — NFS may refuse the chmod — while the stage and archive creation sites
+    pin their own 0700/0600 regardless."""
+    if not directory.is_dir():
+        raise BackupStagingUnavailable(
+            f"updates.backup_staging_dir={directory} is not an existing directory "
+            "(is the volume mounted?); refusing to write backups anywhere else")
+    probe = directory / f".hermes-write-probe-{uuid.uuid4().hex}"
+    try:
+        os.close(os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    except OSError as exc:
+        raise BackupStagingUnavailable(
+            f"updates.backup_staging_dir={directory} is not writable ({exc.strerror or exc}); "
+            "refusing to fall back to the Hermes-home backups directory") from exc
+    finally:
+        try:
+            probe.unlink(missing_ok=True)
+        except OSError:
+            pass
+    with suppress(OSError):
+        os.chmod(directory, 0o700)
+    return directory

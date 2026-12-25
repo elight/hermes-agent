@@ -35,6 +35,7 @@ when this process dies.
 from __future__ import annotations
 
 import copy
+import logging
 import os
 import signal
 import subprocess
@@ -42,6 +43,8 @@ import sys
 import time
 from contextlib import suppress
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 #: This run's token: armed in ``_cmd_update_impl``, filled at the commit point. Same dict object
 #: the completion request carries, so the paused set reaches the completion child.
@@ -59,6 +62,9 @@ _LEFT_PENDING: dict[int, int] = {}
 
 _STOP_TIMEOUT_S = 120.0
 _READY_TIMEOUT_S = 30.0
+#: A gateway's permanent-config refusal (``gateway/restart.py`` GATEWAY_FATAL_CONFIG_EXIT_CODE),
+#: restated so resume judges it without importing the gateway package (precedent: stderr_timestamp).
+_GATEWAY_FATAL_CONFIG_EXIT = 78
 
 
 class PauseRefused(RuntimeError):
@@ -597,16 +603,107 @@ def _bare_replay_env(home: str) -> dict:
     return env
 
 
+# house: t_fc47ec59 — fleet custody SHA proof + supersession probe (host-guard verdicts)
+class GatewaySuperseded(RuntimeError):
+    """The paused gateway no longer needs starting: the host gateway owns the service it ran.
+
+    Distinct from a replay failure on purpose — a failure is owed another attempt, a supersession
+    can never succeed and must never be re-armed."""
+
+
+# Runs in a one-shot sibling interpreter rooted at this install, where a replayed gateway would
+# boot. The resume pass operates AFTER the code swap, and the update process must import no
+# checkout module in that territory (their paths resolve into the moved tree — the invariant
+# test_update_post_swap_imports guards): the host verdict therefore comes back as JSON from a
+# child instead of an in-process import. The supersession rule is computed against the real
+# outcome constants so host_attach stays the single source of its own semantics.
+_HOST_GUARD_PROBE = """
+import json, sys
+from pathlib import Path
+from gateway.host_attach import ATTACH, REFUSE, decide
+decision = decide(Path(sys.argv[1]), replace=(sys.argv[2] == "1"))
+superseded = decision.outcome == ATTACH or (
+    decision.outcome == REFUSE and not getattr(decision, "transient", False))
+print(json.dumps({"superseded": superseded, "message": decision.message}))
+"""
+
+
+def _host_guard_verdict(entry: dict) -> str | None:
+    """Why this paused bare gateway is superseded by the host gateway, or None to replay it anyway.
+
+    A per-profile gateway that predates the multiplex migration hits the host-ownership guard on
+    every replay. A settled multiplex owner that will not serve the profile exits permanently (78)
+    and one that already serves it exits without spawning anything: both discharge the pause by
+    supersession — the host process owns that service now, and an identical retry can never change
+    the answer. The transient verdicts (an owner whose served set is not published yet, "⏳") stay
+    retryable: they are runtime observations, not terms (same ``transient`` distinction that picks
+    exit 75 over 78 in ``gateway.run._host_decision_exit_code``), and parking the replay on one
+    would strand the profile.
+
+    The judgment asks ``gateway.host_attach.decide`` in a sibling process (see
+    ``_HOST_GUARD_PROBE`` for why it must never be an in-process import here). Any probe failure —
+    cannot spawn, timeout, garbage answer — means "no verdict, replay as before", mirroring how
+    ``gateway run`` treats a failed attach probe."""
+    import json
+
+    try:
+        probe = subprocess.run(
+            [sys.executable, "-c", _HOST_GUARD_PROBE, str(entry["home"]),
+             "1" if "--replace" in entry.get("argv", []) else "0"],
+            cwd=str(Path(__file__).resolve().parents[1]),
+            env=_bare_replay_env(str(entry["home"])),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,  # a non-zero probe child is a verdict-shaped fact, not an exception
+        )
+        verdict = json.loads(probe.stdout.splitlines()[-1]) if probe.returncode == 0 else None
+    except Exception:  # health: allow BLE001 -- a broken host probe means "replay as before"
+        logger.debug("host-gateway supersession probe for PID %s failed", entry.get("pid"), exc_info=True)
+        return None
+    if not isinstance(verdict, dict) or not verdict.get("superseded"):
+        return None
+    return str(verdict.get("message") or "the host gateway owns this host and will not serve this profile")
+
+
+def _relaunch_command(entry: dict) -> list[str]:
+    """The recorded argv, re-resolved through the install's launch contract when it cannot import
+    the package.
+
+    A pause records a running gateway's argv verbatim. Older launch contracts ran the gateway as
+    ``<interpreter> -m hermes_cli.main ...``, which worked only while that interpreter could see
+    the checkout (a venv install, an inherited PYTHONPATH). Under the store-python launcher that
+    command dies at once — ``ModuleNotFoundError: No module named 'hermes_cli'`` — because the
+    bare interpreter has no sys.path entry for it, and the replay looped forever re-spawning a
+    command that can never boot. When that shape is recognized the command is rebuilt through the
+    same contract that launches every fresh gateway (``_launchers.runtime_command``: resolved
+    store python, bootstrap, isolated mode), preserving everything recorded after the module
+    token. Any other command is the operator's own launcher and passes through untouched."""
+    argv = [str(arg) for arg in entry["argv"]]
+    # The module token must sit at the interpreter position (right after argv[0], or after one
+    # interpreter flag). A deeper ``-m hermes_cli.main`` belongs to an operator launcher's own
+    # arguments; rewriting around it would corrupt a command that worked, not repair a broken one.
+    for i in (1, 2):
+        if i + 1 < len(argv) and argv[i] == "-m" and argv[i + 1] == "hermes_cli.main":
+            from hermes_cli._launchers import runtime_command
+
+            root = Path(__file__).resolve().parents[1]
+            return runtime_command(root, argv[i + 2:], home=entry["home"])
+    return argv
+
+
 def _relaunch_bare(entry: dict) -> int:
     """Replay a bare gateway from its recorded argv under its recorded home; the new PID once it
     is serving. A gateway already serving that home (an earlier attempt's) is adopted instead."""
     if (existing := _gateway_on_home(entry["home"], {int(entry["pid"])})) is not None:
         return existing
+    if (superseded := _host_guard_verdict(entry)) is not None:
+        raise GatewaySuperseded(superseded)
     logs = Path(entry["home"]) / "logs"
     logs.mkdir(parents=True, exist_ok=True)
     env = _bare_replay_env(entry["home"])
     with open(logs / "gateway-update-resume.log", "ab") as log:
-        proc = subprocess.Popen(list(entry["argv"]), env=env, stdin=subprocess.DEVNULL, stdout=log,
+        proc = subprocess.Popen(_relaunch_command(entry), env=env, stdin=subprocess.DEVNULL, stdout=log,
                                 # detached-spawn: ok — resumes the paused gateway after an update; it must outlive the updater
                                 stderr=subprocess.STDOUT, start_new_session=True, close_fds=True)
     deadline = time.monotonic() + _READY_TIMEOUT_S
@@ -614,6 +711,11 @@ def _relaunch_bare(entry: dict) -> int:
         if (pid := _gateway_on_home(entry["home"], {int(entry["pid"])})) is not None:
             return pid  # the replay, or a gateway someone started meanwhile (the replay then exits 0)
         if proc.poll() is not None:
+            if proc.returncode == _GATEWAY_FATAL_CONFIG_EXIT:
+                # The replay raced an owner that settled (or appeared) after the pre-spawn probe:
+                # a permanent host-guard refusal re-judged now is a supersession, not a failure.
+                if (superseded := _host_guard_verdict(entry)) is not None:
+                    raise GatewaySuperseded(superseded)
             raise RuntimeError(f"replayed gateway for {entry['home']} exited {proc.returncode} "
                                f"(see {logs / 'gateway-update-resume.log'})")
         time.sleep(0.5)
@@ -758,6 +860,7 @@ def resume_paused_set(token: dict) -> None:
             kept_units.append(entry)
     token["posix_units"] = kept_units
     kept_bare = []
+    superseded: list[str] = []
     for entry in token.get("unmapped") or []:
         if not entry.get("argv"):
             continue
@@ -765,12 +868,20 @@ def resume_paused_set(token: dict) -> None:
             new_pid = _relaunch_bare(entry)
             _RESTARTED["pids"].add(new_pid)
             restarted.append(f"gateway PID {entry['pid']} → {new_pid}")
+        except GatewaySuperseded as exc:
+            # The host gateway owns this service now: drop the entry from the token entirely (a
+            # kept entry re-arms on every future resume, which is exactly the endless-loop defect)
+            # and keep the resume from failing on a replay that can never succeed.
+            superseded.append(f"gateway PID {entry['pid']}")
+            logger.info("paused gateway PID %s superseded by the host gateway: %s", entry["pid"], exc)
         except Exception as exc:  # health: allow BLE001 -- one failed replay never keeps the others stopped
             failures.append(str(exc))
             kept_bare.append(entry)
     token["unmapped"] = kept_bare
     token["unmapped_pids"] = [e["pid"] for e in kept_bare]
     token["profiles"] = {}
+    if superseded:
+        print(f"  ↷ Superseded by the host gateway, not retried: {', '.join(superseded)}")
     if restarted:
         print(f"  ▶ Restarted paused gateway(s): {', '.join(restarted)}")
     if failures:

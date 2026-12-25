@@ -139,6 +139,7 @@ def _subscription(*, chat_id=SESSION, profile="builder"):
         task = kb.create_task(conn, title="relay origin", assignee="builder", session_id=WORKER_SESSION)
         kbn.add_notify_sub(conn, task_id=task, platform="api_server", chat_id=chat_id,
                            chat_type="dm", notifier_profile=profile, delivery_mode="notify+wake")
+        kb.add_comment(conn, task, "fixture", "deliverable: none")
         kb.complete_task(conn, task, summary="done once")
     return task
 

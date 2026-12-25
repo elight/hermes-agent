@@ -77,6 +77,22 @@ def test_managed_start_failure_books_the_one_shot_credential_exit(tmp_path, monk
     assert session_kanban.worker_exit_code(path, context) == expected
 
 
+def test_managed_start_failure_books_the_diagnosis_in_last_output(tmp_path, monkeypatch):
+    """Exit codes alone made the t_7ba31621 crash storm read as flaky infra: a worker that died
+    before its first turn must also book the CAUSE into the durable ``worker_result`` row, naming
+    the same identifiers and profile the skill prelude's message carries."""
+    path, context = _bound_claim(tmp_path, monkeypatch)
+    frame = {"policy": {"kanban_json": json.dumps(context)}}
+
+    session_kanban.record_start_failure(
+        frame, RuntimeError("kanban_skills_unavailable: skills=['x'] profile=p"))
+
+    output = session_kanban.worker_result(path, context)["last_output"]
+    assert output.startswith("RuntimeError: kanban_skills_unavailable")
+    assert "skills=['x']" in output
+    assert "profile=p" in output
+
+
 def test_managed_result_redacts_the_reply_the_worker_log_quotes(tmp_path, monkeypatch):
     """The submitter prints ``last_output`` into the durable worker log (#63594): a secret the
     final reply quotes must be masked before it is booked, like comments and summaries."""
@@ -92,6 +108,26 @@ def test_managed_result_redacts_the_reply_the_worker_log_quotes(tmp_path, monkey
     assert output.startswith("token is ")
     assert secret not in output
 
+
+def test_managed_crash_diagnosis_is_redacted_before_booking(tmp_path, monkeypatch):
+    """Both pre-first-turn crash paths share ``_failure_output``; provider errors can quote the
+    key they were rejected for, so the diagnosis passes the same redaction as the success path's
+    reply before landing in the durable board row the submitter prints into the worker log."""
+    path, context = _bound_claim(tmp_path, monkeypatch)
+    secret = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+
+    def _crash(*_args):
+        raise RuntimeError(f"agent init failed: provider rejected key {secret}")
+
+    monkeypatch.setattr(session_kanban, "_run_task_turns", _crash)
+    frame = {"policy": {"kanban_json": json.dumps(context)}}
+
+    with pytest.raises(RuntimeError):
+        session_kanban.run_worker_turns(SimpleNamespace(), frame, [])
+
+    output = session_kanban.worker_result(path, context)["last_output"]
+    assert output.startswith("RuntimeError: agent init failed: provider rejected key ")
+    assert secret not in output
 
 
 _PEM_LINE = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7Zq1W3e"

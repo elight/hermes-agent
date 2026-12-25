@@ -35,6 +35,29 @@ def _backoff_wait_seconds(interval: float, consecutive_failures: int) -> float:
     return min(interval * (2 **(consecutive_failures - 1)), _EMFILE_BACKOFF_MAX_SECONDS)
 
 
+def _advance_ticker_deadline(
+    next_tick: float, now: float, wait_for: float, *, healthy: bool
+) -> float:
+    """Keep the ticker on a deadline grid: scheduled instants stay at anchor + k*wait_for.
+
+    healthy=True (no consecutive failures): skip-ahead — advance by the fewest whole grid
+    steps that land STRICTLY after ``now``. Overrun slots are dropped, not replayed, and
+    the sleep is always in (0, wait_for], so burst-firing (#114467) stays impossible: no
+    zero/negative sleep, and consecutive ticks can never start less than wait_for apart
+    (grid points are wait_for apart and we always pick one strictly after completion).
+
+    healthy=False (or a zero-length interval, as tests drive it): backoff is a fresh
+    duration from now, not a grid catch-up — re-anchor. This preserves the EMFILE backoff
+    semantics of ``_backoff_wait_seconds`` and keeps the zero-interval loop off a division.
+    """
+    if not healthy or wait_for <= 0:
+        return now + wait_for
+    next_tick += wait_for
+    if next_tick <= now:
+        next_tick += (int((now - next_tick) // wait_for) + 1) * wait_for
+    return next_tick
+
+
 def _note_tick_failure(exc: BaseException, consecutive_failures: int) -> int:
     """On fd exhaustion: reclaim fds and bump the backoff counter; any other failure resets it —
     backoff is reserved for the EMFILE storm.
@@ -534,12 +557,15 @@ class InProcessCronScheduler(CronScheduler):
                 _guarded_store_write(clear_ticker_error, "error clear")
                 consecutive_failures = 0
             wait_for = _backoff_wait_seconds(interval, consecutive_failures)
-            next_tick += wait_for
             now = time.monotonic()
-            if next_tick < now:
-                # Tick overran interval or host was suspended; re-anchor to avoid
-                # burst-firing zero-length sleep cycles (#114467).
-                next_tick = now + wait_for
+            # Deadline grid (#114467, card t_fded46dd): a healthy overrun skips ahead
+            # on the anchor + k*wait_for grid rather than sleeping a full extra
+            # interval, so a slow sweep no longer halves the beat. Re-anchor only on
+            # fd backoff, where the wait is a fresh recovery duration. Either way the
+            # target lands strictly after `now`: no zero-length sleeps, no bursting.
+            next_tick = _advance_ticker_deadline(
+                next_tick, now, wait_for, healthy=(consecutive_failures == 0)
+            )
             stop_event.wait(max(0.0, next_tick - now))
 
     def _start_multiplex(
@@ -681,10 +707,13 @@ class InProcessCronScheduler(CronScheduler):
             if ok:
                 consecutive_failures = 0
             wait_for = _backoff_wait_seconds(interval, consecutive_failures)
-            next_tick += wait_for
             now = time.monotonic()
-            if next_tick < now:
-                # Tick overran interval or host was suspended; re-anchor to avoid
-                # burst-firing zero-length sleep cycles (#114467).
-                next_tick = now + wait_for
+            # Deadline grid (#114467, card t_fded46dd): a healthy overrun skips ahead
+            # on the anchor + k*wait_for grid rather than sleeping a full extra
+            # interval, so a slow sweep no longer halves the beat. Re-anchor only on
+            # fd backoff, where the wait is a fresh recovery duration. Either way the
+            # target lands strictly after `now`: no zero-length sleeps, no bursting.
+            next_tick = _advance_ticker_deadline(
+                next_tick, now, wait_for, healthy=(consecutive_failures == 0)
+            )
             stop_event.wait(max(0.0, next_tick - now))

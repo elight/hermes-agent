@@ -188,6 +188,11 @@ def _quarantine_stamp_ms(stale: Path) -> int | None:
 
 def _recover_update_debts_on_startup() -> None:
     """The startup half of a previous update, run on every launch before dispatch."""
+    from hermes_cli import venv_sync
+
+    # The launch probe's clean-venv record dies here: debt recovery may sync
+    # dependencies, and the old verdict must not cover a changed membership.
+    venv_sync.clear_healthy_venv_verdict()
     # Dependency recovery already ran before imports. Report any fleet restart
     # still owed by a previous update without restarting services here.
     if "update" not in sys.argv[1:]:

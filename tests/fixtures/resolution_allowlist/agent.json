@@ -1,0 +1,72 @@
+[
+  {
+    "path": "agent/anthropic_adapter.py",
+    "symbol": "<module>",
+    "kind": "known_path_table"
+  },
+  {
+    "path": "agent/anthropic_adapter.py",
+    "symbol": "_claude_code_candidates",
+    "kind": "bare_which"
+  },
+  {
+    "path": "agent/lsp/cli.py",
+    "symbol": "_backend_warnings",
+    "kind": "bare_which"
+  },
+  {
+    "path": "agent/lsp/install.py",
+    "symbol": "_do_install",
+    "kind": "bare_which"
+  },
+  {
+    "path": "agent/lsp/install.py",
+    "symbol": "_existing_binary",
+    "kind": "bare_which"
+  },
+  {
+    "path": "agent/lsp/install.py",
+    "symbol": "_install_go",
+    "kind": "bare_which"
+  },
+  {
+    "path": "agent/lsp/servers.py",
+    "symbol": "_which",
+    "kind": "bare_which"
+  },
+  {
+    "path": "agent/proxy_sources/iron_proxy.py",
+    "symbol": "_verify_checksums_signature",
+    "kind": "bare_which"
+  },
+  {
+    "path": "agent/proxy_sources/iron_proxy.py",
+    "symbol": "ensure_ca_cert",
+    "kind": "bare_which"
+  },
+  {
+    "path": "agent/proxy_sources/iron_proxy.py",
+    "symbol": "find_iron_proxy",
+    "kind": "bare_which"
+  },
+  {
+    "path": "agent/secret_sources/bitwarden.py",
+    "symbol": "find_bws",
+    "kind": "bare_which"
+  },
+  {
+    "path": "agent/secret_sources/onepassword.py",
+    "symbol": "find_op",
+    "kind": "bare_which"
+  },
+  {
+    "path": "agent/vault_backends/base.py",
+    "symbol": "is_installed",
+    "kind": "bare_which"
+  },
+  {
+    "path": "agent/vault_backends/bitwarden.py",
+    "symbol": "BitwardenLoginBackend._bw",
+    "kind": "bare_which"
+  }
+]

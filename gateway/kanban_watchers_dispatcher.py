@@ -101,6 +101,32 @@ def _resolve_dispatcher_settings(kanban_cfg: dict, kb: Any) -> _DispatcherSettin
         logger.info("kanban dispatcher: default_assignee=%r (unassigned ready tasks "
                     "will route to this profile)", default_assignee)
 
+    # Honesty line (t_69607cbc): name the effective per-profile cap AND its
+    # source. The embedded dispatcher reads kanban.max_in_progress* ONLY from
+    # the HOME profile config, once at boot — per-profile kanban blocks
+    # (profiles/*/config.yaml) are never consulted, so a `max_in_progress_per_profile: 4`
+    # sitting in profiles/ops/config.yaml is dead config — and a cap-override
+    # plugin (kanban-one-card wraps the lane dispatcher via
+    # kanban.max_in_flight_per_profile, which core itself never reads) can
+    # rewrite the effective cap in-tick. Without this line the operator
+    # triages a phantom "2/4 workers" capacity problem.
+    per_profile_cap = _positive_int_setting(kanban_cfg, "max_in_progress_per_profile")
+    try:
+        home_cfg_path = str(kb.kanban_home().parent / "config.yaml")
+    except (OSError, RuntimeError, ValueError):
+        home_cfg_path = "the home config.yaml"
+    logger.info(
+        "kanban dispatcher: max_in_progress_per_profile=%s from %s (HOME profile "
+        "config only, read once at boot; per-profile kanban blocks in "
+        "profiles/*/config.yaml are NOT consulted)",
+        per_profile_cap if per_profile_cap is not None else "unset", home_cfg_path)
+    if getattr(_kbd()._dispatch_lane_task, "_kanban_one_card", False):
+        logger.info(
+            "kanban dispatcher: kanban-one-card plugin is active — the EFFECTIVE "
+            "per-profile cap is each profile's own kanban.max_in_flight_per_profile "
+            "(default 1), counted across all boards; the value above is the core "
+            "default, not what the tick enforces")
+
     return _DispatcherSettings(
         interval=interval,
         max_spawn=max_spawn,
@@ -113,7 +139,7 @@ def _resolve_dispatcher_settings(kanban_cfg: dict, kb: Any) -> _DispatcherSettin
         default_assignee=default_assignee,
         # Per-profile concurrency cap: no single profile's local model / API
         # quota / browser pool gets overwhelmed by a fan-out.
-        max_in_progress_per_profile=_positive_int_setting(kanban_cfg, "max_in_progress_per_profile"),
+        max_in_progress_per_profile=per_profile_cap,
     )
 
 

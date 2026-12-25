@@ -649,6 +649,7 @@ gateway:
     smart_deny_heading: "⚠️ **Okos ELUTASÍTÁS — tulajdonosi felülbírálás egy műveletre:**"
     timed_out_notice: "⌛ A jóváhagyás {window} után lejárt — a parancs NEM futott le. Ha még mindig kell, kérd újra, vagy emeld meg az approvals.timeout értékét a config.yaml-ben."
     timed_out_card_body: "{notice}\n```\n{command}\n```"
+    restart_cancelled_notice: "⚠️ Az előző futás `{request_id}` azonosítójú jóváhagyási kérése MEGSZŰNT: a Hermes újraindult várakozás közben, és a parancs NEM futott le. Nincs függőben semmi — kérdezd újra, ha még mindig kell."
     action_once: "Engedélyezés egyszer"
     action_session: "Engedélyezés a munkamenetre"
     action_always: "Engedélyezés mindig"
@@ -1413,6 +1414,7 @@ platform:
       legend_session: "🌀 = jóváhagyás erre a munkamenetre"
       legend_always: "♾️ = jóváhagyás mindig"
       legend_deny: "❎ = elutasítás"
+      vanished_notice: "⚠️ A(z) `{request_id}` azonosítójú jóváhagyási kártya nem élte túl ebben a szobában (elfogadták, majd olvashatatlanná vált). Semmi nem futott le. Még mindig válaszolhatsz `!approve` (futtatás egyszer) vagy `!deny` segítségével; egyébként ez a jóváhagyás magától lejár."
       invalid_reaction: "Ez a reakció nem érvényes ennél a jóváhagyási kérdésnél."
       expired: "Ez a jóváhagyási kérdés lejárt. Futtasd újra a parancsot, ha még mindig jóvá akarod hagyni."
     picker:

@@ -108,8 +108,11 @@ def test_currency_probe_preserves_union_and_candidate_inputs(client, tmp_path, m
         engine = importlib.import_module("pm.install")
         monkeypatch.setattr(engine, "venv_is_current", lambda **kw: pytest.fail("probe ran in caller"))
     def snapshot():
+        # Advisory parsed cache, not dependency state: probes may refresh it.
+        # Every other byte under tmp_path stays under this guard.
+        from pm.declaration_cache import CACHE_FILE_NAME
         return {path.relative_to(tmp_path): (path.read_bytes() if path.is_file() else None)
-                for path in tmp_path.rglob("*")}
+                for path in tmp_path.rglob("*") if path.name != CACHE_FILE_NAME}
 
     from pm.lock import Lockfile
     pins = Lockfile(paths.lockfile_path())

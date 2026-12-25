@@ -11,6 +11,7 @@ persisted session next turn).  Pure/read-only; config under ``agent.agent_cache`
 from __future__ import annotations
 
 import os
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,6 +27,8 @@ _DEFAULT_MAX_EVICTIONS_PER_PASS = 16
 # just moves the cost to the next turn.
 _DEFAULT_PROTECT_RECENT = 8
 _BYTES_PER_MB = 1024 * 1024
+#: public alias for sibling modules (gateway.memory_guard) doing byte<->MB math.
+MB = _BYTES_PER_MB
 _OFF_WORDS = frozenset({"", "off", "none", "false", "disabled"})
 
 
@@ -231,3 +234,102 @@ def plan_pressure_evictions(
         if is_evictable(key, agent):
             plan.append((key, agent))
     return plan
+
+
+# --- whole-cgroup + host PSI readers (memory guard, t_fd4b6abb) --------------
+#
+# Everything above measures THIS process's own charge (the cache eviction budget).
+# The memory guard needs the enclosing unit's TOTALS -- what a runaway launched
+# from an outer shell charges against hermes-gateway.service's memory.high/max --
+# plus the pressure the kernel is applying (memory.events ``high`` and PSI). These
+# readers are pure and take an explicit path so tests build a synthetic procfs.
+
+
+@dataclass(frozen=True)
+class CgroupPressure:
+    """One whole-cgroup memory reading (the unit's totals, not a single process).
+
+    ``current`` is ``memory.current`` (bytes charged now); ``high``/``maximum`` are
+    the throttle/OOM points (None when ``max``/unlimited); ``high_events`` is the
+    ``memory.events`` ``high`` counter -- how many times the kernel has throttled
+    this cgroup for crossing ``memory.high`` (the exact condition that makes a
+    SIGTERM flush miss systemd's stop timeout)."""
+
+    path: str
+    current: Optional[int]
+    high: Optional[int]
+    maximum: Optional[int]
+    high_events: int = 0
+
+    def over_high(self, ratio: float = 1.0) -> bool:
+        """True when ``current`` has reached ``high * ratio``. An uncapped cgroup
+        (``high`` None) is never a breach -- there is no throttle point to cross."""
+        return self.current is not None and bool(self.high) and self.current >= self.high * ratio
+
+
+def _read_int_file(path: Path) -> Optional[int]:
+    try:
+        text = path.read_text(encoding="utf-8-sig").strip()
+    except (OSError, ValueError):
+        return None
+    return int(text) if text.isdigit() else None
+
+
+def _memory_events_counter(path: Path, key: str) -> int:
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except OSError:
+        return 0
+    for line in text.splitlines():
+        name, _, value = line.partition(" ")
+        if name == key and value.strip().isdigit():
+            return int(value.strip())
+    return 0
+
+
+def read_cgroup_pressure(cgroup_dir: Path) -> CgroupPressure:
+    """Read ``memory.current``/``.high``/``.max`` and the ``memory.events`` ``high``
+    counter for one cgroup directory. Missing files degrade to ``None``/0 rather
+    than raising -- the guard must keep sampling through a transient scope's exit."""
+    return CgroupPressure(
+        path=str(cgroup_dir),
+        current=_read_int_file(cgroup_dir / "memory.current"),
+        high=_finite_limit(cgroup_dir / "memory.high"),
+        maximum=_finite_limit(cgroup_dir / "memory.max"),
+        high_events=_memory_events_counter(cgroup_dir / "memory.events", "high"),
+    )
+
+
+@dataclass(frozen=True)
+class PsiStat:
+    """Pressure Stall Information for one resource (``/proc/pressure/<kind>`` and the
+    per-cgroup ``memory.pressure`` share the format). Percentages of wall-time in
+    which *some* / *all* tasks were stalled, averaged over 10 s and 60 s."""
+
+    some_avg10: float
+    some_avg60: float
+    full_avg10: float
+    full_avg60: float
+
+
+_PSI_ROW = re.compile(r"^\s*(some|full)\s+avg10=(\d+(?:\.\d+)?)\s+avg60=(\d+(?:\.\d+)?)")
+
+
+def read_psi(path: Path) -> Optional[PsiStat]:
+    """Parse a PSI file into avg10/avg60 for ``some`` and ``full``; None when the
+    file is absent or carries neither row (kernel without PSI, or a missing mount)."""
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except OSError:
+        return None
+    rows: dict[str, tuple[float, float]] = {}
+    for line in text.splitlines():
+        m = _PSI_ROW.match(line)
+        if m:
+            rows[m.group(1)] = (float(m.group(2)), float(m.group(3)))
+    if "some" not in rows or "full" not in rows:
+        return None
+    some10, some60 = rows["some"]
+    full10, full60 = rows["full"]
+    return PsiStat(some10, some60, full10, full60)
+

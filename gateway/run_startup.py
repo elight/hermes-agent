@@ -1556,6 +1556,12 @@ class GatewayStartupMixin:
         await self._await_startup_boot_sends(
             planned_restart_notification_pending=_planned_restart_notification_pending(),
         )
+        # Approvals still pending when the previous process died must cancel LOUDLY: the fleet
+        # post-mortem found live gates a restart simply forgot (delivered cards, zero markers).
+        # Per-profile ledger -> WARNING naming each request + a cancellation notice in the chat.
+        with _log_suppressed(logging.WARNING, "Approval-ledger reconcile failed: %s"):
+            from gateway.approval_pending_ledger import reconcile_orphans
+            await reconcile_orphans(self)
         # Replay the previous run's pending spool before resume turns and queued inbound write live
         # rows: only this pass tells the store which sessions have spooled rows, and a live row
         # written first would get a lower row id than them for good.

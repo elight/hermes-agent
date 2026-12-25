@@ -34,6 +34,33 @@ _released: deque[str] = deque()
 # object early, while the connection is still open).
 _RELEASE_FUNCTION = f"_hermes_release_{secrets.token_hex(8)}"
 
+# Pooled long-lived readers (the serve browse pool in ``persistence_assembly``) consult these
+# hooks before a raw byte access is allowed: the guard's contract is "no live connection to this
+# database in this process", and a pool that parks a read handle across requests must cooperate
+# with that rather than silently turn every forensic backup into a LiveConnectionError. Hooks run
+# holding ``_live_lock`` (an RLock: closing a pooled connection re-enters it to unregister), must
+# only close THIS process's pooled handles for exactly this database, and must not raise — a
+# failed evacuation just falls through to the normal refusal.
+_evacuation_hooks: list = []
+
+
+def register_live_connection_evacuation(hook) -> None:
+    """Register a callback consulted (holding ``_live_lock``) just before ``offline_file_access``
+    refuses raw I/O with *path*'s database live. The callback takes the canonical key of *path*
+    and closes any pooled connections this process holds to it. Import-time registration by the
+    pool owner is the only intended use; duplicate hooks are harmless (evacuation is idempotent)."""
+    _evacuation_hooks.append(hook)
+
+
+def _evacuate_pooled_readers(key: str) -> None:
+    """Give pooled owners a chance to release *key* before its liveness refuses raw I/O."""
+    for hook in _evacuation_hooks:
+        try:
+            hook(key)
+        except Exception:  # health: allow BLE001 -- an evacuation that fails must not replace
+            # the refusal with a crash: the liveness check below still guards the raw access.
+            logger.debug("live-connection evacuation hook failed", exc_info=True)
+
 
 class UntrackableConnectionError(RuntimeError):
     """A connection to a probe-able database could not be tracked. Raised rather than returning an
@@ -291,6 +318,7 @@ def offline_file_access(path: Path | str, *, what: str = "read"):
     :func:`has_live_connection` and *then* doing raw I/O is a check/use race (a connection opened
     in between loses its POSIX locks to the raw ``close()``). Held only for the raw I/O."""
     with _live_lock:
+        _evacuate_pooled_readers(_key(path))
         main = _live_main_key(_key(path))
         if main is not None:
             subject = "it" if main == _key(path) else f"its main database {main}"

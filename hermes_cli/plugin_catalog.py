@@ -17,6 +17,7 @@ cached copy regardless of age, then falls back to the in-tree copy when no valid
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import logging
 import re
@@ -229,14 +230,42 @@ def _removed_from_list(raw_list: Any) -> list[RemovedEntry]:
         for r in raw_list if isinstance(r, dict) and r.get("name")]
 
 
-# ── In-tree catalog ──────────────────────────────────────────────────────────
+# ── Process-local parse caches ───────────────────────────────────────────────
+# Profiling t_fa5d1f82 (2026-12-06): every ``hermes`` invocation re-parsed the live catalog
+# JSON (5.9 MB) plus every in-tree entry YAML (2693 files, ~6.7 s) with no reuse — the boot
+# stamp and default-plugin recheck hit these on EVERY command. Inputs change a few times a
+# day, so both are keyed on cheap file signatures: stat-only when nothing changed. Like
+# ``utils.files.load_yaml_file_readonly``, the cached objects are SHARED — callers must treat
+# the returned entries as read-only values (all in-tree consumers already do).
+
+_TREE_CATALOG_CACHE: dict[str, tuple[tuple, list]] = {}
+_LIVE_MERGED_CACHE: list = []  # [( (mtime_ns, size), merged )]; single-slot, rebuilt on change
+
+
+def _tree_catalog_signature(root: Path) -> tuple:
+    return tuple((path.name, st.st_mtime_ns, st.st_size)
+                 for path in sorted(root.glob("*.yaml")) if path.name != "removed.yaml"
+                 for st in (path.stat(),))
+
 
 def load_catalog(catalog_dir: Optional[Path] = None) -> list[PluginCatalogEntry]:
     """Every valid ``*.yaml`` entry in the catalog dir (``removed.yaml`` excluded), sorted by file name.
-    Malformed entries are skipped with a warning — never raises."""
+    Malformed entries are skipped with a warning — never raises.
+
+    Memoized per directory on a stat-only signature (names, mtimes, sizes): unchanged dir = no
+    reads and no parses. The returned list and its entries are shared across callers (read-only)."""
     root = catalog_dir or get_catalog_dir()
     if not root.is_dir():
         return []
+    key = str(root)
+    try:
+        sig = _tree_catalog_signature(root)
+    except OSError:
+        sig = None
+    if sig is not None:
+        hit = _TREE_CATALOG_CACHE.get(key)
+        if hit is not None and hit[0] == sig:
+            return hit[1]
     entries = []
     for path in sorted(root.glob("*.yaml")):
         if path.name == "removed.yaml":
@@ -245,6 +274,8 @@ def load_catalog(catalog_dir: Optional[Path] = None) -> list[PluginCatalogEntry]
         entry = entry_from_mapping(data, str(path)) if data is not None else None
         if entry is not None:
             entries.append(entry)
+    if sig is not None:
+        _TREE_CATALOG_CACHE[key] = (sig, entries)
     return entries
 
 
@@ -578,15 +609,24 @@ def entries_from_live_payload(data: Any) -> Optional[list[PluginCatalogEntry]]:
 
 
 def live_cache_signature() -> Optional[str]:
-    """Fast freshness + file-stat signature of ``cache/plugin-catalog.json`` when present and within TTL."""
+    """Fast freshness + content signature of ``cache/plugin-catalog.json`` when present and within TTL.
+
+    A content hash, not an mtime: a catalog refresh rewrites the payload verbatim (``generated_at`` is
+    the docs build time, not the fetch time) and profile syncing rewrites the file too, so an mtime
+    signature churns on every such rewrite. The default-plugin settled fast path pins this signature;
+    a churning signature put that fast path permanently out of reach and every start paid the full
+    catalog re-parse instead (t_fa5d1f82: ~6.4 s on the live box). One read+hash of the ~6 MB cache
+    (~30 ms) is the cheaper way to learn the content did not change.
+    """
     cache = _live_cache_path()
     try:
         st = cache.stat()
+        if time.time() - st.st_mtime >= LIVE_CATALOG_TTL_SECONDS:
+            return None
+        digest = hashlib.sha256(cache.read_bytes()).hexdigest()
     except OSError:
         return None
-    if time.time() - st.st_mtime >= LIVE_CATALOG_TTL_SECONDS:
-        return None
-    return f"{st.st_mtime_ns}:{st.st_size}"
+    return f"sha256:{digest}:{st.st_size}"
 
 
 def load_catalog_cached() -> Optional[list[PluginCatalogEntry]]:
@@ -594,12 +634,22 @@ def load_catalog_cached() -> Optional[list[PluginCatalogEntry]]:
     with ZERO network I/O. Returns ``None`` when the cache is missing, expired, or unreadable."""
     cache = _live_cache_path()
     try:
-        if time.time() - cache.stat().st_mtime >= LIVE_CATALOG_TTL_SECONDS:
+        st = cache.stat()
+        if time.time() - st.st_mtime >= LIVE_CATALOG_TTL_SECONDS:
             return None
+        sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+    if _LIVE_MERGED_CACHE and _LIVE_MERGED_CACHE[0][0] == sig:
+        return _LIVE_MERGED_CACHE[0][1]
+    try:
         data = json.loads(cache.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return None
-    return entries_from_live_payload(data)
+    merged = entries_from_live_payload(data)
+    if merged is not None:
+        _LIVE_MERGED_CACHE[:] = [(sig, merged)]
+    return merged
 
 
 def load_catalog_live() -> list[PluginCatalogEntry]:

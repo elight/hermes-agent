@@ -682,7 +682,11 @@ def test_pid_alive_detects_zombie(kanban_home):
 
 
 
-def test_default_spawn_does_not_auto_load_any_skill(kanban_home, monkeypatch):
+# dispatch_baseline_env leads the signature: it scrubs the worker-shell leaks
+# (INVOCATION_ID/SYSTEMD_EXEC_PID make _default_spawn raise the managed-scope
+# RuntimeError for this task, which has no current run id) before kanban_home
+# layers its own HERMES_HOME on top.
+def test_default_spawn_does_not_auto_load_any_skill(dispatch_baseline_env, kanban_home, monkeypatch):
     """The dispatcher no longer auto-loads a bundled kanban skill.
 
     The kanban lifecycle (formerly the kanban-worker/kanban-orchestrator

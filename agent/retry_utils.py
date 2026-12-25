@@ -8,9 +8,10 @@ import random
 import re
 import threading
 import time
-from datetime import datetime, timezone, UTC
+from datetime import datetime, timedelta, timezone, UTC
 from email.utils import parsedate_to_datetime
 from typing import Any, Optional
+from zoneinfo import ZoneInfo
 
 # Monotonic counter for jitter-seed uniqueness within a process; locked
 # because concurrent gateway sessions retry simultaneously.
@@ -90,14 +91,56 @@ def _resets_in_seconds(m: re.Match[str]) -> Optional[float]:
     return float(m.group(1) or 0) * 3600 + float(m.group(2) or 0) * 60 + float(m.group(3) or 0)
 
 
+# The Anthropic plan-window line names the wall clock when the window reopens, in the
+# account's IANA zone, instead of a duration: "You've hit your 5-hour limit · resets
+# 5:50am (America/New_York)" (claude-sub storm, 2026-11-17/2026-12-02). zoneinfo gives the
+# next-occurrence semantics: today's occurrence while it is ahead of us, else tomorrow's
+# (a further-out day is a stale stamp, not a wait), and DST-gap/overlap hours resolve to a
+# real instant. The classifier lowercases the whole message before grammars see it, so an
+# all-lowercase zone gets a Title-case retry; a zone that still fails to load is no wait —
+# guessing one would re-arm retries into a window that is still shut.
+RESET_CLOCK_RE = re.compile(
+    r"\bresets?\s+(?:at\s+)?(\d{1,2}):(\d{2})\s*(am|pm)\s*\(\s*([A-Za-z][A-Za-z0-9_+/-]*)\s*\)",
+    re.IGNORECASE,
+)
+_CLOCK_MAX_DAY_PROBES = 3  # today, tomorrow, day-after; any further is a stale stamp
+
+
+def _clock_reset_seconds(m: re.Match[str], now: Optional[datetime] = None) -> Optional[float]:
+    """Seconds until the next occurrence of a wall clock named in an IANA zone."""
+    hour, minute = int(m.group(1)), int(m.group(2))
+    if not 1 <= hour <= 12 or minute > 59:  # provider malformation: demote, don't guess
+        return None
+    hour = hour % 12 + (12 if m.group(3).lower() == "pm" else 0)
+    try:
+        zone = ZoneInfo(m.group(4))
+    except (KeyError, ValueError):
+        try:
+            zone = ZoneInfo(m.group(4).title())  # "america/new_york" from a lowercased message
+        except (KeyError, ValueError):
+            return None
+    now = now or datetime.now(UTC)
+    day = now.astimezone(zone).date()
+    for _ in range(_CLOCK_MAX_DAY_PROBES):
+        # fold=0 (default): a repeated fall-back hour resolves to its first, earlier
+        # occurrence — a cooldown may start late, never early into a closed window.
+        candidate = datetime(day.year, day.month, day.day, hour, minute, tzinfo=zone)
+        if candidate > now:
+            return (candidate - now).total_seconds()
+        day += timedelta(days=1)
+    return None
+
+
 # An explicit "retry after N s" wins over "resets in ..." (the credential pool's precedence):
 # a body carrying both describes a short throttle inside a long quota window, and the
-# shorter explicit wait is the one the provider actually asks for.
+# shorter explicit wait is the one the provider actually asks for. A duration outranks the
+# wall clock for the same reason; the clock only names a window no duration describes.
 RETRY_DELAY_PATTERNS = (
     (_QUOTA_RESET_DELAY_RE, _quota_reset_seconds),
     (_RETRY_AFTER_SECONDS_RE, lambda m: float(m.group(1))),
     (_RESETS_IN_SECONDS_FIELD_RE, lambda m: float(m.group(1))),
     (_RESETS_IN_RE, _resets_in_seconds),
+    (RESET_CLOCK_RE, _clock_reset_seconds),
 )
 
 

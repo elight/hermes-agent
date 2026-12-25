@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import threading
+import time
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional
@@ -48,6 +49,96 @@ _last_interactive_skill_commands_by_key: dict[tuple, dict[str, dict[str, Any]]] 
 # move this signature and rescan on the next lookup instead of waiting for /reload-skills (CFG-8).
 _skill_commands_sig_by_key: dict[tuple, tuple] = {}
 _publish_lock = threading.Lock()
+# --- bounded-staleness signature cache (t_4cab1969) -----------------------------------------------
+# The change watcher signs every published scope every 2s and every inbound lookup re-signs its own
+# scope, each pass re-resolving roots (a config read per scope, ~77 ms measured) and re-walking every
+# skills root. With a scope-saturated gateway under I/O pressure a pass measured ~27 s against a 2 s
+# interval, so the watcher never slept: back-to-back full walks sustained a core (10,990 files across
+# 15 profile trees). This is the same bounded-staleness recompute floor as tui_gateway/
+# profile_roster_cache.py (PR #114): serve the previous signature until the floor elapses, collapse
+# concurrent computes under one lock, and let explicit seams invalidate for immediate pickup.
+# The floor is cost-aware — max(knob, _SIG_STORM_MULTIPLIER x last full-pass duration) — because a
+# fixed floor shorter than the pass duration does not stop the loop: the pass finishes past its own
+# deadline and re-runs immediately. Under storm conditions the watcher must yield CPU, not pace it.
+# Declared staleness bound: an external silent mutation (no reload, no in-process write) is visible
+# within one floor (default 30 s); own-process mutations invalidate and are immediate.
+# HERMES_SKILLS_SIG_MIN_RECOMPUTE_SECONDS=0 disables the cache entirely (kill switch: today's
+# walk-per-call behaviour). Tests zero it to pin immediate visibility.
+_SKILLS_SIG_MIN_RECOMPUTE_SECONDS = 30.0
+_SIG_STORM_MULTIPLIER = 3.0
+_SIG_CACHE_MAX_SCOPES = 128
+# scope key (platform, home, project) -> (stored_at, signature). Never holds None: a root that
+# cannot be stat'ed must be retried on the next call, not served for a floor.
+_sig_scoped: dict[tuple, tuple[float, tuple]] = {}
+# (stored_at, watched-scopes tuple incl. ambient identity, rows) for the watcher's whole pass.
+_sig_pass: Optional[tuple[float, tuple, tuple]] = None
+# Duration of the last full recompute pass, feeding the storm floor.
+_sig_last_pass_cost = 0.0
+_sig_compute_lock = threading.Lock()
+# Indirection so tests fake the clock; time.monotonic is the only sane source (wall-clock jumps
+# must not fast-forward or freeze the floor).
+_sig_now = time.monotonic
+
+
+def _skills_sig_floor_seconds() -> float:
+    """Recompute floor from the env knob; unset/invalid/negative falls back to the default."""
+    # health: allow HX002 -- cache kill switch, read on every watcher tick/lookup; must resolve without config because per-scope config resolution (~77 ms measured) is the cost this cache removes. Setting, not secret.
+    raw = os.environ.get("HERMES_SKILLS_SIG_MIN_RECOMPUTE_SECONDS")
+    if raw is None:
+        return _SKILLS_SIG_MIN_RECOMPUTE_SECONDS
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return _SKILLS_SIG_MIN_RECOMPUTE_SECONDS
+    return value if value >= 0 else _SKILLS_SIG_MIN_RECOMPUTE_SECONDS
+
+
+def _skills_sig_interval() -> float:
+    """Seconds a stored signature stays servable: the floor, or the storm multiple of the last
+    full-pass duration when the box is slow enough for the pass to outpace the floor."""
+    floor = _skills_sig_floor_seconds()
+    if floor <= 0:
+        return 0.0
+    return max(floor, _SIG_STORM_MULTIPLIER * _sig_last_pass_cost)
+
+
+def invalidate_skill_sig_cache() -> None:
+    """Drop every cached signature. Invalidation overrides the floor (profile_roster_cache
+    precedent) so own-process skill writes and explicit reloads are visible on the next probe."""
+    global _sig_pass
+    _sig_scoped.clear()
+    _sig_pass = None
+
+
+def _skill_sig_cache_store(key: tuple, signature: tuple, stored_at: float) -> None:
+    _sig_scoped[key] = (stored_at, signature)
+    while len(_sig_scoped) > _SIG_CACHE_MAX_SCOPES:
+        try:
+            _sig_scoped.pop(next(iter(_sig_scoped)))
+        except KeyError:  # a concurrent invalidate already dropped it — benign
+            break
+
+
+def _skill_dirs_signature_probe(key: tuple) -> Optional[tuple]:
+    """Freshness probe for one scope: the cached signature while the floor holds, else a single
+    recompute (callers racing the expiry wait for it rather than stacking walks). None and
+    exceptions pass through uncached, preserving the OSError-keeps-the-map / bug-raises contract."""
+    interval = _skills_sig_interval()
+    if interval <= 0:
+        return _skill_dirs_signature()
+    entry = _sig_scoped.get(key)
+    if entry is not None and _sig_now() - entry[0] < interval:
+        return entry[1]
+    with _sig_compute_lock:
+        # Double-check: whoever held the lock computed exactly what we were about to.
+        entry = _sig_scoped.get(key)
+        if entry is not None and _sig_now() - entry[0] < interval:
+            return entry[1]
+        started = _sig_now()
+        signature = _skill_dirs_signature()
+        if signature is not None:
+            _skill_sig_cache_store(key, signature, started)
+    return signature
 # ``\w`` keeps Unicode letters (CJK, Cyrillic) so a ``name: 小说拆条`` skill registers ``/小说拆条``
 # instead of slugging to "" and being dropped (#12351); Telegram's ``[a-z0-9_]`` menu limit is
 # applied by hermes_cli/commands_platforms.py, not here.
@@ -429,7 +520,12 @@ def scan_skill_commands() -> dict[str, dict[str, Any]]:
     # one bogus "already claimed" warning per skill — each naming the same skill as its own incumbent
     # (#74574).
     # Taken BEFORE the scan: an install racing the scan moves it, so the next lookup rescans.
+    # Fresh, never the cached probe: this is the rescan baseline, and the race design is kept —
+    # only its correction latency is now floor-bounded. It doubles as the probe cache refill for
+    # this scope, so a rescan this very lookup triggered does not retrigger the next one.
     signature = _skill_dirs_signature()
+    if signature is not None:
+        _skill_sig_cache_store(key, signature, _sig_now())
     commands: dict[str, dict[str, Any]] = {}
     try:
         from tools.skills_tool import _get_disabled_skill_names, _skill_catalog
@@ -492,12 +588,32 @@ def published_scopes_signature() -> tuple:
     project skills) a viewer is looking at. The change watcher (``skills.changed``) compares this, so
     an install in a session's repo B notifies viewers even when the gateway was launched in repo A.
     Only command maps/catalogs refetch; a conversation's stored system prompt is never rebuilt.
+
+    The whole pass is served from cache while the recompute floor holds (see the cache block above);
+    a change to the watched scope set or the ambient identity recomputes immediately.
     """
+    global _sig_last_pass_cost, _sig_pass
     from agent.runtime_cwd import reset_session_cwd, set_session_cwd
     from hermes_constants import reset_hermes_home_override, set_hermes_home_override
     with _publish_lock:
         keys = list(_skill_commands_by_key)
     scopes = sorted({(home, project) for _platform, home, project in keys if home})[:_MAX_WATCHED_SCOPES]
+    # Cache identity: the watched scope set AND the ambient identity the first row signs (an
+    # ambient profile/project shift moves the ambient row without touching any watched scope).
+    watched = (
+        (_resolve_skill_commands_home(), _resolve_skill_commands_project()),
+        tuple(scopes),
+    )
+    interval = _skills_sig_interval()
+    entry = _sig_pass
+    if (
+        interval > 0
+        and entry is not None
+        and entry[1] == watched
+        and _sig_now() - entry[0] < interval
+    ):
+        return entry[2]
+    started = _sig_now()
     rows = [("", None, _skill_dirs_signature())]
     for home, project in scopes:
         home_token = set_hermes_home_override(home)
@@ -508,7 +624,14 @@ def published_scopes_signature() -> tuple:
         finally:
             reset_session_cwd(cwd_token)
             reset_hermes_home_override(home_token)
-    return tuple(rows)
+    rows = tuple(rows)
+    # No lock across the walk: an inbound lookup must not queue behind a slow whole-gateway pass
+    # (it re-walks its own scope at far lower cost instead). Concurrent passes are benign — both
+    # compute the same rows and the last atomic store wins.
+    _sig_last_pass_cost = _sig_now() - started
+    if interval > 0:
+        _sig_pass = (started, watched, rows)
+    return rows
 
 
 def _skill_dirs_signature() -> Optional[tuple]:
@@ -544,8 +667,10 @@ def get_skill_commands() -> dict[str, dict[str, Any]]:
             _publish_scope(None, key)
     if cached is not None:
         # A skill installed or removed from another terminal moves the dir signature: rescan, so the
-        # long-lived gateway's palette and dispatch see it without /reload-skills (CFG-8).
-        current = _skill_dirs_signature()
+        # long-lived gateway's palette and dispatch see it without /reload-skills (CFG-8). The probe
+        # is served from cache while the recompute floor holds — this sits on the inbound-message
+        # path, where the same full walk ran per message before (t_4cab1969).
+        current = _skill_dirs_signature_probe(key)
         if current is None or scanned_at is None or current == scanned_at:
             return cached
     # Scan outside the lock — file I/O and deferred imports; concurrent scans

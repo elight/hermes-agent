@@ -252,6 +252,38 @@ def test_ws_ping_is_answered_while_an_earlier_rpc_blocks_dispatch(monkeypatch):
     assert ids().index("r1") < ids().index("r2")
 
 
+def test_ws_bare_ping_skips_the_dispatch_lane_and_is_answered_fast(monkeypatch):
+    """Vory (iPhone/iPad/Mac) heartbeats with the bare method ``ping``, not ``gateway.ping``
+    (GatewaySocket.swift call("ping")/checkAlive, budgets 3s/5s/20s). Queued on the serial lane behind
+    a busy handler the reply reads as a dead socket and the app flaps reconnect on a healthy LAN
+    (2026-12-06 capture: ping latency up to 6.35s at sub-ms RTT). The read loop must answer BOTH
+    aliases before the lane; the reply shape stays the registered handler's {"pong": true}."""
+    ws, inbound, sent, log, release = _slow_dispatch_harness(monkeypatch)
+    ids = lambda: [f.get("id") for f in sent if "id" in f]
+
+    async def scenario():
+        task = asyncio.create_task(ws_mod.handle_ws(ws))
+        try:
+            inbound.put_nowait(_rpc("r1", "slow"))
+            assert await _wait_for(lambda: "dispatch:slow" in log)
+            t0 = asyncio.get_running_loop().time()
+            inbound.put_nowait(_rpc("vory-1", "ping"))
+            answered = await _wait_for(lambda: "vory-1" in ids(), timeout=1.0)
+            elapsed = asyncio.get_running_loop().time() - t0
+            assert answered, f"ping went unanswered while dispatch was busy; sent ids={ids()}"
+            assert elapsed < 0.1, f"ping took {elapsed:.3f}s while the lane was blocked; it must skip the lane"
+            assert next(f for f in sent if f.get("id") == "vory-1")["result"] == {"pong": True}
+            assert "dispatch:ping" not in log
+        finally:
+            release.set()
+        assert await _wait_for(lambda: "r1" in ids())
+        inbound.put_nowait(None)
+        await asyncio.wait_for(task, 5)
+
+    asyncio.run(scenario())
+    assert "dispatch:ping" not in log, "ping was queued on the dispatch lane instead of answered on the reader"
+
+
 def test_ws_context_breakdown_does_not_block_a_later_control_read(monkeypatch):
     """Regression for #140667: the expensive read-only context meter may finish after controls."""
     ws, inbound, sent, log, release = _slow_dispatch_harness(monkeypatch)

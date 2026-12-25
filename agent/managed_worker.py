@@ -398,6 +398,7 @@ def tool_frame(call_id, name, args, *result):
     return json.loads(json.dumps(frame, default=str))
 
 
+# house: t_fce58510 — exit 79 on owner-wire loss so kanban books infrastructure, not worker failure
 def execute(frame, channel):
     # The owner RPC below imports gateway/config modules (hermes_cli.config, providers,
     # hermes_cli.plugins) transitively; the policy must already be frozen when they load.
@@ -416,10 +417,13 @@ def execute(frame, channel):
     store = RuntimeSessionStore(rpc, scope, outbox_dir(frame['home'], scope['execution_id']), adopted)
     from gateway.session_kanban import bind_worker_context
     bind_worker_context(frame)
-    # Background processes a previous admission of this session started outlive that worker
-    # (F24); adopt them so process_manage in this turn can poll and kill them.
-    from tools.process_registry import process_registry
-    process_registry.recover_from_checkpoint()
+    # Background processes a previous admission of this session started outlive that
+    # worker (F24); process_manage in this turn must be able to poll and kill them. The
+    # import and checkpoint recovery are deferred to the tool's first use (t_3d306600:
+    # ~0.89 s off the pre-ready path; most workers never call process_manage) — the
+    # one-shot gate is in tools.process_registry._handle_process. Adoption semantics do
+    # not depend on boot-time recovery here: a worker process never takes jobs into the
+    # owner-death kill path (ProcessOwnershipMixin._owns_job excludes workers outright).
     # Store construction binds the delegation ledger before tool discovery.
     from gateway.session_policy import restore_policy, policy_scope, register_worker_hooks
     policy = restore_policy(frame['policy'])
@@ -533,6 +537,25 @@ def hello():
     return {'pid': me.pid, 'birth': worker_birth(me), 'ancestors': [p.pid for p in me.parents()[:3]]}
 
 
+def death_frame(exc: BaseException) -> tuple:
+    """``(frame reason, exit code)`` for a worker dying in ``main`` — the only place a worker can
+    name its own cause of death, and the only thing the dispatcher trusts.
+
+    Every other worker death books as a card failure, and it should: the crash text is this
+    process's own output, so a buggy card can print anything there. t_de9e74d4 round 2 measured
+    exactly that — the generic ``managed_worker_failed`` reason appeared on 29 host faults AND 5
+    ordinary card bugs among 43 deaths, so no wording can tell them apart. What CAN is the
+    exception's identity at the moment of death: the owner-wire sites raise the sealed
+    ``OwnerWireLoss`` marker, and a worker that cannot reach its owner genuinely does not know
+    whether the card was finished. So that one death gets its own closed-set reason and exit 79,
+    which the dispatcher books as infrastructure. Anything else keeps today's reason and exit 1."""
+    from hermes_cli.owner_wire_loss import OWNER_WIRE_LOSS_REASON, is_owner_wire_loss
+    from hermes_cli.worker_exit_codes import KANBAN_OWNER_WIRE_LOSS_EXIT_CODE
+    if is_owner_wire_loss(exc):
+        return (OWNER_WIRE_LOSS_REASON, KANBAN_OWNER_WIRE_LOSS_EXIT_CODE)
+    return ('managed_worker_failed', 1)
+
+
 def main():
     channel = WorkerChannel(os.fdopen(os.dup(sys.stdout.fileno()), 'wb', buffering=0))  # windows-footgun: ok — binary frames
     os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
@@ -546,11 +569,12 @@ def main():
         channel.send('hello', **hello())
         frame = validate_bootstrap(read_frame(sys.stdin.buffer))
         execute(frame, channel)
-    except Exception:
+    except Exception as exc:
         # Runtime exceptions can contain credentials; the owner gets no raw traceback.
         logger.exception('managed worker failed')
-        channel.send('error', reason='managed_worker_failed')
-        return 1
+        reason, code = death_frame(exc)
+        channel.send('error', reason=reason)
+        return code
     finally:
         channel.stream.close()
     return 0

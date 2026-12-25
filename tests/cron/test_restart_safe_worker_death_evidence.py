@@ -92,7 +92,9 @@ else:
         "tools.process_registry.restart_safe_gateway_child_argv", dispatch
     )
     with use_cron_store(home):
-        # A lost worker must obey the same bounded history as normal finishes.
+        # Bounded history + evidence exemption (t_e192d8b5): filler rows obey the cap;
+        # the lost worker's unknown row is alert_lint's 7-day wedge evidence and must
+        # survive the cap while it is inside the evidence window.
         monkeypatch.setattr(executions, "MAX_TERMINAL_EXECUTIONS", 2)
         for index in range(executions.MAX_TERMINAL_EXECUTIONS):
             old = executions.create_execution(f"old-{index}", source="direct")
@@ -122,7 +124,12 @@ else:
         assert result["claim_released"], result
         assert "worker-probe-startup-sentinel" in (result["job_error"] or ""), result
         assert len(delivered) == 1, result
-        assert len(executions.list_executions()) <= executions.MAX_TERMINAL_EXECUTIONS
+        # The cap still bounds ordinary history; the evidence row rides above it.
+        ledger = executions.list_executions(limit=100)
+        filler = [r for r in ledger if r["status"] in ("completed", "cancelled", "missed")]
+        assert len(filler) <= executions.MAX_TERMINAL_EXECUTIONS, result
+        assert row is not None and row["id"] in {r["id"] for r in ledger}, \
+            "wedge evidence was evicted inside the evidence window (t_e192d8b5)"
         from cron.scheduler_worker_failure import record_unknown_worker_outcome
 
         # Re-observing an old terminal row cannot notify twice or erase a newer fire.

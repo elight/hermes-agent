@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 import pytest
 
 
@@ -17,6 +19,41 @@ def all_assignees_spawnable(monkeypatch):
     """
     from hermes_cli import profiles
     monkeypatch.setattr(profiles, "profile_exists", lambda name: True)
+
+
+@pytest.fixture
+def dispatch_baseline_env(monkeypatch):
+    """Put the ambient environment in the shape a fresh dispatcher shell has.
+
+    Tests that drive ``kanban_db_dispatch._default_spawn`` assert the shape
+    of a dispatcher process started from a clean terminal. A kanban worker's
+    shell exports ~30 variables that lie about that (t_68ee476e):
+
+    * ``INVOCATION_ID``/``SYSTEMD_EXEC_PID`` (systemd-injected) make
+      ``tools.process_registry.restart_safe_gateway_child_argv`` take the
+      managed-systemd scope branch, so a Task without a current run id dies
+      with ``cannot create restart-safe systemd scope`` before any
+      assertion runs. This is what turned the tests red from a worker shell.
+    * ``HERMES_*`` carries the caller's live board and identity
+      (``HERMES_KANBAN_DB``/``HERMES_KANBAN_WORKSPACES_ROOT`` outrank
+      ``HERMES_HOME`` when the dispatcher resolves the board paths it pins
+      into the child env). The root test sandbox happens to clear the board
+      pins during a normal suite run, but spawn tests must not depend on
+      that fixture ordering, so they scrub their own baseline.
+
+    ``_HERMES_GATEWAY`` (supervised-gateway marker) and ``PYTHONPATH`` are
+    also stripped so a test observes only what the dispatcher itself pins.
+    ``monkeypatch`` restores every scrubbed key at teardown.
+    """
+    scrubbed = [
+        key
+        for key in os.environ
+        if key.startswith("HERMES_")
+        or key in {"_HERMES_GATEWAY", "INVOCATION_ID", "SYSTEMD_EXEC_PID", "PYTHONPATH"}
+    ]
+    for key in scrubbed:
+        monkeypatch.delenv(key, raising=False)
+    return scrubbed
 
 
 @pytest.fixture(autouse=True)

@@ -65,6 +65,7 @@ def dm_thread_subscription(*, task_owner="default", metadata=None):
                            thread_id=THREAD_TS, chat_type="dm", user_id="U_CREATOR",
                            notifier_profile=task_owner, delivery_mode="notify+wake",
                            delivery_metadata=metadata if metadata is not None else {"scope_id": TEAM})
+        kb.add_comment(conn, task, "fixture", "deliverable: none")
         kb.complete_task(conn, task, result="finished")
     return task
 
@@ -116,6 +117,7 @@ def test_a_thread_id_chat_still_needs_its_parent_anchor(tmp_path, monkeypatch):
         kbn.add_notify_sub(conn, task_id=task, platform="discord", chat_id="post", thread_id="post",
                            chat_type="thread", user_id="U_CREATOR", notifier_profile="default",
                            delivery_mode="notify", delivery_metadata={"guild_id": TEAM})
+        kb.add_comment(conn, task, "fixture", "deliverable: none")
         kb.complete_task(conn, task, result="finished")
     assert not collect(runner), "an anchorless thread-id row must stay fail-closed (#110919)"
 
@@ -136,6 +138,7 @@ def test_an_untyped_legacy_thread_row_keeps_the_unknown_parent_gate(tmp_path, mo
                            delivery_mode="notify", delivery_metadata={"guild_id": TEAM})
         # Simulate a subscription stored before the chat_type column existed.
         conn.execute("UPDATE kanban_notify_subs SET chat_type = NULL WHERE task_id = ?", (task,))
+        kb.add_comment(conn, task, "fixture", "deliverable: none")
         kb.complete_task(conn, task, result="finished")
     assert not collect(runner), "an untyped legacy row must not skip an earlier channel route"
     with kbc.connect() as conn:
@@ -161,5 +164,6 @@ def test_a_cli_thread_row_with_no_stated_chat_type_keeps_the_unknown_parent_gate
         "kanban", "notify-subscribe", task, "--platform", "discord", "--chat-id", "post",
         "--thread-id", "post", "--guild-id", TEAM, "--notifier-profile", "default"])) == 0
     with kbc.connect() as conn:
+        kb.add_comment(conn, task, "fixture", "deliverable: none")
         kb.complete_task(conn, task, result="finished")
     assert not collect(runner), "a defaulted chat_type must not stand in for a known parent"

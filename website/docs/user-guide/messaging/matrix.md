@@ -126,7 +126,7 @@ MATRIX_ALLOW_ROOM_MENTIONS=false
 :::
 
 :::tip Room-wide mentions
-Hermes sends structured Matrix user mentions for explicit Matrix IDs such as `@alice:example.org`. Room-wide `@room` notifications are disabled by default; set `MATRIX_ALLOW_ROOM_MENTIONS=true` only in rooms where the bot is allowed to notify everyone.
+Hermes sends structured Matrix user mentions for explicit Matrix IDs such as `@alice:example.org`. A whole-room `@room` from someone else (`m.mentions.room=true`, MSC3952) counts as a mention of the bot and wakes it wherever the room's mention rules would otherwise require one; set `MATRIX_ROOM_MENTION_WAKE=false` to ignore the room flag inbound. Outbound room-wide `@room` notifications are disabled by default; set `MATRIX_ALLOW_ROOM_MENTIONS=true` only in rooms where the bot is allowed to notify everyone.
 :::
 
 :::note
@@ -333,7 +333,10 @@ workflow that needs back-and-forth (still capped at `max_hops`, default 4).
 
 Outbound whole-room notifications are disabled by default. Keep
 `MATRIX_ALLOW_ROOM_MENTIONS=false` unless the bot is explicitly allowed to wake
-the whole room with `@room`.
+the whole room with `@room`. Inbound `@room` mentions count as a mention of the
+bot for `MATRIX_REQUIRE_MENTION` gating by default, so in a room shared by
+several bots one `@room` wakes every bot in it; set
+`MATRIX_ROOM_MENTION_WAKE=false` to ignore the room flag inbound.
 
 Diagnostics and debug payloads redact Matrix access tokens, recovery keys,
 device identifiers, and message bodies. Media downloads are limited to Matrix

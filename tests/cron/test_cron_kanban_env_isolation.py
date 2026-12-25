@@ -370,6 +370,11 @@ def test_dispatcher_grants_only_the_assigned_worker_scope(tmp_path, monkeypatch)
     monkeypatch.setenv("HERMES_KANBAN_DB", str(db))
     conn = connect(db)
     tid = kb.create_task(conn, title="assigned child", assignee="default")
+    # The deliverable gate refuses completion when the run left no durable
+    # work product. This synthetic fixture card is decision-only, so it
+    # carries the gate's documented `deliverable: none` sentinel — the
+    # spawned worker's handoff is still verified against the real gate path.
+    kb.add_comment(conn, tid, "fixture", "deliverable: none")
     kb.claim_task(conn, tid)
     task = kb.get_task(conn, tid)
     output = tmp_path / "worker-result.json"
@@ -396,7 +401,7 @@ def test_dispatcher_grants_only_the_assigned_worker_scope(tmp_path, monkeypatch)
     _, status = os.waitpid(pid, 0)  # windows-footgun: ok — Linux-only real dispatcher spawn
     assert os.waitstatus_to_exitcode(status) == 0
     result = json.loads(output.read_text())
-    assert result["ok"] and result["beat"] is True, result
+    assert result.get("ok") and result["beat"] is True, result
     assert kb.get_task(conn, tid).status == "done"
     assert os.environ["HERMES_KANBAN_TASK"] == "prior-task"
     conn.close()

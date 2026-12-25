@@ -564,8 +564,9 @@ def _(rid, params: dict) -> dict:
 
 @method("ping")
 def _(rid, params: dict) -> dict:
-    """Cheapest liveness probe, answered on the WS reader thread (works while every agent is mid-turn)
-    so the desktop can tell a half-open socket after sleep/wake."""
+    """Cheapest liveness probe. On WS the read loop answers it directly — see
+    ``ws._WS_READER_HEARTBEAT_RESULTS`` (works while every agent is mid-turn); this body is the
+    dispatch-lane fallback and owns the reply shape that fast path mirrors."""
     return _ok(rid, {"pong": True})
 
 

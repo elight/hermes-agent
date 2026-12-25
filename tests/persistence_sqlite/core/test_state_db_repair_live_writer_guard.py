@@ -103,6 +103,16 @@ def test_repair_checks_foreign_holders_before_opening_sqlite(tmp_path, monkeypat
 
     monkeypatch.setattr(repair_module, "_connect_repair_durable", _unexpected_probe)
 
+    # Determinism for the uid gate: pids 4242/4343 may exist for real on the
+    # test host; treat any /proc file read as foreign-uid-unreadable and the
+    # proc dirs as gone (unknown uid -> fail closed, as this guard requires).
+    def _unreadable_proc_file(file, *args, **kwargs):
+        if str(file).startswith("/proc/"):
+            raise PermissionError(errno.EACCES, "fake host: foreign uid", str(file))
+        return open(file, *args, **kwargs)
+
+    monkeypatch.setattr(holders_module, "open", _unreadable_proc_file, raising=False)
+
     report = repair_state_db_schema(db, backup=False)
 
     assert report["repaired"] is False
@@ -143,9 +153,18 @@ def test_incomplete_holder_scan_keeps_unknown_sentinel(tmp_path, monkeypatch):
     def _stat(path, *args, **kwargs):
         if path == "/proc/4242/fd/7":
             return real_stat(db)
+        if str(path).startswith("/proc/") and str(path).count("/") == 2:
+            raise FileNotFoundError(errno.ENOENT, "fake host: pid gone", str(path))
         return real_stat(path, *args, **kwargs)
 
     monkeypatch.setattr(holders_module.os, "stat", _stat)
+
+    def _unreadable_proc_file(file, *args, **kwargs):
+        if str(file).startswith("/proc/"):
+            raise PermissionError(errno.EACCES, "fake host: foreign uid", str(file))
+        return open(file, *args, **kwargs)
+
+    monkeypatch.setattr(holders_module, "open", _unreadable_proc_file, raising=False)
 
     holders = holders_module.foreign_state_db_holders(db)
 

@@ -56,6 +56,22 @@ def test_foreign_holder_uses_device_and_inode_not_path(
 
     monkeypatch.setattr(holders_module.os, "stat", _stat)
 
+    # Determinism for the uid gate: give the fake pids fake status files, and
+    # route the module's /proc file reads into the projection instead of the
+    # host's real /proc (pid 222 may exist for real, possibly cross-uid).
+    for fake_pid in (111, 222):
+        (proc_root / str(fake_pid) / "status").write_text(
+            f"Uid:\t{os.geteuid()}\t{os.geteuid()}\t{os.geteuid()}\t{os.geteuid()}\n"
+        )
+    real_open = open
+
+    def _open(file, *args, **kwargs):
+        if isinstance(file, str) and file.startswith("/proc/"):
+            file = str(proc_root / file[len("/proc/"):])
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(holders_module, "open", _open, raising=False)
+
     assert holders_module.foreign_state_db_holders(db_path) == (
         [(222, str(alias_path))] if identity == "alias" else []
     )

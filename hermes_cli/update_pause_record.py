@@ -713,16 +713,66 @@ def _prune_retired(path: Path) -> None:
             _retired_path(path).unlink()
 
 
+def _deleted_recorded_root(body: dict) -> Path | None:
+    """The deleted checkout named by the record's ``install_root``, or ``None`` when it is there.
+
+    A recorded root can die while its obligation is parked: prod retired a test Hermes and deleted
+    its checkout while its interrupted update's custody still owed a restart (t_37546fb7). Code
+    running from a deleted tree's non-editable dependency install still resolves
+    ``install_root()`` to it, so the identity gate keeps matching: every claim replayed the
+    dependency install for a tree that no longer exists, the gateway start then failed (exit 78
+    on a single-gateway host), and the backoff kept the debt — and the orphan install's mtime,
+    safe from the janitor's freshness guard — alive forever. A deleted root can never complete
+    an obligation, so it is never claimed: the custody is dropped where every replay path
+    (:func:`recover`, :func:`adopt_orphans`) passes through this gate.
+    """
+    recorded = body.get("install_root")
+    if not recorded:
+        return None
+    root = Path(recorded)
+    return None if root.is_dir() else root
+
+
+def _custody_profiles(token: dict) -> str:
+    """Who the obligation names, for the drop line: a home under ``profiles/`` names its profile,
+    anything else is named by its home. Pure path shape — no filesystem, no import: a log path
+    in a recovery boundary must not do I/O that can fail."""
+    names = {str(name) for name in (token.get("profiles") or {})}
+    names |= {str(name) for name in (token.get("cold_start_profiles") or [])}
+    for key in ("unmapped", "posix_units"):
+        for entry in token.get(key) or []:
+            home = str(entry.get("home") or "")
+            path = Path(home)
+            names.add(path.name if path.parent.name == "profiles" else home or "unknown")
+    return ", ".join(sorted(names)) or "no named profile"
+
+
+def _drop_deleted_checkout(path: Path, src: Path, body: dict, root: Path) -> None:
+    """Complete an obligation whose recorded checkout is gone (call under the mutex): the replay
+    would reinstall dependencies into a tree that is not there and fail to start the gateway,
+    forever. One clear line names the profiles, the root and the reason."""
+    _retire(path, [(src, body)])
+    print(f"  ↷ Dropped paused-gateway custody: the recorded project root {root} no longer exists"
+          f" (profiles: {_custody_profiles(body['token'])}); no dependency install and no gateway"
+          " restart were attempted", file=sys.stderr)
+
+
+# house: t_45e76d45 — custody whose recorded checkout was deleted is dropped, never resurrected
 def claim(src: Path) -> tuple[Path, dict] | None:
     """Take *src* (an orphaned record or a dead claimer's claim) for this process; ``None`` when a
     concurrent launch won it or holds the mutex. The claim is published with our identity inside,
-    then the source is retired; a crash between leaves a same-id copy :func:`_redundant` drops."""
+    then the source is retired; a crash between leaves a same-id copy :func:`_redundant` drops.
+    An obligation whose recorded checkout no longer exists is retired here, never claimed:
+    :func:`_deleted_recorded_root`."""
     path = record_path()
     mine = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.claim")
     try:
         with _mutex():
             body = read(src)
             if body is None or body.get("install_root") != str(install_root()):
+                return None
+            if (gone := _deleted_recorded_root(body)) is not None:
+                _drop_deleted_checkout(path, src, body, gone)
                 return None
             _found, held, redundant = _survey(path)
             if src in held or src in redundant or src not in {s for s, _ in _found}:
@@ -989,6 +1039,14 @@ def _resume_fenced(claim_path: Path, body: dict) -> None:
 # the debt itself stays owed, and ``hermes update`` (which drops the backoff) retries at once.
 _RELAUNCH_RETRY_BASE_S = 60.0
 _RELAUNCH_RETRY_MAX_S = 3600.0
+# Attempts a relaunch gets before this recovery loop gives up on it (2026-12-06 incident: a claim
+# for a gateway that could never come back was replayed 76+ times, and every restart of the fleet
+# waited on it). With the backoff above, 12 attempts span ~6.8 hours: a gateway that failed to
+# come up 12 times over that long is not fixed by the 13th blind launch — the debt is dropped ONCE,
+# with a durable receipt and a one-time report telling a human to start it deliberately.
+_RELAUNCH_GIVEUP_AFTER_ATTEMPTS = 12
+# Entries kept in the give-up receipt; it is an audit trail, not a queue.
+_GIVENUP_MAX_ENTRIES = 64
 
 
 def _relaunch_keys(token: dict) -> set[str]:
@@ -1028,6 +1086,97 @@ def _back_off_unready(token: dict, attempted: set[str], held: dict) -> None:
     token["relaunch_retry"] = {key: state for key, state in retry.items() if key in owed}
 
 
+def _givenup_path(path: Path) -> Path:
+    return path.with_suffix(".givenup")
+
+
+def _exhausted_keys(token: dict, draining: dict) -> dict[str, int]:
+    """Carried relaunch keys whose attempt count reached the give-up cap. A corrupt counter reads
+    as un-exhausted: give-up must never fire on evidence it cannot read."""
+    carried = _relaunch_keys(token) | _relaunch_keys(draining)
+    out = {}
+    for key, state in (token.get("relaunch_retry") or {}).items():
+        if key not in carried:
+            continue
+        try:
+            attempts = int((state or {}).get("attempts") or 0)
+        except (TypeError, ValueError):
+            continue
+        if attempts >= _RELAUNCH_GIVEUP_AFTER_ATTEMPTS:
+            out[key] = attempts
+    return out
+
+
+def _key_label(token: dict, key: str) -> str:
+    """Who a relaunch key names, for the report: pure path shape, no I/O (recovery boundary)."""
+    kind, _, name = key.partition(":")
+    if kind == "profile":
+        return name
+    entries = (token.get("unmapped") if kind == "unmapped" else token.get("posix_units")) or []
+    for entry in entries:
+        label = str(entry.get("pid")) if kind == "unmapped" else str(entry.get("unit") or entry.get("label") or "")
+        if label == name:
+            home = Path(str(entry.get("home") or ""))
+            return home.name if home.parent.name == "profiles" else (str(home) or name)
+    return name
+
+
+def _drop_key(target: dict, key: str) -> None:
+    kind, _, name = key.partition(":")
+    if kind == "profile":
+        target["profiles"] = {n: p for n, p in (target.get("profiles") or {}).items() if n != name}
+    elif kind == "unmapped":
+        target["unmapped"] = [u for u in (target.get("unmapped") or []) if str(u.get("pid")) != name]
+    elif kind == "unit":
+        target["posix_units"] = [u for u in (target.get("posix_units") or [])
+                                 if str(u.get("unit") or u.get("label") or "") != name]
+    if target.get("relaunch_retry") is not None:
+        target["relaunch_retry"] = {k: s for k, s in target["relaunch_retry"].items() if k != key}
+
+
+def _give_up_exhausted(token: dict, draining: dict) -> None:
+    """Drop relaunch entries the backoff has exhausted, so a stale claim can never hold restarts
+    hostage forever (:data:`_RELAUNCH_GIVEUP_AFTER_ATTEMPTS`). Called by :func:`_hand_back` with
+    the held/draining entries already merged into *token*: the entry leaves both views, so it is
+    neither re-armed on the claim nor counted owed, and when nothing else is owed the claim
+    retires — its ``pause_id`` lands in the retired list, which also retires leftover copies.
+    The drop is void unless its durable receipt lands first (a void with no recorded reason is
+    worse than no void); a receipt that cannot be written keeps the debt owed for the next launch.
+    The report prints once by construction: the exhausted key is gone from the durable claim."""
+    exhausted = _exhausted_keys(token, draining)
+    if not exhausted:
+        return
+    labels = {key: _key_label(token, key) for key in exhausted}
+    receipt = _givenup_path(record_path())
+    try:
+        with _mutex():
+            try:
+                entries = json.loads(receipt.read_text(encoding="utf-8-sig")).get("entries")
+                if not isinstance(entries, list):
+                    raise ValueError(f"{receipt} is malformed")
+            except FileNotFoundError:
+                entries = []
+            entries = (entries + [
+                {"at": time.time(), "attempts": exhausted[key], "key": key,
+                 "pause_id": token.get("pause_id"), "what": labels[key]}
+                for key in sorted(exhausted)])[-_GIVENUP_MAX_ENTRIES:]
+            _atomic_write(receipt, {"schema": 1, "entries": entries})
+    except (OSError, ValueError, TypeError) as exc:
+        print(f"  ⚠ Could not record the paused-gateway give-up: {exc}; the restart stays owed",
+              file=sys.stderr)
+        return
+    for key in exhausted:
+        _drop_key(token, key)
+        _drop_key(draining, key)
+    if not (token.get("profiles") or _has_work(token) or draining["profiles"] or draining["unmapped"]
+            or draining.get("posix_units")):
+        token["resume_needed"] = False  # nothing left to restart: discharge, let the claim retire
+    detail = ", ".join(f"{labels[key]} ({exhausted[key]} attempts)" for key in sorted(exhausted))
+    print(f"  ⚠ Gave up restarting {len(exhausted)} gateway(s) paused by an interrupted `hermes "
+          f"update`: {detail}. Start them deliberately when they should be up (`hermes gateway "
+          f"start`); receipt: {receipt}", file=sys.stderr)
+
+
 def _hand_back(claim_path: Path, body: dict, token: dict, draining: dict) -> None:
     """Retire the claim when nothing is owed; else hand it back unowned for the next launch — this
     launch may live for hours (a chat) — which retries at once, except a relaunch that did not
@@ -1037,6 +1186,7 @@ def _hand_back(claim_path: Path, body: dict, token: dict, draining: dict) -> Non
     token["unmapped"] = [*(token.get("unmapped") or []), *draining["unmapped"]]
     if draining.get("posix_units"):
         token["posix_units"] = [*(token.get("posix_units") or []), *draining["posix_units"]]
+    _give_up_exhausted(token, draining)  # exhausted relaunches die here, once — never re-armed
     owed = bool(token.get("resume_needed") or token.get("resume_deferred") or draining["profiles"]
                 or draining["unmapped"] or draining.get("posix_units"))
     with suppress(OSError), _mutex():

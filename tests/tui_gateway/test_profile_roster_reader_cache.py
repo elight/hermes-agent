@@ -13,6 +13,9 @@ def store(tmp_path, monkeypatch):
     (tmp_path / "state.db").write_bytes(b"x" * 16)
     # The store reads as settled at once: the memo is exercised without waiting out the racy window.
     monkeypatch.setattr(cache, "mtime_is_racy", lambda mtime_ns: False)
+    # Floor zeroed here: the bounded-staleness behaviour is pinned in
+    # test_profile_roster_recompute_floor.py; this file pins immediate recompute.
+    monkeypatch.setattr(cache, "_MIN_RECOMPUTE_SECONDS", 0.0)
     cache.invalidate()
     yield tmp_path
     cache.invalidate()

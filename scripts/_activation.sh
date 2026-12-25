@@ -38,7 +38,12 @@ hermes_bootstrap_python() {
                      "$repo/venv/bin/python" "$repo/venv/Scripts/python.exe"; do
         [ -x "$candidate" ] && { printf '%s\n' "$candidate"; return 0; }
     done
-    for store in "${HERMES_RUNTIME_DIR:-}" "$repo/../tools" "${HERMES_HOME:-$HOME/.hermes}/tools"; do
+    # A Hermes worker's shell exports HERMES_HOME=<root>/profiles/<name>, and no tool store is
+    # published into a profile home: the downloaded interpreters live beside the account's ROOT
+    # home. The last candidate reads the store an unset HERMES_HOME resolves to, so a hook run
+    # from such a shell does not die on its own bootstrap ("no bootstrap Python found").
+    for store in "${HERMES_RUNTIME_DIR:-}" "$repo/../tools" "${HERMES_HOME:-$HOME/.hermes}/tools" \
+                 "${HOME:+$HOME/.hermes/tools}"; do
         [ -n "$store" ] || continue
         for candidate in "$store"/python-*/bin/python3 "$store"/python-*/python.exe \
                          "$store"/python-*/bin/python "$store"/python-*/bin/python.exe; do

@@ -292,7 +292,7 @@ class GatewayProfileReconcileMixin(GatewayPlatformReconcileMixin):
             if name in changed:
                 self._drop_stale_platform_verdicts(name)
             try:
-                connected = await self._start_one_profile_adapters(name, current[name], claimed)
+                await self._start_one_profile_adapters(name, current[name], claimed)
             except MultiplexConfigError as exc:
                 # Runtime config refusal is a real park, not an adapter-less served profile:
                 # withdraw the authority/tickets, release the reservation and publish the
@@ -311,18 +311,21 @@ class GatewayProfileReconcileMixin(GatewayPlatformReconcileMixin):
                 continue
             except Exception:
                 logger.error("[MULTIPLEX] Failed to start adapters for profile '%s'", name, exc_info=True)
-                connected = 0
                 # A transient failure is not the deliberate park above: leave the signature
                 # unacknowledged so the next reconcile retries the connect.
                 transient_failed.add(name)
             else:
                 sigs[name] = scan_signature
                 (getattr(self, "_unreadable_signatures", None) or {}).pop(name, None)
+            # Report what the profile RUNS when the apply is done, never what this call newly
+            # connected: a benign ``.env`` write rebuilds nothing, and printing that zero read as a
+            # dropped socket on a profile still delivering (2026-12-07, code-monkey 07:28:05).
+            serving = len((getattr(self, "_profile_adapters", None) or {}).get(name) or {})
             if name in added:
-                logger.info("[MULTIPLEX] Now serving profile '%s' (%s adapter(s) connected; %s)", name, connected, reason)
+                logger.info("[MULTIPLEX] Now serving profile '%s' (%s adapter(s) connected; %s)", name, serving, reason)
                 result["added"].append(name)
             else:
-                logger.info("[MULTIPLEX] Re-scanned profile '%s' after config/.env change (%s adapter(s) connected)", name, connected)
+                logger.info("[MULTIPLEX] Re-scanned profile '%s' after config/.env change (%s adapter(s) connected)", name, serving)
                 result["rescanned"].append(name)
         if config_parked:
             added = [name for name in added if name not in config_parked]

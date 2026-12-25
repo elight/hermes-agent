@@ -44,9 +44,14 @@ def _probe_root(tmp_path):
     scripts = root / "scripts"
     (scripts / "ci").mkdir(parents=True, exist_ok=True)
     real = Path(__file__).resolve().parents[2] / "scripts"
+    repo = real.parent
     shutil.copy2(real / "run_tests_parallel.py", scripts)
     shutil.copy2(real / "run_tests_launch.py", scripts)
     shutil.copy2(real / "run_tests_fork_child.py", scripts)
+    shutil.copy2(real / "suite_scratch.py", scripts)
+    # suite_scratch's GC leg reaches the scratch-retention rules (repo-root modules).
+    for mod in ("hermes_constants_scratch.py", "hermes_constants_scratch_stuck.py"):
+        shutil.copy2(repo / mod, root)
     # The runner shares the platforms() spec resolver with the CI lane selector.
     shutil.copy2(real / "ci" / "list_os_marked_tests.py", scripts / "ci")
     return root
@@ -311,13 +316,14 @@ def _load_runner(name: str):
     return module
 
 
-def _run_runner(probe_dir: Path, *extra: str) -> subprocess.CompletedProcess:
+def _run_runner(probe_dir: Path, *extra: str, env: dict | None = None) -> subprocess.CompletedProcess:
     repo_root = _probe_root(probe_dir.parent)
     runner = repo_root / "scripts" / "run_tests_parallel.py"
     return subprocess.run(
         [sys.executable, str(runner), "--paths", str(probe_dir),
          "-j", "1", "--file-timeout", "30", *extra],
         cwd=probe_dir,
+        env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         # The runner declares its stdio UTF-8 (see _make_stdio_glyph_safe);
@@ -760,29 +766,104 @@ def test_scratch_root_is_per_user(tmp_path: Path, monkeypatch) -> None:
 
     A fixed literal in a world-writable sticky dir belongs to whoever created it first: a
     root-owned root (a container or system-service run) makes every later ``mkdtemp`` there
-    fail with EPERM for every other user, with no non-root way back.
+    fail with EPERM for every other user, with no non-root way back. The guarantee lives in
+    ``scripts.suite_scratch`` (the shared selector the runner delegates to); this pins it
+    through the runner's own entry point. The arm taken here is the /var/tmp-escape arm so
+    the probe never mints roots in the real shared dir.
     """
+    from scripts import suite_scratch
+
+    monkeypatch.setattr(suite_scratch.tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(suite_scratch, "DISK_TEMP_ROOT", str(tmp_path / "no-var-tmp"))
+    monkeypatch.delenv(suite_scratch.ROOT_ENV, raising=False)
+    monkeypatch.delenv(suite_scratch.POLICY_ENV, raising=False)
+    monkeypatch.delenv(suite_scratch.MIN_FREE_ENV, raising=False)
+
+    monkeypatch.setattr(suite_scratch.os, "getuid", lambda: 1000)
+    mine = Path(suite_scratch.scratch_root())
+    monkeypatch.setattr(suite_scratch.os, "getuid", lambda: 0)
+    theirs = Path(suite_scratch.scratch_root())
+
+    assert mine != theirs
+    assert mine.is_dir() and theirs.is_dir()
+    assert mine.parent == tmp_path and theirs.parent == tmp_path
+
+
+@pytest.mark.platforms("posix")
+def test_stale_run_idle_bound_scales_with_the_file_timeout(monkeypatch) -> None:
+    """The dead-run sweep may never race a live run: the bound is several worst-case
+    attempts (file timeout x retries), floored and capped."""
     import importlib
 
     scripts_dir = Path(__file__).resolve().parents[2] / "scripts"
     monkeypatch.syspath_prepend(str(scripts_dir))
     runner = importlib.import_module("run_tests_parallel")
 
-    # Exercise the non-/var/tmp arm so the probe never mints roots in the real shared dir.
-    # (Narrow: on 3.14 ``Path.is_dir()`` itself goes through ``os.path.isdir``.)
-    monkeypatch.setattr(runner.tempfile, "gettempdir", lambda: str(tmp_path))
-    real_isdir = os.path.isdir
-    monkeypatch.setattr(runner.os.path, "isdir",
-                        lambda path: False if str(path) == "/var/tmp" else real_isdir(path))
+    assert runner._stale_run_idle_hours(30) == 2.0       # floor: never under two hours
+    assert runner._stale_run_idle_hours(1800) == 2.0     # 4 x 30min
+    assert runner._stale_run_idle_hours(3600) == 4.0     # 4 x 1h
+    assert runner._stale_run_idle_hours(100000) == 24.0  # ceiling: legacy sweep bound
 
-    monkeypatch.setattr(runner.os, "getuid", lambda: 1000)
-    mine = Path(runner._runner_scratch_root())
-    monkeypatch.setattr(runner.os, "getuid", lambda: 0)
-    theirs = Path(runner._runner_scratch_root())
 
-    assert mine != theirs
-    assert mine.is_dir() and theirs.is_dir()
-    assert mine.parent == tmp_path and theirs.parent == tmp_path
+@pytest.mark.platforms("posix")
+def test_run_leaves_zero_residue_in_the_scratch_root(tmp_path: Path) -> None:
+    """A complete run's contract with the disk: every byte of scratch it minted is gone.
+
+    The card's acceptance line — a full suite run leaves zero files newer than run-start
+    under the scratch roots. The run's per-attempt root is force-removed in ``finally``
+    (even when children leave ``pytest-of-*`` behind), so a clean run leaves the scratch
+    root itself empty and the empty root is removed too.
+    """
+    from scripts import suite_scratch
+
+    probe_dir = _make_probe_dir(tmp_path)
+    (probe_dir / "test_churn.py").write_text(
+        "import os\nimport tempfile\n\n"
+        "def test_scratch_churn(tmp_path):\n"
+        "    (tmp_path / 'blob').write_bytes(b'x' * 4096)\n"
+        "    fd, path = tempfile.mkstemp(prefix='suite-churn-')\n"
+        "    os.write(fd, b'y' * 4096)\n"
+        "    os.close(fd)\n",
+        encoding="utf-8",
+    )
+    scratch = tmp_path / "scratch-root"
+    mounts = tmp_path / "mounts"
+    mounts.write_text("/dev/root / ext4 rw,relatime 0 0\n")  # fake host: scratch is disk-backed
+    env = dict(os.environ)
+    env[suite_scratch.ROOT_ENV] = str(scratch)
+    env[suite_scratch.MOUNTS_FILE_ENV] = str(mounts)
+    env[suite_scratch.MIN_FREE_ENV] = "1"  # the guard must not decide this test's outcome
+    env.pop(suite_scratch.POLICY_ENV, None)
+
+    result = _run_runner(probe_dir, env=env)
+
+    assert result.returncode == 0, result.stdout
+    assert not scratch.exists() or not any(scratch.iterdir()), \
+        f"suite left residue under the scratch root: {[str(p) for p in scratch.rglob('*')]}"
+
+
+@pytest.mark.platforms("posix")
+def test_run_refuses_a_scratch_root_without_room(tmp_path: Path) -> None:
+    """Disk-backed scratch below the free-space floor is a launch refusal, not a slow
+    motion ENOSPC crash mid-suite: exit code 2, a message naming free space, no run."""
+    from scripts import suite_scratch
+
+    probe_dir = _make_probe_dir(tmp_path)
+    scratch = tmp_path / "gate-scratch"
+    mounts = tmp_path / "mounts"
+    mounts.write_text("/dev/root / ext4 rw,relatime 0 0\n")  # fake host: a plain disk root
+    env = dict(os.environ)
+    env[suite_scratch.ROOT_ENV] = str(scratch)
+    env[suite_scratch.MOUNTS_FILE_ENV] = str(mounts)
+    env[suite_scratch.MIN_FREE_ENV] = "999999999"  # 1TB: nothing on this host clears it
+    env.pop(suite_scratch.POLICY_ENV, None)
+
+    result = _run_runner(probe_dir, env=env)
+
+    assert result.returncode == 2, result.stdout
+    out = result.stdout.lower()
+    assert "scratch" in out and "free" in out, result.stdout
+    assert not scratch.exists() or not any(scratch.iterdir())
 
 
 def test_off_host_note_names_platforms_specs_that_exclude_this_host(tmp_path: Path) -> None:

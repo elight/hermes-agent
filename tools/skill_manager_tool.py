@@ -768,6 +768,12 @@ def _record_success(action, name, result, *, file_path, absorbed_into, task_id,
     with suppress(Exception):
         from agent.prompt_builder import clear_skills_system_prompt_cache
         clear_skills_system_prompt_cache(clear_snapshot=True)
+    # This process just moved a skills tree itself: the change watcher and the per-lookup
+    # freshness probe must not serve a signature from before the write (t_4cab1969's floor
+    # otherwise bounds own-process pickup at one floor).
+    with suppress(Exception):
+        from agent.skill_commands import invalidate_skill_sig_cache
+        invalidate_skill_sig_cache()
     # Curator telemetry: only the background review fork marks a skill agent-created
     # (foreground creates belong to the user). A recoverable curator archive keeps its
     # record as STATE_ARCHIVED (`hermes curator status`/`restore`); only a hard delete forgets.

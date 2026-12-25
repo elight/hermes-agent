@@ -54,6 +54,7 @@ def completion(*, profile="yuki", metadata=None, chat="post", thread="post",
                            notifier_profile=profile, delivery_mode=mode,
                            delivery_metadata=metadata if metadata is not None else
                            {"guild_id": "guild", "scope_id": "guild", "parent_chat_id": "parent"})
+        kb.add_comment(conn, task, "fixture", "deliverable: none")
         kb.complete_task(conn, task, result="finished")
     return task
 

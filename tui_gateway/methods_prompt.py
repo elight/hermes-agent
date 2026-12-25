@@ -1236,7 +1236,10 @@ def _(rid, params: dict) -> dict:
                     agent.close()
         return _final_response_text(result)
 
-    return _spawn_side_agent(rid, session, task_id, parent, "background.complete", body)
+    # wait_for_build: the kwargs are read off session["agent"], so the spawned thread waits
+    # for the build itself; admission must not stall the socket lane (t_37db4569 class).
+    return _spawn_side_agent(
+        rid, session, task_id, parent, "background.complete", body, wait_for_build=True)
 
 
 @method("prompt.btw")
@@ -1246,24 +1249,30 @@ def _(rid, params: dict) -> dict:
     session, text, parent, task_id, err = _side_agent_args(rid, params, "btw")
     if err:
         return err
-    agent = session.get("agent")
-    snapshot = list(getattr(agent, "_session_messages", None) or session.get("history") or [])
-    main_runtime = {
-        k: getattr(agent, k, None)
-        for k in ("model", "provider", "base_url", "api_key", "api_mode", "session_id")}
 
     def body():
         from agent.side_question import answer_side_question
+        # Read the agent HERE, on the side thread after the build wait: the snapshot must
+        # come off the built agent, and admission must not wait on the socket lane.
+        agent = session.get("agent")
+        snapshot = list(getattr(agent, "_session_messages", None) or session.get("history") or [])
+        main_runtime = {
+            k: getattr(agent, k, None)
+            for k in ("model", "provider", "base_url", "api_key", "api_mode", "session_id")}
         return answer_side_question(
             text, snapshot, parent_agent=agent, main_runtime=main_runtime) or ""
 
     return _spawn_side_agent(
-        rid, session, task_id, parent, "btw.complete", body, extra={"question": text})
+        rid, session, task_id, parent, "btw.complete", body,
+        extra={"question": text}, wait_for_build=True)
 
 
 @method("preview.restart")
 def _(rid, params: dict) -> dict:
-    session, err = _sess(params, rid)
+    # _sess_building, like background/btw: the reply is just {task_id} and the restart agent is
+    # built on the side thread (session["agent"] is read there after the build wait), so the RPC
+    # must answer while the session's own agent is still building.
+    session, err = _sess_building(params, rid)
     if err:
         return err
     url, cwd, context = (str(params.get(k) or "").strip() for k in ("url", "cwd", "context"))
@@ -1346,9 +1355,17 @@ def _(rid, params: dict) -> dict:
     return _ok(rid, {"status": "expired"})
 
 
+# Approval RPCs resolve with _sess_building, never _sess: the bodies read only
+# session["session_key"] and hand it to tools/approval.py (a lock-guarded table),
+# none touches the agent — and they run inline on the socket's serial lane, so a
+# 30 s wait there starves every frame queued behind, heartbeat included (the
+# reconnect loop of t_37db4569). An approval cannot pre-exist its agent, so the
+# honest cold-session answer is the empty table; and a session RE-building after
+# a resume may hold real pending approvals, which must stay answerable during
+# the rebuild. Same rule _sess_building documents for the attach RPCs.
 @method("approval.pending")
 def _(rid, params: dict) -> dict:
-    session, err = _sess(params, rid)
+    session, err = _sess_building(params, rid)
     if err:
         return err
     return _approval_reply(
@@ -1357,7 +1374,7 @@ def _(rid, params: dict) -> dict:
 
 @method("approval.received")
 def _(rid, params: dict) -> dict:
-    session, err = _sess(params, rid)
+    session, err = _sess_building(params, rid)
     if err:
         return err
     if not isinstance(request_id := params.get("request_id"), str) or not request_id:
@@ -1368,7 +1385,10 @@ def _(rid, params: dict) -> dict:
 
 @method("approval.respond")
 def _(rid, params: dict) -> dict:
-    session, err = _sess(params, rid)
+    # Nothing to resolve while the agent is still building: the table answers
+    # resolved=0 (the same not-found shape a stale request_id gets), which lets
+    # the client settle its card instead of timing the socket to death.
+    session, err = _sess_building(params, rid)
     if err:
         # Session-not-found (4001) only: resolve by durable identity before failing.
         if (err.get("error") or {}).get("code") != 4001:
@@ -1468,26 +1488,39 @@ def _validated_preview_cwd(cwd: str) -> str:
 
 
 def _spawn_side_agent(
-    rid, session, task_id, parent, event, body, *, cwd="", extra=None, cleanup=None):
+    rid, session, task_id, parent, event, body, *, cwd="", extra=None, cleanup=None,
+    wait_for_build: bool = False):
     """Run ``body()`` on a daemon thread under the session's profile home (the ContextVar
     doesn't propagate across threads) and cwd; its text — or ``error: <exc>`` — lands on
-    ``parent`` as ``event`` with ``task_id`` (+ ``extra``).  Replies ``{task_id}``."""
+    ``parent`` as ``event`` with ``task_id`` (+ ``extra``).  Replies ``{task_id}``.
+
+    ``wait_for_build`` waits for the session's agent build at the head of the spawned thread —
+    for bodies that read ``session["agent"]``. The wait belongs on the side thread, never at
+    admission: the socket's serial lane may not sit out the build (t_37db4569). A build that
+    fails or times out arrives on ``event`` as ``error: …`` (what ``hermes_cli.gateway_side``
+    turns back into a client-side error), not as a silently missing answer.
+    """
     extra = extra or {}
 
     def run():
-        # ``parent`` is the caller's live sid (``_sess`` admitted it): bind it as the UI owner so
-        # prompts this worker raises (skill secrets) reach the session whose profile it runs under.
+        # ``parent`` is the caller's live sid (``_sess_building`` admitted it): bind it as the UI
+        # owner so prompts this worker raises (skill secrets) reach the session whose profile it
+        # runs under.
         session_tokens = _set_session_context(
             task_id, cwd=(cwd or _session_cwd(session)), ui_session_id=parent)
-        # Bug #50233: ephemeral agent threads don't inherit the session's ContextVar scopes (set on the
-        # session-create thread), so a side turn under a non-default profile ran against the wrong home.
-        # Bind the profile's home + secrets + terminal policy for the whole body, exactly as a prompt turn
-        # does: home alone left terminal_tool on the launch process's ambient TERMINAL_* (a docker
-        # secondary's background/btw/preview agent ran local). NOTE: we deliberately do NOT close this
-        # agent through task-wide process cleanup — the whole point of preview.restart is to leave a
-        # background server running under this task_id, and AIAgent.close() would kill every process for
-        # the task_id and tear down the very server the restart just started.
         try:
+            if wait_for_build:
+                build_err = _wait_agent(session, rid)
+                if build_err is not None:
+                    raise RuntimeError(build_err["error"]["message"])
+            # Bug #50233: ephemeral agent threads don't inherit the session's ContextVar scopes (set on the
+            # session-create thread), so a side turn under a non-default profile ran against the wrong home.
+            # Bind the profile's home + secrets + terminal policy for the whole body, exactly as a prompt turn
+            # does: home alone left terminal_tool on the launch process's ambient TERMINAL_* (a docker
+            # secondary's background/btw/preview agent ran local). NOTE: we deliberately do NOT close this
+            # agent through task-wide process cleanup — the whole point of preview.restart is to leave a
+            # background server running under this task_id, and AIAgent.close() would kill every process for
+            # the task_id and tear down the very server the restart just started.
             with _session_profile_runtime_scope(session):
                 text = body()
             _emit(event, parent, {"task_id": task_id, **extra, "text": text})
@@ -1504,8 +1537,13 @@ def _spawn_side_agent(
 
 
 def _side_agent_args(rid, params, prefix):
-    """Shared admission for the side-agent RPCs: ``(session, text, parent, task_id, err)``."""
-    session, err = _sess(params, rid)
+    """Shared admission for the side-agent RPCs: ``(session, text, parent, task_id, err)``.
+
+    Admits via ``_sess_building`` (start the build, never wait on it): these RPCs answer
+    ``{task_id}`` and do all agent work on the spawned side thread, and a ``_sess`` wait here
+    would starve every frame queued behind them on the socket's serial lane (t_37db4569).
+    """
+    session, err = _sess_building(params, rid)
     if err:
         return None, None, None, None, err
     text, parent = params.get("text", ""), params.get("session_id", "")

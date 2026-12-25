@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- +25 lines for the hermes-aux lane marker (t_010dc2b8), placed at the request-build seams this file owns; the ratchet's folder-split remedy is a dedicated refactor (the suite monkeypatches this module's namespace wholesale) and is disproportionate for an attribution marker.
 """Shared auxiliary client router for side tasks (compression, search, vision, ...).
 
 Text auto chain: main provider+model → OpenRouter → Nous Portal → custom endpoint →
@@ -950,6 +951,24 @@ def _ai_gateway_headers() -> dict[str, str]:
     return {"HTTP-Referer": "https://hermes-agent.nousresearch.com", "X-Title": "Hermes Agent",
             "User-Agent": hermes_user_agent("HermesAgent")}
 
+
+def _ensure_aux_lane_ua(headers: dict | None) -> dict:
+    """Fallback User-Agent for the auxiliary lane: ``hermes-aux/<version>``.
+
+    Names this lane's traffic for endpoint-side caller attribution (llmbox gpud keys
+    services/llm-clients.json on IP + User-Agent + bearer key; the ``hermes`` row matches the
+    agent VM alone, so aux calls — LCM-X compression, titles, summaries — logged inseparably
+    from chat). Additive only: any existing User-Agent (a route UA like kimi's
+    ``claude-code/0.1.0``, a named entry's ``extra_headers``, the user's merged
+    ``model.default_headers``) wins and the headers are returned unchanged. Where the user's
+    override must win, run this BEFORE ``_apply_user_default_headers`` (user merge last).
+    Never log the resolved values from callers that merge secrets alongside.
+    """
+    if headers and any(str(k).lower() == "user-agent" for k in headers):
+        return headers
+    return {"User-Agent": hermes_user_agent("hermes-aux"), **(headers or {})}
+
+
 # Nous Portal attribution tags, built per call. They come from agent.portal_tags so the client=
 # marker tracks the canonical base version — never inline a literal here.
 from agent.portal_tags import nous_portal_tags as _nous_portal_tags
@@ -974,6 +993,7 @@ def _auth_json_path():
     return _AUTH_JSON_PATH if _AUTH_JSON_PATH != _AUTH_JSON_PATH_AT_IMPORT else _auth_file_path()
 
 from agent.auxiliary_openai_url import _is_dual_surface_anthropic_host, _to_openai_base_url
+from agent.provider_locks import ProviderPathLocked, dial as _lock_gate
 
 
 def _load_pool_with_credentials(provider: str, note: str = "") -> Optional[Any]:
@@ -1242,14 +1262,13 @@ class _CodexStreamGuard:
             # returned one, else rely on the bounded SDK timeout.
             self.close_attempt_stream("cancelled attempt stream close during timeout failed")
             return
-        # FD-ownership contract: only the thread driving the request may ``close()`` this
-        # client's FDs. From a stranger thread (the watchdog Timer) only ``shutdown()`` is
-        # FD-safe — ``close()`` releases the raw TLS fd while the owner's OpenSSL BIO still
-        # caches it, the kernel recycles it (e.g. into a SQLite handle), and the owner's TLS
-        # flush corrupts that file. The owner does the real close in its ``finally``.
-        # This callback has two callers — ``_check_cancelled`` on the owning thread, and the daemon watchdog
-        # ``threading.Timer``, which is a stranger thread. The owning thread performs the real close in the
-        # ``finally`` below, which is where the FD release belongs. See #70773.
+        # FD-ownership contract: only the thread driving the request may ``close()`` this client's
+        # FDs. From a stranger thread (this callback has two callers: ``_check_cancelled`` on the
+        # owner, and the daemon watchdog ``threading.Timer``) only ``shutdown()`` is FD-safe —
+        # ``close()`` releases the raw TLS fd while the owner's OpenSSL BIO still caches it, the
+        # kernel recycles it (e.g. into a SQLite handle), and the owner's TLS flush corrupts that
+        # file. The owner performs the real close in the ``finally`` below, where the FD release
+        # belongs. See #70773.
         self.timeout_release_pending.set()
         if threading.get_ident() == self._owner_tid:
             _close_quietly(self._client, "client close during timeout failed")
@@ -1422,12 +1441,11 @@ class _CodexCompletionsAdapter:
                     for tc in msg["tool_calls"]
                 ]}
             replay_messages.append(msg)
-        # Endpoints that bind replayed codex_message_items ids to a backend connection 401 on a stale id
-        # (``replay_item_ids=False``) — same guard as build_kwargs. Aux calls
-        # never send ``context_management`` (main-turn feature): no compaction checkpoint.
-        # Auxiliary calls (context compression, flush_memories, MoA aggregation) go through this adapter
-        # instead of agent/transports/codex.py's build_kwargs, so they need the same guard applied
-        # independently. See #32716.
+        # Endpoints that bind replayed codex_message_items ids to a backend connection 401 on a stale
+        # id (``replay_item_ids=False``) — the guard build_kwargs applies, applied independently here
+        # because auxiliary calls (compression, flush_memories, MoA aggregation) go through this
+        # adapter instead of agent/transports/codex.py. Aux calls never send ``context_management``
+        # (main-turn feature): no compaction checkpoint. See #32716.
         # Aux requests run their own model; stamp/filter reasoning provenance against it, not the main agent's.
         issuer_kind = _classify_responses_issuer(base_url=host, **route._asdict())
         input_items = _chat_messages_to_responses_input(
@@ -2174,6 +2192,8 @@ def _resolve_api_key_provider() -> tuple[Optional[OpenAI], Optional[str]]:
             headers = build_nvidia_nim_headers(base_url)
         else:
             headers = _route_client_headers(base_url, provider_id) or _profile_default_headers(provider_id)
+        # Aux-lane hermes-aux/<ver> fallback; the route UAs assigned above are never overridden.
+        headers = _ensure_aux_lane_ua(headers)
         extra = {"default_headers": headers} if headers else {}
         merged = _apply_user_default_headers(extra.get("default_headers"))
         if merged:
@@ -2865,7 +2885,8 @@ def _try_custom_endpoint() -> tuple[Optional[Any], Optional[str]]:
     _clean_base, _dq = _extract_url_query_params(custom_base)
     _extra = {"default_query": _dq} if _dq else {}
     # User model.default_headers override SDK fingerprint headers (as on the main client) for strict gateways/WAFs.
-    _custom_headers = _apply_user_default_headers(None)
+    # hermes-aux/<ver> lane marker; a user User-Agent (merged first) wins.
+    _custom_headers = _ensure_aux_lane_ua(_apply_user_default_headers(None))
     if _custom_headers:
         _extra["default_headers"] = _custom_headers
     if custom_mode == "codex_responses":
@@ -4918,6 +4939,8 @@ def _resolve_custom_branch(req: _ResolveRequest) -> _ResolveResult:
         from hermes_cli.config import get_custom_provider_extra_headers  # this endpoint's entry, as agent_init
         _custom_headers = {**(_endpoint_default_headers(custom_base, provider, is_vision=req.is_vision) or {}),
                            **get_custom_provider_extra_headers(custom_base)}
+        # hermes-aux/<ver> lane marker; route/entry UAs (merged above) win.
+        _custom_headers = _ensure_aux_lane_ua(_custom_headers)
         if _custom_headers:
             extra["default_headers"] = _custom_headers
         client = _create_openai_client(api_key=custom_key, base_url=_clean_base, **extra)
@@ -4946,7 +4969,9 @@ def _named_custom_openai_wire_client(custom_base: str, custom_key: Any, extra_he
     runtime lifts it onto every request, so aux must too (#109595). SECURITY: never log the values."""
     _clean_base, _dq = _extract_url_query_params(_to_openai_base_url(custom_base))
     _extra = {"default_query": _dq} if _dq else {}
-    _headers = _apply_user_default_headers(None)
+    # hermes-aux/<ver> lane marker; a user User-Agent (merged first) and the entry's own
+    # header block (merged below) both win over it.
+    _headers = _ensure_aux_lane_ua(_apply_user_default_headers(None))
     if extra_headers:
         _headers = {**(_headers or {}), **extra_headers}
     if _headers:
@@ -5882,14 +5907,12 @@ def _get_cached_client(
     return client, _compat_model(client, model, default_model)
 
 
-# MoA virtual provider: an *explicit* `provider: moa` override (either the caller-passed `provider` arg or
-# `auxiliary.<task>.provider` in config.yaml) reaches this function directly — it never goes through
-# _resolve_auto_route(), which only unwraps the *implicit* "main provider is moa" case (#53827). Left as-is, "moa"
-# is returned verbatim and resolve_provider_client() looks it up in PROVIDER_REGISTRY (which has no "moa"
-# entry — it's not a real HTTP provider), falls to the unknown-provider dead end, and call_llm surfaces a
-# nonsensical "MOA_API_KEY environment variable" error for a provider that was never meant to be reached
-# over the wire. Auxiliary tasks don't need the reference fan-out — resolve to the preset's aggregator slot
-# instead, exactly like the implicit path does (shared helper: _resolve_moa_aggregator).
+# MoA virtual provider: an *explicit* `provider: moa` override (caller-passed `provider` arg or
+# `auxiliary.<task>.provider`) reaches this function directly — _resolve_auto_route() only unwraps the
+# *implicit* "main provider is moa" case (#53827). "moa" isn't in PROVIDER_REGISTRY (never meant to be
+# reached over the wire), so left as-is it dead-ends with a nonsensical "MOA_API_KEY" error. Auxiliary
+# tasks don't need the reference fan-out — resolve to the preset's aggregator slot, exactly like the
+# implicit path does (shared helper: _resolve_moa_aggregator).
 def _unwrap_moa_provider(prov: str, mdl: Optional[str]) -> tuple[str, Optional[str]]:
     """Resolve an *explicit* ``provider: moa`` to its preset's aggregator slot (_resolve_auto_route()
     only unwraps the implicit case; "moa" isn't in PROVIDER_REGISTRY and would dead-end)."""
@@ -6044,14 +6067,11 @@ def _resolve_task_provider_model(
 
 _DEFAULT_AUX_TIMEOUT = 30.0
 
-# Reasoning compression models can exceed the default 120 s config timeout, falling back to the
-# deterministic marker. Bounded *floor* for config-derived compression timeouts only; never
-# overrides an explicit per-call timeout.
+# Bounded *floor* for config-derived compression timeouts; never overrides an explicit per-call timeout.
 # Compression summarises large conversation histories; a reasoning auxiliary model (e.g. Codex / GPT-5.5)
-# can legitimately take longer than the default ``auxiliary.compression.timeout`` (120 s), causing the
-# stream to time out and the compressor to fall back to the deterministic context marker (#54915). A floor
-# is harmless for fast compression models (they finish before the deadline) and is a minimum, so a higher
-# config value is kept unchanged.
+# can legitimately take longer than the default ``auxiliary.compression.timeout`` (120 s), timing the
+# stream out so the compressor falls back to the deterministic context marker (#54915). A floor is
+# harmless for fast models (they finish before the deadline) and is only a minimum.
 _COMPRESSION_TIMEOUT_FLOOR_SECONDS = 300.0
 
 
@@ -7701,9 +7721,8 @@ def _ladder_provider_fallback(failure: aux_errors.Failure, route: _LadderRoute, 
     else:
         logger.info("Auxiliary %s%s: %s on %s (%s), trying fallback",
                     task or "call", tag, reason, resolved_provider, first_err)
-    # Skip only the failed model for model-specific failures; 401/402 are provider-wide, so
-    # auth keeps skipping the credential surface, while billing is scoped to the endpoint:
-    # separate custom URLs can carry separate credentials (or no billing relationship at all).
+    # Skip only the failed model for model-specific failures; 401/402 are provider-wide, so auth keeps
+    # skipping the credential surface, while billing is endpoint-scoped: custom URLs bill separately.
     _chain_failed_model = None if reason in ("auth error", "payment error") else route.final_model
     from agent.backend_identity import FailureScope
     _chain_failure_scope = (
@@ -7739,7 +7758,10 @@ def _ladder_provider_fallback(failure: aux_errors.Failure, route: _LadderRoute, 
             break
         tried_lanes.add(lane)
         _record_route_info(route.route_info, _fallback_provider_from_label(fb_label), fb_model)
-        fb_resp = yield _LadderStep("fallback", (fb_client, fb_model, fb_label))
+        try:
+            fb_resp = yield _LadderStep("fallback", (fb_client, fb_model, fb_label))
+        except ProviderPathLocked:
+            fb_resp = None  # a locked rung is a dead rung: pass over it like a quarantined one
         if fb_resp is not None:
             if route.route_info is not None:  # tell the caller its own route failed, not only where it landed
                 route.route_info.update(failed_model=route.final_model or "", failure=f"{reason}: {first_err}",
@@ -7788,13 +7810,10 @@ def _aux_recovery_ladder(
     resp = yield from _ladder_provider_fallback(first_err, route, rung_spent=bool(repairs))
     if resp is not None:
         return resp
-    # Connection/timeout errors poison the cached client (closed transport, half-read
-    # stream); evict so the next aux call rebuilds a fresh one.
-    # Reached only when no fallback answered, so the next auxiliary call rebuilds a fresh
-    # client instead of reusing the dead one. ``first_err`` is the narrowed error from the
-    # rungs above, not necessarily the original one. See issue #23432.
-    # Mirror the sync path: drop poisoned clients on connection/timeout so the next aux call rebuilds. See
-    # issue #23432.
+    # Connection/timeout errors poison the cached client (closed transport, half-read stream).
+    # Reached only when no fallback answered, so evict here and the next aux call rebuilds a fresh
+    # client instead of reusing the dead one. ``first_err`` is the narrowed error from the rungs
+    # above, not necessarily the original one. See issue #23432.
     if first_err.verdict.error_context.get("transport"):
         try:
             _evict_cached_client_instance(client)
@@ -7932,11 +7951,12 @@ def _plan_aux_call(
         tools=tools, effective_timeout=req.effective_timeout,
         effective_extra_body=req.effective_extra_body, reasoning_config=reasoning_config,
     )
-    retry_kwargs = dict(
-        candidate_kwargs, resolved_base_url=req.resolved_base_url,
-        resolved_api_key=req.resolved_api_key, resolved_api_mode=req.resolved_api_mode,
-        main_runtime=main_runtime, final_model=req.final_model, extra_headers=extra_headers,
-    )
+    _lock_gate(req.resolved_provider, model=req.final_model, base_url=req.resolved_base_url,
+               component=f"auxiliary:{task or 'llm'}")  # scope item 3: refuse before building
+    retry_kwargs = dict(candidate_kwargs, resolved_base_url=req.resolved_base_url,
+                        resolved_api_key=req.resolved_api_key,
+                        resolved_api_mode=req.resolved_api_mode, main_runtime=main_runtime,
+                        final_model=req.final_model, extra_headers=extra_headers)
     return req, retry_kwargs, candidate_kwargs
 
 
@@ -7961,14 +7981,23 @@ def _primary_failure(req: _PreparedAuxRequest, exc: Exception) -> aux_errors.Fai
 def _ladder_step_call(
     step: _LadderStep, req: _PreparedAuxRequest, retry_kwargs: dict[str, Any], candidate_kwargs: dict[str, Any],
 ) -> tuple[str, tuple, dict[str, Any]]:
-    """Resolve a ladder step into ``(kind, args, kwargs)`` for the sync/async performer."""
+    """Resolve a ladder step into ``(kind, args, kwargs)`` for the sync/async performer.
+
+    Provider-path locks (scope item 3): the "call" rung is the route ``_plan_aux_call`` already
+    gated, so only rungs reaching a path plan-time never saw re-check the lock — the same-provider
+    retry after another process closed the path mid-call, and the fallback onto a different path."""
     if step.kind == "call":
         return "call", step.args, dict(provider=req.resolved_provider, api_mode=req.resolved_api_mode)
     if step.kind == "retry_same_provider":
         retry_provider, retry_model, repairs = step.args
+        _lock_gate(retry_provider, model=retry_model or req.final_model, base_url=req.resolved_base_url,
+                   component="auxiliary:ladder")
         return "retry", (), dict(retry_kwargs, resolved_provider=retry_provider, resolved_model=retry_model,
                                  repairs=repairs)
-    return "fallback", step.args, candidate_kwargs
+    fb_client, fb_model, fb_label = step.args
+    _lock_gate(fb_label, model=fb_model or req.final_model, component="auxiliary:ladder",
+               base_url=str(getattr(fb_client, "base_url", "") or ""))
+    return "fallback", (fb_client, fb_model, fb_label), candidate_kwargs
 
 
 def _start_recovery_ladder(
@@ -8019,17 +8048,14 @@ def _call_llm_impl(
         return _relay_sync_stream(client, kwargs, provider=request_provider, api_mode=req.resolved_api_mode)
 
     def _primary() -> Any:
-        # Retry on the same provider for a transient transport blip (connection reset / streaming-close /
-        # incomplete chunked read / 5xx / 408) before the except-chain below escalates to provider/model
-        # fallback. A dropped connection shouldn't abandon an otherwise-healthy provider — this especially
-        # matters for pinned auxiliary calls like MoA reference advisors, where "fallback to another
-        # provider" is not a meaningful recovery (the advisor is a specific model), so a transient blip that
-        # isn't retried simply loses that advisor for the turn (root of the run2 double-advisor "Connection
-        # error" collapse — a genuine upstream blip hitting both parallel advisors at once). Attempts are
-        # bounded and use exponential backoff. Count is configurable via auxiliary.transient_retries
-        # (default 2 retries → 3 total attempts); a second/third failure or any non-transient error falls
-        # through to ``first_err`` and the existing fallback handling unchanged. Unified home for the
-        # transient retry every auxiliary task shares. (PR #16587)
+        # Retry a transient transport blip (connection reset / streaming-close / incomplete chunked
+        # read / 5xx / 408) on the same provider before the except-chain below escalates to
+        # provider/model fallback: a dropped connection shouldn't abandon an otherwise-healthy
+        # provider. This matters most for pinned auxiliary calls like MoA reference advisors, where
+        # "fallback to another provider" is not a recovery — a blip that isn't retried simply loses
+        # that advisor for the turn (root of the run2 double-advisor "Connection error" collapse).
+        # Bounded exponential backoff; count via auxiliary.transient_retries (default 2 retries →
+        # 3 attempts); anything else falls through to ``first_err`` and existing handling. (PR #16587)
         return _validate_llm_response(
             _relay_sync_completion(
                 client, kwargs, provider=request_provider, api_mode=req.resolved_api_mode,

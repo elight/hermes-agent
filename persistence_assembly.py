@@ -17,7 +17,8 @@ import inspect
 import logging
 import re
 import threading
-from contextlib import contextmanager
+import time
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Optional
 
@@ -28,8 +29,12 @@ from persistence.core.backend import PersistenceStore
 __all__ = [
     "Persistence",
     "close_all_stores",
+    "close_browse_readers",
+    "close_browse_readers_for",
+    "close_browse_readers_under",
     "close_stores_under",
     "live_stores",
+    "open_browse_reader",
     "open_persistence",
     "open_persistence_reader",
     "open_profile_repair",
@@ -259,6 +264,265 @@ def open_persistence_reader(target: str | Path, *, patience_s: Optional[float] =
         yield handle
 
 
+# ── serve's browse pool: one read-only handle per store file, freshness fenced per request ──────
+# serve's session browse routes opened a fresh read-only holder per request and re-ran the schema
+# drift probe while it opened; a py-spy profile put 21% of the process's GIL time in
+# web_server_sessions.py, most of it open/bind rather than the query. The probe only answers
+# "does this store lack a table/column SCHEMA_SQL declares", which cannot change unless the file's
+# schema does. So an open handle is reused while (a) the file is the same one — dev + inode, so a
+# replaced or rotated state.db gets a fresh handle on the very next request, which is what the
+# StoreReplaced contract asks for — and (b) PRAGMA schema_version is unmoved: every committed DDL
+# bumps it and data-only commits do not. Both checks are one stat plus one pragma, so a browse
+# keeps the freshness the per-request open guaranteed instead of paying for the open. Keyed by the
+# resolved store, like ``_shared``; nothing reads the launch profile's globals (AGENTS.md).
+
+BROWSE_READER_IDLE_TTL_S = 30.0
+BROWSE_READER_POOL_MAX = 16
+
+
+class _BrowseEntry:
+    """One open read-only store the pool owns. The backend and the assembly handle never reach a
+    caller; requests borrow ``store`` through their own ``Persistence`` and return it on close."""
+
+    __slots__ = ("backend", "cookie", "handle", "identity", "in_use", "last_used",
+                 "path", "retired", "store")
+
+    def __init__(self, path: Path, identity: tuple[int, int], cookie: int,
+                 backend: Any, handle: Persistence, store: Any) -> None:
+        self.path = path
+        self.identity = identity
+        self.cookie = cookie
+        self.backend = backend
+        self.handle = handle
+        self.store = store
+        self.in_use = 0
+        self.retired = False
+        self.last_used = time.monotonic()
+
+
+_browse: dict[str, _BrowseEntry] = {}
+_browse_lock = threading.Lock()
+
+
+def _file_identity(path: Path) -> tuple[int, int]:
+    """ ``(st_dev, st_ino)`` of the store file: the pool's identity of "the same file" — a
+    replacement or rotation lands on a new inode and gets its own handle."""
+    st = path.stat()
+    return (st.st_dev, st.st_ino)
+
+
+def _browse_close(entry: _BrowseEntry) -> None:
+    with suppress(Exception):  # health: teardown of a browse handle must not mask the caller's error
+        entry.handle.close()
+
+
+def _browse_evict_locked(now: float) -> None:
+    """Drop idle and over-cap entries; an entry with a live borrow is never yanked, it closes when
+    the borrow returns."""
+    for key, entry in list(_browse.items()):
+        if entry.in_use == 0 and (entry.retired or now - entry.last_used > BROWSE_READER_IDLE_TTL_S):
+            del _browse[key]
+            _browse_close(entry)
+    while len(_browse) > BROWSE_READER_POOL_MAX:
+        key, entry = min(_browse.items(), key=lambda kv: kv[1].last_used)
+        if entry.in_use > 0:
+            break  # every survivor is mid-request; the overflow closes as they return
+        entry.retired = True
+        del _browse[key]
+        _browse_close(entry)
+
+
+def _browse_retire_locked(key: str, entry: _BrowseEntry) -> None:
+    """Stop handing this entry out; close it now unless a request still rides it (its release closes)."""
+    entry.retired = True
+    if _browse.get(key) is entry:
+        del _browse[key]
+    if entry.in_use == 0:
+        _browse_close(entry)
+
+
+def _browse_open_locked(scope: ProfileScope, key: str, store_path: Path,
+                        patience_s: Optional[float]) -> _BrowseEntry:
+    """Assemble, open (drift probe included) and publish a fresh pooled reader. Caller holds
+    ``_browse_lock``, so simultaneous cold opens of one store build one handle. Typed open errors —
+    contention, drift, replacement — propagate with nothing published."""
+    backend = _assemble(_provider_for_home(scope.profile_dir), {key: store_path}, read_only=True,
+                        read_patience_s=patience_s, check_drift=True)
+    handle = Persistence(scope, read_only=True, bind=lambda: backend.open(scope), release=backend.close)
+    try:
+        handle.ready()
+        entry = _BrowseEntry(store_path, _file_identity(store_path),
+                             handle._store.holder(reacquire=False).schema_cookie(),
+                             backend, handle, handle._store)
+    except BaseException:
+        with suppress(Exception):
+            backend.close()
+        raise
+    entry.in_use = 1
+    _browse[key] = entry
+    return entry
+
+
+def _browse_release(key: str, entry: _BrowseEntry) -> None:
+    """Return one borrow; the last one on a retired entry closes it."""
+    close_now = False
+    with _browse_lock:
+        entry.in_use = max(0, entry.in_use - 1)
+        entry.last_used = time.monotonic()
+        if entry.in_use == 0 and entry.retired:
+            if _browse.get(key) is entry:
+                del _browse[key]
+            close_now = True
+    if close_now:
+        _browse_close(entry)
+
+
+def _browse_acquire(scope: ProfileScope, key: str, store_path: Path,
+                    patience_s: Optional[float]) -> _BrowseEntry:
+    """An in-use pooled entry for this store, opened when none is fresh. Every successful return
+    must be answered by exactly one ``_browse_release``."""
+    try:
+        identity = _file_identity(store_path)
+    except OSError:
+        identity = None  # the file is gone: no entry can be fresh; the open below raises its typed error
+    while True:
+        with _browse_lock:
+            _browse_evict_locked(time.monotonic())
+            entry = _browse.get(key)
+            if entry is not None and (entry.retired or identity is None or entry.identity != identity):
+                _browse_retire_locked(key, entry)
+                entry = None
+            if entry is None:
+                return _browse_open_locked(scope, key, store_path, patience_s)
+            entry.in_use += 1
+            entry.last_used = time.monotonic()
+        # The cookie read runs outside the pool lock: a read stalled on one profile's store must
+        # not block browse acquires for every other profile.
+        try:
+            cookie = entry.store.holder(reacquire=False).schema_cookie()
+        except Exception:  # health: allow BLE001 — an unreadable cookie means unknown, unknown means reopen
+            cookie = None
+        with _browse_lock:
+            if (cookie is not None and cookie == entry.cookie and _browse.get(key) is entry
+                    and not entry.retired and entry.identity == identity):
+                entry.cookie = cookie
+                return entry
+            _browse_retire_locked(key, entry)
+        _browse_release(key, entry)  # drop the borrow on the stale entry; the loop opens a fresh one
+
+
+@contextmanager
+def open_browse_reader(target: str | Path, *, patience_s: Optional[float] = None) -> Iterator[Persistence]:
+    """A read-only handle over one store, drawn from this module's browse pool.
+
+    Same targets and same typed open errors as ``open_persistence_reader(..., check_drift=True)``,
+    but the file is opened, and the drift probe run, only when no pooled handle is fresh for it:
+    a borrow is reused while the store keeps its inode and its ``PRAGMA schema_version`` (see the
+    pool notes), so a replaced or rotated file, a schema change and an idle-TTL expiry each cost
+    exactly one new open. The returned handle is already bound and ready; ``ready()`` on it touches
+    nothing. Its ``close`` returns the borrow — it never closes the pooled store, which the pool
+    closes on idle TTL, replacement, schema change, pool overflow or process teardown. A borrow
+    that outlives its entry's eviction keeps reading: an in-use entry is retired but never yanked,
+    and closes when the last borrow returns. Use this for read-only browse surfaces that re-open
+    the same store at request rate; anything that writes or administers keeps its own door."""
+    path = target if isinstance(target, Path) and (target.name == "state.db" or target.is_file()) else None
+    if isinstance(target, Path):
+        scope = profile_scope(home=path.parent if path is not None else target)
+    else:
+        scope = profile_scope(target)
+    store_path = path.expanduser().resolve(strict=False) if path is not None else _state_db(scope)
+    key = scope.hermes_home_key
+    _register_browse_evacuation()  # before any pooled connection can exist (outside the pool lock)
+    entry = _browse_acquire(scope, key, store_path, patience_s)
+    handle = Persistence(scope, read_only=True, bind=lambda: entry.store,
+                         release=lambda: _browse_release(key, entry))
+    try:
+        yield handle
+    finally:
+        if handle._release is not None:
+            handle.close()
+
+
+def close_browse_readers() -> int:
+    """Close every pooled browse reader this process holds (shutdown, tests); in-use borrows are
+    retired now and close when they return. Returns how many closed immediately."""
+    with _browse_lock:
+        entries = list(_browse.values())
+        _browse.clear()
+    closed = 0
+    for entry in entries:
+        entry.retired = True
+        if entry.in_use == 0:
+            _browse_close(entry)
+            closed += 1
+    return closed
+
+
+def close_browse_readers_under(directory: str | Path) -> int:
+    """The pooled browse readers whose store lies under ``directory`` (profile delete); as
+    :func:`close_browse_readers`."""
+    root = Path(directory).expanduser().resolve(strict=False)
+    with _browse_lock:
+        keys = [key for key, entry in _browse.items() if root in entry.path.parents]
+        entries = [_browse.pop(key) for key in keys]
+    closed = 0
+    for entry in entries:
+        entry.retired = True
+        if entry.in_use == 0:
+            _browse_close(entry)
+            closed += 1
+    return closed
+
+
+def close_browse_readers_for(path: str | Path, *, wait: bool = True) -> int:
+    """The pooled browse readers of exactly this database; as :func:`close_browse_readers`. This
+    is what the corruption guard asks for before a raw byte access: ``sqlite_safe_read``'s
+    contract is that a process holds no live connection while it reads or writes the file bytes
+    directly (a raw ``close()`` would cancel POSIX advisory locks), so the pool evacuates the
+    store being byte-probed rather than turning every forensic backup into a
+    :class:`~hermes_cli.sqlite_safe_read.LiveConnectionError`. A mid-request borrow is retired
+    and the raw access still refuses until it returns — correct: that connection's locks are
+    real. ``wait=False`` (used by the raw-access hook, which runs holding the guard's lock while
+    a pooled open takes it the other way) declines instead of waiting on a concurrent open: the
+    refusal stays conservative, the caller retries."""
+    target = str(Path(path).expanduser().resolve(strict=False))
+    if not _browse_lock.acquire(blocking=wait):
+        return 0
+    try:
+        keys = [key for key, entry in _browse.items()
+                if str(Path(entry.path).resolve(strict=False)) == target]
+        entries = [_browse.pop(key) for key in keys]
+    finally:
+        _browse_lock.release()
+    closed = 0
+    for entry in entries:
+        entry.retired = True
+        if entry.in_use == 0:
+            _browse_close(entry)
+            closed += 1
+    return closed
+
+
+_evacuation_registered = False
+
+
+def _register_browse_evacuation() -> None:
+    """Tell the corruption guard the pool exists, once, before any pooled handle is published:
+    a pool that parks connections must cooperate with raw-byte access (see
+    :func:`close_browse_readers_for`) or serve loses its forensic backups. Lazy because
+    ``hermes_cli`` imports this module; the pool only ever exists after this module runs."""
+    global _evacuation_registered
+    if _evacuation_registered:
+        return
+    from hermes_cli import sqlite_safe_read
+
+    def _evacuate_browse_readers(canonical_key: str) -> None:
+        close_browse_readers_for(canonical_key, wait=False)
+
+    sqlite_safe_read.register_live_connection_evacuation(_evacuate_browse_readers)
+    _evacuation_registered = True
+
+
 def _admin_door(provider: str, stores: Mapping[str, Path], read_only: bool, open_admin: Callable[[Any], Any]) -> Any:
     """``provider``'s admin handle through ``open_admin``, or ``AdminUnsupported`` without the capability."""
     backend = _assemble(provider, stores, read_only=read_only)
@@ -335,14 +599,15 @@ def live_stores() -> Iterator[list[Persistence]]:
 
 def close_stores_under(directory: str | Path) -> int:
     """Force-close every store this process holds under ``directory`` (profile delete); returns how many closed. A
-    backend that held one acquires it again on its next touch."""
+    backend that held one acquires it again on its next touch. Pooled browse readers under the directory drain too."""
     from persistence.sqlite import _registry
 
-    return _registry.close_all_under(directory)
+    return _registry.close_all_under(directory) + close_browse_readers_under(directory)
 
 
 def close_all_stores() -> int:
-    """Close every store this process holds, regardless of references (gateway shutdown); returns how many closed."""
+    """Close every store this process holds, regardless of references (gateway shutdown); returns how many closed.
+    Pooled browse readers drain too: idle ones close now, borrowed ones when the borrow returns."""
     from persistence.sqlite import _registry
 
-    return _registry.close_all()
+    return _registry.close_all() + close_browse_readers()

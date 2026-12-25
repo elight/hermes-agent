@@ -60,7 +60,10 @@ def _open_prune_log(log_file: Path | None) -> logging.Logger:
     if log_file is None:
         return logger
     try:
-        log_file.parent.mkdir(parents=True, exist_ok=True)
+        # Guarded creation: a prune of a poisoned (profiles-container) or deleted named home
+        # must not mkdir its way back into existence; the warning below is the record.
+        from hermes_constants import mkdir_under_hermes_home
+        mkdir_under_hermes_home(log_file.parent)
     except OSError as exc:
         logger.warning("scratch prune: cannot create %s: %s", log_file.parent, exc)
         return logger
@@ -415,15 +418,22 @@ def release_git_worktrees(repos: set[str]) -> None:
 
 def prune_idle_entries(
     root: Path, max_idle_hours: float, skip_names: frozenset[str], log_file: Path | None = None,
+    only_prefixes: frozenset[str] | None = None,
 ) -> int:
     """Delete top-level entries of *root* with no write anywhere in their subtree for
     *max_idle_hours*, reaping processes and worktree registrations rooted in them first.
     Each removal, each signalled process and each entry rescued mid-prune (touched
     again after selection) is recorded in *log_file*. Returns the count actually
-    removed."""
+    removed.
+
+    *only_prefixes* scopes the pass to entries whose names start with one of the given
+    prefixes — everything else is invisible: not scanned, not logged, never doomed.
+    Required when a root is shared with foreign tooling (the suite scratch root holds
+    this lane's ``r-*``/``b-*`` trees next to other programs' directories) so a
+    mis-scaled idle bound can never reach a directory this lane does not own."""
     audit = _open_prune_log(log_file)
     try:
-        return _prune_idle_entries(root, max_idle_hours, skip_names, audit)
+        return _prune_idle_entries(root, max_idle_hours, skip_names, audit, only_prefixes)
     finally:
         if audit is not logger:
             for handler in audit.handlers:
@@ -432,13 +442,17 @@ def prune_idle_entries(
 
 def _prune_idle_entries(
     root: Path, max_idle_hours: float, skip_names: frozenset[str], audit: logging.Logger,
+    only_prefixes: frozenset[str] | None = None,
 ) -> int:
     cutoff = time.time() - max_idle_hours * 3600
     # Entries already known to hold files this user cannot read or delete are skipped before
     # any walk, until that is fixed (hermes_constants_scratch_stuck).
     skip_names = skip_names | stuck.load_skips(root) | {stuck.STUCK_STATE_NAME, stuck.STUCK_LOCK_NAME}
+    prefix_filter = tuple(only_prefixes) if only_prefixes else None
     try:
-        entries = [e for e in root.iterdir() if e.name not in skip_names]
+        entries = [e for e in root.iterdir()
+                   if e.name not in skip_names
+                   and (prefix_filter is None or e.name.startswith(prefix_filter))]
     except OSError:
         return 0
     doomed = []
