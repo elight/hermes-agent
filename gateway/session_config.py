@@ -205,8 +205,13 @@ def _reasoning(agent, policy, cfg, connection=None, ref=None):
         runner = connection.authority.runner
         value = policy.current_reasoning_config(runner, connection.authority.sessions[ref.session_id].route)
     elif not isinstance(value, dict):
-        value = resolve_reasoning_config(cfg, '')
-    effort = 'none' if value and value.get('enabled') is False else (value or {}).get('effort', 'medium')
+        model = getattr(agent, 'model', '') or ''
+        value = resolve_reasoning_config(cfg, model)
+    if value is None:
+        # None is the shared resolver's unset result, not a configured Medium.
+        effort = ''
+    else:
+        effort = 'none' if value.get('enabled') is False else value.get('effort', 'medium')
     from gateway.display_config import local_display_config
     shown = local_display_config(cfg.get('display')).get('show_reasoning', True)
     return {'value': effort, 'display': 'show' if shown else 'hide'}

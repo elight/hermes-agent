@@ -293,17 +293,17 @@ def _cfg_get_reasoning(params):
     if session and not isinstance(reasoning_config, dict):
         from agent.voice_turn_route import session_runtime_view
         reasoning_config = getattr(session_runtime_view(session.get("agent")), "reasoning_config", None)
-    if isinstance(reasoning_config, dict):
+    if not isinstance(reasoning_config, dict):
+        # A session's effective route can differ from the launch default. Reuse the
+        # existing route identity and shared resolver instead of inventing a level.
+        model = _live_session_identity(session)[0] if session else _resolve_model()
+        reasoning_config = _load_reasoning_config(model)
+    if reasoning_config is None:
+        # The shared resolver uses None for an unset value; do not invent a tier.
+        effort = ""
+    else:
         enabled = reasoning_config.get("enabled") is not False
         effort = str(reasoning_config.get("effort") or "medium") if enabled else "none"
-    else:
-        raw_effort = (cfg.get("agent") or {}).get("reasoning_effort", "")
-        if isinstance(raw_effort, dict):  # {enabled, effort} form: render the tier, never str(dict)
-            from hermes_constants import parse_reasoning_effort
-            parsed = parse_reasoning_effort(raw_effort) or {}
-            raw_effort = False if parsed.get("enabled") is False else parsed.get("effort")
-        # YAML `reasoning_effort: false` means thinking disabled, not "unset".
-        effort = "none" if raw_effort is False else str(raw_effort or "medium")
     display = "show" if (cfg.get("display") or {}).get("show_reasoning", True) else "hide"
     return {"value": effort, "display": display}
 

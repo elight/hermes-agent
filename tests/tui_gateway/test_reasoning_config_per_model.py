@@ -1,4 +1,10 @@
-"""Tests for per-model reasoning_effort override in TUI gateway _load_reasoning_config."""
+"""Reasoning resolution tests for the TUI gateway config read.
+
+Regression for vory-dev/vory#1087: ``config.get reasoning`` must use the same
+per-model setting as inference and must not invent Medium for an unset value.
+"""
+
+from types import SimpleNamespace
 
 import pytest
 
@@ -79,4 +85,124 @@ class TestTUIPerModelReasoningConfig:
         tui_result = tui_server._load_reasoning_config()
         gw_result = gateway_run.GatewayRunner._load_reasoning_config()
         assert tui_result == gw_result
+
+
+def _read_config_reasoning(monkeypatch, cfg, *, model="", sessions=None, session_id=""):
+    """Read the public config.get reasoning payload with a selected launch or session route."""
+    monkeypatch.setattr(tui_server, "_load_cfg", lambda: cfg)
+    monkeypatch.setattr(tui_server, "_resolve_model", lambda: model)
+    monkeypatch.setattr(tui_server, "_sessions", sessions or {})
+    response = tui_server._methods["config.get"](
+        "rid-reasoning", {"key": "reasoning", "session_id": session_id}
+    )
+    assert "error" not in response, response
+    return response["result"]
+
+
+class TestConfigGetReasoning:
+    """The read path must use the same effective reasoning setting as inference."""
+
+    def test_sessionless_read_uses_selected_model_override(self, monkeypatch):
+        cfg = {
+            "model": {"default": "other/model"},
+            "agent": {
+                "reasoning_effort": "medium",
+                "reasoning_overrides": {"anthropic/claude-opus-4.5": "xhigh"},
+            },
+        }
+
+        result = _read_config_reasoning(
+            monkeypatch, cfg, model="anthropic/claude-opus-4.5"
+        )
+
+        assert result["value"] == "xhigh"
+
+    def test_sessionless_read_leaves_unset_effort_unknown(self, monkeypatch):
+        result = _read_config_reasoning(
+            monkeypatch,
+            {"model": {"default": "other/model"}, "agent": {}},
+            model="other/model",
+        )
+
+        assert result["value"] == ""
+
+    def test_session_route_uses_its_own_model_override(self, monkeypatch):
+        cfg = {
+            "model": {"default": "other/model"},
+            "agent": {
+                "reasoning_effort": "medium",
+                "reasoning_overrides": {"anthropic/claude-opus-4.5": "xhigh"},
+            },
+        }
+        agent = SimpleNamespace(
+            model="anthropic/claude-opus-4.5",
+            provider="anthropic",
+            reasoning_config=None,
+        )
+
+        result = _read_config_reasoning(
+            monkeypatch,
+            cfg,
+            sessions={"s1": {"agent": agent}},
+            session_id="s1",
+        )
+
+        assert result["value"] == "xhigh"
+
+    def test_session_override_precedes_live_agent_config(self, monkeypatch):
+        agent = SimpleNamespace(
+            model="other/model",
+            provider="other",
+            reasoning_config={"enabled": True, "effort": "high"},
+        )
+        session = {
+            "agent": agent,
+            "create_reasoning_override": {"enabled": True, "effort": "low"},
+        }
+
+        result = _read_config_reasoning(
+            monkeypatch,
+            {"agent": {"reasoning_effort": "medium"}},
+            sessions={"s1": session},
+            session_id="s1",
+        )
+
+        assert result["value"] == "low"
+
+    def test_live_agent_config_precedes_shared_resolution(self, monkeypatch):
+        agent = SimpleNamespace(
+            model="anthropic/claude-opus-4.5",
+            provider="anthropic",
+            reasoning_config={"enabled": True, "effort": "high"},
+        )
+        cfg = {
+            "agent": {
+                "reasoning_effort": "medium",
+                "reasoning_overrides": {"anthropic/claude-opus-4.5": "xhigh"},
+            }
+        }
+
+        result = _read_config_reasoning(
+            monkeypatch,
+            cfg,
+            sessions={"s1": {"agent": agent}},
+            session_id="s1",
+        )
+
+        assert result["value"] == "high"
+
+    def test_disabled_reasoning_reads_as_none(self, monkeypatch):
+        result = _read_config_reasoning(
+            monkeypatch, {"agent": {"reasoning_effort": False}}
+        )
+
+        assert result["value"] == "none"
+
+    def test_custom_tier_is_returned_verbatim(self, monkeypatch):
+        result = _read_config_reasoning(
+            monkeypatch,
+            {"agent": {"reasoning_effort": {"enabled": True, "effort": "Turbo"}}},
+        )
+
+        assert result["value"] == "Turbo"
 
