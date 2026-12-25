@@ -1249,12 +1249,13 @@ def resolve_runtime_provider(*, requested: Optional[str] = None, explicit_api_ke
          api_mode to ``codex_app_server``; the rung's credential/endpoint is then not used
     target_model overrides model_cfg["default"] when computing provider-specific api_mode (e.g.
     OpenCode Zen/Go where different models route through different API surfaces)."""
-    from hermes_cli.warm_resolution import resolve_warm_route_with_fallback
+    from hermes_cli.warm_resolution import resolve_warm_route_with_fallback, warm_explicit_api_key
 
     warm_route = resolve_warm_route_with_fallback(target_model)
     if warm_route is not None:
         runtime = resolve_runtime_provider(
             requested=warm_route.provider,
+            explicit_api_key=warm_explicit_api_key(requested, explicit_base_url, explicit_api_key, warm_route),
             explicit_base_url=warm_route.base_url,
             target_model=warm_route.model,
         )

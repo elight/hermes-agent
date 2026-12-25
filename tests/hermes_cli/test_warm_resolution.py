@@ -198,6 +198,56 @@ def test_aux_resolution_uses_warm_route(monkeypatch):
     assert api_mode == "chat_completions"
 
 
+def test_aux_warm_hook_does_not_adopt_mismatched_task_endpoint_for_ordinary_model(monkeypatch):
+    from agent.auxiliary_client import _resolve_task_provider_model
+    from hermes_cli import warm_resolution as warm
+
+    monkeypatch.setattr(
+        "agent.auxiliary_client._get_auxiliary_task_config",
+        lambda task: {
+            "provider": "deepinfra",
+            "model": "ordinary-model",
+            "base_url": "https://deepinfra.example/v1",
+            "api_key": "deepinfra-key",
+        },
+    )
+    monkeypatch.setattr(
+        "hermes_cli.runtime_provider_custom.expand_direct_api_alias",
+        lambda provider, base_url: (provider, base_url),
+    )
+    monkeypatch.setattr(warm, "resolve_warm_route_with_fallback", lambda identifier, **kwargs: None)
+
+    provider, model, base_url, api_key, _api_mode = _resolve_task_provider_model(
+        task="compression", provider="openrouter", model="gpt-5"
+    )
+
+    assert provider == "openrouter"
+    assert model == "gpt-5"
+    assert base_url is None
+    assert api_key is None
+
+
+def test_aux_warm_model_rejects_explicit_paid_provider(monkeypatch):
+    from agent.auxiliary_client import _resolve_task_provider_model
+    from hermes_cli import warm_resolution as warm
+    from hermes_cli.warm_resolution import WarmResolutionError, WarmRoute
+
+    route = WarmRoute("cachyos", "custom:gpud-cachyos", "qwen4-35b-a3b",
+                      "http://192.168.1.164:8080/v1", "http://192.168.1.164:8080/gpu/warm")
+    monkeypatch.setattr(
+        warm,
+        "resolve_warm_route_with_fallback",
+        lambda identifier, **kwargs: route if identifier == "cachyos:warm" else None,
+    )
+    monkeypatch.setattr(
+        "hermes_cli.runtime_provider_custom.expand_direct_api_alias",
+        lambda provider, base_url: (provider, base_url),
+    )
+
+    with pytest.raises(WarmResolutionError, match="does not match warm box"):
+        _resolve_task_provider_model(provider="openrouter", model="cachyos:warm")
+
+
 def test_unknown_warm_box_fails_loudly():
     from hermes_cli.warm_resolution import WarmResolutionError, resolve_warm_route
 
@@ -290,6 +340,96 @@ def test_agent_init_resolves_warm_fallbacks_and_drops_paid_entries():
     assert len(resolved["fallback_model"]) == 1
     assert resolved["fallback_model"][0]["model"] == "glimmer-1.5"
     assert resolved["fallback_model"][0]["requested_provider"] == "custom:gpud"
+
+
+def test_agent_init_preserves_caller_request_overrides():
+    from hermes_cli.warm_resolution import WarmRoute, resolve_warm_agent_init
+
+    route = WarmRoute("cachyos", "custom:gpud-cachyos", "qwen4-35b-a3b",
+                      "http://192.168.1.164:8080/v1", "http://192.168.1.164:8080/gpu/warm")
+
+    resolved = resolve_warm_agent_init(
+        {
+            "model": "cachyos:warm",
+            "request_overrides": {"service_tier": "priority"},
+        },
+        route_resolver=lambda identifier, **kwargs: route,
+        runtime_resolver=lambda **kwargs: {
+            "provider": "custom",
+            "requested_provider": "custom:gpud-cachyos",
+            "base_url": route.base_url,
+            "api_key": "no-key-required",
+            "api_mode": "chat_completions",
+            "request_overrides": None,
+        },
+    )
+
+    assert resolved["request_overrides"] == {"service_tier": "priority"}
+
+
+def test_agent_init_does_not_repeat_selected_warm_fallback():
+    from hermes_cli.warm_resolution import WarmRoute, resolve_warm_agent_init
+
+    fallback = WarmRoute("llmbox", "custom:gpud", "glimmer-1.5",
+                         "http://192.168.1.97:8080/v1", "http://192.168.1.97:8080/gpu/warm")
+
+    resolved = resolve_warm_agent_init(
+        {
+            "model": "cachyos:warm",
+            "fallback_model": [{"provider": "custom:gpud", "model": "llmbox:warm"}],
+        },
+        route_resolver=lambda identifier, **kwargs: fallback,
+        runtime_resolver=lambda **kwargs: {
+            "provider": "custom",
+            "requested_provider": kwargs["requested"],
+            "base_url": kwargs["explicit_base_url"],
+            "api_key": "no-key-required",
+            "api_mode": "chat_completions",
+        },
+    )
+
+    assert resolved["model"] == "glimmer-1.5"
+    assert resolved["fallback_model"] == []
+
+
+def test_runtime_provider_preserves_pinned_key_only_for_matching_warm_provider(monkeypatch):
+    from hermes_cli import runtime_provider as rp
+    from hermes_cli import warm_resolution as warm
+    from hermes_cli.warm_resolution import WarmRoute
+
+    route = WarmRoute("llmbox", "custom:gpud", "glimmer-1.5",
+                      "http://192.168.1.97:8080/v1", "http://192.168.1.97:8080/gpu/warm")
+    monkeypatch.setattr(
+        warm,
+        "resolve_warm_route_with_fallback",
+        lambda identifier, **kwargs: route if identifier == "llmbox:warm" else None,
+    )
+    monkeypatch.setattr(rp, "resolve_requested_provider", lambda requested: requested or "")
+    monkeypatch.setattr(rp, "_raise_if_provider_disabled", lambda provider: None)
+    monkeypatch.setattr(rp, "expand_direct_api_alias", lambda provider, base_url: (provider, base_url))
+    monkeypatch.setattr(rp, "_raise_if_local_alias_missing_endpoint", lambda *args: None)
+    monkeypatch.setattr(rp, "_get_model_config", dict)
+    monkeypatch.setattr(rp, "_maybe_apply_codex_app_server_runtime", lambda **kwargs: kwargs.get("api_mode") or "")
+    monkeypatch.setattr("hermes_cli.left_core_migration.recover_for_provider", lambda provider: None)
+    monkeypatch.setattr("hermes_cli.runtime_provider_missing_key.raise_if_declared_key_missing", lambda *args, **kwargs: None)
+    seen = []
+
+    def ladder(requested_provider, explicit_api_key, explicit_base_url, target_model):
+        seen.append((target_model, explicit_api_key))
+        return [{
+            "provider": "custom",
+            "requested_provider": requested_provider,
+            "base_url": explicit_base_url,
+            "api_key": explicit_api_key or "no-key-required",
+            "api_mode": "chat_completions",
+        }]
+
+    monkeypatch.setattr(rp, "_ladder_rungs", ladder)
+
+    rp.resolve_runtime_provider(requested="custom:gpud", target_model="llmbox:warm", explicit_api_key="pinned-key")
+    rp.resolve_runtime_provider(requested="openrouter", target_model="llmbox:warm", explicit_api_key="wrong-key")
+
+    assert seen == [("glimmer-1.5", "pinned-key"), ("glimmer-1.5", None)]
 
 
 def test_hindsight_config_resolves_warm_primary_and_members():

@@ -149,11 +149,44 @@ def _default_runtime_resolver(**kwargs):
     return resolve_runtime_provider(**kwargs)
 
 
-def _resolve_warm_fallback_model(fallback_model, *, resolve_route: Callable, resolve_runtime: Callable):
+def _provider_matches_route(provider: Any, route: WarmRoute) -> bool:
+    if not provider:
+        return True
+    value = str(provider).strip().lower()
+    if value in {"auto", "custom"}:
+        return True
+    target = str(route.provider).strip().lower()
+    return value == target or value.removeprefix("custom:") == target.removeprefix("custom:")
+
+
+def warm_explicit_api_key(requested, explicit_base_url, explicit_api_key, route: WarmRoute):
+    if not explicit_api_key:
+        return None
+    requested_norm = str(requested or "").strip().lower().removeprefix("custom:")
+    route_norm = str(route.provider).strip().lower().removeprefix("custom:")
+    if requested_norm and requested_norm == route_norm:
+        return explicit_api_key
+    if explicit_base_url and explicit_base_url.rstrip("/") == route.base_url.rstrip("/"):
+        return explicit_api_key
+    return None
+
+
+def _route_key(route: WarmRoute) -> tuple[str, str, str, str]:
+    return (route.box, str(route.provider).lower(), route.model, route.base_url.rstrip("/"))
+
+
+def _resolve_warm_fallback_model(
+    fallback_model,
+    *,
+    resolve_route: Callable,
+    resolve_runtime: Callable,
+    selected_route: Optional[WarmRoute] = None,
+):
     if not fallback_model:
         return fallback_model
     entries = fallback_model if isinstance(fallback_model, list) else [fallback_model]
     resolved_entries = []
+    seen_keys = {_route_key(selected_route)} if selected_route is not None else set()
     for entry in entries:
         if not isinstance(entry, dict):
             continue
@@ -164,8 +197,9 @@ def _resolve_warm_fallback_model(fallback_model, *, resolve_route: Callable, res
             route = resolve_route(model)
         except WarmUnavailableError:
             continue
-        if route is None:
+        if route is None or _route_key(route) in seen_keys:
             continue
+        seen_keys.add(_route_key(route))
         runtime = resolve_runtime(
             requested=route.provider,
             target_model=route.model,
@@ -197,6 +231,11 @@ def resolve_warm_agent_init(
     route = resolve_route(init_kwargs.get("model"))
     if route is None:
         return init_kwargs
+    for key in ("provider", "requested_provider"):
+        if not _provider_matches_route(init_kwargs.get(key), route):
+            raise WarmResolutionError(
+                f"explicit provider {init_kwargs.get(key)!r} does not match warm box {route.box!r}"
+            )
     resolve_runtime = runtime_resolver or _default_runtime_resolver
     runtime = resolve_runtime(
         requested=route.provider,
@@ -214,7 +253,7 @@ def resolve_warm_agent_init(
         "command": runtime.get("command"),
         "args": list(runtime.get("args") or []),
         "credential_pool": runtime.get("credential_pool"),
-        "request_overrides": runtime.get("request_overrides"),
+        "request_overrides": init_kwargs.get("request_overrides") or runtime.get("request_overrides"),
         "capabilities": runtime.get("capabilities"),
     })
     if "fallback_model" in init_kwargs:
@@ -222,6 +261,7 @@ def resolve_warm_agent_init(
             init_kwargs.get("fallback_model"),
             resolve_route=resolve_route,
             resolve_runtime=resolve_runtime,
+            selected_route=route,
         )
     return resolved
 

@@ -6060,10 +6060,10 @@ def _resolve_task_provider_model(
     from hermes_cli.warm_resolution import resolve_warm_aux_route
 
     provider, resolved_model, base_url, api_key, resolved_api_mode = resolve_warm_aux_route(
-        provider=provider or cfg_provider,
+        provider=provider,
         model=resolved_model,
-        base_url=base_url or cfg_base_url,
-        api_key=api_key or cfg_api_key,
+        base_url=base_url,
+        api_key=api_key,
         api_mode=resolved_api_mode,
     )
     if base_url:
