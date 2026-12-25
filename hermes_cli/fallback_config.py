@@ -178,3 +178,25 @@ def scoped_fallback_chain(
         logger.warning("%s fallback_providers has no usable routes; using the %s default",
                        owner, "pinned" if pinned else "inherited")
     return normalized or default
+
+
+def scoped_warm_fallback_chain(
+    inherited: list[dict[str, Any]] | None,
+    declared: Any,
+    *,
+    pinned: bool,
+    owner: str,
+    warm: bool,
+) -> list[dict[str, Any]] | None:
+    """Apply the route fallback policy, preserving an explicit warm no-fallback choice.
+
+    ``None`` normally means "use the ambient chain" in the warm resolver.  A
+    pinned route, or a route with an explicit ``[]``, must instead pass an
+    empty list so that ambient configuration cannot re-enable a fallback the
+    route owner disabled.  Ordinary callers retain the original ``None``
+    contract by leaving ``warm=False``.
+    """
+    chain = scoped_fallback_chain(inherited, declared, pinned=pinned, owner=owner)
+    if warm and chain is None and (pinned or declared == []):
+        return []
+    return chain

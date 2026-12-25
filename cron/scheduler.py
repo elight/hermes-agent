@@ -47,7 +47,7 @@ from hermes_cli._subprocess_compat import windows_hide_flags
 from hermes_cli.config import (
     load_config, load_config_readonly)
 from hermes_cli.config_backend import ConfigBackendUnavailable
-from hermes_cli.fallback_config import get_fallback_chain, scoped_fallback_chain
+from hermes_cli.fallback_config import get_fallback_chain, scoped_warm_fallback_chain
 from hermes_time import now as _hermes_now, safe_strftime
 from agent.interrupt_compat import request_hard_interrupt
 from agent.delegation_context import (
@@ -99,7 +99,7 @@ def _job_route_pinned(job: dict) -> bool:
     return any(isinstance(job.get(k), str) and job[k].strip() for k in ("provider", "model", "base_url"))
 
 
-def _job_fallback_chain(job: dict, cfg: Any) -> Optional[list]:
+def _job_fallback_chain(job: dict, cfg: Any, *, warm: bool = False) -> Optional[list]:
     """The fallback chain this job may walk, at credential resolution AND mid-run (#100437).
 
     A pinned job never borrows the global ``fallback_providers`` chain, the same rule a pinned
@@ -107,8 +107,10 @@ def _job_fallback_chain(job: dict, cfg: Any) -> Optional[list]:
     provider and usually a different model, which is exactly what the pin ruled out. Same-provider
     credential-pool rotation is not the chain and still applies. Unpinned jobs inherit the chain.
     """
-    return scoped_fallback_chain(
-        get_fallback_chain(cfg), None, pinned=_job_route_pinned(job), owner="cron job")
+    declared = job.get("fallback_providers") if warm and isinstance(job, dict) else None
+    return scoped_warm_fallback_chain(
+        get_fallback_chain(cfg), declared, pinned=_job_route_pinned(job),
+        owner="cron job", warm=warm)
 
 
 def _fallback_chain_phrase(job: Optional[dict] = None) -> str:
@@ -1772,6 +1774,9 @@ def _resolve_job_runtime(job: dict, job_id: str, jc: _CronJobConfig) -> tuple[di
             # api_mode must derive from the model actually run, not the stale persisted default.
             "target_model": model,
         }
+        warm_route = isinstance(model, str) and model.strip().lower().endswith(":warm")
+        if warm_route:
+            runtime_kwargs["fallback_entries"] = _job_fallback_chain(job, jc.cfg, warm=True)
         if job.get("base_url"):
             runtime_kwargs["explicit_base_url"] = job.get("base_url")
         return resolve_runtime_provider(**runtime_kwargs), model
@@ -1799,7 +1804,11 @@ def _resolve_job_runtime(job: dict, job_id: str, jc: _CronJobConfig) -> tuple[di
             try:
                 from hermes_cli.fallback_config import effective_runtime_provider, fallback_entry_runtime_kwargs
 
-                runtime = resolve_runtime_provider(**fallback_entry_runtime_kwargs(entry))
+                fallback_kwargs = fallback_entry_runtime_kwargs(entry)
+                if fb_model.strip().lower().endswith(":warm"):
+                    # A warm fallback entry denotes only its own box; never read the ambient chain.
+                    fallback_kwargs["fallback_entries"] = []
+                runtime = resolve_runtime_provider(**fallback_kwargs)
                 # Named custom entries resolve to the bare "custom" billing class; keep the configured
                 # identity so job sessions record the provider name (#98739).
                 runtime["provider"] = effective_runtime_provider(entry, runtime)
@@ -2530,7 +2539,9 @@ def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc) -> _Cro
     )
     # Mid-run provider ladder: same rule as resolution above, so a pinned job cannot be swapped
     # onto the global chain by a 5xx/429 either.
-    setup.fallback_model = _job_fallback_chain(job, _cfg)
+    setup.fallback_model = _job_fallback_chain(
+        job, _cfg, warm=isinstance(setup.model, str) and setup.model.strip().lower().endswith(":warm"),
+    )
     setup.credential_pool = _load_credential_pool(setup.runtime, job_id)
     # MCP servers must be registered before AIAgent is constructed.
     _init_cron_mcp_tools(job_id)

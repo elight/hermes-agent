@@ -187,6 +187,23 @@ def _resolve_channel_runtime(runner, source, model, runtime_kwargs) -> tuple[str
     return model, runtime_kwargs
 
 
+async def _resolve_session_agent_runtime_offloop(runner, *args, **kwargs):
+    """Resolve a session route without blocking the gateway event loop.
+
+    The synchronous resolver can perform warm-box HTTP and provider lookups.
+    Use the runner's context-preserving executor when available; the
+    ``asyncio.to_thread`` fallback also copies context for lightweight test and
+    plugin runners.  Synchronous turn-worker callers keep the original method.
+    """
+    def resolve():
+        return runner._resolve_session_agent_runtime(*args, **kwargs)
+
+    executor = getattr(runner, "_run_in_executor_with_context", None)
+    if callable(executor):
+        return await executor(resolve)
+    return await asyncio.to_thread(resolve)
+
+
 class GatewayTurnPrepareMixin:
     def _resolve_session_agent_runtime(
         self, *, source: Optional[SessionSource] = None, session_key: Optional[str] = None,
@@ -325,6 +342,25 @@ class GatewayTurnPrepareMixin:
         runtime["args"] = list(runtime["args"] or [])
         runtime["capabilities"] = dict(runtime["capabilities"] or {})
         base_request_overrides = dict(runtime_kwargs.get("request_overrides") or {})
+        if isinstance(model, str) and model.strip().lower().endswith(":warm"):
+            # Resolve at the turn seam, before the agent-cache signature is computed.  Passing the
+            # concrete model to AIAgent also makes the next turn rebuild when the warm seat moves.
+            from hermes_cli.warm_resolution import resolve_warm_agent_init
+
+            resolved = resolve_warm_agent_init({
+                **runtime,
+                "model": model,
+                "request_overrides": base_request_overrides,
+            })
+            model = resolved["model"]
+            for key in (
+                "api_key", "base_url", "provider", "requested_provider", "api_mode",
+                "command", "args", "credential_pool", "capabilities",
+            ):
+                runtime[key] = resolved.get(key)
+            runtime["args"] = list(runtime["args"] or [])
+            runtime["capabilities"] = dict(runtime["capabilities"] or {})
+            base_request_overrides = dict(resolved.get("request_overrides") or base_request_overrides)
         route = {
             "model": model,
             "runtime": runtime,

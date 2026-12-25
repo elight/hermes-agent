@@ -1232,7 +1232,9 @@ def _openrouter_fallback(requested_provider, explicit_api_key, explicit_base_url
 
 
 def resolve_runtime_provider(*, requested: Optional[str] = None, explicit_api_key: Optional[str] = None,
-                             explicit_base_url: Optional[str] = None, target_model: Optional[str] = None) -> dict[str, Any]:
+                             explicit_base_url: Optional[str] = None, target_model: Optional[str] = None,
+                             warm_route_resolver: Optional[Callable] = None,
+                             fallback_entries: Optional[list[dict[str, Any]]] = None) -> dict[str, Any]:
     """Resolve runtime provider credentials for agent execution. Ladder (order is behavior — each
     rung returns or raises, else falls to the next):
       1. disabled-provider guard (``providers.<name>.enabled: false``)
@@ -1249,9 +1251,12 @@ def resolve_runtime_provider(*, requested: Optional[str] = None, explicit_api_ke
          api_mode to ``codex_app_server``; the rung's credential/endpoint is then not used
     target_model overrides model_cfg["default"] when computing provider-specific api_mode (e.g.
     OpenCode Zen/Go where different models route through different API surfaces)."""
-    from hermes_cli.warm_resolution import resolve_warm_route_with_fallback, warm_explicit_api_key
+    from hermes_cli.warm_resolution import (
+        _call_warm_resolver, resolve_warm_route_with_fallback, warm_explicit_api_key,
+    )
 
-    warm_route = resolve_warm_route_with_fallback(target_model)
+    warm_resolver = warm_route_resolver or resolve_warm_route_with_fallback
+    warm_route = _call_warm_resolver(warm_resolver, target_model, fallback_entries)
     if warm_route is not None:
         runtime = resolve_runtime_provider(
             requested=warm_route.provider,
@@ -1381,13 +1386,21 @@ def resolve_runtime_with_fallback(config: Optional[dict[str, Any]], *, requested
                                         explicit_base_url=explicit_base_url, explicit_api_key=explicit_api_key), None
     except AuthError as primary_exc:
         from hermes_cli.fallback_config import effective_runtime_provider, fallback_entry_runtime_kwargs, get_fallback_chain
+        from hermes_cli.warm_resolution import WarmUnavailableError, _warm_box, resolve_warm_route
         for entry in get_fallback_chain(config):
             provider = (entry.get("provider") or "").strip().lower()
             model = (entry.get("model") or "").strip()
             if not provider or not model:
                 continue
+            kwargs = fallback_entry_runtime_kwargs(entry)
+            if _warm_box(model) is not None:
+                # A fallback entry means its own box only.  Never turn a down entry into a different
+                # box through the global warm chain; ordinary entries keep the existing path.
+                kwargs["warm_route_resolver"] = resolve_warm_route
             try:
-                runtime = resolve_runtime_provider(**fallback_entry_runtime_kwargs(entry))
+                runtime = resolve_runtime_provider(**kwargs)
+            except WarmUnavailableError:
+                continue
             except AuthError as fb_exc:
                 logger.debug("Fallback entry %s/%s failed: %s", provider, model, fb_exc)
                 continue

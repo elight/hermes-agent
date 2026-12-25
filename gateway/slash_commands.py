@@ -924,7 +924,8 @@ class GatewaySlashCommandsMixin(
         if not history:
             return t("gateway.btw.no_history")
         try:
-            model, rt = self._resolve_session_agent_runtime(source=source)
+            from gateway.run_turn_prepare import _resolve_session_agent_runtime_offloop
+            model, rt = await _resolve_session_agent_runtime_offloop(self, source=source)
         except Exception:
             model, rt = None, {}
         if not rt.get("api_key"):
@@ -1130,7 +1131,10 @@ class GatewaySlashCommandsMixin(
             # Preview the model the next turn runs: the turn's own resolver (session /model >
             # channel_overrides > config.yaml); an unresolvable route still previews the config model.
             try:
-                preview_model, _ = self._resolve_session_agent_runtime(source=event.source, user_config=user_config)
+                from gateway.run_turn_prepare import _resolve_session_agent_runtime_offloop
+                preview_model, _ = await _resolve_session_agent_runtime_offloop(
+                    self, source=event.source, user_config=user_config,
+                )
             except Exception:  # health: allow BLE001 -- a broken route must not break /footer on
                 logger.debug("Footer preview: session runtime unresolvable", exc_info=True)
                 preview_model = _resolve_gateway_model(user_config)

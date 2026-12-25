@@ -473,16 +473,42 @@ def _sync_bot_capabilities(sid: str, session: dict) -> None:
 
 
 def _sync_agent_model_with_config(sid: str, session: dict) -> None:
-    """Adopt a config.yaml model change at turn start (like gateways do per message). Sessions
-    pinned with /model keep their choice; a failed switch keeps the current model."""
+    """Adopt a config.yaml model change at turn start (like gateways do per message).
+
+    A warm name is resolved on every turn: the config text stays ``gozer:warm`` while the concrete
+    model changes.  Sessions pinned with /model keep their choice; a failed switch keeps the current
+    model.
+    """
     agent = session.get("agent")
     if agent is None:
         return
-    target = _config_model_target()
-    if not target[0]:
+    raw_target = _config_model_target()
+    if not raw_target[0]:
         return
+    target = raw_target
+    # A plain /model pin does not need the configured route resolved at all.  In
+    # particular, a down warm box must not kill an already working pinned chat.
+    if session.get("model_override") and not isinstance(session.get("composer_override_profile"), dict):
+        return
+    if isinstance(raw_target[0], str) and raw_target[0].strip().lower().endswith(":warm"):
+        from hermes_cli.warm_resolution import WarmResolutionError, resolve_warm_agent_init
+
+        try:
+            resolved = resolve_warm_agent_init({"model": raw_target[0], "provider": raw_target[1]})
+        except WarmResolutionError:
+            # A profile-backed pin is also allowed to keep its working route when
+            # the configured warm box is unavailable.  Unpinned sessions still
+            # surface the resolution error.
+            if session.get("model_override"):
+                return
+            raise
+        target = (
+            resolved["model"],
+            resolved.get("requested_provider") or resolved.get("provider") or raw_target[1],
+        )
     seen = session.get("config_model_seen")
-    if target == seen:
+    resolved_seen = session.get("config_model_resolved_seen", seen)
+    if raw_target == seen and target == resolved_seen:
         return
     superseded_pin = None
     if session.get("model_override"):
@@ -491,14 +517,15 @@ def _sync_agent_model_with_config(sid: str, session: dict) -> None:
             str(composer_profile.get("model") or "").strip(),
             str(composer_profile.get("provider") or "").strip(),
         ) if isinstance(composer_profile, dict) else None
-        if pinned_profile is None or pinned_profile == target:
+        if pinned_profile is None or pinned_profile in (raw_target, target):
             return
         # A later profile edit supersedes the canonical chat's explicit pick. Clearing both fields lets
         # the normal config-sync path switch now and prevents the old composer pick resurfacing on rebuild.
         superseded_pin = session.pop("model_override"), composer_profile
         session["composer_override_profile"] = None
-    # Record first so a broken config gets one attempt per edit, not per turn.
-    session["config_model_seen"] = target
+    # Record both forms: raw config edits are coalesced, while a warm-seat change is a new target.
+    session["config_model_seen"] = raw_target
+    session["config_model_resolved_seen"] = target
     model, provider = target
     # Already on the configured model (resumed before first sync, or a config revert after
     # a failed switch): adopt without switching.

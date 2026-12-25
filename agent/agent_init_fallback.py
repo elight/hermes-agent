@@ -19,6 +19,17 @@ def _fallback_entries(fallback_model) -> list[dict[str, Any]]:
     ]
 
 
+def _fallback_route_kwargs(entry: dict[str, Any], api_key: Any) -> dict[str, Any]:
+    """Build router kwargs for one init-time fallback, without ambient warm fallback."""
+    kwargs = {
+        "explicit_base_url": entry.get("base_url"),
+        "explicit_api_key": api_key,
+    }
+    if str(entry.get("model") or "").strip().endswith(":warm"):
+        kwargs["fallback_entries"] = []
+    return kwargs
+
+
 def _init_fallback_chain(agent, fallback_model):
     # Stable pool-entry identity: OAuth refreshes can replace the token before a failed
     # request is recovered, so the key value alone can't attribute the failure.

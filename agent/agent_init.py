@@ -23,7 +23,7 @@ from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import parse_qs, urlparse, urlunparse
 
 from agent.context_compressor import ContextCompressor
-from agent.agent_init_fallback import _fallback_entries, _init_fallback_chain, recompute_init_fallback_api_mode
+from agent.agent_init_fallback import _fallback_entries, _fallback_route_kwargs, _init_fallback_chain, recompute_init_fallback_api_mode
 from agent.agent_init_custom_provider import (
     _custom_provider_extra_body_for_agent, _custom_provider_model_matches,
     _merge_custom_provider_extra_body, _normalized_custom_base_url,
@@ -711,7 +711,7 @@ def _routed_client_kwargs(agent, fallback_model, _provider_timeout) -> Optional[
             _fb_explicit_key = resolve_entry_api_key(_fb)
             _fb_client, _fb_model = resolve_provider_client(
                 _fb["provider"], model=_fb["model"], raw_codex=True,
-                explicit_base_url=_fb.get("base_url"), explicit_api_key=_fb_explicit_key,
+                **_fallback_route_kwargs(_fb, _fb_explicit_key),
             )
         except Exception as _fb_exc:
             logger.debug("Init-time fallback entry %s failed: %s", _fb_provider, _fb_exc)
