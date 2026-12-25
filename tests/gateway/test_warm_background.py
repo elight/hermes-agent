@@ -31,6 +31,7 @@ async def test_background_route_resolution_runs_off_the_event_loop(monkeypatch):
             return {}
 
         def _resolve_session_agent_runtime(self, **_kwargs):
+            lookup_threads.append(threading.current_thread())
             return "gozer:warm", {"api_key": "test-key"}
 
         def _resolve_turn_toolsets(self, *_args):
@@ -57,6 +58,29 @@ async def test_background_route_resolution_runs_off_the_event_loop(monkeypatch):
         SessionSource(platform=Platform.LOCAL, chat_id="chat"),
         "background-task",
     )
+
+    assert len(lookup_threads) == 2
+    assert all(thread is not threading.main_thread() for thread in lookup_threads)
+
+
+@pytest.mark.asyncio
+async def test_hygiene_settings_warm_lookup_runs_off_the_event_loop(monkeypatch):
+    from gateway.run import GatewayRunner
+    from gateway.run_turn_hygiene import GatewayTurnHygieneMixin
+
+    lookup_threads = []
+
+    class Runner(GatewayTurnHygieneMixin):
+        _HygieneSettings = GatewayRunner._HygieneSettings
+
+        def _resolve_session_agent_runtime(self, **_kwargs):
+            lookup_threads.append(threading.current_thread())
+            return "gozer:warm", {"provider": "custom"}
+
+    monkeypatch.setattr("gateway.run._load_gateway_config", dict)
+    source = SessionSource(platform=Platform.MATRIX, chat_id="!room")
+
+    await Runner()._hmwa_hygiene_settings(source, "matrix-room")
 
     assert len(lookup_threads) == 1
     assert lookup_threads[0] is not threading.main_thread()

@@ -304,7 +304,7 @@ class GatewayStatusCommandsMixin:
         # to an active /model override, then SessionDB metadata + last_prompt_tokens so /status
         # stays useful between turns. Rehydrate first so this precedence survives gateway restarts.
         status_agent = agent if is_running else self._cached_agent_for(session_key)
-        self._rehydrate_session_model_override(session_key)
+        await asyncio.to_thread(self._rehydrate_session_model_override, session_key)
         active_override = self._session_model_override(session_key) or {}
         if (status_agent is None or status_agent is _AGENT_PENDING_SENTINEL) and not active_override.get("model"):
             # Nothing resident and no /model pin: the next turn runs the channel/config default, so a

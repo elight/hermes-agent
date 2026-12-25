@@ -149,6 +149,17 @@ def _default_runtime_resolver(**kwargs):
     return resolve_runtime_provider(**kwargs)
 
 
+def _call_warm_resolver(resolver: Callable, identifier: Any, fallback_entries):
+    """Use an explicit chain only with the built-in chain resolver.
+
+    Custom resolvers remain identifier-only seams: they own their fallback
+    semantics and must not suddenly receive a new keyword argument.
+    """
+    if fallback_entries is not None and resolver is resolve_warm_route_with_fallback:
+        return resolver(identifier, fallback_entries=fallback_entries)
+    return resolver(identifier)
+
+
 def _provider_matches_route(provider: Any, route: WarmRoute) -> bool:
     if not provider:
         return True
@@ -260,13 +271,33 @@ def resolve_warm_agent_init(
 ) -> dict[str, Any]:
     """Replace warm constructor values with the currently serving route."""
     resolve_route = route_resolver or resolve_warm_route_with_fallback
-    route = resolve_route(init_kwargs.get("model"))
+    resolve_runtime = runtime_resolver or _default_runtime_resolver
+    fallback_model = init_kwargs.get("fallback_model")
+    if isinstance(fallback_model, list):
+        fallback_entries = fallback_model
+    elif isinstance(fallback_model, dict):
+        fallback_entries = [fallback_model]
+    else:
+        fallback_entries = None
+    route = _call_warm_resolver(resolve_route, init_kwargs.get("model"), fallback_entries)
     if route is None:
         if _warm_box(init_kwargs.get("model")) is not None:
             raise WarmUnavailableError(
                 f"warm model {init_kwargs.get('model')!r} is unavailable"
             )
-        return init_kwargs
+        resolved = dict(init_kwargs)
+        if fallback_model:
+            entries = fallback_model if isinstance(fallback_model, list) else [fallback_model]
+            if any(
+                isinstance(entry, dict) and _warm_box(entry.get("model")) is not None
+                for entry in entries
+            ):
+                resolved["fallback_model"] = _resolve_warm_fallback_model(
+                    fallback_model,
+                    resolve_route=resolve_route,
+                    resolve_runtime=resolve_runtime,
+                )
+        return resolved
     original_box = _warm_box(init_kwargs.get("model"))
     for key in ("provider", "requested_provider"):
         if not _provider_matches_route(init_kwargs.get(key), route) and not _provider_names_box(
@@ -275,7 +306,6 @@ def resolve_warm_agent_init(
             raise WarmResolutionError(
                 f"explicit provider {init_kwargs.get(key)!r} does not match warm box {route.box!r}"
             )
-    resolve_runtime = runtime_resolver or _default_runtime_resolver
     runtime = resolve_runtime(
         requested=route.provider,
         target_model=route.model,

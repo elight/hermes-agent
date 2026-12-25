@@ -187,6 +187,23 @@ def _resolve_channel_runtime(runner, source, model, runtime_kwargs) -> tuple[str
     return model, runtime_kwargs
 
 
+async def _resolve_session_agent_runtime_offloop(runner, *args, **kwargs):
+    """Resolve a session route without blocking the gateway event loop.
+
+    The synchronous resolver can perform warm-box HTTP and provider lookups.
+    Use the runner's context-preserving executor when available; the
+    ``asyncio.to_thread`` fallback also copies context for lightweight test and
+    plugin runners.  Synchronous turn-worker callers keep the original method.
+    """
+    def resolve():
+        return runner._resolve_session_agent_runtime(*args, **kwargs)
+
+    executor = getattr(runner, "_run_in_executor_with_context", None)
+    if callable(executor):
+        return await executor(resolve)
+    return await asyncio.to_thread(resolve)
+
+
 class GatewayTurnPrepareMixin:
     def _resolve_session_agent_runtime(
         self, *, source: Optional[SessionSource] = None, session_key: Optional[str] = None,

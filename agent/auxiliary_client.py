@@ -8239,7 +8239,9 @@ async def _async_call_llm_impl(
 ) -> Any:
     """Centralized asynchronous LLM call; see call_llm() for full documentation.
     No per-request header / api_mode override on the async entry point."""
-    req, retry_kwargs, candidate_kwargs = _plan_aux_call(
+    import asyncio
+    req, retry_kwargs, candidate_kwargs = await asyncio.to_thread(
+        _plan_aux_call,
         task, async_mode=True, provider=provider, model=model, base_url=base_url,
         api_key=api_key, main_runtime=main_runtime, messages=messages,
         temperature=temperature, max_tokens=max_tokens, tools=tools, timeout=timeout,

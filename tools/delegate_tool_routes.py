@@ -208,12 +208,17 @@ def _profile_route(home: Path) -> TaskRoute:
     with delegated_profile_scope(home):
         cfg = load_config_readonly() or {}
         request = _profile_model_request(cfg)
+        fallback = cfg.get("fallback_providers")
+        if not isinstance(fallback, list):
+            fallback = []
+        warm_request = dict(request)
+        if str(request.get("target_model") or "").strip().lower().endswith(":warm"):
+            warm_request["fallback_entries"] = fallback
         try:
-            rt = resolve_runtime_provider(**request)
+            rt = resolve_runtime_provider(**warm_request)
         except Exception as exc:
             raise DelegationRouteError(f"Profile at {home} has no usable model provider: {exc}") from exc
         model = request["target_model"] or rt.get("model") or None
-        fallback = cfg.get("fallback_providers")
     # A named custom provider resolves to provider "custom": keep its name as the identity (as delegation.provider
     # does) so two named providers sharing one URL never lease each other's pool.
     requested = str(rt.get("requested_provider") or "").strip()

@@ -1233,7 +1233,8 @@ def _openrouter_fallback(requested_provider, explicit_api_key, explicit_base_url
 
 def resolve_runtime_provider(*, requested: Optional[str] = None, explicit_api_key: Optional[str] = None,
                              explicit_base_url: Optional[str] = None, target_model: Optional[str] = None,
-                             warm_route_resolver: Optional[Callable] = None) -> dict[str, Any]:
+                             warm_route_resolver: Optional[Callable] = None,
+                             fallback_entries: Optional[list[dict[str, Any]]] = None) -> dict[str, Any]:
     """Resolve runtime provider credentials for agent execution. Ladder (order is behavior — each
     rung returns or raises, else falls to the next):
       1. disabled-provider guard (``providers.<name>.enabled: false``)
@@ -1250,10 +1251,12 @@ def resolve_runtime_provider(*, requested: Optional[str] = None, explicit_api_ke
          api_mode to ``codex_app_server``; the rung's credential/endpoint is then not used
     target_model overrides model_cfg["default"] when computing provider-specific api_mode (e.g.
     OpenCode Zen/Go where different models route through different API surfaces)."""
-    from hermes_cli.warm_resolution import resolve_warm_route_with_fallback, warm_explicit_api_key
+    from hermes_cli.warm_resolution import (
+        _call_warm_resolver, resolve_warm_route_with_fallback, warm_explicit_api_key,
+    )
 
     warm_resolver = warm_route_resolver or resolve_warm_route_with_fallback
-    warm_route = warm_resolver(target_model)
+    warm_route = _call_warm_resolver(warm_resolver, target_model, fallback_entries)
     if warm_route is not None:
         runtime = resolve_runtime_provider(
             requested=warm_route.provider,

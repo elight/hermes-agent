@@ -42,6 +42,7 @@ class GatewayBackgroundMixin:
             _platform_config_key,
         )
         from run_agent import AIAgent
+        from gateway.run_turn_prepare import _resolve_session_agent_runtime_offloop
         media_urls = media_urls or []
         media_types = media_types or []
         adapter = self._delivery_adapter_for(source)
@@ -52,7 +53,9 @@ class GatewayBackgroundMixin:
 
         try:
             user_config = _load_gateway_config()
-            model, runtime_kwargs = self._resolve_session_agent_runtime(source=source, user_config=user_config)
+            model, runtime_kwargs = await _resolve_session_agent_runtime_offloop(
+                self, source=source, user_config=user_config,
+            )
             if not runtime_kwargs.get("api_key"):
                 await adapter.send(source.chat_id, t("gateway.background.no_credentials"), metadata=_thread_metadata)
                 return
