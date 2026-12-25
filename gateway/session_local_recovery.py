@@ -621,8 +621,7 @@ def reset_local_session(store, old_entry, session_id, now, display_name):
     with store._lock:
         current = store._entries.get(old_entry.session_key)
         if current is old_entry or (current is not None and current.session_id == old_entry.session_id):
-            store._entries[old_entry.session_key] = entry
-    _publish_local_route_locked(store, entry)
+            _publish_local_route_locked(store, entry)
     return entry
 
 

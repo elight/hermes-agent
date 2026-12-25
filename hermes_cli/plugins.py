@@ -494,7 +494,6 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
                 return
             # ``on_plugin_loaded`` reports the plugins this sweep loads that the process did not have before
             # (boot: everything; a mid-run install/enable: just the newcomer), keyed on the pre-sweep set.
-            loaded_before = frozenset(k for k, p in self._plugins.items() if not p.error and not p.deferred)
             # Catalog-cache gate: which plugins and which plugin slash commands existed before the
             # sweep. The fleet gateway force-rescans on a real cadence (~12/h measured 2026-12-16);
             # a sweep that ends with the same command set changes nothing the catalog publishes,

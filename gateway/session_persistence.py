@@ -394,6 +394,10 @@ class SessionPersistenceMixin:
         self._db_handle_cache.close_all(_close)
 
     def _ensure_loaded(self) -> None:
+        self._ensure_loaded_undrained()
+        self._persist_deferred_routing_saves()
+
+    def _ensure_loaded_undrained(self) -> None:
         """Load sessions index (and reconcile fallback loads) without holding ``_lock`` across I/O."""
         with self._lock:
             if self._loaded and (getattr(self, "_routing_db_loaded", False)
@@ -1233,24 +1237,6 @@ class SessionPersistenceMixin:
         with self._lock:
             data, generation = self._snapshot_routing_locked()
         self._persist_routing_data(data, generation)
-
-    def _stage_entry_save_locked(
-        self, session_key: str, entry_data: Optional[dict[str, Any]],
-    ) -> Optional[tuple[str, int]]:
-        """Under ``_lock``: serialize the fast-path value and allocate its revision.
-
-        Returns ``(entry_json, revision)`` (None when the key is gone). Pair with
-        :meth:`_persist_entry_save`, which runs AFTER releasing ``_lock``: the
-        single-row UPSERT queues behind the state.db writer mutex, so a caller
-        that kept ``_lock`` across it could stall the owner loop for exactly the
-        reason the full-index shape did (t_7c5ed02d; incident 2026-12-06 17:53).
-        """
-        entry = self._entries.get(session_key)
-        if entry is None:
-            return None
-        serialized = dict(entry_data) if entry_data is not None else entry.to_dict()
-        # The O(n) full snapshot is deferred to the fallback branch.
-        return json.dumps(serialized), self._next_routing_generation_locked()
 
     def _save_entry(
         self, session_key: str, *, entry_data: Optional[dict[str, Any]] = None,

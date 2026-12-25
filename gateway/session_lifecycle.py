@@ -196,21 +196,18 @@ class SessionLifecycleMixin:
         return "suspended" if entry.suspended else None
 
     def _update_entry(self, session_key: str, mutate) -> bool:
-        """Apply *mutate(entry)* under ``_lock``; full-save AFTER releasing the lock.
-        False = entry gone or *mutate* returned False (nothing to persist).
+        """Apply ``mutate(entry)`` under ``_lock`` and full-save outside ``_lock``;
+        False when the entry is missing or *mutate* returned False (nothing to persist).
 
         t_7c5ed02d: the save used to run inside the lock. A turn thread sitting in
         the whole-index SQLite rewrite then held ``_lock`` for the duration, the
         owner loop blocked taking it in ``publish_local_session``, and the liveness
         watchdog restarted the gateway."""
-        """Apply ``mutate(entry)`` under ``_lock`` and full-save outside ``_lock``; False when the
-        entry is missing or *mutate* returned False (nothing to persist)."""
         self._ensure_loaded()
         with self._lock:
             entry = self._entries.get(session_key)
             if entry is None or mutate(entry) is False:
                 return False
-            data, generation = self._snapshot_routing_locked()
             needs_reconcile = (
                 not getattr(self, "_routing_db_loaded", False)
                 and getattr(self, "_routing_fallback_baseline", None) is not None
