@@ -392,6 +392,31 @@ def test_agent_init_does_not_repeat_selected_warm_fallback():
     assert resolved["fallback_model"] == []
 
 
+def test_agent_init_allows_selected_warm_fallback_for_primary_provider():
+    from hermes_cli.warm_resolution import WarmRoute, resolve_warm_agent_init
+
+    fallback = WarmRoute("llmbox", "custom:gpud", "glimmer-1.5",
+                         "http://192.168.1.97:8080/v1", "http://192.168.1.97:8080/gpu/warm")
+
+    resolved = resolve_warm_agent_init(
+        {
+            "model": "cachyos:warm",
+            "provider": "custom:gpud-cachyos",
+        },
+        route_resolver=lambda identifier, **kwargs: fallback,
+        runtime_resolver=lambda **kwargs: {
+            "provider": "custom",
+            "requested_provider": kwargs["requested"],
+            "base_url": kwargs["explicit_base_url"],
+            "api_key": "no-key-required",
+            "api_mode": "chat_completions",
+        },
+    )
+
+    assert resolved["model"] == "glimmer-1.5"
+    assert resolved["requested_provider"] == "custom:gpud"
+
+
 def test_runtime_provider_preserves_pinned_key_only_for_matching_warm_provider(monkeypatch):
     from hermes_cli import runtime_provider as rp
     from hermes_cli import warm_resolution as warm

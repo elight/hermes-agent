@@ -34,6 +34,21 @@ class TestModelMatches:
         assert not _custom_provider_model_matches("gpt-4o", e)
 
 
+    def test_warm_entry_matches_concrete_warm_model(self):
+        entry = _entry(
+            model="cachyos:warm",
+            provider_key="gpud-cachyos",
+            base_url="http://192.168.1.164:8080/v1",
+        )
+        assert _custom_provider_model_matches("qwen4-35b-a3b", entry)
+        got = _custom_provider_extra_body_for_agent(
+            provider="custom:gpud-cachyos",
+            model="qwen4-35b-a3b",
+            base_url="http://192.168.1.164:8080/v1",
+            custom_providers=[entry],
+        )
+        assert got == {"service_tier": "flex"}
+
     def test_catalog_case_insensitive(self):
         e = _entry(models={"GPT-5.6-Terra": {}})
         assert _custom_provider_model_matches("gpt-5.6-terra", e)

@@ -159,6 +159,13 @@ def _provider_matches_route(provider: Any, route: WarmRoute) -> bool:
     return value == target or value.removeprefix("custom:") == target.removeprefix("custom:")
 
 
+def _provider_names_box(provider: Any, box: str) -> bool:
+    if not provider or not box:
+        return False
+    value = str(provider).strip().lower().removeprefix("custom:")
+    return value == box or value.endswith("-" + box) or value.endswith("_" + box) or value.startswith(box + "-") or value.startswith(box + "_")
+
+
 def warm_explicit_api_key(requested, explicit_base_url, explicit_api_key, route: WarmRoute):
     if not explicit_api_key:
         return None
@@ -231,8 +238,11 @@ def resolve_warm_agent_init(
     route = resolve_route(init_kwargs.get("model"))
     if route is None:
         return init_kwargs
+    original_box = _warm_box(init_kwargs.get("model"))
     for key in ("provider", "requested_provider"):
-        if not _provider_matches_route(init_kwargs.get(key), route):
+        if not _provider_matches_route(init_kwargs.get(key), route) and not _provider_names_box(
+            init_kwargs.get(key), original_box or ""
+        ):
             raise WarmResolutionError(
                 f"explicit provider {init_kwargs.get(key)!r} does not match warm box {route.box!r}"
             )
