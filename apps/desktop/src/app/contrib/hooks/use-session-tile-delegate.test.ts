@@ -1,39 +1,33 @@
 // @vitest-environment jsdom
-import { JsonRpcGatewayError } from '@hermes/shared'
 import { renderHook } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { reasoningEffortPending } from '@/app/chat/session-view'
 import type { ClientSessionState } from '@/app/types'
 import type * as HermesModule from '@/hermes'
-import { translateNow } from '@/i18n/runtime'
 import { textPart, toChatMessages } from '@/lib/chat-messages'
 import { createClientSessionState } from '@/lib/chat-runtime'
 import { clearSessionDraft, stashSessionDraft, takeSessionDraft } from '@/store/composer'
-import { $notifications } from '@/store/notifications'
 import {
-  $cronRunReadOnlyVerdicts,
-  $kanbanWorkerWatch,
-  $readOnlyStoredTranscripts,
-  isKanbanWorkerWatch,
-  isStoredTranscriptReadOnly,
-  recordCronRunVerdict
-} from '@/store/read-only-transcript'
+  __resetTrackedDesktopChatSessionsForTests,
+  dispatchNativeNotification,
+  setNativeNotifyEnabled,
+  setNativeNotifyKind
+} from '@/store/native-notifications'
+import { $notifications } from '@/store/notifications'
+import { __resetNativeNotifyBaselineForTests } from '@/store/notify-baseline'
+import { $cronRunReadOnlyVerdicts, recordCronRunVerdict } from '@/store/read-only-transcript'
 import { $activeSessionId, setSessionOwnerHint, setSessions } from '@/store/session'
 import { $sessionTiles, sessionTileDelegate } from '@/store/session-states'
 import type { SessionInfo } from '@/types/hermes'
 
-import {
-  beginModelPick,
-  modelPickKey,
-  settleModelPick
-} from '../../session/hooks/model-pick-ledger'
+import { beginModelPick, modelPickKey, settleModelPick } from '../../session/hooks/model-pick-ledger'
 import {
   clearSingleFlightSessionResumeState,
   singleFlightSessionResume
 } from '../../session/hooks/use-prompt-actions/single-flight-resume'
 
-import { isLatchedKanbanWatchPass, useSessionTileDelegate } from './use-session-tile-delegate'
+import { useSessionTileDelegate } from './use-session-tile-delegate'
 
 vi.mock('@/hermes', async importActual => ({
   ...(await importActual<typeof HermesModule>()),
@@ -97,29 +91,6 @@ function renderTile(
     })
   )
 }
-
-describe('isLatchedKanbanWatchPass', () => {
-  afterEach(() => {
-    $kanbanWorkerWatch.set(new Set())
-  })
-
-  it('rides the read-only watch path only for plain reconnect passes on latched sessions', () => {
-    expect(isLatchedKanbanWatchPass('kb-gate')).toBe(false)
-
-    $kanbanWorkerWatch.set(new Set(['kb-gate']))
-
-    // The reconnect-driven pass (tile resume effect): no live re-dispatch.
-    expect(isLatchedKanbanWatchPass('kb-gate')).toBe(true)
-    expect(isLatchedKanbanWatchPass('kb-gate', {})).toBe(true)
-    // Explicit reopen / authoritative snapshot still probe live once: bounded
-    // by user clicks (not reconnect-driven), and an honest re-check in case the
-    // server's kanban verdict ever changes.
-    expect(isLatchedKanbanWatchPass('kb-gate', { refreshTranscript: true })).toBe(false)
-    expect(isLatchedKanbanWatchPass('kb-gate', { authoritativeSnapshot: true })).toBe(false)
-    // An unrelated session is never gated by someone else's refusal.
-    expect(isLatchedKanbanWatchPass('other-session')).toBe(false)
-  })
-})
 
 describe('useSessionTileDelegate resumeTile', () => {
   beforeEach(() => {
@@ -1604,138 +1575,76 @@ describe('resumeTile revision fence', () => {
   })
 })
 
-describe('useSessionTileDelegate kanban worker watch (4132 resume-refusal storm)', () => {
-  const kanbanId = 'worker-run-7'
-  const readOnlyId = 'read-only:worker-run-7'
+describe('a chat a tile opened or Quick Entry reached alerts on completion while Desktop is unfocused', () => {
+  const notify = vi.fn(async () => true)
 
-  // The real server sentence (locales en.yaml cli.resume.kanban_owned, #68779).
-  const refusalMessage =
-    '⛔ Session worker-run-7 is a Kanban worker transcript. Resuming it here would create a writer the Kanban board cannot observe or supervise — retry or unblock the card on the board instead, so the dispatcher owns the next run.'
+  const turnDone = (sessionId: string) => dispatchNativeNotification({ kind: 'turnDone', sessionId, title: 'done' })
 
   beforeEach(() => {
-    clearSingleFlightSessionResumeState()
     setSessions([])
-    $notifications.set([])
-    $readOnlyStoredTranscripts.set(new Set())
-    $kanbanWorkerWatch.set(new Set())
-    vi.mocked(requestGatewayForProfile).mockReset()
+    __resetTrackedDesktopChatSessionsForTests()
+    __resetNativeNotifyBaselineForTests()
+    setNativeNotifyEnabled(true)
+    setNativeNotifyKind('turnDone', true)
+    notify.mockClear()
+    window.hermesDesktop = { notify, notifySupported: () => Promise.resolve(true) } as never
+    // The main chat shows something else, and Desktop is behind another app.
+    $activeSessionId.set('rt-main')
+    vi.spyOn(document, 'hasFocus').mockReturnValue(false)
     vi.mocked(getLatestSessionMessages).mockReset()
-    vi.mocked(getLatestSessionMessages).mockImplementation(async () => ({
-      messages: [{ content: 'worker progress', role: 'assistant' }],
-      session_id: kanbanId
-    }))
+    vi.mocked(getLatestSessionMessages).mockImplementation(async () => ({ messages: [], session_id: '' }))
   })
 
   afterEach(() => {
-    clearSingleFlightSessionResumeState()
     setSessions([])
-    $notifications.set([])
-    $readOnlyStoredTranscripts.set(new Set())
-    $kanbanWorkerWatch.set(new Set())
+    __resetTrackedDesktopChatSessionsForTests()
+    $activeSessionId.set(null)
+    delete (window as { hermesDesktop?: unknown }).hermesDesktop
+    vi.restoreAllMocks()
   })
 
-  const resumeCalls = () =>
-    vi.mocked(requestGatewayForProfile).mock.calls.filter(call => call[1] === 'session.resume').length
-
-  function watchHarness() {
-    const runtimeIdByStoredSessionIdRef = { current: new Map<string, string>() }
-    const states: { current: Map<string, ClientSessionState> } = { current: new Map() }
-
-    const update = vi.fn((
-      runtimeId: string,
-      updater: (state: ClientSessionState) => ClientSessionState,
-      storedId?: string
-    ) => {
-      const next = updater(states.current.get(runtimeId) ?? createClientSessionState(storedId ?? null))
-      states.current.set(runtimeId, next)
-
-      return next
-    })
-
-    renderTile(vi.fn() as never, {
-      runtimeIdByStoredSessionIdRef,
-      sessionStateByRuntimeIdRef: states as never,
-      updateSessionState: update as never
-    })
-
-    return { runtimeIdByStoredSessionIdRef, states }
-  }
-
-  it('opens the refused worker transcript read-only, then never re-dispatches the live resume across reconnects', async () => {
-    // The storm shape (t_af61cac4 r2): while a dispatcher run owns the chat,
-    // session.resume answers 4132 — a CORRECT fail-closed refusal — once per
-    // tile per reconnect, because the tile error latched and the next
-    // gateway-open cleared it, re-arming the doomed call. The tile must fall
-    // to the stored transcript read-once and keep refreshing over REST only.
-    setSessions([row({ id: kanbanId, profile: 'default' })])
-
-    vi.mocked(requestGatewayForProfile).mockImplementation(async (_scope, method) => {
-      if (method === 'session.resume') {
-        throw new JsonRpcGatewayError(refusalMessage, { code: 4132 })
-      }
-
-      return {}
-    })
-
-    const { states } = watchHarness()
-
-    expect(await sessionTileDelegate()!.resumeTile(kanbanId)).toBe(readOnlyId)
-    expect(resumeCalls()).toBe(1)
-    expect(isStoredTranscriptReadOnly(kanbanId)).toBe(true)
-    expect(isKanbanWorkerWatch(kanbanId)).toBe(true)
-    expect(states.current.get(readOnlyId)?.messages.map(message => message.role)).toEqual(['assistant'])
-
-    // Simulated reconnect loop: each gateway reconnect drops the tile runtime
-    // binding (resetTileRuntimeBindings → invalidateRuntimeBindings) and the
-    // pane's resume effect re-fires resumeTile. Zero new session.resume calls.
-    for (let reconnect = 0; reconnect < 19; reconnect++) {
-      sessionTileDelegate()!.invalidateRuntimeBindings!(new Set())
-
-      expect(await sessionTileDelegate()!.resumeTile(kanbanId)).toBe(readOnlyId)
+  it('resuming an already-running secondary tile tracks its runtime without touching the main chat', async () => {
+    const running = {
+      ...createClientSessionState('stored-tile', [{ id: 'u1', role: 'user', parts: [textPart('go')] }]),
+      busy: true
     }
 
-    expect(resumeCalls()).toBe(1)
-    // Progress still refreshes: one id-only REST read per pass, not a resume.
-    expect(vi.mocked(getLatestSessionMessages).mock.calls.filter(call => call[0] === kanbanId)).toHaveLength(20)
-    // One clear explanation, not a toast per reconnect.
-    expect($notifications.get()).toHaveLength(1)
-    expect($notifications.get()[0]?.title).toBe(translateNow('desktop.kanbanWorkerWatchTitle'))
-  })
-
-  it('an explicit reopen re-probes the live resume once, and a live-resume success clears the watch latch', async () => {
-    // Client-side guarantee only: the real server guard keys on persisted
-    // kanban provenance, so a kanban transcript keeps refusing 4132 even after
-    // its run ends. This test pins the CLIENT behaviour — an explicit reopen
-    // probes live once (user-click-bounded), and should a live resume ever
-    // succeed (a server-verdict change), the latch clears and normal resume
-    // semantics return.
-    setSessions([row({ id: kanbanId, profile: 'default' })])
-
-    let resumeRefused = true
-
-    vi.mocked(requestGatewayForProfile).mockImplementation(async (_scope, method) => {
-      if (method !== 'session.resume') {
-        return {}
-      }
-
-      if (resumeRefused) {
-        throw new JsonRpcGatewayError(refusalMessage, { code: 4132 })
-      }
-
-      return { running: false, session_id: 'runtime-live' }
+    renderTile(vi.fn(async () => ({}) as never), {
+      runtimeIdByStoredSessionIdRef: { current: new Map([['stored-tile', 'rt-tile']]) },
+      sessionStateByRuntimeIdRef: { current: new Map([['rt-tile', running]]) }
     })
 
-    watchHarness()
+    expect(turnDone('rt-tile')).toBe(false)
+    expect(await sessionTileDelegate()!.resumeTile('stored-tile')).toBe('rt-tile')
+    expect($activeSessionId.get()).toBe('rt-main')
+    expect(turnDone('rt-tile')).toBe(true)
+    // A gateway session no tile or send of this window touched stays quiet.
+    expect(turnDone('busy-bot-session')).toBe(false)
+    expect(notify).toHaveBeenCalledTimes(1)
+  })
 
-    expect(await sessionTileDelegate()!.resumeTile(kanbanId)).toBe(readOnlyId)
+  it('a Quick Entry send tracks the runtime that accepted it, including a recovered one', async () => {
+    setSessions([row({ id: 'stored-qe', profile: 'default' })])
+    const state = { busy: false, messages: [{ id: 'm1' }], storedSessionId: 'stored-qe' }
+    const routed = vi.mocked(requestGatewayForProfile)
+    routed.mockReset()
+    routed.mockImplementation(async (_profile: string, method: string) =>
+      method === 'session.resume' ? ({ session_id: 'rt-qe-recovered' } as never) : ({} as never)
+    )
+    routed.mockImplementationOnce(async () => {
+      throw new Error('session not found')
+    })
 
-    // A successful live resume (the guard's verdict ever changing is the only
-    // way here): the explicit reopen's probe lands live and both latches clear.
-    resumeRefused = false
+    renderTile(vi.fn(), {
+      runtimeIdByStoredSessionIdRef: { current: new Map([['stored-qe', 'rt-qe-dead']]) },
+      sessionStateByRuntimeIdRef: { current: new Map([['rt-qe-dead', state]]) }
+    })
 
-    expect(await sessionTileDelegate()!.resumeTile(kanbanId, { refreshTranscript: true })).toBe('runtime-live')
-    expect(resumeCalls()).toBe(2)
-    expect(isKanbanWorkerWatch(kanbanId)).toBe(false)
-    expect(isStoredTranscriptReadOnly(kanbanId)).toBe(false)
+    const accepted = await sessionTileDelegate()!.submitToSession('rt-qe-dead', 'Send from Quick Entry')
+    expect(accepted.runtimeSessionId).toBe('rt-qe-recovered')
+    expect($activeSessionId.get()).toBe('rt-main')
+    expect(turnDone('rt-qe-recovered')).toBe(true)
+    expect(turnDone('busy-bot-session')).toBe(false)
+    expect(notify).toHaveBeenCalledTimes(1)
   })
 })

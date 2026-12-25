@@ -15,6 +15,7 @@ from gateway.user_device_bridge import release_session_devices
 # The authority's metadata taxonomy, one copy: the store exempts exactly these operations
 # from the mutation revision fence (persistence.authority.runtime.METADATA_OPERATIONS).
 from persistence.authority.runtime import METADATA_OPERATIONS as _METADATA
+from persistence.authority.vocabulary import CRON_PRINCIPAL_ID
 from persistence.core.errors import MUTATION_GUARD_REFUSALS, AuthorityRefusal
 
 logger = logging.getLogger(__name__)
@@ -62,11 +63,24 @@ def _authorize_control(authority, actor, ref, params, owner=None):
         if ref.session_id not in authority.sessions:
             # Import receipts confer ownership; merely knowing an old ID does not: unclaimed history needs the
             # login that created it or a same-profile native transport (the registry's answer).
-            cold_history = store.bindings.authorize_history(
-                session_id=ref.session_id, profile_id=actor.profile_id, subject=actor.subject,
-                may_create='session:create' in actor.capabilities,
-                native_transport=getattr(authority, '_native_legacy_transports', {}).get(actor.transport_id) == actor,
-                owner=owner_rule())
+            try:
+                cold_history = store.bindings.authorize_history(
+                    session_id=ref.session_id, profile_id=actor.profile_id, subject=actor.subject,
+                    may_create='session:create' in actor.capabilities,
+                    native_transport=getattr(authority, '_native_legacy_transports', {}).get(actor.transport_id) == actor,
+                    owner=owner_rule())
+            except AuthorityRefusal as exc:
+                # #143845: a finished cron run's row carries the automation principal or no owner, so the
+                # claim check refused the operator's delete/archive/pin, which claim nothing. The read gate
+                # below mounts it for an operator only, and ``require_history_leaf`` still keeps a row with
+                # children; any other row, or a person's stamp, stays refused here.
+                row = store.sessions.get(ref.session_id)
+                if (exc.reason != 'permission_denied'
+                        or params.get('operation') not in {'delete', 'archive', 'sidebar'}
+                        or 'session:operator' not in actor.capabilities
+                        or row is None or row.source != 'cron'
+                        or row.user_id not in (None, '', CRON_PRINCIPAL_ID)):
+                    raise
         if not cold_history:
             operation = params.get('operation')
             if operation in {'delete', 'archive', 'sidebar'}:
@@ -417,10 +431,9 @@ def _project_committed(authority, ref, operation, result):
         # per-session counters match cold recovery in this process too.
         from gateway.session import SessionEntry
         store = authority.runner.session_store
-        with store._lock:
-            entry = SessionEntry.from_dict(authority_persistence(authority).bindings.receipt(ref.session_id).entry)
-            entry.origin = authority.sessions[ref.session_id].source
-            store._entries[entry.session_key] = entry
+        entry = SessionEntry.from_dict(authority_persistence(authority).bindings.receipt(ref.session_id).entry)
+        entry.origin = authority.sessions[ref.session_id].source
+        store.publish_external_route(entry)
     if operation == 'delete':
         # Repeat local retirement on an exact retry too: publication may have
         # failed after the transaction committed. Never repeat the event.

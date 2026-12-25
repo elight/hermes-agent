@@ -496,6 +496,7 @@ export interface Translations {
     editDescription?: string;
     descriptionSaved?: string;
     reviewBadge?: string;
+    unfinishedDelete?: string;
     autoGenerate?: string;
     generating?: string;
     describeFailed?: string;

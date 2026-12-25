@@ -371,7 +371,7 @@ def publish_local_session(authority, sid, prepared, *, route_proof=None):
             if current is not None:
                 entry.yolo = current.yolo
             entry.origin = source
-            store._entries[route] = entry
+            _publish_local_route_locked(store, entry)
         finally:
             if acquire:
                 store._lock.release()
@@ -403,17 +403,25 @@ def publish_local_session(authority, sid, prepared, *, route_proof=None):
                 # A route the loaded store cannot see (an older release's scope, a pruned row) is the
                 # receipt's to rebuild, as on a cold restore: refusing wedges every claim until a restart.
                 entry.origin = source
-                store._entries[route] = entry
+                _publish_local_route_locked(store, entry)
             elif (current.session_id not in receipt.get('lineage', [sid])
                     and not (_stray_route_target(authority, receipt, current.session_id)
                              if route_proof is None else route_proof[1])):
                 raise AuthorityRefusal('admission_conflict')
             else:
                 current.session_id = target
+                _publish_local_route_locked(store, current)
         finally:
             if acquire:
                 store._lock.release()
     return SessionRef(authority.profile_id, sid)
+
+
+def _publish_local_route_locked(store, entry):
+    """Publish a local route through the store's persistence fence (``store._lock`` held): a turn-marker
+    or prompt-pin write still running for the previous route then writes this one back instead of
+    overwriting it."""
+    store._publish_route_locked(entry, json.dumps(entry.to_dict()))
 
 
 def _route_already_restored(store, route, target, lineage):
@@ -613,7 +621,7 @@ def reset_local_session(store, old_entry, session_id, now, display_name):
     with store._lock:
         current = store._entries.get(old_entry.session_key)
         if current is old_entry or (current is not None and current.session_id == old_entry.session_id):
-            store._entries[old_entry.session_key] = entry
+            _publish_local_route_locked(store, entry)
     return entry
 
 

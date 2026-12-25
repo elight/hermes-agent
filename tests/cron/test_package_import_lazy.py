@@ -94,9 +94,8 @@ def test_unknown_attribute_raises_attribute_error():
 
 
 def test_worker_package_init_still_boots_dependencies_before_anything_else():
-    """The marker-gated PM boot stays eager in package init: a bare ``import cron`` under
-    the worker marker must activate dependencies BEFORE cron.jobs is imported — and with
-    the lazy init, cron.jobs must not be imported at all by that point."""
+    """The marker-gated PM boot stays eager and FIRST. A marked external worker then keeps
+    upstream's eager ``cron.jobs`` import; unmarked importers remain lazy (the other probes)."""
     out = _run_probe("""
         import json, sys
         calls = []
@@ -110,4 +109,4 @@ def test_worker_package_init_still_boots_dependencies_before_anything_else():
         print(json.dumps({"calls": calls, "jobs_loaded": "cron.jobs" in sys.modules}))
     """, {"_HERMES_CRON_WORKER_BOOT": "1"})
     assert out["calls"] == [False], f"PM boot did not run (or ran late): {out}"
-    assert out["jobs_loaded"] is False
+    assert out["jobs_loaded"] is True
