@@ -299,8 +299,9 @@ def _cfg_get_reasoning(params):
         model = _live_session_identity(session)[0] if session else _resolve_model()
         reasoning_config = _load_reasoning_config(model)
     if reasoning_config is None:
-        # The shared resolver uses None for an unset value; do not invent a tier.
-        effort = ""
+        # ``default`` is the existing picker sentinel for no explicit level. It is
+        # truthy, so /reasoning can display the unknown/provider-default state.
+        effort = "default"
     else:
         enabled = reasoning_config.get("enabled") is not False
         effort = str(reasoning_config.get("effort") or "medium") if enabled else "none"

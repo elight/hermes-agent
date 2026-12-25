@@ -208,8 +208,9 @@ def _reasoning(agent, policy, cfg, connection=None, ref=None):
         model = getattr(agent, 'model', '') or ''
         value = resolve_reasoning_config(cfg, model)
     if value is None:
-        # None is the shared resolver's unset result, not a configured Medium.
-        effort = ''
+        # ``default`` is the existing picker sentinel for no explicit level. It is
+        # truthy, so /reasoning can display the unknown/provider-default state.
+        effort = 'default'
     else:
         effort = 'none' if value.get('enabled') is False else value.get('effort', 'medium')
     from gateway.display_config import local_display_config

@@ -20,12 +20,12 @@ def test_native_read_uses_the_agents_selected_model_override():
     assert result["value"] == "xhigh"
 
 
-def test_native_read_leaves_unset_effort_unknown():
+def test_native_read_uses_default_for_unset_effort():
     agent = SimpleNamespace(model="other/model", reasoning_config=None)
 
     result = session_config._reasoning(agent, None, {"agent": {}})
 
-    assert result["value"] == ""
+    assert result["value"] == "default"
 
 
 def test_native_read_preserves_disabled_reasoning():

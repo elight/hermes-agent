@@ -117,14 +117,14 @@ class TestConfigGetReasoning:
 
         assert result["value"] == "xhigh"
 
-    def test_sessionless_read_leaves_unset_effort_unknown(self, monkeypatch):
+    def test_sessionless_read_uses_default_for_unset_effort(self, monkeypatch):
         result = _read_config_reasoning(
             monkeypatch,
             {"model": {"default": "other/model"}, "agent": {}},
             model="other/model",
         )
 
-        assert result["value"] == ""
+        assert result["value"] == "default"
 
     def test_session_route_uses_its_own_model_override(self, monkeypatch):
         cfg = {
