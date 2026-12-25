@@ -198,7 +198,12 @@ def _resolve_warm_fallback_model(
         if not isinstance(entry, dict):
             continue
         model = entry.get("model")
-        if not isinstance(model, str) or _warm_box(model) is None:
+        if not isinstance(model, str) or not model.strip():
+            continue
+        if _warm_box(model) is None:
+            # Ordinary entries are explicit user choices, not silent substitutions:
+            # keep them unchanged and in their original order.
+            resolved_entries.append(entry)
             continue
         try:
             route = resolve_route(model)

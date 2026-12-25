@@ -304,7 +304,9 @@ def test_warm_resolution_reads_each_request():
     assert second.model == "model-b"
 
 
-def test_agent_init_resolves_warm_fallbacks_and_drops_paid_entries():
+def test_agent_init_resolves_warm_fallbacks_and_keeps_ordinary_entries():
+    # Inverted contract (t_dd9d676d): a fallback the user wrote in the list is
+    # not a silent paid substitution, so ordinary entries stay, in order.
     from hermes_cli.warm_resolution import WarmRoute, resolve_warm_agent_init
 
     primary = WarmRoute("cachyos", "custom:gpud-cachyos", "qwen4-35b-a3b",
@@ -337,9 +339,53 @@ def test_agent_init_resolves_warm_fallbacks_and_drops_paid_entries():
         runtime_resolver=runtime_resolver,
     )
 
-    assert len(resolved["fallback_model"]) == 1
-    assert resolved["fallback_model"][0]["model"] == "glimmer-1.5"
-    assert resolved["fallback_model"][0]["requested_provider"] == "custom:gpud"
+    assert resolved["fallback_model"][0] == {"provider": "openrouter", "model": "gpt-5"}
+    assert len(resolved["fallback_model"]) == 2
+    assert resolved["fallback_model"][1]["model"] == "glimmer-1.5"
+    assert resolved["fallback_model"][1]["requested_provider"] == "custom:gpud"
+
+
+def test_agent_init_warm_main_keeps_ordinary_fallbacks_in_order():
+    from hermes_cli.warm_resolution import WarmRoute, resolve_warm_agent_init
+
+    primary = WarmRoute("gozer", "custom:gozer", "mistral-5-nano",
+                        "http://192.168.1.10:8080/v1", "http://192.168.1.10:8080/gpu/warm")
+    fallback = WarmRoute("llmbox", "custom:gpud", "glimmer-1.5",
+                         "http://192.168.1.97:8080/v1", "http://192.168.1.97:8080/gpu/warm")
+    routes = {"gozer:warm": primary, "llmbox:warm": fallback}
+
+    def route_resolver(identifier, **kwargs):
+        return routes.get(identifier)
+
+    def runtime_resolver(**kwargs):
+        return {
+            "provider": "custom",
+            "requested_provider": kwargs["requested"],
+            "base_url": kwargs["explicit_base_url"],
+            "api_key": "no-key-required",
+            "api_mode": "chat_completions",
+        }
+
+    resolved = resolve_warm_agent_init(
+        {
+            "model": "gozer:warm",
+            "fallback_model": [
+                {"provider": "claude-sub", "model": "opus-5.6"},
+                {"provider": "custom:gpud", "model": "llmbox:warm"},
+                {"provider": "openrouter", "model": "gpt-5"},
+                {"provider": "custom:gpud", "model": "llmbox:warm"},
+                {"provider": "custom:gozer", "model": "gozer:warm"},
+            ],
+        },
+        route_resolver=route_resolver,
+        runtime_resolver=runtime_resolver,
+    )
+
+    assert resolved["fallback_model"][0] == {"provider": "claude-sub", "model": "opus-5.6"}
+    assert resolved["fallback_model"][1]["model"] == "glimmer-1.5"
+    assert resolved["fallback_model"][1]["requested_provider"] == "custom:gpud"
+    assert resolved["fallback_model"][2] == {"provider": "openrouter", "model": "gpt-5"}
+    assert len(resolved["fallback_model"]) == 3
 
 
 def test_agent_init_preserves_caller_request_overrides():

@@ -51,6 +51,11 @@ def resolve_route_entry_client(entry: dict[str, Any], provider: str, model: str,
     client, _resolved_model = resolve_provider_client(
         provider, model=model, raw_codex=raw_codex, explicit_base_url=base_url_hint, explicit_api_key=api_key_hint,
         api_mode=api_mode, pool_choice=choice)
+    if client is not None and isinstance(model, str) and model.strip().endswith(":warm") and _resolved_model:
+        # A :warm name is an alias for whatever the box keeps loaded; the resolver
+        # already resolved it, so bind the real model instead of sending the
+        # literal alias (gpud answers it with 404 model_not_found).
+        model = _resolved_model
     if client is not None and provider != "moa":
         try:
             from hermes_cli.model_normalize import normalize_model_for_provider
