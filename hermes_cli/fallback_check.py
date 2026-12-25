@@ -151,12 +151,12 @@ def check_entry_static(entry: dict[str, Any]) -> EntryCheck:
 
     # Lowercased as the swap's callers pass it, so ``provider: MoA`` is ``moa`` everywhere below.
     result = EntryCheck(provider=str(entry.get("provider") or "").strip().lower(), model=str(entry.get("model") or ""))
-    kwargs = fallback_entry_runtime_kwargs(entry)
-    if _warm_box(result.model) is not None:
-        # Static readiness must describe this entry's own warm box, never a different box selected
-        # by the global fallback chain.
-        kwargs["warm_route_resolver"] = resolve_warm_route
     try:
+        kwargs = fallback_entry_runtime_kwargs(entry)
+        if _warm_box(result.model) is not None:
+            # Static readiness must describe this entry's own warm box, never a different box selected
+            # by the global fallback chain.
+            kwargs["warm_route_resolver"] = resolve_warm_route
         runtime = resolve_runtime_provider(**kwargs)
     except WarmUnavailableError as exc:
         result.configured = True

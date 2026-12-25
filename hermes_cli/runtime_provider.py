@@ -1383,9 +1383,7 @@ def resolve_runtime_with_fallback(config: Optional[dict[str, Any]], *, requested
                                         explicit_base_url=explicit_base_url, explicit_api_key=explicit_api_key), None
     except AuthError as primary_exc:
         from hermes_cli.fallback_config import effective_runtime_provider, fallback_entry_runtime_kwargs, get_fallback_chain
-        from hermes_cli.warm_resolution import (
-            WarmResolutionError, WarmUnavailableError, _warm_box, resolve_warm_route,
-        )
+        from hermes_cli.warm_resolution import WarmUnavailableError, _warm_box, resolve_warm_route
         for entry in get_fallback_chain(config):
             provider = (entry.get("provider") or "").strip().lower()
             model = (entry.get("model") or "").strip()
@@ -1400,8 +1398,6 @@ def resolve_runtime_with_fallback(config: Optional[dict[str, Any]], *, requested
                 runtime = resolve_runtime_provider(**kwargs)
             except WarmUnavailableError:
                 continue
-            except WarmResolutionError:
-                raise
             except AuthError as fb_exc:
                 logger.debug("Fallback entry %s/%s failed: %s", provider, model, fb_exc)
                 continue

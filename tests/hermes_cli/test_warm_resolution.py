@@ -667,3 +667,42 @@ def test_hindsight_none_primary_uses_ordinary_member():
     )
 
     assert resolved["llm_model"] == "paid-model"
+
+
+def test_aux_provider_only_fallback_uses_default_model():
+    from hermes_cli.warm_resolution import WarmUnavailableError, resolve_warm_aux_route
+
+    def down(identifier, **kwargs):
+        raise WarmUnavailableError("gozer is down")
+
+    provider, model, _base_url, _api_key, _api_mode = resolve_warm_aux_route(
+        "gozer",
+        "gozer:warm",
+        fallback_entries=[{"provider": "openrouter"}],
+        route_resolver=down,
+    )
+
+    assert provider == "openrouter"
+    assert model is None
+
+
+def test_aux_ordinary_fallback_uses_env_key(monkeypatch):
+    from hermes_cli.warm_resolution import WarmUnavailableError, resolve_warm_aux_route
+
+    def down(identifier, **kwargs):
+        raise WarmUnavailableError("gozer is down")
+
+    monkeypatch.setattr(
+        "agent.secret_scope.get_secret",
+        lambda name: "env-key" if name == "BACKUP_KEY" else None,
+    )
+    _provider, _model, _base_url, api_key, _api_mode = resolve_warm_aux_route(
+        "gozer",
+        "gozer:warm",
+        fallback_entries=[{
+            "provider": "openrouter", "model": "paid-model", "key_env": "BACKUP_KEY",
+        }],
+        route_resolver=down,
+    )
+
+    assert api_key == "env-key"

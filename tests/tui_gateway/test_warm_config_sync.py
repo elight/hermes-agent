@@ -41,3 +41,32 @@ def test_warm_config_sync_switches_on_the_next_turn(monkeypatch):
     current["model"] = "model-B"
     model_switch_module._sync_agent_model_with_config("sid", session)
     assert calls == ["model-B --provider custom:gozer"]
+
+
+def test_warm_config_sync_skips_pinned_session_without_resolving(monkeypatch):
+    monkeypatch.setattr(
+        model_switch_module,
+        "_config_model_target",
+        lambda: ("gozer:warm", "custom:gozer"),
+        raising=False,
+    )
+
+    def unexpected_resolve(*args, **kwargs):
+        raise AssertionError("a pinned session must not resolve the configured warm name")
+
+    monkeypatch.setattr(warm, "resolve_warm_agent_init", unexpected_resolve)
+    calls = []
+    monkeypatch.setattr(
+        model_switch_module,
+        "_apply_model_switch",
+        lambda sid, session, raw, **kwargs: calls.append(raw),
+    )
+    session = {
+        "agent": SimpleNamespace(model="pinned/model"),
+        "model_override": {"model": "pinned/model"},
+        "config_model_seen": ("old/model", ""),
+    }
+
+    model_switch_module._sync_agent_model_with_config("sid", session)
+
+    assert calls == []

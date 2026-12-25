@@ -58,6 +58,7 @@ def test_runtime_walker_skips_down_warm_entry_before_paid_entry(monkeypatch):
     _runtime_result, entry = rp.resolve_runtime_with_fallback(
         config, requested="primary", target_model="primary-model"
     )
+    assert entry is not None
     assert entry["model"] == "paid-model"
 
 
@@ -80,3 +81,43 @@ def test_static_check_marks_down_warm_entry_unavailable(monkeypatch):
 
     assert not result.ready
     assert result.status == "warm_unavailable"
+
+
+def test_static_check_reports_unknown_warm_as_config_error():
+    result = fc.check_entry_static({"provider": "custom:gpud", "model": "paid:warm"})
+
+    assert not result.ready
+    assert result.error_class == "config"
+    assert "unknown warm box" in result.error
+
+
+def test_runtime_walker_skips_stale_warm_provider_and_uses_paid(monkeypatch):
+    def stale_provider(identifier, **kwargs):
+        raise warm.WarmResolutionError("provider configuration is missing")
+
+    monkeypatch.setattr(warm, "resolve_warm_route", stale_provider)
+
+    def resolve(**kwargs):
+        target = kwargs.get("target_model")
+        if target == "primary-model":
+            raise AuthError("primary unavailable", provider="primary", code="auth")
+        if target == "cachyos:warm":
+            raise warm.WarmResolutionError("provider configuration is missing")
+        if target == "paid-model":
+            return _runtime("openrouter", "paid-model", "https://paid.test/v1")
+        raise AssertionError(target)
+
+    monkeypatch.setattr(rp, "resolve_runtime_provider", resolve)
+    config = {
+        "fallback_providers": [
+            {"provider": "custom:gpud-cachyos", "model": "cachyos:warm"},
+            {"provider": "openrouter", "model": "paid-model"},
+        ]
+    }
+
+    _runtime_result, entry = rp.resolve_runtime_with_fallback(
+        config, requested="primary", target_model="primary-model"
+    )
+
+    assert entry is not None
+    assert entry["model"] == "paid-model"

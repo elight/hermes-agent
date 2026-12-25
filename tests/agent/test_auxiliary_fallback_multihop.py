@@ -137,3 +137,20 @@ def test_candidate_quarantine_ttl_is_short_for_transient_429_and_long_for_paymen
     assert _quarantine_remaining("http://127.0.0.1:3/v1") > 60
     marks = [r.getMessage() for r in caplog.records if "marking local/custom unhealthy" in r.getMessage()]
     assert marks and "payment" not in marks[0] and "rate limit" in marks[0]
+
+
+def test_provider_only_fallback_entry_uses_default_model(monkeypatch):
+    client = MagicMock()
+    seen = {}
+
+    def resolve(provider, model=None, **kwargs):
+        seen["model"] = model
+        return client, "default-model"
+
+    monkeypatch.setattr(ac, "resolve_provider_client", resolve)
+
+    resolved_client, model = ac._resolve_fallback_entry({"provider": "openrouter"})
+
+    assert resolved_client is client
+    assert model == "default-model"
+    assert seen["model"] is None

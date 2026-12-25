@@ -308,11 +308,13 @@ def _aux_route_tuple(resolved: dict[str, Any]) -> tuple[Optional[str], Optional[
 
 def _ordinary_aux_entry_tuple(entry: dict[str, Any]) -> tuple[Optional[str], Optional[str], Optional[str], Optional[str], Optional[str]]:
     """Keep an explicitly configured ordinary fallback exactly as written."""
+    from hermes_cli.fallback_config import resolve_entry_api_key
+
     return (
         entry.get("provider"),
         entry.get("model"),
         entry.get("base_url"),
-        entry.get("api_key"),
+        resolve_entry_api_key(entry),
         entry.get("api_mode"),
     )
 
@@ -378,6 +380,12 @@ def resolve_warm_aux_route(
         if not isinstance(entry, dict):
             continue
         entry_model = entry.get("model")
+        if index and (not isinstance(entry_model, str) or not entry_model.strip()):
+            # Auxiliary fallback entries may name only a provider; the provider
+            # router then chooses its default auxiliary model.
+            if not entry.get("provider"):
+                continue
+            return _ordinary_aux_entry_tuple(entry)
         if not isinstance(entry_model, str) or not entry_model.strip():
             continue
         if index and _warm_box(entry_model) is None:

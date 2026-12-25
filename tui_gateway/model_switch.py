@@ -486,10 +486,22 @@ def _sync_agent_model_with_config(sid: str, session: dict) -> None:
     if not raw_target[0]:
         return
     target = raw_target
+    # A plain /model pin does not need the configured route resolved at all.  In
+    # particular, a down warm box must not kill an already working pinned chat.
+    if session.get("model_override") and not isinstance(session.get("composer_override_profile"), dict):
+        return
     if isinstance(raw_target[0], str) and raw_target[0].strip().lower().endswith(":warm"):
-        from hermes_cli.warm_resolution import resolve_warm_agent_init
+        from hermes_cli.warm_resolution import WarmResolutionError, resolve_warm_agent_init
 
-        resolved = resolve_warm_agent_init({"model": raw_target[0], "provider": raw_target[1]})
+        try:
+            resolved = resolve_warm_agent_init({"model": raw_target[0], "provider": raw_target[1]})
+        except WarmResolutionError:
+            # A profile-backed pin is also allowed to keep its working route when
+            # the configured warm box is unavailable.  Unpinned sessions still
+            # surface the resolution error.
+            if session.get("model_override"):
+                return
+            raise
         target = (
             resolved["model"],
             resolved.get("requested_provider") or resolved.get("provider") or raw_target[1],
