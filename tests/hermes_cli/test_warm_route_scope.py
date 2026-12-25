@@ -86,7 +86,7 @@ def test_agent_init_ordinary_primary_leaves_unknown_unused_fallback_for_walker()
     assert resolved["fallback_model"][0]["model"] == "llm-box:warm"
 
 
-def test_agent_init_skips_known_warm_fallback_with_missing_provider(monkeypatch):
+def test_agent_init_ordinary_primary_preserves_known_warm_fallback_for_walker(monkeypatch):
     _routes(monkeypatch)
 
     def missing_provider(identifier, **kwargs):
@@ -95,16 +95,18 @@ def test_agent_init_skips_known_warm_fallback_with_missing_provider(monkeypatch)
 
     monkeypatch.setattr(warm, "resolve_warm_route", missing_provider)
     ordinary = {"provider": "openrouter", "model": "paid-model"}
+    fallback = [{"provider": "custom:gpud", "model": "llmbox:warm"}, ordinary]
     resolved = warm.resolve_warm_agent_init(
         {
             "model": "ordinary-model",
-            "fallback_model": [{"provider": "custom:gpud", "model": "llmbox:warm"}, ordinary],
+            "fallback_model": fallback,
         },
         runtime_resolver=_runtime,
     )
 
     assert resolved["model"] == "ordinary-model"
-    assert resolved["fallback_model"] == [ordinary]
+    # The request-time fallback walker, not construction, resolves this entry.
+    assert resolved["fallback_model"] == fallback
 
 
 def test_agent_init_warm_primary_unknown_fallback_fails_loudly(monkeypatch):
@@ -167,38 +169,44 @@ def test_agent_init_uses_route_fallback_list_instead_of_global_chain(monkeypatch
     assert resolved["requested_provider"] == "custom:gpud"
 
 
-def test_agent_init_warm_fallback_entry_does_not_use_global_chain(monkeypatch):
+def test_agent_init_ordinary_primary_preserves_warm_fallback_without_global_chain(monkeypatch):
     _routes(monkeypatch)
+    fallback = [{"provider": "custom:gpud-cachyos", "model": "cachyos:warm"}]
     monkeypatch.setattr(
         "hermes_cli.config.load_config_readonly",
         lambda: {"fallback_providers": [{"model": "llmbox:warm"}]},
     )
+
+    def unexpected_global_chain(_config):
+        raise AssertionError("an ordinary primary must not read the global chain at construction")
+
     monkeypatch.setattr(
         "hermes_cli.fallback_config.get_fallback_chain",
-        lambda config: config["fallback_providers"],
+        unexpected_global_chain,
     )
 
     resolved = warm.resolve_warm_agent_init(
         {
             "model": "ordinary-model",
-            "fallback_model": [{"provider": "custom:gpud-cachyos", "model": "cachyos:warm"}],
+            "fallback_model": fallback,
         },
         runtime_resolver=_runtime,
     )
 
-    assert resolved["fallback_model"] == []
+    assert resolved["fallback_model"] == fallback
 
 
-def test_agent_init_ordinary_primary_resolves_warm_fallback_entries(monkeypatch):
+def test_agent_init_ordinary_primary_leaves_warm_fallback_entries_literal(monkeypatch):
     _routes(monkeypatch)
+    fallback = [{"provider": "custom:gpud", "model": "llmbox:warm"}]
 
     resolved = warm.resolve_warm_agent_init(
         {
             "model": "ordinary-model",
-            "fallback_model": [{"provider": "custom:gpud", "model": "llmbox:warm"}],
+            "fallback_model": fallback,
         },
         runtime_resolver=_runtime,
     )
 
-    assert resolved["fallback_model"][0]["model"] == "glimmer-1.5"
-    assert resolved["fallback_model"][0]["requested_provider"] == "custom:gpud"
+    assert resolved["fallback_model"] == fallback
+    assert "requested_provider" not in resolved["fallback_model"][0]

@@ -305,23 +305,9 @@ def resolve_warm_agent_init(
             raise WarmUnavailableError(
                 f"warm model {init_kwargs.get('model')!r} is unavailable"
             )
-        resolved = dict(init_kwargs)
-        if fallback_model:
-            entries = fallback_model if isinstance(fallback_model, list) else [fallback_model]
-            warm_entries = [
-                entry for entry in entries
-                if isinstance(entry, dict)
-                and str(entry.get("model") or "").strip().endswith(":warm")
-            ]
-            if warm_entries and all(
-                _known_warm_box(entry.get("model")) is not None for entry in warm_entries
-            ):
-                resolved["fallback_model"] = _resolve_warm_fallback_model(
-                    fallback_model,
-                    resolve_route=resolve_route,
-                    resolve_runtime=resolve_runtime,
-                )
-        return resolved
+        # An ordinary primary must not resolve its backups during construction.
+        # The fallback walker resolves each warm entry when it is actually used.
+        return init_kwargs
     original_box = _warm_box(init_kwargs.get("model"))
     for key in ("provider", "requested_provider"):
         if not _provider_matches_route(init_kwargs.get(key), route) and not _provider_names_box(

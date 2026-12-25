@@ -883,3 +883,23 @@ def test_hindsight_down_primary_copies_the_complete_warm_backup_route():
     assert resolved["llm_model"] == "glimmer-1.5"
     assert resolved["llm_base_url"] == "http://backup.test/v1"
     assert resolved["llm_api_key"] == "BACKUP-KEY"
+
+
+def test_agent_init_ordinary_primary_leaves_warm_fallbacks_literal():
+    from hermes_cli.warm_resolution import resolve_warm_agent_init
+
+    fallback = [{"provider": "custom:gozer", "model": "gozer:warm"}]
+    warm_lookups = []
+
+    def route_resolver(identifier, **_kwargs):
+        if identifier == "gozer:warm":
+            warm_lookups.append(identifier)
+            raise AssertionError("an ordinary primary must not resolve backups at construction")
+
+    resolved = resolve_warm_agent_init(
+        {"model": "ordinary-model", "fallback_model": fallback},
+        route_resolver=route_resolver,
+    )
+
+    assert resolved["fallback_model"] == fallback
+    assert warm_lookups == []
