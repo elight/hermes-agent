@@ -63,6 +63,30 @@ class _Claim:
         return time.monotonic() - self.answered
 
 
+def _install_child_reaper():
+    """Start custody reaping before this run can spawn anything.
+
+    The dispatcher's sweep (``reap_worker_zombies``) reaps the children of the dispatcher's
+    own process, never ours. Our children come from the paths every client shares: e.g.
+    ``ensure_gateway_runtime`` starting an unmanaged gateway (``spawn_unmanaged_gateway`` —
+    detached, and with ``--idle-exit`` designed to end itself long after the client that
+    started it stopped watching). A fire-and-forget child that dies mid-run then stays a
+    zombie until this process exits: ``kill -9`` cannot clear a zombie, only our ``wait()``
+    can, and a run lives for hours (hermes-vm, 2026-12-01: one ``Zs`` for 66+ minutes).
+
+    Reaping is pid-scoped custody (``hermes_cli.child_reaper``), never ``waitpid(-1)`` or
+    a signal handler: a process-wide drain collects children a concurrent
+    ``subprocess.run`` is still waiting on, and CPython reports the stolen child
+    (``ECHILD``) as ``returncode 0`` — a failed ``systemctl``/``launchctl`` probe would
+    read as a success (978/1000 wrong codes measured in the PR #76 review; 990/1000
+    reproduced by the regression test here at head 6444377). The spawn sites hand their
+    child to custody themselves; this call only guarantees the poller is live before the
+    first dial rather than after the first adoption.
+    """
+    from hermes_cli import child_reaper
+    child_reaper.start()
+
+
 async def run(params, board_db):
     from agent.retry_utils import jittered_backoff
     from hermes_cli.gateway_client import connect_gateway, GatewayClientError, outside_restart_wait
@@ -70,6 +94,9 @@ async def run(params, board_db):
     from websockets.exceptions import WebSocketException
     if os.environ.get('HERMES_TUI_GATEWAY_URL'):
         raise GatewayClientError('Kanban requires the assigned local profile owner')
+    # Before the first dial: connecting is exactly where a client can spawn (a gateway
+    # runtime start), so the reaper must outlive its earliest possible child.
+    _install_child_reaper()
     # A lost socket is not a lost attempt, and exiting here would let ``_watch_submitter`` end the
     # owner's in-flight turn, so the next connection resumes whatever the last one reached. The
     # wait is bounded from the owner's last answer: an owner that keeps answering keeps the

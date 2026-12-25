@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 
+from hermes_cli import child_reaper
 from hermes_cli._subprocess_compat import windows_detach_popen_kwargs, _WINDOWS_GATEWAY_BREAKAWAY_ENV
 from hermes_cli.gateway_launchd_runtime import GatewayJob, start_gateway_job
 from hermes_cli.gateway_runtime_service import RuntimeStartError, remaining
@@ -126,14 +127,20 @@ def spawn_unmanaged_gateway(profile_home: Path, *, deadline: float, idle_exit: b
     with output:
         remaining(deadline)  # a spent deadline is the caller's "deadline", not a refusal
         try:
-            return subprocess.Popen(command, cwd=root, env=env, close_fds=True,
-                                    stdin=subprocess.DEVNULL, stdout=output, stderr=output,
-                                    # detached-spawn: ok — a gateway daemon launch must outlive its launcher
-                                    **windows_detach_popen_kwargs())
+            child = subprocess.Popen(command, cwd=root, env=env, close_fds=True,
+                                     stdin=subprocess.DEVNULL, stdout=output, stderr=output,
+                                     # detached-spawn: ok — a gateway daemon launch must outlive its launcher
+                                     **windows_detach_popen_kwargs())
         except OSError as exc:
             # Only CreateProcess's own refusal is the job's verdict.
             reason = "windows_breakaway_unavailable" if sys.platform == "win32" else "spawn_failed"
             raise RuntimeStartError(reason, detail=os_refusal(exc)) from exc
+    # This is the abandonment site: ensure polls the child for readiness and then drops it,
+    # and an --idle-exit daemon ends itself long after. Custody here (not in some caller)
+    # is what keeps its eventual exit from zombieing in every process that spawns one
+    # (hermes_cli.child_reaper; poll-only, so ensure's own polls keep the true status).
+    child_reaper.adopt(child)
+    return child
 
 
 def os_refusal(exc: OSError) -> str | None:
