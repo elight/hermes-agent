@@ -4288,10 +4288,14 @@ def _resolve_fallback_entry(entry: dict[str, Any]) -> tuple[Optional[Any], Optio
         model = _fallback_default_model(provider)
         if not model:
             return None, None
+    warm_route_kwargs = (
+        {"fallback_entries": []} if str(model or "").strip().endswith(":warm") else {}
+    )
     client, resolved_model = resolve_provider_client(
         provider, model=model, explicit_base_url=str(entry.get("base_url") or "").strip() or None,
         explicit_api_key=_fallback_entry_api_key(entry),
         api_mode=str(entry.get("api_mode") or entry.get("transport") or "").strip() or None,
+        **warm_route_kwargs,
     )
     if client is not None:
         with contextlib.suppress(Exception):
@@ -5258,6 +5262,7 @@ def resolve_provider_client(
     explicit_base_url: str | None = None, explicit_api_key: Optional[str | Callable[[], str]] = None,
     api_mode: str | None = None, main_runtime: Optional[dict[str, Any]] = None, is_vision: bool = False,
     task: Optional[str] = None, pool_choice: Optional[Any] = None,
+    fallback_entries: Optional[list[dict[str, Any]]] = None,
 ) -> tuple[Optional[Any], Optional[str]]:
     """Central router: return a configured client (auth, base URL, API format) for a provider + optional model.
     The client always exposes ``.chat.completions.create()``; Codex/Responses providers get an adapter.
@@ -5275,6 +5280,7 @@ def resolve_provider_client(
         base_url=explicit_base_url,
         api_key=explicit_api_key,
         api_mode=api_mode,
+        fallback_entries=fallback_entries,
     )
     _validate_proxy_env_urls()
     # Keep the pre-alias name so a custom_providers entry named like a built-in alias
@@ -5600,6 +5606,12 @@ _client_cache: dict[tuple, tuple] = {}
 _client_cache_lock = threading.Lock()
 _CLIENT_CACHE_MAX_SIZE = 64  # safety belt — evict oldest when exceeded
 
+# Worker-thread request planning inherits the caller's loop through this context var.
+# That keeps loop-bound async cache entries valid without moving the actual requests.
+_AUX_PLAN_OWNER_LOOP: contextvars.ContextVar[Optional[Any]] = contextvars.ContextVar(
+    "auxiliary_plan_owner_loop", default=None
+)
+
 
 class _CallableCacheDiscriminator:
     """Hash a credential callback by identity without exposing its state."""
@@ -5670,7 +5682,10 @@ def _borrowed_main_credential_key(provider: str, base_url: Optional[str], api_ke
 
 
 def _current_event_loop() -> Any:
-    """``asyncio.get_event_loop()`` or None when no loop can be obtained (async cache-key binding)."""
+    """Return the caller's loop, including one inherited by worker-thread planning."""
+    owner_loop = _AUX_PLAN_OWNER_LOOP.get()
+    if owner_loop is not None:
+        return owner_loop
     try:
         import asyncio as _aio
         return _aio.get_event_loop()
@@ -7886,15 +7901,35 @@ def _drive_ladder(ladder, perform: Callable[[_LadderStep], Any]) -> Any:
         resume, value = (ladder.send, value) if exc is None else (ladder.throw, exc)
 
 
-async def _drive_ladder_async(ladder, perform: Callable[[_LadderStep], Any]) -> Any:
-    """Async twin of :func:`_drive_ladder` (``perform`` is awaited)."""
+def _advance_ladder_sync(method, value):
+    """Advance a ladder generator without letting StopIteration cross a Future."""
+    try:
+        return False, method(value)
+    except StopIteration as stop:
+        return True, stop.value
+
+
+async def _run_aux_worker(fn, *args, **kwargs):
+    """Run blocking auxiliary work off-loop with the caller's loop as cache owner."""
     import asyncio
+
+    owner_loop = asyncio.get_running_loop()
+    token = _AUX_PLAN_OWNER_LOOP.set(owner_loop)
+    try:
+        return await asyncio.to_thread(fn, *args, **kwargs)
+    finally:
+        _AUX_PLAN_OWNER_LOOP.reset(token)
+
+
+async def _drive_ladder_async(ladder, perform: Callable[[_LadderStep], Any]) -> Any:
+    """Async twin of :func:`_drive_ladder`; generator work stays off the event loop."""
+    import asyncio
+
     resume, value = ladder.send, None
     while True:
-        try:
-            step = resume(value)
-        except StopIteration as stop:
-            return stop.value
+        finished, step = await _run_aux_worker(_advance_ladder_sync, resume, value)
+        if finished:
+            return step
         value, exc = await _aoutcome(asyncio.sleep(step.args[0]) if step.kind == "wait" else perform(step))
         resume, value = (ladder.send, value) if exc is None else (ladder.throw, exc)
 
@@ -8251,14 +8286,15 @@ async def _async_call_llm_impl(
     """Centralized asynchronous LLM call; see call_llm() for full documentation.
     No per-request header / api_mode override on the async entry point."""
     import asyncio
-    # Resolve provider/model and any warm-box HTTP off the event loop, but keep
-    # client construction and the rest of planning on the caller's loop.  The
-    # async client cache is loop-bound; moving all of _plan_aux_call to a worker
-    # would evict clients that other in-flight calls are still using.
+    # Resolve provider/model and any warm-box HTTP off the event loop. Planning also
+    # runs in a worker because fallback walks can perform the same blocking lookup.
     resolved_route = await asyncio.to_thread(
         _resolve_task_provider_model, task, provider, model, base_url, api_key
     )
-    req, retry_kwargs, candidate_kwargs = _plan_aux_call(
+    # Worker planning and ladder advancement use the same owner-loop context so the
+    # loop-bound async client cache remains valid without moving requests off-loop.
+    req, retry_kwargs, candidate_kwargs = await _run_aux_worker(
+        _plan_aux_call,
         task, async_mode=True, provider=provider, model=model, base_url=base_url,
         api_key=api_key, main_runtime=main_runtime, messages=messages,
         temperature=temperature, max_tokens=max_tokens, tools=tools, timeout=timeout,

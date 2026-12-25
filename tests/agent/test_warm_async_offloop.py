@@ -26,10 +26,12 @@ async def test_async_aux_route_resolution_runs_off_the_event_loop(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_async_aux_route_resolution_is_offloop_but_planning_stays_on_loop(monkeypatch):
+async def test_async_aux_route_resolution_and_planning_run_offloop_with_owner_loop(monkeypatch):
     loop_thread = threading.current_thread()
+    loop = asyncio.get_running_loop()
     route_threads = []
     plan_threads = []
+    plan_loops = []
 
     def resolve_route(*_args, **_kwargs):
         route_threads.append(threading.current_thread())
@@ -37,6 +39,7 @@ async def test_async_aux_route_resolution_is_offloop_but_planning_stays_on_loop(
 
     def plan(*_args, **_kwargs):
         plan_threads.append(threading.current_thread())
+        plan_loops.append(auxiliary._current_event_loop())
         raise RuntimeError("stop after recording the planning thread")
 
     monkeypatch.setattr(auxiliary, "_resolve_task_provider_model", resolve_route)
@@ -48,14 +51,17 @@ async def test_async_aux_route_resolution_is_offloop_but_planning_stays_on_loop(
     assert len(route_threads) == 1
     assert route_threads[0] is not loop_thread
     assert len(plan_threads) == 1
-    assert plan_threads[0] is loop_thread
+    assert plan_threads[0] is not loop_thread
+    assert plan_loops[0] is loop
 
 
 @pytest.mark.asyncio
 async def test_async_vision_reuses_the_offloop_route(monkeypatch):
     loop_thread = threading.current_thread()
+    loop = asyncio.get_running_loop()
     route_threads = []
     vision_calls = []
+    vision_loops = []
 
     def resolve_route(*_args, **_kwargs):
         route_threads.append(threading.current_thread())
@@ -63,6 +69,7 @@ async def test_async_vision_reuses_the_offloop_route(monkeypatch):
 
     def vision(*_args, **kwargs):
         vision_calls.append((threading.current_thread(), kwargs.get("resolved_route")))
+        vision_loops.append(auxiliary._current_event_loop())
         raise RuntimeError("stop after vision route")
 
     monkeypatch.setattr(auxiliary, "_resolve_task_provider_model", resolve_route)
@@ -74,7 +81,8 @@ async def test_async_vision_reuses_the_offloop_route(monkeypatch):
     assert len(route_threads) == 1
     assert route_threads[0] is not loop_thread
     assert len(vision_calls) == 1
-    assert vision_calls[0][0] is loop_thread
+    assert vision_calls[0][0] is not loop_thread
+    assert vision_loops[0] is loop
     assert vision_calls[0][1] is not None
 
 
@@ -139,3 +147,27 @@ async def test_overlapping_async_calls_keep_the_loop_bound_client(monkeypatch):
     assert all(result.get("ok") for result in results)
     assert len(clients) == 1
     assert not clients[0].closed
+
+
+@pytest.mark.asyncio
+async def test_ladder_generator_runs_offloop_with_owner_loop():
+    loop_thread = threading.current_thread()
+    loop = asyncio.get_running_loop()
+    generator_threads = []
+    generator_loops = []
+
+    def ladder():
+        generator_threads.append(threading.current_thread())
+        generator_loops.append(auxiliary._current_event_loop())
+        yield auxiliary._LadderStep("call", (None,))
+        return "finished"
+
+    async def perform(_step):
+        return "response"
+
+    result = await auxiliary._drive_ladder_async(ladder(), perform)
+
+    assert result == "finished"
+    assert len(generator_threads) == 1
+    assert generator_threads[0] is not loop_thread
+    assert generator_loops[0] is loop
