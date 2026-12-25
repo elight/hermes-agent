@@ -6008,6 +6008,7 @@ def _resolve_task_provider_model(
     shaping still applies. api_mode is "chat_completions", "codex_responses", or None (auto).
     """
     cfg_provider = cfg_model = cfg_base_url = cfg_api_key = resolved_api_mode = None
+    task_config: dict[str, Any] = {}
     if task:
         task_config = _get_auxiliary_task_config(task)
         cfg_provider = str(task_config.get("provider", "")).strip() or None
@@ -6057,7 +6058,9 @@ def _resolve_task_provider_model(
         base_url = cfg_base_url
         if not api_key:
             api_key = cfg_api_key
-    from hermes_cli.warm_resolution import resolve_warm_aux_route
+    from hermes_cli.warm_resolution import resolve_warm_aux_route, warm_aux_fallback_entries
+
+    fallback_entries = warm_aux_fallback_entries(resolved_model, task_config)
 
     provider, resolved_model, base_url, api_key, resolved_api_mode = resolve_warm_aux_route(
         provider=provider,
@@ -6065,6 +6068,7 @@ def _resolve_task_provider_model(
         base_url=base_url,
         api_key=api_key,
         api_mode=resolved_api_mode,
+        fallback_entries=fallback_entries,
     )
     if base_url:
         kept = provider if _preserve_provider_with_base_url(provider) else "custom"

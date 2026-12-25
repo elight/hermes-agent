@@ -325,6 +325,25 @@ class GatewayTurnPrepareMixin:
         runtime["args"] = list(runtime["args"] or [])
         runtime["capabilities"] = dict(runtime["capabilities"] or {})
         base_request_overrides = dict(runtime_kwargs.get("request_overrides") or {})
+        if isinstance(model, str) and model.strip().lower().endswith(":warm"):
+            # Resolve at the turn seam, before the agent-cache signature is computed.  Passing the
+            # concrete model to AIAgent also makes the next turn rebuild when the warm seat moves.
+            from hermes_cli.warm_resolution import resolve_warm_agent_init
+
+            resolved = resolve_warm_agent_init({
+                **runtime,
+                "model": model,
+                "request_overrides": base_request_overrides,
+            })
+            model = resolved["model"]
+            for key in (
+                "api_key", "base_url", "provider", "requested_provider", "api_mode",
+                "command", "args", "credential_pool", "capabilities",
+            ):
+                runtime[key] = resolved.get(key)
+            runtime["args"] = list(runtime["args"] or [])
+            runtime["capabilities"] = dict(runtime["capabilities"] or {})
+            base_request_overrides = dict(resolved.get("request_overrides") or base_request_overrides)
         route = {
             "model": model,
             "runtime": runtime,

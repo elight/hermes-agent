@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from hermes_cli.warm_resolution import resolve_warm_route
+from hermes_cli.warm_resolution import WarmRoute, resolve_warm_route
 
 
 def test_resolves_cachyos_warm_through_its_configured_provider():
@@ -503,7 +503,80 @@ def test_runtime_provider_preserves_pinned_key_only_for_matching_warm_provider(m
     assert seen == [("glimmer-1.5", "pinned-key"), ("glimmer-1.5", None)]
 
 
-def test_hindsight_config_resolves_warm_primary_and_members():
+def test_aux_down_primary_uses_task_chain_before_global_chain(monkeypatch):
+    from agent.auxiliary_client import _resolve_task_provider_model
+    from hermes_cli import warm_resolution as warm
+
+    def down(identifier, **kwargs):
+        if identifier == "gozer:warm":
+            raise warm.WarmUnavailableError("gozer is down")
+        return WarmRoute(
+            "llmbox", "custom:gpud", "glimmer-1.5",
+            "http://192.168.1.97:8080/v1", "http://192.168.1.97:8080/gpu/warm",
+        )
+
+    monkeypatch.setattr(warm, "resolve_warm_route", down)
+    monkeypatch.setattr(warm, "resolve_warm_route_with_fallback", down)
+    monkeypatch.setattr(
+        "agent.auxiliary_client._get_auxiliary_task_config",
+        lambda task: {
+            "provider": "gozer",
+            "model": "gozer:warm",
+            "fallback_chain": [{"provider": "custom:gpud", "model": "ordinary-fallback"}],
+        },
+    )
+    monkeypatch.setattr(
+        "hermes_cli.config.load_config_readonly",
+        lambda: {"fallback_providers": [{"provider": "custom:gpud", "model": "llmbox:warm"}]},
+    )
+
+    provider, model, _base_url, _api_key, _api_mode = _resolve_task_provider_model(task="compression")
+
+    assert (provider, model) == ("custom:gpud", "ordinary-fallback")
+
+
+def test_aux_down_primary_uses_task_warm_chain_without_global_chain(monkeypatch):
+    from agent.auxiliary_client import _resolve_task_provider_model
+    from hermes_cli import warm_resolution as warm
+
+    def down(identifier, **kwargs):
+        if identifier == "gozer:warm":
+            raise warm.WarmUnavailableError("gozer is down")
+        return WarmRoute(
+            "llmbox", "custom:gpud", "glimmer-1.5",
+            "http://192.168.1.97:8080/v1", "http://192.168.1.97:8080/gpu/warm",
+        )
+
+    monkeypatch.setattr(warm, "resolve_warm_route", down)
+    monkeypatch.setattr(warm, "resolve_warm_route_with_fallback", down)
+    monkeypatch.setattr(warm, "_default_runtime_resolver", lambda **kwargs: {
+        "provider": "custom",
+        "requested_provider": kwargs["requested"],
+        "base_url": kwargs["explicit_base_url"],
+        "api_key": "no-key-required",
+        "api_mode": "chat_completions",
+    })
+    monkeypatch.setattr(
+        "agent.auxiliary_client._get_auxiliary_task_config",
+        lambda task: {
+            "provider": "gozer",
+            "model": "gozer:warm",
+            "fallback_chain": [{"provider": "custom:gpud", "model": "llmbox:warm"}],
+        },
+    )
+    monkeypatch.setattr("hermes_cli.config.load_config_readonly", dict)
+    monkeypatch.setattr(
+        "agent.auxiliary_client._preserve_provider_with_base_url", lambda provider: True
+    )
+
+    provider, model, base_url, _api_key, _api_mode = _resolve_task_provider_model(task="compression")
+
+    assert provider == "custom:gpud"
+    assert model == "glimmer-1.5"
+    assert base_url == "http://192.168.1.97:8080/v1"
+
+
+def test_hindsight_config_resolves_warm_primary_and_keeps_ordinary_members():
     from hermes_cli.warm_resolution import WarmRoute, resolve_hindsight_config
 
     routes = {
@@ -516,13 +589,14 @@ def test_hindsight_config_resolves_warm_primary_and_members():
     def route_resolver(identifier, **kwargs):
         return routes.get(identifier)
 
+    ordinary = {"provider": "openrouter", "model": "gpt-5", "base_url": "https://openrouter.ai/v1"}
     resolved = resolve_hindsight_config(
         {
             "llm_model": "cachyos:warm",
             "llm_base_url": "http://old.example/v1",
             "llm_members": [
                 {"provider": "openai", "model": "llmbox:warm", "base_url": "http://old.example/v1"},
-                {"provider": "openrouter", "model": "gpt-5", "base_url": "https://openrouter.ai/v1"},
+                ordinary,
             ],
         },
         route_resolver=route_resolver,
@@ -530,6 +604,66 @@ def test_hindsight_config_resolves_warm_primary_and_members():
 
     assert resolved["llm_model"] == "qwen4-35b-a3b"
     assert resolved["llm_base_url"] == "http://192.168.1.164:8080/v1"
-    assert len(resolved["llm_members"]) == 1
+    assert len(resolved["llm_members"]) == 2
     assert resolved["llm_members"][0]["model"] == "glimmer-1.5"
     assert resolved["llm_members"][0]["base_url"] == "http://192.168.1.97:8080/v1"
+    assert resolved["llm_members"][1] == ordinary
+
+
+def test_hindsight_config_resolves_members_when_primary_is_ordinary():
+    from hermes_cli.warm_resolution import WarmRoute, resolve_hindsight_config
+
+    route = WarmRoute("llmbox", "custom:gpud", "glimmer-1.5",
+                      "http://192.168.1.97:8080/v1", "http://192.168.1.97:8080/gpu/warm")
+    ordinary = {"provider": "openrouter", "model": "gpt-5"}
+    resolved = resolve_hindsight_config(
+        {
+            "llm_model": "ordinary-primary",
+            "llm_members": [
+                {"provider": "custom:gpud", "model": "llmbox:warm"},
+                ordinary,
+            ],
+        },
+        route_resolver=lambda identifier, **kwargs: route if identifier == "llmbox:warm" else None,
+    )
+
+    assert resolved["llm_model"] == "ordinary-primary"
+    assert resolved["llm_members"][0]["model"] == "glimmer-1.5"
+    assert resolved["llm_members"][1] == ordinary
+
+
+def test_agent_init_warm_none_route_raises():
+    from hermes_cli.warm_resolution import WarmUnavailableError, resolve_warm_agent_init
+
+    with pytest.raises(WarmUnavailableError):
+        resolve_warm_agent_init(
+            {"model": "gozer:warm"},
+            route_resolver=lambda identifier, **kwargs: None,
+        )
+
+
+def test_aux_none_route_uses_explicit_fallback():
+    from hermes_cli.warm_resolution import resolve_warm_aux_route
+
+    _provider, model, _base_url, _api_key, _api_mode = resolve_warm_aux_route(
+        "gozer",
+        "gozer:warm",
+        fallback_entries=[{"provider": "openrouter", "model": "paid-model"}],
+        route_resolver=lambda identifier, **kwargs: None,
+    )
+
+    assert model == "paid-model"
+
+
+def test_hindsight_none_primary_uses_ordinary_member():
+    from hermes_cli.warm_resolution import resolve_hindsight_config
+
+    resolved = resolve_hindsight_config(
+        {
+            "llm_model": "gozer:warm",
+            "llm_members": [{"provider": "openrouter", "model": "paid-model"}],
+        },
+        route_resolver=lambda identifier, **kwargs: None,
+    )
+
+    assert resolved["llm_model"] == "paid-model"

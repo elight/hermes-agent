@@ -253,6 +253,10 @@ def resolve_warm_agent_init(
     resolve_route = route_resolver or resolve_warm_route_with_fallback
     route = resolve_route(init_kwargs.get("model"))
     if route is None:
+        if _warm_box(init_kwargs.get("model")) is not None:
+            raise WarmUnavailableError(
+                f"warm model {init_kwargs.get('model')!r} is unavailable"
+            )
         return init_kwargs
     original_box = _warm_box(init_kwargs.get("model"))
     for key in ("provider", "requested_provider"):
@@ -292,28 +296,7 @@ def resolve_warm_agent_init(
     return resolved
 
 
-def resolve_warm_aux_route(
-    provider: Optional[str],
-    model: Optional[str],
-    base_url: Optional[str] = None,
-    api_key: Optional[str] = None,
-    api_mode: Optional[str] = None,
-    *,
-    route_resolver: Optional[Callable] = None,
-    runtime_resolver: Optional[Callable] = None,
-) -> tuple[Optional[str], Optional[str], Optional[str], Optional[str], Optional[str]]:
-    """Resolve a warm auxiliary route into the existing provider/model tuple."""
-    resolved = resolve_warm_agent_init(
-        {
-            "model": model,
-            "provider": provider,
-            "base_url": base_url,
-            "api_key": api_key,
-            "api_mode": api_mode,
-        },
-        route_resolver=route_resolver,
-        runtime_resolver=runtime_resolver,
-    )
+def _aux_route_tuple(resolved: dict[str, Any]) -> tuple[Optional[str], Optional[str], Optional[str], Optional[str], Optional[str]]:
     return (
         resolved.get("requested_provider") or resolved.get("provider"),
         resolved.get("model"),
@@ -323,27 +306,166 @@ def resolve_warm_aux_route(
     )
 
 
+def _ordinary_aux_entry_tuple(entry: dict[str, Any]) -> tuple[Optional[str], Optional[str], Optional[str], Optional[str], Optional[str]]:
+    """Keep an explicitly configured ordinary fallback exactly as written."""
+    return (
+        entry.get("provider"),
+        entry.get("model"),
+        entry.get("base_url"),
+        entry.get("api_key"),
+        entry.get("api_mode"),
+    )
+
+
+def warm_aux_fallback_entries(model: Any, task_config: dict[str, Any]) -> Optional[list[dict[str, Any]]]:
+    """Collect the explicit auxiliary and global chains for one warm task route."""
+    if _warm_box(model) is None:
+        return None
+    from hermes_cli.config import load_config_readonly
+    from hermes_cli.fallback_config import get_fallback_chain
+
+    entries = [
+        *(task_config.get("fallback_chain") or []),
+        *get_fallback_chain(load_config_readonly()),
+    ]
+    return entries or None
+
+
+def resolve_warm_aux_route(
+    provider: Optional[str],
+    model: Optional[str],
+    base_url: Optional[str] = None,
+    api_key: Optional[str] = None,
+    api_mode: Optional[str] = None,
+    *,
+    route_resolver: Optional[Callable] = None,
+    runtime_resolver: Optional[Callable] = None,
+    fallback_entries: Optional[list[dict[str, Any]]] = None,
+) -> tuple[Optional[str], Optional[str], Optional[str], Optional[str], Optional[str]]:
+    """Resolve a warm auxiliary route into the existing provider/model tuple.
+
+    When an auxiliary task supplies its own fallback list, walk the primary and then those entries
+    in order.  Each warm entry is resolved only against its own box; an ordinary entry is kept
+    verbatim.  The main agent's startup resolver does not use this path and still never substitutes
+    a paid provider on its own.
+    """
+    if fallback_entries is None:
+        resolved = resolve_warm_agent_init(
+            {
+                "model": model,
+                "provider": provider,
+                "base_url": base_url,
+                "api_key": api_key,
+                "api_mode": api_mode,
+            },
+            route_resolver=route_resolver,
+            runtime_resolver=runtime_resolver,
+        )
+        return _aux_route_tuple(resolved)
+
+    entries = [
+        {
+            "provider": provider,
+            "model": model,
+            "base_url": base_url,
+            "api_key": api_key,
+            "api_mode": api_mode,
+        },
+        *fallback_entries,
+    ]
+    last_unavailable = None
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            continue
+        entry_model = entry.get("model")
+        if not isinstance(entry_model, str) or not entry_model.strip():
+            continue
+        if index and _warm_box(entry_model) is None:
+            # This fallback was explicitly written by the user.  Preserve it instead of routing it
+            # through the primary box or inventing a provider for it.
+            if not entry.get("provider"):
+                continue
+            return _ordinary_aux_entry_tuple(entry)
+        try:
+            resolved = resolve_warm_agent_init(
+                {**entry, "model": entry_model},
+                route_resolver=route_resolver or resolve_warm_route,
+                runtime_resolver=runtime_resolver,
+            )
+        except WarmUnavailableError as exc:
+            last_unavailable = exc
+            continue
+        return _aux_route_tuple(resolved)
+    if last_unavailable is not None:
+        raise last_unavailable
+    raise WarmUnavailableError(f"warm model {model!r} is unavailable and no configured fallback is ready")
+
+
 def resolve_hindsight_config(
     config: dict[str, Any],
     *,
     route_resolver: Optional[Callable] = None,
 ) -> dict[str, Any]:
-    """Materialize warm Hindsight primary and failover routes for its env loader."""
+    """Materialize warm Hindsight routes without discarding ordinary failover entries.
+
+    The Hindsight daemon owns the eventual request path; this helper is the config-materialization
+    seam for a caller that does own it.  Warm entries always resolve against their own box.  Ordinary
+    entries remain in the chain, and a warm primary may use an explicitly listed ordinary member
+    when its box is down.
+    """
     resolve = route_resolver or resolve_warm_route
-    resolve_chain = route_resolver or resolve_warm_route_with_fallback
-    members = config.get("llm_members") or []
-    primary = resolve_chain(config.get("llm_model"), fallback_entries=members)
-    if primary is None:
-        return config
+    members = [dict(member) for member in (config.get("llm_members") or []) if isinstance(member, dict)]
     resolved = dict(config)
-    resolved["llm_model"] = primary.model
-    resolved["llm_base_url"] = primary.base_url
+    primary_model = config.get("llm_model")
+    primary_route = None
+    primary_error = None
+    primary_fallback_selected = False
+
+    if _warm_box(primary_model) is not None:
+        try:
+            primary_route = resolve(primary_model)
+        except WarmUnavailableError as exc:
+            primary_error = exc
+        if primary_route is None:
+            # A resolver can report an unavailable warm seat by returning None
+            # instead of raising.  Try the explicit member chain in either case.
+            for member in members:
+                member_model = member.get("model")
+                if _warm_box(member_model) is None:
+                    resolved["llm_model"] = member_model
+                    resolved["llm_base_url"] = member.get("base_url")
+                    primary_fallback_selected = True
+                    primary_error = None
+                    break
+                try:
+                    member_route = resolve(member_model)
+                except WarmUnavailableError as exc:
+                    primary_error = exc
+                    continue
+                if member_route is None:
+                    primary_error = WarmUnavailableError(
+                        f"warm model {member_model!r} is unavailable"
+                    )
+                    continue
+                primary_route = member_route
+                break
+            if primary_route is None and not primary_fallback_selected:
+                if primary_error is not None:
+                    raise primary_error
+                raise WarmUnavailableError(f"warm model {primary_model!r} is unavailable")
+
+    if primary_route is not None:
+        resolved["llm_model"] = primary_route.model
+        resolved["llm_base_url"] = primary_route.base_url
+
     resolved_members = []
     for member in members:
-        if not isinstance(member, dict):
+        member_model = member.get("model")
+        if _warm_box(member_model) is None:
+            resolved_members.append(member)
             continue
         try:
-            route = resolve(member.get("model"))
+            route = resolve(member_model)
         except WarmUnavailableError:
             continue
         if route is None:
