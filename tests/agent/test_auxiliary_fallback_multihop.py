@@ -148,9 +148,21 @@ def test_provider_only_fallback_entry_uses_default_model(monkeypatch):
         return client, "default-model"
 
     monkeypatch.setattr(ac, "resolve_provider_client", resolve)
+    monkeypatch.setattr(ac, "_get_aux_model_for_provider", lambda provider: "default-model")
 
     resolved_client, model = ac._resolve_fallback_entry({"provider": "openrouter"})
 
     assert resolved_client is client
     assert model == "default-model"
-    assert seen["model"] is None
+    assert seen["model"] == "default-model"
+
+
+def test_provider_only_fallback_entry_without_default_is_skipped(monkeypatch):
+    monkeypatch.setattr(ac, "_get_aux_model_for_provider", lambda provider: "")
+
+    def unexpected_resolve(*args, **kwargs):
+        raise AssertionError("a provider without an auxiliary default must not borrow the main model")
+
+    monkeypatch.setattr(ac, "resolve_provider_client", unexpected_resolve)
+
+    assert ac._resolve_fallback_entry({"provider": "openrouter"}) == (None, None)

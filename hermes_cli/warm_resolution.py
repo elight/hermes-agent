@@ -319,8 +319,13 @@ def _ordinary_aux_entry_tuple(entry: dict[str, Any]) -> tuple[Optional[str], Opt
     )
 
 
-def warm_aux_fallback_entries(model: Any, task_config: dict[str, Any]) -> Optional[list[dict[str, Any]]]:
-    """Collect the explicit auxiliary and global chains for one warm task route."""
+def warm_aux_fallback_entries(
+    model: Any,
+    task_config: dict[str, Any],
+    *,
+    default_model_resolver: Optional[Callable] = None,
+) -> Optional[list[dict[str, Any]]]:
+    """Collect auxiliary chains, optionally filling only registered provider defaults."""
     if _warm_box(model) is None:
         return None
     from hermes_cli.config import load_config_readonly
@@ -330,6 +335,17 @@ def warm_aux_fallback_entries(model: Any, task_config: dict[str, Any]) -> Option
         *(task_config.get("fallback_chain") or []),
         *get_fallback_chain(load_config_readonly()),
     ]
+    if default_model_resolver is not None:
+        normalized = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            if not str(entry.get("model") or "").strip() and entry.get("provider"):
+                default = default_model_resolver(str(entry["provider"]).strip())
+                if default:
+                    entry = {**entry, "model": default}
+            normalized.append(entry)
+        entries = normalized
     return entries or None
 
 
@@ -380,12 +396,6 @@ def resolve_warm_aux_route(
         if not isinstance(entry, dict):
             continue
         entry_model = entry.get("model")
-        if index and (not isinstance(entry_model, str) or not entry_model.strip()):
-            # Auxiliary fallback entries may name only a provider; the provider
-            # router then chooses its default auxiliary model.
-            if not entry.get("provider"):
-                continue
-            return _ordinary_aux_entry_tuple(entry)
         if not isinstance(entry_model, str) or not entry_model.strip():
             continue
         if index and _warm_box(entry_model) is None:

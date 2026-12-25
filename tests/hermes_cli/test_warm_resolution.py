@@ -669,21 +669,45 @@ def test_hindsight_none_primary_uses_ordinary_member():
     assert resolved["llm_model"] == "paid-model"
 
 
-def test_aux_provider_only_fallback_uses_default_model():
+def test_aux_provider_only_fallback_uses_registered_default(monkeypatch):
+    from hermes_cli.warm_resolution import (
+        WarmUnavailableError, resolve_warm_aux_route, warm_aux_fallback_entries,
+    )
+
+    monkeypatch.setattr("hermes_cli.config.load_config_readonly", dict)
+
+    def down(identifier, **kwargs):
+        raise WarmUnavailableError("gozer is down")
+
+    entries = warm_aux_fallback_entries(
+        "gozer:warm",
+        {"fallback_chain": [{"provider": "openrouter"}]},
+        default_model_resolver=lambda provider: "default-model",
+    )
+    provider, model, _base_url, _api_key, _api_mode = resolve_warm_aux_route(
+        "gozer",
+        "gozer:warm",
+        fallback_entries=entries,
+        route_resolver=down,
+    )
+
+    assert provider == "openrouter"
+    assert model == "default-model"
+
+
+def test_aux_provider_only_fallback_without_default_is_skipped():
     from hermes_cli.warm_resolution import WarmUnavailableError, resolve_warm_aux_route
 
     def down(identifier, **kwargs):
         raise WarmUnavailableError("gozer is down")
 
-    provider, model, _base_url, _api_key, _api_mode = resolve_warm_aux_route(
-        "gozer",
-        "gozer:warm",
-        fallback_entries=[{"provider": "openrouter"}],
-        route_resolver=down,
-    )
-
-    assert provider == "openrouter"
-    assert model is None
+    with pytest.raises(WarmUnavailableError):
+        resolve_warm_aux_route(
+            "gozer",
+            "gozer:warm",
+            fallback_entries=[{"provider": "openrouter"}],
+            route_resolver=down,
+        )
 
 
 def test_aux_ordinary_fallback_uses_env_key(monkeypatch):
