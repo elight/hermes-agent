@@ -101,3 +101,68 @@ def test_resolve_route_entry_client_keeps_ordinary_model(monkeypatch):
     )
 
     assert route.model == "some-model"
+
+
+def test_warm_entry_preserves_explicit_api_mode(monkeypatch):
+    import agent.auxiliary_client as aux
+    import hermes_cli.warm_resolution as warm
+
+    monkeypatch.setattr(
+        warm, "resolve_warm_aux_route",
+        lambda *args, **kwargs: (
+            "custom:gozer", "mistral-5-nano", "http://192.168.1.97:8080/v1",
+            "no-key-required", "codex_responses",
+        ),
+    )
+    seen = {}
+
+    def fake_resolve_provider_client(provider, model=None, **kwargs):
+        seen.update(kwargs)
+        return _fake_client(), model
+
+    monkeypatch.setattr(aux, "resolve_provider_client", fake_resolve_provider_client)
+
+    from agent.route_binding import resolve_route_entry_client
+
+    route = resolve_route_entry_client(
+        {"provider": "custom:gozer", "model": "gozer:warm", "api_mode": "chat_completions"},
+        "custom:gozer",
+        "gozer:warm",
+    )
+
+    assert route.api_mode == "chat_completions"
+    assert seen["api_mode"] == "chat_completions"
+
+
+def test_warm_entry_preserves_original_url_api_mode_hint(monkeypatch):
+    import agent.auxiliary_client as aux
+    import hermes_cli.warm_resolution as warm
+
+    monkeypatch.setattr(
+        warm, "resolve_warm_aux_route",
+        lambda *args, **kwargs: (
+            "custom:gozer", "mistral-5-nano", "https://api.minimax.io/v1",
+            "no-key-required", "chat_completions",
+        ),
+    )
+    seen = {}
+
+    def fake_resolve_provider_client(provider, model=None, **kwargs):
+        seen.update(kwargs)
+        return _fake_client(), model
+
+    monkeypatch.setattr(aux, "resolve_provider_client", fake_resolve_provider_client)
+
+    from agent.route_binding import resolve_route_entry_client
+
+    route = resolve_route_entry_client(
+        {
+            "provider": "custom:gozer", "model": "gozer:warm",
+            "base_url": "https://api.minimax.io/anthropic",
+        },
+        "custom:gozer",
+        "gozer:warm",
+    )
+
+    assert route.api_mode == "anthropic_messages"
+    assert seen["api_mode"] == "anthropic_messages"
