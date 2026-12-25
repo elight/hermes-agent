@@ -22,6 +22,28 @@ def test_native_read_uses_the_agents_selected_model_override():
     assert result["value"] == "xhigh"
 
 
+def test_native_policy_none_uses_the_agents_selected_model_override():
+    cfg = {
+        "model": {"default": "other/different"},
+        "agent": {
+            "reasoning_effort": "medium",
+            "reasoning_overrides": {"selected/model": "xhigh"},
+        },
+    }
+    agent = SimpleNamespace(model="selected/model", reasoning_config=None)
+    policy = SimpleNamespace(current_reasoning_config=lambda runner, route: None)
+    connection = SimpleNamespace(
+        authority=SimpleNamespace(
+            runner=object(), sessions={"s1": SimpleNamespace(route="selected/route")}
+        )
+    )
+    ref = SimpleNamespace(session_id="s1")
+
+    result = session_config._reasoning(agent, policy, cfg, connection, ref)
+
+    assert result["value"] == "xhigh"
+
+
 def test_native_read_uses_default_for_unset_effort():
     agent = SimpleNamespace(model="other/model", reasoning_config=None)
 

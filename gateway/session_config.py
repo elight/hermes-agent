@@ -204,7 +204,7 @@ def _reasoning(agent, policy, cfg, connection=None, ref=None):
         # The next turn's level: a typed session /reasoning, else the frozen (or followed) one.
         runner = connection.authority.runner
         value = policy.current_reasoning_config(runner, connection.authority.sessions[ref.session_id].route)
-    elif not isinstance(value, dict):
+    if not isinstance(value, dict):
         model = getattr(agent, 'model', '') or ''
         value = resolve_reasoning_config(cfg, model)
     if value is None:
