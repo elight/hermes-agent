@@ -3176,10 +3176,10 @@ async def _dispose_unused_adapter(adapter: BasePlatformAdapter | None) -> None:
 
 
 # Max seconds between platform reconnect retries (primary watcher and secondary profiles share it).
-_RECONNECT_BACKOFF_CAP = 300
+_RECONNECT_BACKOFF_CAP = 1800
 
 def _reconnect_backoff(attempt: int) -> int:
-    """Exponential reconnect backoff: 30s, 60s, 120s, ... capped at 5 min."""
+    """Exponential reconnect backoff: 30s, 60s, 120s, ... doubling until ``_RECONNECT_BACKOFF_CAP``."""
     return min(30 * (2 ** (attempt - 1)), _RECONNECT_BACKOFF_CAP)
 
 
