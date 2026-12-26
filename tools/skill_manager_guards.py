@@ -278,6 +278,10 @@ def _background_review_shared_skills_guard(
         return None
     from tools import skill_manager_tool as _smt
     if action == "create":
+        # Let the normal create handler return its validation error for a
+        # non-string or otherwise invalid category instead of resolving a path first.
+        if _smt._validate_category(category):
+            return None
         skill_dir = _smt._resolve_skill_dir(name, category)
     else:
         existing = _smt._find_skill(name)

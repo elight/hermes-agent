@@ -119,6 +119,19 @@ def test_background_review_batch_cannot_patch_shared_file(tmp_path, monkeypatch)
         assert "OLD_MARKER" in skill_md.read_text(encoding="utf-8")
 
 
+def test_numeric_create_category_returns_validation_error(tmp_path, monkeypatch):
+    with _shared_layout(tmp_path, monkeypatch):
+        with _background_review():
+            result = json.loads(skill_manage(
+                action="create",
+                name="new-shared-skill",
+                content=VALID_SKILL.replace("shared-skill", "new-shared-skill"),
+                category=123,  # type: ignore[arg-type] — intentionally invalid runtime input
+            ))
+        assert result["success"] is False
+        assert result["error"] == "Category must be a string."
+
+
 def test_foreground_patch_of_shared_skill_remains_allowed(tmp_path, monkeypatch):
     with _shared_layout(tmp_path, monkeypatch) as (_, shared):
         _, skill_md = _write_shared_skill(shared)
