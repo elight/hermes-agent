@@ -253,11 +253,67 @@ def _locked_guard(name: str, action: str) -> Optional[dict[str, Any]]:
         return _refusal(f"Refusing {action}: {skill_refusal(locked)}", _locked=True)
     return None
 
-def _background_review_preflight(action: str, name: str) -> Optional[dict[str, Any]]:
+def _shared_skills_root() -> Path:
+    from hermes_constants import get_default_hermes_root
+    return (get_default_hermes_root() / "shared-skills").resolve()
+
+
+def _path_within(path: Path, root: Path) -> bool:
+    try:
+        return path.resolve().is_relative_to(root)
+    except OSError:
+        return path.absolute().is_relative_to(root.absolute())
+
+
+def _background_review_shared_skills_guard(
+    action: str, name: str, category: Optional[str]
+) -> Optional[dict[str, Any]]:
+    """Keep autonomous curators out of the fleet-wide shared-skills tree.
+
+    Other external skill directories keep their existing behavior. The shared
+    fleet tree is different: it is deployed through elight/hermes-reconciler,
+    so an autonomous write must become a reviewed repo change instead.
+    """
+    if not _is_background_review():
+        return None
+    from tools import skill_manager_tool as _smt
+    if action == "create":
+        skill_dir = _smt._resolve_skill_dir(name, category)
+    else:
+        existing = _smt._find_skill(name)
+        if not existing:
+            return None
+        skill_dir = existing["path"]
+    try:
+        root = _shared_skills_root()
+        inside = _path_within(skill_dir, root)
+    except (OSError, RuntimeError) as exc:
+        return _refusal(
+            f"Refusing background curator {action} for skill '{name}': "
+            f"the shared-skills root could not be verified ({exc}).",
+            _shared_skills_write_blocked=True,
+        )
+    if not inside:
+        return None
+    return _refusal(
+        f"Refusing background curator {action} for skill '{name}': "
+        f"the target is under the shared fleet skills directory '{root}'. "
+        "Autonomous curators cannot write there. Propose the change in "
+        "elight/hermes-reconciler through a branch and pull request for review instead.",
+        _shared_skills_write_blocked=True,
+    )
+
+
+def _background_review_preflight(
+    action: str, name: str, category: Optional[str] = None
+) -> Optional[dict[str, Any]]:
     """Guards that run on the bare action/name before any handler, for the single-op AND the
-    batch path: the content lock (every mutating action) and the ownership delete guard."""
+    batch path: the content lock (every mutating action), shared-fleet write refusal, and the
+    ownership delete guard."""
     if (locked := _locked_guard(name, action)) is not None:
         return locked
+    if (shared := _background_review_shared_skills_guard(action, name, category)) is not None:
+        return shared
     if action != "delete":
         return None
     from tools import skill_manager_tool as _smt
