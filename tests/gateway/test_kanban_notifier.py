@@ -1,7 +1,9 @@
 import asyncio
+import logging
 
 
 from gateway.config import Platform
+from gateway.kanban_watchers_notifier import _Collector
 from gateway.kanban_watchers_common import (
     _acquire_singleton_lock,
     _release_singleton_lock,
@@ -806,3 +808,23 @@ def test_review_requested_does_not_wake_a_notify_only_subscription(
     assert adapter.handled == [], (
         "notify-only subscriptions must not be woken by a review handoff"
     )
+
+
+def test_tui_subscription_is_skipped_without_adapter_log(caplog):
+    runner = _make_runner(RecordingAdapter())
+    collector = _Collector(
+        runner,
+        kb=None,
+        notifier_profile="default",
+        gc_due=False,
+        gc_retention_days=30,
+    )
+    sub = {"task_id": "t_tui", "platform": "tui", "chat_id": "session-1"}
+
+    with caplog.at_level(logging.DEBUG):
+        assert collector._claim_for_sub(None, "default", sub) is None
+
+    assert not [
+        record for record in caplog.records
+        if "adapter not connected" in record.getMessage()
+    ]
