@@ -363,9 +363,58 @@ export interface UnspokenTurnSpeech {
  * agent even though no bubble renders. A slice with no user row (mid-turn
  * interims only) still collects those assistants.
  */
+const SEALED_BOUNDARY_RE = /[.!?…。！？؟]["'”’)\]]*(?=\s|$)|\n{2,}(?=\S)/g
+
+function runningAnswerText(text: string): string {
+  let boundaries = 0
+
+  for (const _match of text.matchAll(SEALED_BOUNDARY_RE)) {
+    boundaries += 1
+  }
+
+  // Two sealed sentences distinguish an answer from a short working note.
+  // Return the growing text so the existing cutter can hold its partial tail.
+  return boundaries >= 2 ? text : ''
+}
+
+function hasOpenTool(message: ChatMessage): boolean {
+  return message.parts.some(
+    part => part.type === 'tool-call' && part.result === undefined && part.completedAt === undefined
+  )
+}
+
+const SPEECH_SENTENCE_END_RE = /[.!?…。！？؟]["'”’)\]]*$/
+
+function speechPartsText(parts: ChatMessagePart[]): string {
+  const texts = parts
+    .filter((part): part is Extract<ChatMessagePart, { type: 'text' }> => part.type === 'text')
+    .map(part => part.text)
+    .filter(Boolean)
+
+  return texts.reduce((acc, text) => {
+    if (!acc || /\s$/.test(acc) || /^\s/.test(text)) {
+      return acc + text
+    }
+
+    if (SPEECH_SENTENCE_END_RE.test(acc) || /^\s*\n{2,}\s*/.test(text)) {
+      return `${acc}\n\n${text}`
+    }
+
+    return `${acc} ${text}`
+  }, '')
+}
+
+function answerTextAfterTool(message: ChatMessage): string {
+  const toolAt = message.parts.findLastIndex(part => part.type === 'tool-call')
+  const parts = toolAt >= 0 ? message.parts.slice(toolAt + 1) : message.parts
+
+  return speechPartsText(parts).trim()
+}
+
 export function collectUnspokenTurnSpeech(
   messages: ChatMessage[],
-  lastSpokenId: string | null
+  lastSpokenId: string | null,
+  { answerOnly = false, turnRunning = false }: { answerOnly?: boolean; turnRunning?: boolean } = {}
 ): UnspokenTurnSpeech | null {
   let spokenIndex = lastSpokenId ? messages.findLastIndex(m => m.id === lastSpokenId) : -1
 
@@ -393,8 +442,24 @@ export function collectUnspokenTurnSpeech(
       continue
     }
 
-    id ??= message.id
-    parts.push(text)
+    let selected = text
+
+    if (answerOnly) {
+      const answer = answerTextAfterTool(message)
+
+      if (turnRunning) {
+        selected = hasOpenTool(message) ? '' : runningAnswerText(answer)
+      } else {
+        // A completed turn with no text after its last tool still gets its
+        // original answer rather than being left silent.
+        selected = answer || text
+      }
+    }
+
+    if (selected) {
+      id ??= message.id
+      parts.push(selected)
+    }
   }
 
   if (!id) {
