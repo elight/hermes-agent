@@ -469,6 +469,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     ``_child --run-id ID [--home PATH]`` is the internal detached installer spawned by ``ensure``.
     """
     from hermes_cli import default_plugins as _dp
+    from hermes_constants import ProfilesRootContainerError
 
     args_list = list(sys.argv[1:] if argv is None else argv)
     if not args_list:
@@ -515,6 +516,12 @@ def main(argv: Optional[list[str]] = None) -> int:
                     file=sys.stderr,
                 )
             return code
+        except ProfilesRootContainerError as exc:
+            # Poisoned HERMES_HOME=<root>/profiles (t_f8003eef): the resolver
+            # refuses to scope dependency state inside the container. One
+            # refusal, one repair — never a trace-back, and never an install.
+            print(f"\u26a0 {exc}", file=sys.stderr)
+            return ENSURE_EXIT_SKIPPED
         finally:
             sys.stdout = real_stdout
     return 0

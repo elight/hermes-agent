@@ -1370,6 +1370,38 @@ Sessions that are mid-turn, the `protect_recent` most recently used ones, and an
 Agent cache pressure: anon RSS 6802MB over budget 6656MB — evicting 5 LRU session(s): ...
 ```
 
+## Gateway Memory Guard
+
+The agent cache pass can only shed the gateway's own memory. When something *else* inside `hermes-gateway.service`'s cgroup runs away — a sweep launched from an outer shell, a stray tool process that never went through the process registry — the whole unit climbs toward its `MemoryHigh`/`MemoryMax` and the gateway is throttled or OOM-killed along with it. The memory guard is the backstop for that case: a separate unit that watches the gateway's cgroup as a whole, names the process doing the growing, and steps in when the pressure is sustained.
+
+It runs **outside** the cgroup it rescues: a transient systemd user service (`hermes-memory-guard.service`) spawned at gateway start with its own `MemoryLow` floor, `CPUWeight`, a small `MemoryMax` of its own, and `MemorySwapMax=0` (a swapped-out protector could not act — the Dec 6 incident proved it). A service rather than a scope so `Restart=always` brings the guard back without waiting for the next gateway boot. A thread inside the gateway could not do this job — it shares the throttled cgroup and dies with the gateway, which is exactly the failure the guard exists to catch.
+
+```yaml
+gateway:
+  memory_guard:
+    enabled: true            # master switch (checked at gateway start)
+    interval_secs: 10        # sample cadence
+    sustain_secs: 300        # how long pressure must persist before acting
+    cooloff_secs: 600        # quiet period after a containment action
+    high_ratio: 1.0          # breach point, as a fraction of memory.high
+    grow_margin_mb: 256      # a PID must grow at least this much to be an offender
+    kill_enabled: true       # allow SIGKILL of unscoped runaway processes
+    page_enabled: true       # allow the host-wide PAGE rung (log-only today)
+    psi_full_avg60_page: 50  # host memory PSI full avg60 (%) counted as thrash
+    scope_memory_low_mb: 256 # the guard unit's own MemoryLow floor
+    cpu_weight: 200          # the guard unit's own CPUWeight
+```
+
+Each sample reads `memory.current` against `memory.high`/`memory.max`, the `memory.events` `high` counter (how often the kernel has already throttled the unit), and PSI `some`/`full` pressure stalls — both for the unit and for the host. Sustained means what it says: the breach must persist for `sustain_secs` (default five minutes) of continuous readings before anything happens, so a burst that clears on its own never trips the guard.
+
+The ladder is deliberately boring. Every rung logs under the `HERMES-MEMORY-GUARD` marker in the gateway journal — that string plus the log severity is what the fleet alerts on:
+
+- **Sustained breach of `memory.high`** → `HERMES-MEMORY-GUARD WARN:` at warning level, naming the top growth offenders — every PID in the unit's `cgroup.procs` minus the gateway itself, ranked by how much RSS they gained since the breach window opened.
+- **Growth continues past the warn rung** → `HERMES-MEMORY-GUARD KILL:` at warning level, SIGKILL to the largest offender, then a `cooloff_secs` silence. The killable set is exactly the processes sharing the gateway's cgroup that are not the gateway and not one of its direct children (the ticker, housekeeping, and anything else the gateway forked itself). Background jobs spawned through the process registry live in their own scoped units (see `terminal.local_memory_max_mb`) and are already handled there. If no unprotected process is growing — the leak belongs to the gateway or its children — the guard only warns; it never kills the gateway.
+- **Host-wide memory pressure stalls (`full` avg60) sustained over `psi_full_avg60_page`** → `HERMES-MEMORY-GUARD PAGE:` at error level, once per thrash episode. This rung is evaluated on every tick independently of the unit-level ladder: it fires whether or not the gateway's own cgroup is under pressure, and it can accompany a WARN or KILL rather than being swallowed by one. Someone else's box-wide problem the unit-level guard cannot contain.
+
+The guard spawns itself only when it can do its job: a systemd user manager, a real `memory.high`/`memory.max` on the gateway's cgroup, and the gateway under supervised launch. A laptop, a plain container, or an uncapped unit leaves no guard running at all. If you want it off regardless: `enabled: false`.
+
 ## Context Engine
 
 The context engine controls how conversations are managed when approaching the model's token limit. The built-in `compressor` engine uses lossy summarization (see [Context Compression](../developer-guide/context-compression-and-caching.md)). Plugin engines can replace it with alternative strategies.
@@ -3470,6 +3502,7 @@ dashboard:
     min_secret_chars: 43      # entropy bar (url-safe-b64 chars; 43 ≈ 256 bits)
   ws_ping_interval: 20.0      # Non-loopback WebSocket keepalive ping interval (seconds)
   ws_ping_timeout: 20.0       # Non-loopback WebSocket keepalive pong timeout (seconds)
+  tcp_user_timeout_s: 45.0    # Kernel aborts a leg whose data stays unacked this long (seconds; 0 disables; Linux only)
   ws_orphan_reap_grace_s: 20.0 # Grace before a WS-detached session is reaped (seconds)
   ssh_isolated_idle_grace_s: 900.0 # Desktop-over-SSH backend exits after this long with no client and no running turn
   ws_orphan_activity_stale_s: 600.0 # Activity idle bound before a detached RUNNING turn is interrupted (seconds)
@@ -3482,6 +3515,7 @@ dashboard:
 - `trusted_proxies` — IP addresses or bounded CIDR networks allowed to supply `X-Forwarded-Proto` and `X-Forwarded-For`. Loopback remains trusted automatically. Configure this when the TLS reverse proxy connects from another container or host. Prefer the proxy's exact IP; use a small dedicated network only when its address is dynamic. Wildcards and `/0` networks are rejected. The gateway's [Webapp](#webapp) listener reads the same list.
 - `oauth` / `basic_auth` / `drain_auth` — auth provider config read by the bundled dashboard-auth plugins. The drain secret itself is **not** set here; it's provisioned via the `HERMES_DASHBOARD_DRAIN_SECRET` env var. See [Web Dashboard](./features/web-dashboard.md) for full auth setup.
 - `ws_ping_interval` / `ws_ping_timeout` — WebSocket keepalive tuning for non-loopback binds (loopback connections never ping). Raise these on high-latency links (Tailscale, distant SSH tunnels) where the 20 s defaults can manufacture spurious 1006 disconnects.
+- `tcp_user_timeout_s` (default `45`) — the kernel-side reaper for half-open connections. Every socket the dashboard or gateway-session listener accepts is armed with Linux `TCP_USER_TIMEOUT`: if data the server sent stays unacknowledged for this many seconds, the kernel aborts the leg instead of retransmitting into the void. That is what a vanished peer looks like — a sleeping MacBook's dark wake, a dropped Tailscale peer, a torn-down tunnel — and without it the leg stayed open for minutes, buffered the whole boot response, and kept the resumed session's poller thread pinned (measured: one leg flushed 306 KB to a client that had already given up, 5.5 minutes after it went silent). Protocol-independent: it covers clients that speak no ping at all, and works alongside `ws_ping_*`. Set `0` to disable. Linux only; other platforms ignore the key and keep relying on the WebSocket ping.
 - `ssh_isolated_idle_grace_s` (default `900`) — a Desktop-owned `hermes serve --isolated` backend reached over SSH is detached from the SSH session on purpose, so a laptop that sleeps mid-connection cannot tear it down; each dark-wake reconnect used to leave another backend holding `state.db`. The backend now retires itself once no client WebSocket has been connected for this long and no agent turn is running (a turn keeps it alive; an unreadable turn state keeps it alive too). Set high if you rely on a detached backend finishing long work after the laptop sleeps. Such backends also send a slow WebSocket ping (60 s, 10 min timeout) so a half-open tunnel is noticed. Independently of this grace, a backend retires (between turns) once the Desktop's ownership lock on the remote host names a newer spawn of the same connection, so a reconnect storm cannot stack detached backends; this covers POSIX and native Windows SSH hosts.
 - `ws_orphan_reap_grace_s` — how long a WS-detached session waits before the orphan reaper collects it. Raise alongside the keepalive values if clients reconnect slowly. Periodic session maintenance also completes cleanup for closed sockets and re-arms a missing orphan timer, so a detached chat cannot keep its ownership lease solely because its initial cleanup or timer was lost. Reconnecting cancels that timer; active delegated work and healthy running turns remain protected by the normal orphan-reaper checks. (`HERMES_TUI_WS_ORPHAN_REAP_GRACE_S` remains as an internal override.)
 - `ws_orphan_activity_stale_s` (default `600`) — how long a detached **running** turn's activity clock (the same clock the `agent.turn_liveness` watchdog samples: API waits, stream tokens, tool heartbeats) must be idle before the orphan reaper interrupts it. A client-absent turn that is still actively producing keeps running to completion detached — closing the laptop, backgrounding the mobile app, or a desktop update no longer cancels healthy long turns; only a genuinely wedged turn is interrupted. Set `0` to interrupt at the grace window regardless of activity (old behavior).

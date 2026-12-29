@@ -18,6 +18,7 @@ import pytest
 
 import pm
 from pm.package import Runner
+from tests.fixtures.tool_gates import require_tool
 
 
 def use_host_node_as_pm_node(monkeypatch):
@@ -94,8 +95,9 @@ def test_installed_pnpm_does_not_authorize_missing_workspace_dependencies(source
 
 @pytest.fixture
 def source_checkout(tmp_path, monkeypatch):
-    node, pnpm = shutil.which("node"), shutil.which("pnpm")
-    assert node and pnpm, "source-build integration requires node and pnpm"
+    why = "these tests drive the real scripts/build/node-deps.mjs"
+    node = require_tool("node", why)
+    pnpm = require_tool("pnpm", why)
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))

@@ -3,7 +3,7 @@ import errno
 import os
 import shutil
 import stat
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -89,6 +89,38 @@ def publish_private_tree(staging_dir: Path, final_dir: Path) -> None:
     fsync_directory(root.parent)
 
 
+def _publish_file(source: Path, destination: Path) -> None:
+    """Rename *source* onto *destination*; across a filesystem boundary — EXDEV, what an NFS
+    mount transition answers — copy through a private temp name inside the destination's own
+    directory instead, fsync file and directory before the in-directory rename, and unlink
+    the source after. Either way the destination appears complete or not at all, and an
+    owner-only file never passes through a group-readable temp name.
+    """
+    try:
+        os.replace(source, destination)
+        return
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+    temp = destination.with_name(f".{destination.name}.xfer")
+    try:
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as sink, source.open("rb") as stream:
+            shutil.copyfileobj(stream, sink)
+            sink.flush()
+            os.fsync(sink.fileno())
+        _fsync_staged_dir(destination.parent)
+        os.replace(temp, destination)
+    except BaseException:
+        with suppress(OSError):
+            os.unlink(temp)
+        raise
+    try:
+        os.unlink(source)
+    except OSError:
+        pass  # the published copy is durable; the stale partial is reclaimed by the next run
+
+
 @contextmanager
 def _atomic_output_path(final_path: Path, publish_path: Optional[Callable[[], Optional[Path]]] = None):
     """Yield a hidden sibling path and publish it only after a clean close.
@@ -112,6 +144,7 @@ def _atomic_output_path(final_path: Path, publish_path: Optional[Callable[[], Op
         destination = publish_path() if publish_path else final_path
         if destination is not None:
             _fsync_file(partial_path)
-            os.replace(partial_path, destination)
+            _fsync_staged_dir(destination.parent)  # durable directory entries before publication
+            _publish_file(partial_path, destination)
             fsync_directory(destination.parent)
             fsync_directory(destination.parent.parent)  # the first backup may also create the directory

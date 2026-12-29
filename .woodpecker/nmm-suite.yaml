@@ -1,0 +1,90 @@
+# house: t_08d4ac5f — full suite on every nmm commit: upstream merges prove themselves before main
+# Full test suite on nmm (card t_08d4ac5f requirement 4).
+#
+# `.woodpecker/gate.yaml` is the fast lane: `scripts/check` in ~165 s, and it is
+# what every PR and every `main` push waits on. That is deliberately *not* the
+# full suite — making PRs wait 40+ minutes for a lint-sized change would train
+# everyone to ignore CI. The full suite belongs on the one branch whose whole
+# job is to absorb upstream damage: `nmm`, where Nous commits meet
+# our 110, and where a breakage is cheap to fix because nothing deploys from it.
+#
+# There is no webhook on this server (ADR-222): a poller on llmbox watches every
+# branch head and asks Woodpecker to build, so builds arrive as `manual` events.
+# The poller triggers the *branch*, not a SHA, so a build means "the head at the
+# moment it started" — for this branch that is exactly what `check-ci` in
+# `scripts/fork_sync_merge.py` reads back through the commit-status API.
+#
+# Placement: `role: slow`. The server runs two labelled agents (verified
+# 2026-12-05 through `/api/agents`); pinning this pipeline to `slow` is what
+# stops a long suite from occupying the single `fast` slot that every PR in the
+# fleet is queued behind.
+
+when:
+  event: [push, manual]
+  branch: nmm
+
+labels:
+  role: slow
+
+# Same clone contract as gate.yaml, and for the same reason: the built-in clone
+# is `--depth=1 --filter=tree:0`, and both the diff-based checks below and
+# `git merge-base` need real history. `partial: false` alone still honours the
+# passed depth; `depth: 0` alone gets overridden back to 1 by partial clone
+# (plugin-git 2.11.0). Both lines must stay explicit.
+clone:
+  git:
+    image: woodpeckerci/plugin-git:2.11.0
+    settings:
+      depth: 0
+      partial: false
+
+steps:
+  - name: deps
+    image: python:3.14-bookworm
+    commands:
+      - apt-get update -qq
+      - apt-get install -y -qq --no-install-recommends ripgrep ca-certificates
+      - pip install -q uv==0.13.5
+      # uv and the interpreter pin are copied from gate.yaml on purpose: the two
+      # files must resolve the identical lockfile with the identical tools, or
+      # "green on the fast lane, red on the suite" stops meaning anything.
+      # only-system turns the dangling-venv-symlink trap (each step is a fresh
+      # container sharing only the workspace) into an immediate error.
+      - UV_PYTHON_PREFERENCE=only-system uv sync --frozen --group dev --group test
+
+  - name: check
+    image: python:3.14-bookworm
+    commands:
+      - apt-get update -qq
+      - apt-get install -y -qq --no-install-recommends ripgrep ca-certificates nodejs npm
+      # The merge branch needs the diff guards too, not just the tests: upstream
+      # can pass its own tests and still break our ratchet (file sizes, import
+      # cycles, prompt-surface snapshots). A merge is exactly when that happens.
+      # On this branch the base is fork main's tip, so the diff is what the
+      # merge actually brought in.
+      - git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+      - 'base="$(git merge-base HEAD origin/main || true)"; if [ -z "$base" ]; then echo "FATAL: no merge-base with origin/main, so a diff-based check would judge nothing." >&2; exit 1; fi; echo "judging the diff against base $base"'
+      - .venv/bin/python scripts/check --base "$base"
+
+  - name: suite
+    image: python:3.14-bookworm
+    commands:
+      - apt-get update -qq
+      # ripgrep is imported by tests; the rest are what scripts/run_tests.sh and
+      # the suite expect from a developer box (node for the TS-side tests,
+      # ca-certificates because a suite that cannot reach TLS fails for the
+      # wrong reason).
+      - apt-get install -y -qq --no-install-recommends ripgrep ca-certificates nodejs npm git
+      # scripts/run_tests.sh is the only supported entry point (tests/AGENTS.md):
+      # it enforces CI parity — credential vars unset, TZ=UTC, LANG=C.UTF-8,
+      # HERMES_HOME pointed at a temp dir, one subprocess per test file. Bare
+      # pytest here would be a different, more flattering test run.
+      #
+      # HERMES_PYTHON is honored when the tree is not activated (`source
+      # ./activate` needs uv and network and would re-resolve the lock, which
+      # --frozen above exists to forbid): the runner takes that interpreter as
+      # long as it can import pytest, which the dev+test groups above installed.
+      #
+      # Workers are capped so the suite cannot oversubscribe the host it shares
+      # with the fast lane; the default is os.cpu_count() of that host.
+      - HERMES_PYTHON=$PWD/.venv/bin/python HERMES_TEST_WORKERS=8 scripts/run_tests.sh

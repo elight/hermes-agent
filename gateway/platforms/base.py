@@ -1560,6 +1560,7 @@ class ExecApprovalPrompt:
     smart_denied: bool
     metadata: Optional[dict[str, Any]] = None
     request_id: Optional[str] = None  # the ``tools.approval`` request this card answers (and only that one)
+    attention: tuple = ()  # line-1 mention ids (e.g. Matrix MXIDs) resolved by the turn runner, never agent text
 
     @property
     def choices(self) -> list[str]:
@@ -1800,10 +1801,9 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
     # adapters (API server). Propagated to ``HERMES_SESSION_ASYNC_DELIVERY`` so tools never promise
     # a delivery they can't keep.
     supports_async_delivery: bool = True
-    # ``send()`` chunks natively via ``truncate_message()`` -> the router skips its truncation.
-    splits_long_messages: bool = False
-    # Prefix users can always TYPE for Hermes commands ("!" where the client eats a leading "/").
-    typed_command_prefix: str = "/"
+    splits_long_messages: bool = False  # ``send()`` chunks natively via ``truncate_message()`` -> the router skips its truncation
+    typed_command_prefix: str = "/"  # Prefix users can always TYPE for Hermes commands ("!" where the client eats a leading "/")
+    approval_attention_mentions: bool = False  # True where a mention IS a notification (Matrix MSC3952): runner resolves line-1 attention ids (audit 2026-11-28)
     # ``in_channel`` continuable-cron surface: job delivered FLAT, plain replies continue it via
     # the whole-channel bucket ``(platform, chat_id, None)``; needs a flat-reply outbound gate too
     # (Slack ``reply_in_thread: false``). False fails SAFE -> ``thread``.
@@ -2743,7 +2743,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
     async def send_exec_approval(
         self, chat_id: str, command: str, session_key: str, description: Optional[str] = None,
         metadata: Optional[dict[str, Any]] = None, allow_permanent: bool = True, allow_session: bool = True,
-        smart_denied: bool = False, request_id: Optional[str] = None,
+        smart_denied: bool = False, request_id: Optional[str] = None, attention: tuple = (),
     ) -> SendResult:
         """Interactive exec-approval prompt; a press resolves via ``tools.approval.resolve_gateway_approval``.
         Text and choice set are shared; adapters render them natively in ``_send_exec_approval_prompt``.
@@ -2760,7 +2760,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
             actions = [row for row in actions if row[1] == "deny"]
         return await self._send_exec_approval_prompt(ExecApprovalPrompt(
             chat_id=chat_id, session_key=session_key, metadata=metadata, command=command, description=description,
-            smart_denied=smart_denied, request_id=request_id, text=text, actions=actions))
+            smart_denied=smart_denied, request_id=request_id, text=text, actions=actions, attention=tuple(attention or ())))
 
     async def _send_exec_approval_prompt(self, prompt: ExecApprovalPrompt) -> SendResult:
         """Render ``prompt`` with the platform's native buttons; the default has none."""

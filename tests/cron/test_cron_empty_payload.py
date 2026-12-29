@@ -20,7 +20,7 @@ from unittest.mock import patch
 import pytest
 
 @pytest.fixture
-def hermes_env(tmp_path, monkeypatch):
+def hermes_env(tmp_path, monkeypatch, request):
     """Isolate HERMES_HOME for each test so jobs/scripts don't leak."""
     home = tmp_path / ".hermes"
     home.mkdir()
@@ -31,10 +31,16 @@ def hermes_env(tmp_path, monkeypatch):
 
     import importlib
     import hermes_constants
-    importlib.reload(hermes_constants)
     import cron.jobs
-    importlib.reload(cron.jobs)
     import cron.scheduler
+    from tests._fixtures.module_state import snapshot_for_restore
+
+    # The reload gives THIS test its temp-home module state; restoring the
+    # pre-reload bindings on teardown keeps later tests' import-time class
+    # identities and path anchors intact (see tests/_fixtures/module_state).
+    request.addfinalizer(snapshot_for_restore(hermes_constants, cron.jobs, cron.scheduler))
+    importlib.reload(hermes_constants)
+    importlib.reload(cron.jobs)
     importlib.reload(cron.scheduler)
 
     return home

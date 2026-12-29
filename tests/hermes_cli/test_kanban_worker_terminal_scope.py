@@ -69,8 +69,13 @@ def _spawn_env_for_profile_b(monkeypatch, tmp_path):
     return captured[0]
 
 
+# dispatch_baseline_env leads each spawn-env test below: it scrubs the
+# worker-shell leaks (INVOCATION_ID / SYSTEMD_EXEC_PID classify the pytest
+# process as a managed systemd unit, and _default_spawn then raises the
+# managed-scope RuntimeError for these run-id-less tasks) before profile_b
+# layers the fake launch/served HERMES_HOME on top.
 def test_worker_for_another_profile_never_inherits_the_dispatchers_credentials(
-        profile_b, tmp_path, monkeypatch):
+        dispatch_baseline_env, profile_b, tmp_path, monkeypatch):
     """Single-profile host (multiplex OFF) — the case the gateway-wide flag left unprotected."""
     monkeypatch.setenv("OPENAI_API_KEY", "dispatcher-launch-key")
     env = _spawn_env_for_profile_b(monkeypatch, tmp_path)
@@ -78,7 +83,7 @@ def test_worker_for_another_profile_never_inherits_the_dispatchers_credentials(
         "B's worker inherited the dispatcher's provider credential")
 
 
-def test_launch_profiles_own_worker_keeps_its_credentials(tmp_path, monkeypatch):
+def test_launch_profiles_own_worker_keeps_its_credentials(dispatch_baseline_env, tmp_path, monkeypatch):
     """Control: a worker for the LAUNCH profile is not acting for another tenant."""
     launch = tmp_path / "fakehome" / ".hermes"
     (launch / "profiles").mkdir(parents=True)
@@ -107,7 +112,8 @@ def test_launch_profiles_own_worker_keeps_its_credentials(tmp_path, monkeypatch)
     assert captured and captured[0].get("OPENAI_API_KEY") == "dispatcher-launch-key"
 
 
-def test_worker_for_another_profile_can_still_import_hermes(profile_b, tmp_path, monkeypatch):
+def test_worker_for_another_profile_can_still_import_hermes(
+        dispatch_baseline_env, profile_b, tmp_path, monkeypatch):
     """The routed-profile scrub strips Hermes-owned PYTHONPATH entries, but the worker IS Hermes
     (`-m hermes_cli.kanban_worker_client`): a PYTHONPATH-launched dispatcher must hand it a tree
     it can import, or it dies on `No module named 'hermes_cli'` before reaching the owner."""
@@ -118,7 +124,8 @@ def test_worker_for_another_profile_can_still_import_hermes(profile_b, tmp_path,
 
 
 
-def test_worker_for_another_profile_keeps_the_instance_config_deployment(profile_b, tmp_path, monkeypatch):
+def test_worker_for_another_profile_keeps_the_instance_config_deployment(
+        dispatch_baseline_env, profile_b, tmp_path, monkeypatch):
     """The config backend's deployment usually arrives in the launch profile's ``.env``, which is
     launch residue for B's worker. It is the instance's, so B's worker (and the gateway it may
     cold-start for B) keeps it; anything else from that ``.env`` does not reach B. The selected

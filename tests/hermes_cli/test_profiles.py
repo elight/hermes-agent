@@ -892,6 +892,14 @@ class TestListProfiles:
         synchronous ``list_profiles()`` still walks and reports the fresh number."""
         import threading
         import tui_gateway.server as srv
+        from hermes_cli.profiles import roster_cache
+
+        # This file pins lazy skill-count semantics, not roster-cache TTL. The
+        # process-wide roster cache would serve a pre-refresh preview for up to
+        # one TTL (test_profiles_list_cache.py owns those semantics), so bypass
+        # it here: every polled read walks, and skill-count visibility timing is
+        # the only thing under test.
+        monkeypatch.setattr(roster_cache, "get_roster_list_ttl_s", lambda: 0.0)
 
         skills = profile_env / ".hermes" / "skills" / "cat"
         for i in range(3):
@@ -1718,7 +1726,8 @@ class TestProfilesToServe:
     def test_default_profile_with_key_still_served_with_one_warning(self, profile_env, caplog):
         """The default profile IS the host: the key is ignored (still served, never
         standalone) with exactly one warning per process."""
-        profiles._STANDALONE_WARNED = False
+        from hermes_cli.profiles import standalone as standalone_mod
+        standalone_mod._STANDALONE_WARNED = False  # lives in the topic module since the package split
         default_home = _get_default_hermes_home()
         (default_home / "config.yaml").write_text("gateway:\n  standalone: true\n", encoding="utf-8")
         caplog.clear()

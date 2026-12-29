@@ -230,6 +230,15 @@ hermes skills uninstall <skill-name>
 | [**rss-feeds**](../user-guide/skills/optional/research/research-rss-feeds.md) | Read RSS, Atom, JSON feeds; discover feeds behind a page. |
 | [**scrapling**](../user-guide/skills/optional/research/research-scrapling.md) | Scrape sites with stealth browsing and Cloudflare bypass. |
 
+## review
+
+| Skill | Description |
+|-------|-------------|
+| [**architect1-review**](../user-guide/skills/optional/review/review-architect1-review.md) | Judge architecture, conventions, and patterns; never taste. |
+| [**architect2-review**](../user-guide/skills/optional/review/review-architect2-review.md) | Judge architecture, conventions, and patterns; never taste. |
+| [**correctness-review**](../user-guide/skills/optional/review/review-correctness-review.md) | Judge whether the code does what its card says. |
+| [**test-review**](../user-guide/skills/optional/review/review-test-review.md) | Review tests for unhandled inputs and vacuous tests. |
+
 ## security
 
 | Skill | Description |
@@ -266,6 +275,7 @@ hermes skills uninstall <skill-name>
 | [**pr-lens**](../user-guide/skills/optional/software-development/software-development-pr-lens.md) | Draw code changes as animated architecture/data-flow SVGs. |
 | [**python-debugpy**](../user-guide/skills/optional/software-development/software-development-python-debugpy.md) | Debug Python: pdb REPL + debugpy remote (DAP). |
 | [**rest-graphql-debug**](../user-guide/skills/optional/software-development/software-development-rest-graphql-debug.md) | Debug REST/GraphQL APIs: status codes, auth, schemas, repro. |
+| [**smoke-test-authoring**](../user-guide/skills/optional/software-development/software-development-smoke-test-authoring.md) | Write user-facing smoke tests from spec and test plan only. |
 | [**subagent-driven-development**](../user-guide/skills/optional/software-development/software-development-subagent-driven-development.md) | Execute plans via delegate_task subagents (2-stage review). |
 
 ## web-development

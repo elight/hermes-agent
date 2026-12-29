@@ -90,14 +90,23 @@ def _warn_foreign_login(session: dict, transport) -> None:
 
 
 def _attach_session_transport(session: dict | None, transport) -> bool:
-    """Add live peers; flatten captured queued fanouts without nesting authority."""
+    """Add live peers; flatten captured queued fanouts without nesting authority. A successful
+    attach also revives the notification poller that detached-idle quiescence retired while the
+    session was parked (t_ff797608; runs outside the leaf transport lock)."""
+    attached = _attach_live_peer(session, transport)
+    if attached:
+        _restart_quiesced_poller(session)
+    return attached
+
+
+def _attach_live_peer(session: dict | None, transport) -> bool:
     if not session or transport is None:
         return False
     with _session_transport_lock:
         if isinstance(transport, FanoutTransport):
             # Snapshot and attach share detach's lock: a queued fanout cannot
             # resurrect a still-open peer removed during flattening.
-            attached = [_attach_session_transport(session, peer) for peer in transport.transports()]
+            attached = [_attach_live_peer(session, peer) for peer in transport.transports()]
             return any(attached)
         existing = session.get("transport")
         if _transport_is_dead(transport):

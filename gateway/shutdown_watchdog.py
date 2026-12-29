@@ -158,6 +158,25 @@ def start_loop_liveness_watchdog(
     return _LoopLivenessWatchdogHandle(stop_event, thread)
 
 
+def _loop_stack_frames(thread_id: Optional[int], max_frames: int = 40) -> list[str]:
+    """The monitored thread's stack, innermost frame first, each frame rendered
+    ``"func_name (file:line)"``. ``[]`` for a dead/unknown thread or None.
+
+    Bounded and exception-free by design (``sys._current_frames`` + attribute reads):
+    the liveness-fire path runs while the loop is wedged and must not itself stall."""
+    if thread_id is None:
+        return []
+    frame = sys._current_frames().get(thread_id)
+    if frame is not None and frame is sys._getframe():  # self-sampling: report where IT is stuck
+        frame = frame.f_back
+    frames: list[str] = []
+    while frame is not None and len(frames) < max_frames:
+        code = frame.f_code
+        frames.append(f"{code.co_name} ({code.co_filename}:{frame.f_lineno})")
+        frame = frame.f_back
+    return frames
+
+
 def _run_liveness_forensics(stop_event: threading.Event, *, strikes: int, exit_code: int,
                             probe_interval: float, probe_timeout: float,
                             loop_thread_id: Optional[int] = None) -> bool:
@@ -177,11 +196,16 @@ def _run_liveness_forensics(stop_event: threading.Event, *, strikes: int, exit_c
                 "stacks and exiting with code %d so the service supervisor can restart it.",
                 strikes, exit_code)
         memory = _sample_fire_memory()  # bounded, never raises; {} when sampling failed or stalled
+        # The JSON header line carries the loop's own stack (innermost first): the record in
+        # gateway-shutdown-watchdog.log must name WHERE the loop was stuck — reading the all-
+        # threads stacks out of the journal to answer that is what made 2026-12-06 slow (t_7c5ed02d).
+        loop_stack = _loop_stack_frames(loop_thread_id)
         # File + stderr: a console-less launcher (Windows .vbs login item) discards stderr, so a
         # liveness death used to leave no stack anywhere (#120356, #91097).
         _write_watchdog_dump(
             get_shutdown_watchdog_dump_path(), delay_s=probe_timeout * strikes,
-            snapshot={"strikes": strikes, "probe_interval_s": probe_interval, **memory},
+            snapshot={"strikes": strikes, "probe_interval_s": probe_interval, **memory,
+                      "loop_stack": loop_stack},
             event="loop_liveness_watchdog_fired", loop_thread_id=loop_thread_id)
         with decided:
             if stop_event.is_set():  # the last stand-down point

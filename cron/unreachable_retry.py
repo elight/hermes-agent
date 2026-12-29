@@ -56,10 +56,17 @@ def retry_enabled(cfg: Optional[dict] = None) -> bool:
 
 
 def is_model_unreachable_failure(exc: BaseException, agent: Any = None) -> bool:
-    """True when *exc* is a transient network/DNS failure and *agent* (may be ``None``)
-    never completed a model call — the run consumed nothing and executed nothing."""
+    """True when *exc* is a transient network/DNS failure — or a typed
+    engine-wake pending refusal (``cron.engine_wake.EngineWakePendingError``,
+    kanban t_dec50558: the serving engine was waking and the request was never
+    dispatched) — and *agent* (may be ``None``) never completed a model call —
+    the run consumed nothing and executed nothing."""
     if int(getattr(agent, "session_api_calls", 0) or 0) > 0:
         return False
+    from cron.engine_wake import EngineWakePendingError
+
+    if isinstance(exc, EngineWakePendingError):
+        return True
     from cron.scheduler_preflight import _is_transient_provider_resolve_error
 
     return _is_transient_provider_resolve_error(exc)

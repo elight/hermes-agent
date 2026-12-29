@@ -2,7 +2,11 @@
 
 The ledger records what is known about each attempt; it is not a retry queue. Interrupted attempts
 become ``unknown`` only after their owner process is proved gone — a start-time reading that fails
-to match the claim-time fingerprint is not proof of death. Terminal states are immutable.
+to match the claim-time fingerprint is not proof of death. The one exception resolves ``missed``
+instead: a ``claimed`` row whose ``started_at`` is still NULL provably ran no user code (that column
+is stamped only by the ``claimed -> running`` CAS or worker adoption, both strictly before any
+script or agent side effect), so "whether side effects ran" is not unknown — nothing ran (card
+t_2c353f83). Terminal states are immutable.
 """
 
 from __future__ import annotations
@@ -15,7 +19,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
 
@@ -31,6 +35,15 @@ logger = logging.getLogger(__name__)
 # home.
 EXECUTIONS_FILE: Optional[Path] = None
 MAX_TERMINAL_EXECUTIONS = 1000
+# ``unknown`` and ``failed`` rows are evidence, not noise: alert_lint's WEDGED CLAIM and
+# FAILED RUN lanes read exactly these rows from executions.db over a 7-day lookback. On a
+# busy store the row cap churned the whole ledger in hours (ops store: ~13 h of history —
+# a wedge incident's victim list silently shrank between two sweeps, card t_e192d8b5), so
+# terminal rows that are unknown/failed and still inside this window are exempt from the
+# cap. After the window they are ordinary evictable rows again. The window is alert_lint's
+# 7-day lookback plus a day of slack; worst-case size cost is one window of failed/unknown
+# rows, small even in a full-cadence failure storm (~5.7k rows at one tick every 2 min).
+EVIDENCE_WINDOW_SECONDS = 8 * 86400
 HANDOFF_ADOPTION_GRACE_SECONDS = 30.0
 # Floor for the live-owner stale-claim bound (#115692); see _live_owner_stale_after_seconds.
 LIVE_OWNER_STALE_CLAIM_FLOOR_SECONDS = 7200.0
@@ -234,14 +247,27 @@ def touch_execution_progress(execution_id: str) -> bool:
 
 
 def _prune_unlocked(conn: sqlite3.Connection) -> None:
+    """Enforce the terminal-row cap, sparing recent wedge/failure evidence.
+
+    Candidates for eviction are terminal rows outside the evidence window; ``unknown`` and
+    ``failed`` rows whose terminal stamp is still inside it never enter the candidate pool
+    (see EVIDENCE_WINDOW_SECONDS, card t_e192d8b5). The candidate count — not the table
+    size — is what the cap bounds, so the store holds at most ``MAX_TERMINAL_EXECUTIONS``
+    ordinary rows plus one evidence window of unknown/failed rows.
+    """
+    evidence_floor = (_hermes_now() - timedelta(
+        seconds=max(0.0, float(EVIDENCE_WINDOW_SECONDS)))).isoformat()
     conn.execute(
         """DELETE FROM executions WHERE id IN (
              SELECT id FROM executions
              WHERE status IN ('completed','failed','unknown','cancelled','missed')
+               AND NOT (status IN ('unknown','failed')
+                        AND COALESCE(julianday(finished_at), julianday(claimed_at))
+                            >= julianday(?))
              ORDER BY julianday(finished_at) DESC, finished_at DESC,
                       julianday(claimed_at) DESC, claimed_at DESC, id DESC LIMIT -1 OFFSET ?
            )""",
-        (max(0, int(MAX_TERMINAL_EXECUTIONS)),),
+        (evidence_floor, max(0, int(MAX_TERMINAL_EXECUTIONS))),
     )
 
 
@@ -475,6 +501,14 @@ _OWNER_GONE_REASON = (
     "Scheduler restarted after this execution's owner exited before a durable "
     "terminal state; whether side effects ran is unknown."
 )
+_OWNER_GONE_UNACKED_REASON = (
+    "Scheduler restarted after this execution's dispatch claim was acquired but "
+    "before the run started; no user code ran."
+)
+UNACKED_CLAIM_SHUTDOWN_REASON = (
+    "Gateway stopped after this execution's dispatch claim was acquired but before "
+    "the run started; no user code ran."
+)
 _OWNER_WEDGED_REASON = (
     "Owner process is still alive but the claim outlived the derived stale bound; "
     "treated as wedged (#115692). The process was not terminated; whether side effects "
@@ -493,9 +527,11 @@ def settle_unstarted_execution(execution_id: str, job_id: str, error: str) -> No
 
 
 def recover_interrupted_executions() -> int:
-    """Mark abandoned attempts unknown without scheduling retries: rows whose owner is provably
+    """Mark abandoned attempts terminal without scheduling retries: rows whose owner is provably
     dead, plus rows whose live owner holds a claim older than the derived stale bound (the
-    process is not killed)."""
+    process is not killed). Dead owners split by evidence: a started attempt becomes ``unknown``
+    (side effects possible); a never-started claim (``started_at`` NULL) becomes ``missed``
+    (nothing ran)."""
     now = _hermes_now().isoformat()
     changed = 0
     recovered: list[dict[str, Any]] = []
@@ -506,7 +542,7 @@ def recover_interrupted_executions() -> int:
     with _transaction() as conn:
         rows = conn.execute(
             """SELECT id, status, process_id, pid, process_started_at,
-                      handoff_pending, handoff_started_at, claimed_at, progress_at
+                      handoff_pending, handoff_started_at, claimed_at, progress_at, started_at
                FROM executions
                WHERE status IN ('claimed','running')"""
         ).fetchall()
@@ -542,19 +578,36 @@ def recover_interrupted_executions() -> int:
                 < HANDOFF_ADOPTION_GRACE_SECONDS
             ):
                 continue
+            # A snapshot still ``claimed`` with ``started_at`` NULL provably ran no user code:
+            # that column is stamped only by the ``claimed -> running`` CAS and by the external
+            # worker's adoption, both strictly before any script or agent side effect begins.
+            # Filing such a row ``unknown`` asserts a side-effect doubt the ledger can disprove
+            # (episode-2 wedge class, card t_2c353f83: the update fence's deferred self-restart
+            # SIGKILL sweep and a PVE power-pull left five never-started claims reading "whether
+            # side effects ran is unknown"). File it ``missed`` — truthful, alarm-free
+            # (error_class stays None), and the job simply fires again on its next tick. The
+            # wedged-live-owner branch is excluded: a wedged run reached execution.
+            never_started = (
+                reason == _OWNER_GONE_REASON
+                and row["status"] == "claimed"
+                and row["started_at"] is None
+            )
+            new_status = "missed" if never_started else "unknown"
+            if never_started:
+                reason = _OWNER_GONE_UNACKED_REASON
             # The SELECT ran outside a write transaction and the liveness probe takes time: the
             # owner may have stamped progress since, so act only on the snapshot that was judged.
             cur = conn.execute(
                 """UPDATE executions
-                   SET status='unknown', finished_at=?, error=?,
+                   SET status=?, finished_at=?, error=?,
                        handoff_pending=0, handoff_started_at=NULL
                    WHERE id=? AND status=? AND process_id=? AND pid=?
                      AND handoff_pending=?
                      AND handoff_started_at IS ?
-                     AND claimed_at=? AND progress_at IS ?""",
-                (now, reason, row["id"], row["status"], row["process_id"], row["pid"],
-                 row["handoff_pending"], row["handoff_started_at"],
-                 row["claimed_at"], row["progress_at"]),
+                     AND claimed_at=? AND progress_at IS ? AND started_at IS ?""",
+                (new_status, now, reason, row["id"], row["status"], row["process_id"],
+                 row["pid"], row["handoff_pending"], row["handoff_started_at"],
+                 row["claimed_at"], row["progress_at"], row["started_at"]),
             )
             changed += cur.rowcount
             if cur.rowcount:
@@ -566,6 +619,44 @@ def recover_interrupted_executions() -> int:
     for record in recovered:
         _emit_execution_state(record)
     return changed
+
+
+def settle_unacked_claims(reason: str) -> list[str]:
+    """Terminalize THIS process's never-started dispatch claims as ``missed``; return job ids.
+
+    Companion of ``cron.scheduler.mark_running_jobs_interrupted`` for the shutdown path: that
+    helper interrupts runs that STARTED; a claim still waiting on its ``claimed -> running``
+    CAS has no run to interrupt, and ``started_at`` NULL proves nothing user-facing began (the
+    CAS and worker adoption both precede any script or agent side effect). Settling at stop
+    keeps a claimed row from riding into the next boot as recovery's problem — the update
+    fence's deferred self-restart (episode 2, card t_2c353f83) is exactly the shape that turned
+    such rows into blind windows. Rows with ``handoff_pending`` are deliberately left alone:
+    their adoption story, grace included, belongs to the next scheduler's dead-owner sweep.
+    """
+    now = _hermes_now().isoformat()
+    settled: list[dict[str, Any]] = []
+    with _transaction() as conn:
+        rows = conn.execute(
+            """SELECT id FROM executions
+               WHERE status='claimed' AND started_at IS NULL AND handoff_pending=0
+                 AND process_id=? AND pid=?""",
+            (_PROCESS_ID, os.getpid())).fetchall()
+        for row in rows:
+            cur = conn.execute(
+                """UPDATE executions
+                   SET status='missed', finished_at=?, error=?
+                   WHERE id=? AND status='claimed' AND started_at IS NULL
+                     AND handoff_pending=0 AND process_id=? AND pid=?""",
+                (now, reason, row["id"], _PROCESS_ID, os.getpid()))
+            if cur.rowcount:
+                record = _fetch(conn, row["id"])
+                if record is not None:
+                    settled.append(record)
+        if settled:
+            _prune_unlocked(conn)
+    for record in settled:
+        _emit_execution_state(record)
+    return [str(record["job_id"]) for record in settled]
 
 
 def terminalize_dead_owner(execution_id: str, *, reason: str) -> bool:

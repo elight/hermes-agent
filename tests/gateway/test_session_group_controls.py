@@ -14,6 +14,13 @@ from tests.fixtures.storage_seed import seed_messages, seed_session
 from tests.gateway.fixtures.local_recovery_probe import child_env, daemon, rpc, websocket
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
+# These tests pin immediate session-field visibility in profiles.list. The
+# bounded-staleness recompute floor is pinned separately in
+# tests/tui_gateway/test_profile_roster_recompute_floor.py.
+@pytest.fixture(autouse=True)
+def _no_roster_floor(monkeypatch):
+    monkeypatch.setattr('tui_gateway.profile_roster_cache._MIN_RECOMPUTE_SECONDS', 0.0)
+
 
 def test_group_management_on_ordinary_authenticated_socket(tmp_path):
     root = Path(__file__).resolve().parents[2]

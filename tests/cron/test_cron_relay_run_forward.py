@@ -207,11 +207,15 @@ class TestManualRunPromptConsumption:
 
 
 class TestTriggerJobPromptStamp:
-    def test_trigger_stamps_and_mark_run_clears(self, tmp_path, monkeypatch):
+    def test_trigger_stamps_and_mark_run_clears(self, tmp_path, monkeypatch, request):
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
         import cron.jobs as jobs_mod
         import importlib
+        from tests._fixtures.module_state import snapshot_for_restore
 
+        # Undo the reload on teardown so later tests keep their import-time
+        # module identities (see tests/_fixtures/module_state).
+        request.addfinalizer(snapshot_for_restore(jobs_mod))
         importlib.reload(jobs_mod)
         job = jobs_mod.create_job(
             prompt="daily report", schedule="0 9 * * *", name="stamp-test"
@@ -225,11 +229,15 @@ class TestTriggerJobPromptStamp:
         assert "manual_run_prompt" not in after
         assert "manual_run_at" not in after
 
-    def test_retrigger_without_prompt_clears_stale_stamp(self, tmp_path, monkeypatch):
+    def test_retrigger_without_prompt_clears_stale_stamp(self, tmp_path, monkeypatch, request):
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
         import cron.jobs as jobs_mod
         import importlib
+        from tests._fixtures.module_state import snapshot_for_restore
 
+        # Undo the reload on teardown so later tests keep their import-time
+        # module identities (see tests/_fixtures/module_state).
+        request.addfinalizer(snapshot_for_restore(jobs_mod))
         importlib.reload(jobs_mod)
         job = jobs_mod.create_job(
             prompt="daily report", schedule="0 9 * * *", name="stamp-test-2"

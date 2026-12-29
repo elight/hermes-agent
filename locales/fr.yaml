@@ -739,6 +739,7 @@ gateway:
       ```
       {command}
       ```
+    restart_cancelled_notice: "⚠️ La demande d'approbation `{request_id}` de la session précédente a été ANNULÉE : Hermes a redémarré pendant l'attente et la commande n'a PAS été exécutée. Rien n'est en attente — demandez-la de nouveau si vous la voulez toujours."
     action_once: "Autoriser une fois"
     action_session: "Autoriser (session)"
     action_always: "Toujours autoriser"
@@ -1614,6 +1615,7 @@ platform:
       legend_session: "🌀 = approuver pour cette session"
       legend_always: "♾️ = toujours approuver"
       legend_deny: "❎ = refuser"
+      vanished_notice: "⚠️ La carte d'approbation de la demande `{request_id}` n'a pas survécu dans ce salon (elle a été acceptée puis est devenue illisible). Rien n'a été exécuté. Vous pouvez toujours répondre par `!approve` (exécuter une fois) ou `!deny` ; sinon cette approbation expirera d'elle-même."
       invalid_reaction: "Cette réaction n'est pas valide pour cette demande d'approbation."
       expired: "Cette demande d'approbation a expiré. Relancez la commande si vous souhaitez toujours l'approuver."
     picker:

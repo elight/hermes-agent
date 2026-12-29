@@ -551,7 +551,7 @@ class GatewayTurnHygieneMixin:
                 session_entry.session_id = _hyg_new_sid
                 # The held turn lease follows the rotation (alias keys still serialize on this turn).
                 self._rebind_turn_lease(_quick_key, run_generation, _hyg_new_sid)
-                await self.async_session_store._save()
+                await self.async_session_store._save_entries()  # off-lock persist (t_7c5ed02d)
                 await asyncio.to_thread(
                     self._sync_telegram_topic_binding, source, session_entry, reason="hygiene-compression",
                 )

@@ -1,0 +1,150 @@
+# house: t_c5701324 — this gate file is divergence-ledger code (see .upstream/divergence.yaml)
+# The merge gate for this fork, run by the house Woodpecker server on llmbox
+# (elight/llmbox ADR-222). There is no webhook: an in-box poller asks GitHub
+# whether branch heads moved and asks Woodpecker to build, so builds arrive as
+# `manual` events — that is why `manual` is listed in `when:`. Registering this
+# repo with the poller is one env file: elight/llmbox services/ci/watch/hermes-agent.env.
+#
+# Design rule, shared with the house gates for llmbox, llmbox-wiki, and catsdb:
+# the gate runs the repo's OWN check chain and does not hand-list individual
+# checks. The rules live in `scripts/check`, so the pre-commit hook and CI
+# cannot drift apart and both go green.
+#
+# The interpreter follows the repo's own pins, not the container tag's mood:
+# `.python-version` says 3.14 and `[tool.uv] environments` locks the resolution
+# to 3.14 only, so the image must be a 3.14 image or uv would have to download
+# its own interpreter — into a path that the next step's fresh container does
+# not have (see the UV_PYTHON_PREFERENCE comment below for the trap).
+
+when:
+  event: [push, pull_request, manual]
+  # Excluded, not missing: on `nmm` the fast lane would run a diff
+  # against `main` that is exactly the upstream merge, and `.woodpecker/
+  # nmm-suite.yaml` already runs `scripts/check` with that same base as a
+  # subset of the full suite. Two verdicts on one commit is two ways to be
+  # ambiguous. Every other branch, and every PR, keeps the fast lane.
+  branch:
+    exclude: [nmm]
+
+labels:
+  role: fast
+
+# Woodpecker replaces its built-in clone only through this top-level `clone:`
+# section. A STEP named `clone` is just another step: build 1 ran the built-in
+# clone (which plugin-git forces to `--depth=1 --filter=tree:0` because its
+# `partial` flag defaults to true) plus the named step, and scripts/check then
+# found no merge-base — a shallow treeless clone has no common ancestor to
+# diff against. Both settings below must stay explicit: `partial: false` alone
+# still honors whatever depth is passed, and `depth: 0` alone is overridden
+# back to 1 by partial clone (plugin-git 2.11.0, defaults.go). The check step
+# verifies the history before judging, so a clone-config regression fails loudly
+# instead of quietly gating nothing. Measured on this server (pipeline 2,
+# 2026-12-02): this full clone costs 124 s and dominates the gate — the whole
+# green run took 165 s wall clock (clone 124 s, deps 8 s, check 31 s).
+clone:
+  git:
+    image: woodpeckerci/plugin-git:2.11.0
+    settings:
+      depth: 0
+      partial: false
+
+steps:
+  # uv.lock is the dependency contract. `--frozen` is the constraint that CI
+  # never rewrites it: a stale lock fails the build instead of fixing itself.
+  # dev+test groups are explicit because `[tool.uv] default-groups = []` —
+  # naming a group does not imply `dev`, and a venv without ruff/pytest is a
+  # refusal, not a pass.
+  - name: deps
+    image: python:3.14-bookworm
+    commands:
+      - apt-get update -qq
+      - apt-get install -y -qq --no-install-recommends ripgrep ca-certificates
+      # uv pinned to the version this repo's own pm stages (uv 0.13.5): one
+      # canonical uv across the gate and local provisioning, and a bad uv
+      # release cannot silently change what --frozen accepts.
+      - pip install -q uv==0.13.5
+      # only-system: build the venv from the image's interpreter. Woodpecker
+      # gives each step a fresh container sharing only the workspace; a venv
+      # whose python symlinks into a uv-downloaded interpreter inside the deps
+      # container is a dangling symlink everywhere else. This env makes that
+      # trap an immediate error instead of a green step followed by a 127.
+      - UV_PYTHON_PREFERENCE=only-system uv sync --frozen --group dev --group test
+
+  - name: rollback-plan
+    image: python:3.14-bookworm
+    # The repo secret (Woodpecker server, repo 4, events include `manual`) must be
+    # injected EXPLICITLY: Woodpecker hands secrets to `commands` steps only through
+    # `from_secret`, so the secret existing on the server did nothing by itself. Without
+    # this the step called GitHub unauthenticated and the gate was a coin flip on the
+    # shared box IP's 60-requests/hour window (pipelines 273/276/277/280/284/307 died on
+    # HTTP 403; 292/296 passed only because quota happened to be left). The script reads
+    # GH_TOKEN/GITHUB_TOKEN from the environment (hermes_cli/pr_pipeline.GitHub) and still
+    # fails closed when the token is missing or refused — a gate that skips on a failed
+    # lookup gates nothing.
+    environment:
+      GH_TOKEN:
+        from_secret: GH_TOKEN
+    # Evan's ruling, 2026-12-04 (t_c5701324): every PR carries a ## Rollback plan with
+    # concrete steps, and a cheaper model skips a prompt-only rule about a third of the
+    # time — so the rule is mechanical here. Deliberately NOT in scripts/check: a PR body
+    # does not exist at pre-commit time, so the git hook cannot judge it; only CI can.
+    # The body is read from GitHub's API over https. Stdlib-only script: it runs on the
+    # image's own python, no venv needed. A commit with no open PR (push to main, branch
+    # without a PR) has nothing to gate and passes.
+    commands:
+      - python scripts/check_pr_rollback.py
+
+  # house: t_04714e3c — divergence-guard step: upstream must not delete or bypass it
+  # Divergence ledger guard (card t_04714e3c, Evan ruling 2026-12-06). A PR touching a
+  # path in .upstream/divergence.yaml must carry the `upstream-touched` label/annotation
+  # or come from an `upstream-sync/` branch, else it fails printing each at-risk path
+  # WITH its house intent line — the reviewer reads WHAT is at risk before approving.
+  # The drift check (markers vs ledger) runs on every build, main included: the ledger
+  # may not drift from the code silently. Same fail-closed GitHub rules as rollback-plan
+  # (same `from_secret` trap), and stdlib-only: the image's own python, no venv needed.
+  # The second marker below is for t_c5701324: this whole gate file is itself ledger code.
+  - name: divergence-guard
+    image: python:3.14-bookworm
+    environment:
+      GH_TOKEN:
+        from_secret: GH_TOKEN
+    commands:
+      - python scripts/check_upstream_divergence.py --ci
+
+  # Every blocking lint check the repo defines: the static guards, the ratchet,
+  # pinned ruff. They all judge a DIFF against a base, and a diff judged against
+  # an empty base is nothing judged at all — so the base is computed into a
+  # variable and an empty one kills the step with its reason, instead of handing
+  # scripts/check an argument list with a hole in it (build 1 died that way).
+  - name: check
+    image: python:3.14-bookworm
+    commands:
+      - apt-get update -qq
+      # node + npm: scripts/code_health/ts_measure.py measures the TypeScript files in the
+      # diff by parsing them under node with the lockfile's pinned typescript. A fresh
+      # clone has no node_modules, so it installs that pin with npm into its own cache
+      # first. Pipeline 899 (2026-12-03) died here — "code health needs node to measure
+      # TypeScript files" — because the image has neither tool and this PR added TS files.
+      # The install lives HERE, not in deps: every step is a fresh container sharing only
+      # the workspace, the health check runs in this one, and the Debian pair (node 18)
+      # satisfies typescript's engines floor (>=14.17).
+      - apt-get install -y -qq --no-install-recommends ripgrep ca-certificates nodejs npm
+      # Do not trust the clone to have stayed full: if the repo arrives shallow
+      # (clone-config drift), try to recover the history here — but do not trust
+      # the recovery: on a MULTI-branch shallow clone of this repo GitHub answers
+      # unshallow with a broken pack, deterministically (reproduced 2026-12-02 on
+      # two hosts, gits 2.43/2.47, incl. --refetch and --deepen: "pack has 92854
+      # unresolved deltas"). A single-branch shallow clone (what a plain
+      # `git clone --depth 1 -b <branch>` makes) does recover. So a failed
+      # unshallow warns here, and the base guard below does the aborting, with
+      # its reason. A gate that quietly runs on nothing is worse than a red step.
+      - 'if [ "$(git rev-parse --is-shallow-repository)" = true ]; then echo "WARN: repo arrived shallow (clone: config drift?) — attempting history recovery" >&2; git config --unset-all remote.origin.partialclonefilter || true; git config --unset-all remote.origin.promisor || true; git fetch --unshallow origin || echo "WARN: history recovery failed; aborting below unless a merge-base exists" >&2; fi'
+      # Even a full clone can be single-branch: main's tip may be no local ref.
+      # Fetch with an explicit refspec: a plain `git fetch origin main` only
+      # creates the remote-tracking ref opportunistically, and only when the
+      # fetched ref matches the configured refspec — a shallow CLI clone is
+      # single-branch and lacks it, leaving just FETCH_HEAD. Never depend on
+      # that subtlety in the gate.
+      - git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+      - 'base="$(git merge-base HEAD origin/main || true)"; if [ -z "$base" ]; then echo "FATAL: git merge-base HEAD origin/main returned nothing: this clone has no usable history shared with main (shallow clone whose recovery failed, or unrelated history), so a diff-based gate would judge nothing. Check the clone: section still says depth 0 and partial false." >&2; exit 1; fi; echo "judging the diff against base $base"'
+      - .venv/bin/python scripts/check --base "$base"

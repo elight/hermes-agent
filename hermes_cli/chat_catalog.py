@@ -134,3 +134,20 @@ def chat_catalog_ids(items: Any) -> list[str]:
             continue
         ids.append(item["id"])
     return ids
+
+
+def model_ids_from_payload_data(data: dict) -> list[str]:
+    """Chat-model ids from a ``/models`` payload dict (rows: id string, generation rows dropped).
+
+    THE payload parser, shared by the direct probe in ``hermes_cli.models`` and
+    the modeld daemon leg (card t_b1f635f3) so both paths produce byte-for-byte
+    identical rows. Differs from :func:`chat_catalog_ids` deliberately: a
+    missing id yields ``""`` and a non-dict item raises AttributeError, exactly
+    as the pre-splice inline loop did (garbage tolerance lives in the caller).
+    """
+    probed = []
+    for item in data.get("data", []):
+        if isinstance(item, dict) and note_catalog_item(item):
+            continue
+        probed.append(item.get("id", ""))
+    return probed

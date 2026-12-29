@@ -1,9 +1,14 @@
 """``profiles.list`` reuses a profile's session fields only while its session store has not moved.
 
 The Bots roster polls this every 5s per connection and the session fields are a pure function of
-the profile's ``state.db``, so an idle fleet re-opened every bot's store every five seconds. The
-memo must be invisible: a write anywhere in the store has to show up on the very next poll, or the
-roster silently paints a stale preview.
+the profile's ``state.db``, so an idle fleet re-opened every bot's store every five seconds.
+
+These tests pin the SIGNATURE semantics with the recompute floor disabled: a store whose signature
+settles is memoised, and any settled-signature change shows up on the very next poll. A store that
+keeps moving (racy mtime, untrustworthy signature) is deliberately NOT immediate here — it serves
+the previous value for up to one floor while single-flight collapses concurrent recompute storms;
+see ``test_profile_roster_recompute_floor.py`` for that amended contract and why the 2026-12-04
+serve saturation made "re-read the hot store every poll from every connection" untenable.
 """
 from __future__ import annotations
 
@@ -18,7 +23,9 @@ from tests.fixtures.storage_seed import seed_messages, seed_session
 from tui_gateway import profile_roster_cache as cache
 
 @pytest.fixture(autouse=True)
-def _clean_memo():
+def _clean_memo(monkeypatch):
+    # Floor off: these tests measure signature freshness alone, without bounded staleness.
+    monkeypatch.setattr(cache, "_MIN_RECOMPUTE_SECONDS", 0.0)
     cache.invalidate()
     yield
     cache.invalidate()
@@ -26,6 +33,11 @@ def _clean_memo():
 @pytest.fixture
 def home(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    # build_alias_map() scans Path.home()/.local/bin for `hermes*` wrappers — a dev box
+    # has a node shim there whose realpath lands inside ~/.hermes, and the real-home
+    # guard refuses to READ it (PATH dirs are exempt for metadata stats only). Aliases
+    # are meaningless under a tmp HERMES_HOME; point the scan at an empty dir.
+    monkeypatch.setattr("hermes_cli.profiles._get_wrapper_dir", lambda: tmp_path / "wrappers")
     (tmp_path / "profiles" / "bob").mkdir(parents=True)
     return tmp_path
 
@@ -35,7 +47,10 @@ def _seed(profile_dir, session_id: str, title: str, text: str = "hello") -> None
         seed_messages(db, session_id, {"role": "user", "content": text})
 
 def _rows(params=None):
-    return srv._methods["profiles.list"](1, params or {})["result"]["profiles"]
+    _resp = srv._methods["profiles.list"](1, params or {})
+    if "result" not in _resp:
+        raise RuntimeError(f"profiles.list errored: {_resp}")
+    return _resp["result"]["profiles"]
 
 def _row(name):
     return next(p for p in _rows() if p["name"] == name)

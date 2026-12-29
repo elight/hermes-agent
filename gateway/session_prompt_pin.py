@@ -62,11 +62,29 @@ class SessionPromptPinMixin:
             entry = self._entry_locked(session_key)
             if entry is None or (expected_session_id is not None and entry.session_id != expected_session_id):
                 return False
-            if entry.prompt_pin != cleaned:
-                self._save_entry(
-                    session_key, entry_data=replace(entry, prompt_pin=cleaned).to_dict(), lock_held=True)
+            if entry.prompt_pin == cleaned:
+                return True
+            candidate = replace(entry, prompt_pin=cleaned).to_dict()
+            before = entry.prompt_pin
+            staged = self._stage_entry_save_locked(session_key, candidate)
+        # Candidate-before-publish, gate OFF the lock (t_29986836): the pin must be
+        # durable before it is visible, but the UPSERT queues behind the state.db
+        # writer mutex, so _lock is released first — protocol on _persist_entry_save.
+        self._persist_entry_save(session_key, staged, candidate)
+        revision = staged[1] if staged is not None else -1
+        with self._lock:
+            if (self._entries.get(session_key) is entry
+                    and entry.prompt_pin == before
+                    and (expected_session_id is None or entry.session_id == expected_session_id)):
                 entry.prompt_pin = cleaned
-            return True
+                published = True
+            else:
+                published = False
+        if published and self._routing_generation != revision:
+            # A newer snapshot was allocated inside the window; its data cannot
+            # contain this pin, so converge the DB on the live entry.
+            self._save_entry(session_key)
+        return True
 
     def get_prompt_pin(
         self, session_key: str, *, expected_session_id: Optional[str] = None,

@@ -204,7 +204,8 @@ _SPECS = [
              help="Provider the --model belongs to (passed as --provider <name> to "
                   "the worker). Requires --model."),
         _arg("--completion-contract", metavar="CONTRACT",
-             help="local-only (default), OWNER/REPO for publication, or exact GitHub PR URL; required CI gates done."),
+             help="local-only (default), pr-merged (completion gated on the named PR's mergedAt), "
+                  "OWNER/REPO for publication, or exact GitHub PR URL; required CI gates done."),
         _arg("--goal", action="store_true", dest="goal_mode",
              help="Run the worker in a goal loop: after each turn a judge checks the "
                   "response against the card title/body and, if not done, the worker "
@@ -332,6 +333,13 @@ _SPECS = [
         _reason("Optional reason/note — recorded as a comment before unblocking. Quote multi-word reasons."),
         _TASK_IDS,
     ], help="Return blocked/scheduled tasks to ready, or todo while parents remain open"),
+    _cmd("heal", [
+        _arg("--dry-run", action="store_true",
+             help="Print what the healer would do; change nothing on the board"),
+        _arg("--all-boards", action="store_true",
+             help="Sweep every non-archived board, not just the current one"),
+        _json_flag(),
+    ], help="One healer pass: retry crash-blocked cards on the backoff ladder, open/release shared-failure incidents, route budget-exhausted cards"),
     _cmd("request-review", [
         _TASK_ID,
         _arg("--summary", help="What was implemented and how it was verified — shown to the reviewer."),

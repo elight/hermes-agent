@@ -4,6 +4,11 @@ from pathlib import Path
 import time
 import psutil
 
+from hermes_cli.owner_wire_loss import OWNER_WIRE_LOSS_REASONS
+# Leaf module (imports nothing), so this costs nothing here; ``hermes_cli.kanban_db`` re-exports the
+# same constant for callers that already hold the package, and one definition serves both.
+from hermes_cli.worker_exit_codes import KANBAN_OWNER_WIRE_LOSS_EXIT_CODE
+
 
 def _owner_receipt(conn, task_id):
     """The parsed ``owner_admitted`` receipt of the task's CURRENT run, or None.
@@ -297,4 +302,14 @@ def managed_run_exit_code(conn, task_id, worker_pid, claim_lock):
 
     result, bound = latest('worker_result'), latest('worker_bound')
     pids = {worker_pid, *([bound.get('pid')] if bound.get('claim_lock') == claim_lock else [])}
-    return result.get('exit_code') if result.get('claim_lock') == claim_lock and result.get('pid') in pids else None
+    if result.get('claim_lock') == claim_lock and result.get('pid') in pids:
+        return result.get('exit_code')
+    # No result event: this attempt never reached a turn outcome, so the owner's loss note is the
+    # only verdict it left. Its ``reason`` is a closed set the dying worker itself chose (t_fce58510:
+    # a worker that lost its owner wire knows the outcome is unknown, which is a host fault, not a
+    # card failure), recorded under the same claim on this run — not free text, so it is safe to
+    # book from. A ``worker_result`` above always wins: a run that reached a result proved its wire.
+    lost = latest('worker_lost')
+    if lost.get('claim_lock') == claim_lock and lost.get('reason') in OWNER_WIRE_LOSS_REASONS:
+        return KANBAN_OWNER_WIRE_LOSS_EXIT_CODE
+    return None

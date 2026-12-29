@@ -436,6 +436,12 @@ def _sync_with_upstream_if_needed(git_cmd: list[str], cwd: Path, *, assume_yes: 
     from hermes_cli.update_cmd import _UPDATE_CRITICAL_FILES
     if broken := _commit.target_syntax_error(git_cmd, cwd, target, _UPDATE_CRITICAL_FILES):
         raise UpstreamTargetBroken(target, *broken)
+    # house: t_04714e3c — narrowed auto-merge: the divergence ledger decides whether this merge
+    # may ship unreviewed; any ledger path in the diff becomes an upstream-sync/ PR instead.
+    from hermes_cli.update_upstream_gate import gate_upstream_move
+    if blocked := gate_upstream_move(git_cmd, cwd, target):
+        print(f"  ✗ Upstream sync held for review ({blocked}); main unchanged.")
+        return False
     refused = _commit.arm_commit_point(git_cmd, cwd, _commit.debt_sha_for_move(pre, target), pre=pre,
                                        target=target, stash=None)
     try:

@@ -7,6 +7,8 @@ from pathlib import Path
 import re
 import tomllib
 
+from pm import declaration_cache
+
 
 def native_manifest_file(plugin_dir: Path) -> Path | None:
     for path in (plugin_dir / "plugin.yaml", plugin_dir / "plugin.yml"):
@@ -20,7 +22,33 @@ def native_manifest_file(plugin_dir: Path) -> Path | None:
     return None
 
 
+# Repeated plugin-declaration reads are paid by every launch: PM recomputes the venv's
+# expected stamp on each one, and the same ~126 native manifests are parsed about 15 times
+# per read (measured 2026-12-05: 1,980 ruamel safe_load calls, 4.27 s in-process, 11.4 s in
+# the nested currency-probe interpreter that every managed worker spawns). Entries are
+# validated against the file's stat signature, so any change — even a same-size replacement —
+# re-parses. The returned copy keeps a caller's freedom to mutate its manifest, as before.
+_manifest_cache: dict[str, tuple[tuple[int, ...], dict]] = {}
+_MANIFEST_CACHE_LIMIT = 4096
+
+
+def _manifest_signature(path: Path) -> tuple[int, ...] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
 def read_native_manifest(path: Path) -> dict:
+    import copy
+
+    signature = _manifest_signature(path)
+    if signature is not None:
+        hit = _manifest_cache.get(str(path))
+        if hit is not None and hit[0] == signature:
+            return copy.deepcopy(hit[1])
+
     import hermes_yaml as yaml
 
     try:
@@ -28,10 +56,14 @@ def read_native_manifest(path: Path) -> dict:
     except (OSError, UnicodeError, yaml.YAMLError) as exc:
         raise ValueError(f"Could not read plugin manifest {path}: {exc}") from exc
     if data is None:
-        return {}
+        data = {}
     if not isinstance(data, dict):
         raise ValueError(f"Plugin manifest must be a mapping: {path}")
-    return data
+    if signature is not None:
+        if len(_manifest_cache) >= _MANIFEST_CACHE_LIMIT:
+            _manifest_cache.clear()
+        _manifest_cache[str(path)] = (signature, data)
+    return copy.deepcopy(data)
 
 
 def manifest_version_error(manifest: dict, name: str) -> str | None:
@@ -125,7 +157,20 @@ def read_python_declaration(plugin_dir: Path) -> PythonDeclaration:
     suffixes and both dependency aliases have identical semantics. Reading
     never initializes a home, discovers code, or depends on the caller's CLI
     import state.
+
+    Results are cached across processes by the plugin tree's stat signature
+    (see ``pm.declaration_cache``); the read below is what runs on any miss.
     """
+    cached = declaration_cache.get(plugin_dir, PythonDeclaration)
+    if cached is not None:
+        return cached
+    declaration = _read_python_declaration(plugin_dir)
+    declaration_cache.put(plugin_dir, declaration)
+    return declaration
+
+
+def _read_python_declaration(plugin_dir: Path) -> PythonDeclaration:
+    """The uncached declaration read: every filesystem fact below is fresh."""
     native = native_manifest_file(plugin_dir)
     files = [native] if native is not None else []
     manifest = read_native_manifest(native) if native is not None else {}
@@ -292,11 +337,22 @@ def read_core_base_closure(
     if cache_key in _CORE_LOCK_CLOSURE_CACHE:
         return _CORE_LOCK_CLOSURE_CACHE[cache_key]
 
+    from pm import declaration_cache
+
+    env_items = sorted(env.items())
+    cached = declaration_cache.get_core_closure(lock_path, env_items, selected)
+    if cached is not declaration_cache.MISS:
+        if len(_CORE_LOCK_CLOSURE_CACHE) >= 32:
+            _CORE_LOCK_CLOSURE_CACHE.clear()
+        _CORE_LOCK_CLOSURE_CACHE[cache_key] = cached
+        return cached
+
     result = _parse_core_base_closure(lock_path, root, env, canonicalize_name, Version, InvalidVersion,
                                       root_extras=selected)
     if len(_CORE_LOCK_CLOSURE_CACHE) >= 32:
         _CORE_LOCK_CLOSURE_CACHE.clear()
     _CORE_LOCK_CLOSURE_CACHE[cache_key] = result
+    declaration_cache.put_core_closure(lock_path, env_items, selected, result)
     return result
 
 

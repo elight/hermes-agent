@@ -7,10 +7,18 @@ sweeps never look at a ``done`` card again, so a worker that called
 was invisible to every command. The closed ``task_runs`` row now keeps the pid
 and its spawn fingerprint, and ``reap_terminal_workers`` ends such a worker on
 the next tick — never a recycled PID, never a legacy row without a fingerprint.
+
+The kill set is every pid the run recorded, not just the broker on the row:
+the gateway binds the real agent interpreter (``-m agent.managed_worker``) as
+its own child, recorded only in the ``worker_bound`` event, and its
+broker-death watchdog is disarmed at run close. A terminal run must leave no
+live, tool-capable session behind (t_5574320e run 304: the broker was reaped
+while bound pid 732869 kept mutating the board).
 """
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -149,3 +157,129 @@ def test_one_failing_row_does_not_abort_the_sweep(conn):
         for p in (broken, healthy):
             p.kill()
             p.wait()
+
+
+def _fingerprint(pid):
+    fp = kbd._process_fingerprint(pid)
+    assert fp is not None, "test process must be fingerprintable"
+    return fp
+
+
+def _record_worker_bound(conn, tid, run_id, pid, *, started_at):
+    """Record ``pid`` the way the gateway's bind does: event only, never as the
+    run's pid — that is exactly why the row-only reap missed it (t_5574320e)."""
+    with kb.write_txn(conn):
+        kb._append_event(conn, tid, "worker_bound",
+                         {"pid": int(pid), "started_at": started_at}, run_id=run_id)
+
+
+def _reap_event_payloads(conn, tid, run_id):
+    return [json.loads(r["payload"]) for r in conn.execute(
+        "SELECT payload FROM task_events WHERE task_id=? AND run_id=? "
+        "AND kind='terminal_worker_reaped'", (tid, run_id))]
+
+
+def test_bound_interpreter_is_reaped_alongside_the_broker(conn):
+    """The run's bound interpreter (``worker_bound`` event, not the row pid) is
+    terminated in the same reap, and one event per run row carries a per-pid
+    outcome map while keeping the broker's top-level keys."""
+    broker, bound = _sleeper(), _sleeper()
+    signals = []
+
+    def signal_fn(pid, sig):
+        signals.append((pid, sig))
+        os.kill(pid, sig)
+
+    try:
+        tid, run_id = _completed_card_with_worker(conn, broker)
+        _record_worker_bound(conn, tid, run_id, bound.pid,
+                             started_at=_fingerprint(bound.pid))
+
+        assert kbd.reap_terminal_workers(conn, signal_fn=signal_fn) == [tid]
+        assert broker.wait(timeout=10) is not None
+        assert bound.wait(timeout=10) is not None
+        assert sorted({p for p, _ in signals}) == sorted([broker.pid, bound.pid])
+        run = conn.execute("SELECT worker_pid FROM task_runs WHERE id=?", (run_id,)).fetchone()
+        assert run["worker_pid"] is None
+        events = _reap_event_payloads(conn, tid, run_id)
+        assert len(events) == 1  # one event per run row, not one per pid
+        assert events[0]["pid"] == broker.pid
+        assert events[0]["terminated"] is True and events[0]["sigkill"] is False
+        pids = events[0]["pids"]
+        assert set(pids) == {str(broker.pid), str(bound.pid)}
+        assert all(o["terminated"] is True for o in pids.values())
+    finally:
+        for p in (broker, bound):
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+
+
+def test_recycled_or_unverified_bound_pid_is_never_signalled(conn):
+    """A bound pid whose fingerprint says recycled, or with no proven identity
+    at all, is never signalled by number — the same guards the row pid has."""
+    recycled, unverified = _sleeper(), _sleeper()
+    brokers = [_sleeper(), _sleeper()]
+    try:
+        tid, run_id = _completed_card_with_worker(conn, brokers[0])
+        _record_worker_bound(conn, tid, run_id, recycled.pid,
+                             started_at=_fingerprint(recycled.pid) + " 0")
+        tid2, run_id2 = _completed_card_with_worker(conn, brokers[1])
+        _record_worker_bound(conn, tid2, run_id2, unverified.pid,
+                             started_at=kbd.UNVERIFIED_WORKER_FINGERPRINT)
+        for broker in brokers:  # the row pids are gone before the sweep: only bound pids remain
+            broker.kill()
+            broker.wait()
+
+        assert kbd.reap_terminal_workers(conn) == []
+        assert recycled.poll() is None and unverified.poll() is None
+        assert conn.execute("SELECT worker_pid FROM task_runs WHERE id=?", (run_id,)).fetchone()[0] is None
+        assert conn.execute("SELECT worker_pid FROM task_runs WHERE id=?", (run_id2,)).fetchone()[0] is None
+        assert _reap_event_payloads(conn, tid, run_id) == []  # nothing was killed: no event
+        assert _reap_event_payloads(conn, tid2, run_id2) == []
+    finally:
+        for p in (recycled, unverified):
+            p.kill()
+            p.wait()
+
+
+def test_unverified_row_pid_holds_the_whole_row_as_before(conn):
+    """The pre-existing guard stands: an unverified ROW pid that is alive skips
+    the row entirely — its bound pid waits for a later tick, nothing is signalled."""
+    row_proc, bound = _sleeper(), _sleeper()
+    try:
+        tid, run_id = _completed_card_with_worker(conn, row_proc)
+        conn.execute("UPDATE task_runs SET worker_started_at = ? WHERE id=?",
+                     (kbd.UNVERIFIED_WORKER_FINGERPRINT, run_id))
+        _record_worker_bound(conn, tid, run_id, bound.pid,
+                             started_at=_fingerprint(bound.pid))
+
+        assert kbd.reap_terminal_workers(conn) == []
+        assert row_proc.poll() is None and bound.poll() is None
+        assert conn.execute("SELECT worker_pid FROM task_runs WHERE id=?", (run_id,)).fetchone()[0] == row_proc.pid
+    finally:
+        for p in (row_proc, bound):
+            p.kill()
+            p.wait()
+
+
+def test_tasks_worker_pid_of_the_same_run_is_reaped_too(conn):
+    """Partial-state guard: a task row still pointing at this closed run with
+    a live pid contributes it to the kill set (the union liveness checks use)."""
+    broker, extra = _sleeper(), _sleeper()
+    try:
+        tid, run_id = _completed_card_with_worker(conn, broker)
+        conn.execute("UPDATE tasks SET worker_pid = ?, worker_started_at = ?, current_run_id = ? WHERE id = ?",
+                     (extra.pid, _fingerprint(extra.pid), run_id, tid))
+        broker.kill()
+        broker.wait()
+
+        assert kbd.reap_terminal_workers(conn) == [tid]
+        assert extra.wait(timeout=10) is not None
+        events = _reap_event_payloads(conn, tid, run_id)
+        assert str(extra.pid) in events[0]["pids"]
+    finally:
+        for p in (broker, extra):
+            if p.poll() is None:
+                p.kill()
+                p.wait()

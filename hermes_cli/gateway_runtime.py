@@ -428,8 +428,10 @@ def ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None = 
     """Ensure once; pending remains pending at deadline.
 
     ``timeout`` None: :data:`DEFAULT_ENSURE_TIMEOUT`, extended while the pending start's owner keeps
-    burning CPU (a starved host), never past ``gateway_runtime_progress.MAX_ADAPTIVE_TIMEOUT``. An
-    explicit ``timeout`` is a hard deadline (``hermes_cli.gateway_runtime_progress``).
+    burning CPU (a starved host), never past ``gateway_runtime_progress.MAX_ADAPTIVE_TIMEOUT`` — the
+    one exception being a multiplexer root this call awaits whose boot is recent, which pays its boot
+    budget instead (``gateway_runtime_progress``). An explicit ``timeout`` is a hard deadline
+    (``hermes_cli.gateway_runtime_progress``).
 
     Never installs anything. The one owner it replaces is a gateway an older Hermes left running on
     this install's own home (``incompatible``/``runtime_protocol``, the upgrade case): it is stopped
@@ -477,7 +479,9 @@ def ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None = 
             # starting (a wedged READY gateway, which may spin forever) is never sampled: its control
             # timeout is a deadline, as before. A progressing owner moves this loop's deadline, and a
             # macOS launchd job's, whose poll() would otherwise stop reporting an exit at the old one.
-            deadline = runway.extend(tuple(waiting), child)
+            # Homes other than this profile's own are multiplexer roots: a freshly-booting one pays
+            # its boot budget, not the single-start cap (gateway_runtime_progress).
+            deadline = runway.extend(tuple(waiting), child, tuple(p for p in waiting if p != home))
             if isinstance(child, GatewayJob):
                 child.extend_deadline(deadline)
             # Poll BEFORE discovering: an exit observed first, then "absent", cannot be a child that

@@ -646,6 +646,7 @@ gateway:
     smart_deny_heading: "⚠️ **Akıllı REDDET — tek işlem için sahip geçersiz kılması:**"
     timed_out_notice: "⌛ Onay {window} sonra zaman aşımına uğradı — komut çalıştırılMADI. Hâlâ istiyorsanız yeniden denememi isteyin veya config.yaml içinde approvals.timeout değerini yükseltin."
     timed_out_card_body: "{notice}\n```\n{command}\n```"
+    restart_cancelled_notice: "⚠️ Önceki çalıştırmadaki `{request_id}` numaralı onay isteği İPTAL EDİLDİ: Hermes beklerken yeniden başladı ve komut çalıştırılmADI. Bekleyen bir şey yok — hâlâ istiyorsanız yeniden sorun."
     action_once: "Bir Kez İzin Ver"
     action_session: "Oturum İçin İzin Ver"
     action_always: "Her Zaman İzin Ver"
@@ -1396,6 +1397,7 @@ platform:
       legend_session: "🌀 = bu oturum için onayla"
       legend_always: "♾️ = her zaman onayla"
       legend_deny: "❎ = reddet"
+      vanished_notice: "⚠️ `{request_id}` isteğinin onay kartı bu odada kalmadı (kabul edildi, sonra okunamaz hâle geldi). Hiçbir şey çalıştırılmadı. Hâlâ `!approve` (bir kez çalıştır) veya `!deny` ile yanıtlayabilirsiniz; yanıtlanmazsa bu onay kendi kendine zaman aşımına uğrar."
       invalid_reaction: "Bu tepki, bu onay istemi için geçerli değil."
       expired: "Bu onay isteminin süresi doldu. Yine de onaylamak istiyorsanız komutu yeniden çalıştırın."
     picker:

@@ -1268,6 +1268,11 @@ def _run_prompt_submit(
                 session.pop("_auto_continue_scheduled", None)
                 _emit_settled_session_info(sid, session, st.agent)
             finally:
+                # The turn flushed rows/messages/title into its bound store: drop that profile's
+                # roster-preview entry so the next profiles.list poll reflects this turn instead of
+                # waiting out the recompute floor (never raises; see profile_roster_cache).
+                from tui_gateway.profile_roster_cache import invalidate_after_store_write
+                invalidate_after_store_write(session.get("profile_home") or _launch_home())
                 _post_turn_housekeeping(sid, session, st)
         return st.result, goal_followup
     def run():

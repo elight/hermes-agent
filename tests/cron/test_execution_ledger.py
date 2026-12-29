@@ -7,6 +7,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+from datetime import timedelta
 from pathlib import Path
 
 
@@ -66,7 +67,10 @@ def test_fresh_external_handoff_is_not_recovered_before_worker_adopts(
     assert adopted["handoff_pending"] == 0
 
 
-def test_stale_external_handoff_is_recovered_unknown(monkeypatch, tmp_path):
+def test_stale_external_handoff_never_adopted_is_recovered_missed(monkeypatch, tmp_path):
+    """A handoff whose worker never adopted and is provably dead ran nothing: adoption stamps
+    ``started`` strictly before any script/agent side effect, so the honest terminal is
+    ``missed``, not ``unknown`` (card t_2c353f83)."""
     executions = _point_ledger(monkeypatch, tmp_path)
     record = executions.create_execution("handoff-job", source="builtin")
     pending = executions.mark_execution_handoff_pending(record["id"])
@@ -83,7 +87,8 @@ def test_stale_external_handoff_is_recovered_unknown(monkeypatch, tmp_path):
 
     assert executions.recover_interrupted_executions() == 1
     recovered = executions.get_execution(record["id"])
-    assert recovered["status"] == "unknown"
+    assert recovered["status"] == "missed"
+    assert "no user code ran" in (recovered["error"] or "")
     assert recovered["handoff_pending"] == 0
 
 
@@ -195,6 +200,90 @@ def test_recently_finished_long_running_execution_survives_retention(
     assert finished["status"] == "completed"
     assert executions.get_execution(long_running["id"])["status"] == "completed"
     assert executions.get_execution(newer["id"]) is None
+
+
+def test_evidence_window_covers_the_lint_lookback(monkeypatch, tmp_path):
+    """Contract with alert_lint (t_e192d8b5): its WEDGED/FAILED lanes look back 7 days,
+    so the evidence window must be at least that long or the exemption is decoration."""
+    executions = _point_ledger(monkeypatch, tmp_path)
+    assert executions.EVIDENCE_WINDOW_SECONDS >= 7 * 86400
+
+
+def _make_unknown_row(executions, monkeypatch, job_id: str) -> str:
+    """Book a genuinely acked run whose owner is then proven gone: the engine's own
+    path to ``status='unknown'`` (dead-owner recovery), never a SQL status hack."""
+    row = executions.create_execution(job_id, source="builtin")
+    assert executions.mark_execution_running(row["id"]) is not None
+    monkeypatch.setattr(executions, "_PROCESS_ID", f"replacement-gateway-{job_id}")
+    monkeypatch.setattr(executions, "_owner_is_live", lambda _pid, _started: False)
+    assert executions.recover_interrupted_executions() >= 1
+    assert executions.get_execution(row["id"])["status"] == "unknown"
+    return row["id"]
+
+
+def _backdate(executions, execution_id: str, days: float) -> None:
+    """Rewind the engine stamps on a terminal row (finished_at/claimed_at are the only
+    clock the prune candidate pool reads), as if the row had aged."""
+    import sqlite3
+
+    old = (executions._hermes_now() - timedelta(days=days)).isoformat()
+    con = sqlite3.connect(executions.EXECUTIONS_FILE)
+    try:
+        con.execute(
+            "UPDATE executions SET claimed_at=?, finished_at=? WHERE id=?",
+            (old, old, execution_id),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+
+def test_wedge_and_failure_evidence_survives_the_row_cap(monkeypatch, tmp_path):
+    """Card t_e192d8b5: a busy store churned the terminal-row cap in hours and a live
+    wedge incident's victim list silently shrank between alert_lint sweeps. unknown and
+    failed rows are alert_lint's 7-day evidence, so the cap must spare them while they
+    are inside the window; rows outside it stay evictable and the store stays bounded."""
+    executions = _point_ledger(monkeypatch, tmp_path)
+    monkeypatch.setattr(executions, "MAX_TERMINAL_EXECUTIONS", 2)
+    for index in range(4):
+        filler = executions.create_execution(f"filler-{index}", source="builtin")
+        executions.finish_execution(filler["id"], success=True)
+
+    aged_wedge = _make_unknown_row(executions, monkeypatch, "aged-wedge")
+    fresh_wedge = _make_unknown_row(executions, monkeypatch, "fresh-wedge")
+    failed = executions.create_execution("failing-job", source="builtin")
+    executions.mark_execution_running(failed["id"])
+    executions.finish_execution(failed["id"], success=False, error="boom")
+
+    # Outside the window again: an old wedge is an ordinary evictable row.
+    _backdate(executions, aged_wedge, days=9)
+
+    # A further terminal write triggers the cap pass.
+    last = executions.create_execution("filler-last", source="builtin")
+    executions.finish_execution(last["id"], success=True)
+
+    assert executions.get_execution(aged_wedge) is None, \
+        "evidence older than the window must remain prunable"
+    assert executions.get_execution(fresh_wedge)["status"] == "unknown", \
+        "the cap evicted wedge evidence inside the lookback window"
+    assert executions.get_execution(failed["id"])["status"] == "failed", \
+        "the cap evicted failure evidence inside the lookback window"
+    survivors = executions.list_executions(limit=100)
+    assert len([r for r in survivors if r["status"] == "completed"]) == 2, \
+        "the row cap must still bound ordinary terminal history"
+
+
+def test_evidence_inside_the_lookback_survives_a_crushed_cap(monkeypatch, tmp_path):
+    """A row claimed 7.5 days ago is still inside alert_lint's 7-day+slack view of a
+    wedge; even a cap of 1 under a churn storm may not evict it."""
+    executions = _point_ledger(monkeypatch, tmp_path)
+    monkeypatch.setattr(executions, "MAX_TERMINAL_EXECUTIONS", 1)
+    wedge = _make_unknown_row(executions, monkeypatch, "edge-wedge")
+    _backdate(executions, wedge, days=7.5)
+    churn = executions.create_execution("churn", source="builtin")
+    executions.finish_execution(churn["id"], success=True)
+
+    assert executions.get_execution(wedge)["status"] == "unknown"
 
 
 def test_corrupt_store_fails_closed_without_overwrite(monkeypatch, tmp_path):

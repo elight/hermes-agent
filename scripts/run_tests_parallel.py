@@ -64,18 +64,69 @@ from typing import Callable, Dict, List, Optional, Tuple
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from scripts.ci.list_os_marked_tests import gated_specs, spec_hosts
 from scripts.run_tests_launch import start_pytest
+from scripts import suite_scratch
 
 
-def _sweep_killed_run_roots(root: str) -> None:
-    """Remove per-file temp roots older runs left behind. Each attempt deletes its own root
-    in ``finally``, but a runner that is SIGKILLed (a tool timeout, a stray pkill) never gets
-    there and leaks one root per in-flight worker; nothing else looks at this directory, so
-    983 of them (3.4 GB) accumulated on one host in three days. Idle for a day = dead."""
+def _gc_stale_suite_scratch(root: str, idle_hours: float) -> None:
+    """Remove per-attempt/relocated roots older runs left behind, this lane's prefixes only.
+
+    Each attempt deletes its own root in ``finally``, but a runner that is SIGKILLed (a
+    tool timeout, a stray pkill, an ENOSPC crash-park) never gets there and leaks one
+    root per in-flight worker; nothing else looks at this directory, so 983 of them
+    (3.4 GB) accumulated on one host in three days. ``idle_hours`` comes from
+    ``_stale_run_idle_hours`` so the sweep can never race a live sibling run (t_766f760e).
+    """
+    suite_scratch.gc_suite_scratch([Path(root)], idle_hours)
+
+
+def _stale_run_idle_hours(file_timeout_seconds: float) -> float:
+    """Idle bound for the dead-run sweep: comfortably past a live attempt's worst case
+    (timeout x retries x slack), floored so normal leftovers still die same-day and
+    capped at the legacy 24h sweep bound."""
+    return min(24.0, max(2.0, 4.0 * file_timeout_seconds / 3600.0))
+
+
+def _scratch_launch(file_timeout_seconds: float) -> Path | None:
+    """Resolve and gate suite scratch at launch (t_766f760e). Refuses — returns None, and
+    the caller exits 2 ("cannot run", distinct from test failures) — a disk-backed scratch
+    root below the free-space floor HERE, before N workers each start writing GB-class
+    temp trees, rather than discovering ENOSPC mid-suite on a host already in the crash
+    band. Sweeps dead runs from earlier attempts on the way through."""
     try:
-        from hermes_constants_scratch import prune_idle_entries
-    except ImportError:  # runner invoked from outside the repo root
+        root = Path(_runner_scratch_root())
+    except RuntimeError as exc:
+        print(f"✗ suite scratch: {exc}")  # stdout: the run report saying it will not run
+        return None
+    _gc_stale_suite_scratch(str(root), _stale_run_idle_hours(file_timeout_seconds))
+    return root
+
+
+def _print_time_distribution(file_times, elapsed: float, jobs: int, repo_root) -> None:
+    """Report how subprocess time is distributed across files (startup-dominated or
+    spread), so a slow suite can be diagnosed from the run report itself."""
+    if not file_times:
         return
-    prune_idle_entries(Path(root), 24, frozenset())
+    times = sorted([t for _, t in file_times])
+    total_subproc = sum(times)
+    p50 = times[len(times) // 2]
+    p90 = times[int(len(times) * 0.90)]
+    p95 = times[int(len(times) * 0.95)]
+    p99 = times[min(int(len(times) * 0.99), len(times) - 1)]
+    max_t = times[-1]
+    # How many files finish in <1s? That's roughly "just startup".
+    fast = sum(1 for t in times if t < 1.0)
+    fast_2s = sum(1 for t in times if t < 2.0)
+    print()
+    print("=== Per-file subprocess time distribution ===")
+    print(f"  Files:   {len(times)}")
+    print(f"  Total subprocess CPU-wall: {total_subproc:.1f}s  (runner wall: {elapsed:.1f}s, parallelism: {jobs}x)")
+    print(f"  P50: {p50:.2f}s  P90: {p90:.2f}s  P95: {p95:.2f}s  P99: {p99:.2f}s  Max: {max_t:.2f}s")
+    print(f"  <1s: {fast} files ({fast/len(times)*100:.0f}%)  <2s: {fast_2s} files ({fast_2s/len(times)*100:.0f}%)")
+    # Top 10 slowest files — likely the ones dragging the run.
+    slowest = sorted(file_times, key=lambda x: x[1], reverse=True)[:10]
+    print("  Top 10 slowest:")
+    for f, t in slowest:
+        print(f"    {t:>6.2f}s  {_format_file(f, repo_root)}")
 
 
 def _rmtree_force(path: str) -> None:
@@ -88,26 +139,27 @@ def _rmtree_force(path: str) -> None:
             pass
     shutil.rmtree(path, onerror=_chmod_retry)
 
-def _runner_scratch_root() -> str:
-    """Per-run temp roots live on DISK, never the system temp dir: a full-suite run writes
-    gigabytes of tmp_path fixtures and /tmp is RAM-backed tmpfs on many Linux hosts. /var/tmp is
-    the FHS disk-backed temp root and is used because the alternatives fail tests that assume
-    the root's shape: under the Hermes home conftest relocates the basetemp; under a dot-dir
-    (~/.cache) the hidden-dir search tests see every fixture as hidden; anything longer than
-    the old /tmp root pushes AF_UNIX test sockets past sun_path.
+_suite_scratch_root_cache: str | None = None
 
-    The name is per-USER because a fixed literal in a world-writable sticky dir belongs to
-    whoever created it first: a root-owned root (a container or system-service run) makes every
-    later makedirs/mkdtemp here fail with EPERM for every other user on the host, with no way
-    back that does not need root. Keying by uid means no run is blocked by another's leftovers.
+
+def _runner_scratch_root() -> str:
+    """Where per-attempt temp roots live: ``scripts.suite_scratch.scratch_root()``, cached
+    for the process lifetime (t_766f760e).
+
+    Selection prefers a tmpfs system temp when the host can absorb the churn (a full-suite
+    run peaks ~2-3 GB; keeping that off the root disk is the whole point), falls back to
+    the disk-era ``/var/tmp/hermes-pytest-<uid>`` with a free-space floor enforced at
+    launch, and escapes beside the Hermes home when even the system temp sits inside it.
+    The per-USER name stays: a fixed literal in a world-writable sticky dir belongs to
+    whoever created it first, and a root-owned root EPERM-blocks every later non-root run.
+
+    Cached: the free-space guard is a launch decision, not per-file. Mid-suite it would
+    only convert an ENOSPC storm into a flood of confusing per-file failures.
     """
-    name = "hermes-pytest" + (f"-{os.getuid()}" if hasattr(os, "getuid") else "")
-    if os.name == "nt" or not os.path.isdir("/var/tmp"):  # no-tmp: ok — probing the disk-backed FHS root
-        root = os.path.join(tempfile.gettempdir(), name)
-    else:
-        root = f"/var/tmp/{name}"  # no-tmp: ok — /var/tmp is disk-backed by FHS, never tmpfs
-    os.makedirs(root, exist_ok=True)
-    return root
+    global _suite_scratch_root_cache
+    if _suite_scratch_root_cache is None:
+        _suite_scratch_root_cache = str(suite_scratch.scratch_root())
+    return _suite_scratch_root_cache
 
 
 
@@ -1627,7 +1679,9 @@ def main() -> int:
 
     if str(repo_root) not in sys.path:
         sys.path.insert(0, str(repo_root))
-    _sweep_killed_run_roots(_runner_scratch_root())
+    scratch_root_path = _scratch_launch(args.file_timeout)
+    if scratch_root_path is None:
+        return 2
 
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         # Duration cache for the timeout scaler: known-slow files get
@@ -1714,31 +1768,11 @@ def main() -> int:
 
     # Per-file time distribution (throwaway diagnostic — shows how
     # subprocess time is distributed so we can see if startup dominates).
-    if file_times:
-        times = sorted([t for _, t in file_times])
-        total_subproc = sum(times)
-        median_t = times[len(times) // 2]
-        p50 = median_t
-        p90 = times[int(len(times) * 0.90)]
-        p95 = times[int(len(times) * 0.95)]
-        p99 = times[min(int(len(times) * 0.99), len(times) - 1)]
-        max_t = times[-1]
-        # How many files finish in <1s? That's roughly "just startup".
-        fast = sum(1 for t in times if t < 1.0)
-        fast_2s = sum(1 for t in times if t < 2.0)
-        print()
-        print("=== Per-file subprocess time distribution ===")
-        print(f"  Files:   {len(times)}")
-        print(f"  Total subprocess CPU-wall: {total_subproc:.1f}s  (runner wall: {elapsed:.1f}s, parallelism: {args.jobs}x)")
-        print(f"  P50: {p50:.2f}s  P90: {p90:.2f}s  P95: {p95:.2f}s  P99: {p99:.2f}s  Max: {max_t:.2f}s")
-        print(f"  <1s: {fast} files ({fast/len(times)*100:.0f}%)  <2s: {fast_2s} files ({fast_2s/len(times)*100:.0f}%)")
-        # Top 10 slowest files — likely the ones dragging the run.
-        slowest = sorted(file_times, key=lambda x: x[1], reverse=True)[:10]
-        print("  Top 10 slowest:")
-        for f, t in slowest:
-            print(f"    {t:>6.2f}s  {_format_file(f, repo_root)}")
+    _print_time_distribution(file_times, elapsed, args.jobs, repo_root)
 
     skips_fail_the_run = bool(args.fail_on_skip) and _report_skips(skipped_files, repo_root)
+
+    suite_scratch.remove_empty_roots([scratch_root_path])  # zero-residue close (t_766f760e)
 
     if failures:
         _print_failure_report(failures, repo_root)

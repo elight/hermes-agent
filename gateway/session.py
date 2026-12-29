@@ -844,6 +844,10 @@ class SessionStore(
         self._routing_generation = 0
         self._persisted_routing_generation = 0
         self._fast_persisted_entries: dict[str, tuple[int, str]] = {}
+        # Queued full-index save from a *_locked site that cannot persist under _lock
+        # (t_7c5ed02d); drained by the lock acquirer after releasing. (None = nothing queued.)
+        self._pending_routing_save: Optional[tuple[dict[str, Any], int]] = None
+        self._pending_mirror_strip = False  # boot mirror strip, same drain (t_7c5ed02d)
         self._inflight_lock = threading.Lock()
         self._inflight_sessions: dict[str, _SessionFlight] = {}
         # Ids a route names before their state.db row is live: a route transition publishes under
@@ -1206,25 +1210,33 @@ class SessionStore(
 
     def reset_session(self, session_key: str, display_name: Optional[str] = None) -> Optional[SessionEntry]:
         """Force reset a session, creating a new session ID."""
+        db_create_kwargs = None  # built below on the non-local path only
+        local_reset = False
         with self._lock:
             old_entry = self._entry_locked(session_key)
             if old_entry is None:
                 return None
             now = _now()
             session_id = _new_session_id(now)
-            if old_entry.origin and old_entry.origin.platform == Platform.LOCAL:
-                from gateway.session_local_recovery import reset_local_session
-                return reset_local_session(self, old_entry, session_id, now, display_name)
-            db_create_kwargs = self._session_create_kwargs(
-                session_id=session_id, session_key=session_key, origin=old_entry.origin,
-                source_value=old_entry.platform.value if old_entry.platform else "unknown",
-                display_name=old_entry.display_name, parent_session_id=old_entry.session_id,
-            )
-            new_entry = self._replace_route_locked(
-                session_key, old_entry, session_id, now,
-                display_name=display_name if display_name is not None else old_entry.display_name,
-                is_fresh_reset=True,
-            )
+            local_reset = bool(old_entry.origin and old_entry.origin.platform == Platform.LOCAL)
+            if not local_reset:
+                db_create_kwargs = self._session_create_kwargs(
+                    session_id=session_id, session_key=session_key, origin=old_entry.origin,
+                    source_value=old_entry.platform.value if old_entry.platform else "unknown",
+                    display_name=old_entry.display_name, parent_session_id=old_entry.session_id,
+                )
+                new_entry = self._replace_route_locked(
+                    session_key, old_entry, session_id, now,
+                    display_name=display_name if display_name is not None else old_entry.display_name,
+                    is_fresh_reset=True,
+                )
+        # The routing write queues under the lock and lands here, off it (t_7c5ed02d).
+        self._persist_deferred_routing_saves()
+        if local_reset:
+            # reset_target is a state.db transaction too: it runs HERE, off the
+            # lock, and publishes the child route fenced (t_29986836).
+            from gateway.session_local_recovery import reset_local_session
+            return reset_local_session(self, old_entry, session_id, now, display_name)
         try:
             self._finish_route_transition(
                 session_key, end_session_id=old_entry.session_id, end_reason="session_reset",
@@ -1237,15 +1249,16 @@ class SessionStore(
         return new_entry
 
     def _replace_route_locked(self, session_key, old_entry, session_id, now, **fields) -> SessionEntry:
-        """Publish a fresh entry (inheriting origin/platform/chat_type) and save. Lock held."""
+        """Publish a fresh entry (inheriting origin/platform/chat_type) and queue the routing
+        save — the acquirer persists it once ``_lock`` is released (t_7c5ed02d). Lock held."""
         new_entry = SessionEntry(
             session_key=session_key, session_id=session_id, created_at=now, updated_at=now,
             origin=old_entry.origin, platform=old_entry.platform, chat_type=old_entry.chat_type,
             transport_profile=old_entry.transport_profile, **fields,
         )
         self._entries[session_key] = new_entry
-        self._save()
-        self._rows_pending.add(session_id)  # after the save: a raising save leaves nothing pending
+        self._defer_routing_save_locked()
+        self._rows_pending.add(session_id)  # queued, not written: the write happens off the lock
         return new_entry
 
     def rekey_profile_routing(self, old_name: str, new_name: str) -> int:
@@ -1255,6 +1268,7 @@ class SessionStore(
         if not old or not new or old == new:
             return 0
         old_ns, new_ns = f"agent:{old}:", f"agent:{new}:"
+        data = generation = None
         with self._lock:
             held = getattr(self, "_unparsed_routes", None) or {}
             moving = [key for key in self._entries if key.startswith(old_ns)]
@@ -1280,7 +1294,9 @@ class SessionStore(
                 held[new_key] = {**data, "session_key": new_key,
                                  "origin": {**origin, "profile": new} if origin.get("profile") == old else origin}
             if moving or moving_held:
-                self._save()
+                data, generation = self._snapshot_routing_locked()
+        if data is not None:
+            self._persist_routing_data(data, generation)  # off the lock (t_7c5ed02d)
         return len(moving) + len(moving_held)
 
     def purge_profile_routing(self, profile: str) -> int:
@@ -1295,13 +1311,16 @@ class SessionStore(
         if not name:
             return 0
         ns = f"agent:{name}:"
+        data = generation = None
         with self._lock:
             held = getattr(self, "_unparsed_routes", None) or {}
             dropped = [key for key in self._entries if key.startswith(ns)]
             dropped += [key for key in held if key.startswith(ns) and key not in self._entries]
             self._drop_routes_locked(dropped)
             if dropped:
-                self._save()
+                data, generation = self._snapshot_routing_locked()
+        if data is not None:
+            self._persist_routing_data(data, generation)  # off the lock (t_7c5ed02d)
         return len(dropped)
 
     def remove_by_session_id(self, session_id: str) -> int:
@@ -1316,6 +1335,7 @@ class SessionStore(
         """
         if not session_id:
             return 0
+        data = generation = None
         with self._lock:
             self._ensure_loaded_locked()
             dropped = self._route_keys_for_sessions_locked({session_id})
@@ -1324,8 +1344,9 @@ class SessionStore(
                 hints = getattr(self, "_session_owner_hints", None)
                 if hints is not None:
                     hints.pop(session_id, None)
-                self._save()
-        if dropped:
+                data, generation = self._snapshot_routing_locked()
+        if data is not None:
+            self._persist_routing_data(data, generation)  # off the lock (t_7c5ed02d)
             logger.info("SessionStore removed %d routing entr%s for deleted session %s",
                         len(dropped), "y" if len(dropped) == 1 else "ies", session_id)
         return len(dropped)
@@ -1339,7 +1360,8 @@ class SessionStore(
             if entry is None or entry.session_id != session_id:
                 return False
             self._drop_routes_locked([session_key])
-            self._save()
+            data, generation = self._snapshot_routing_locked()
+        self._persist_routing_data(data, generation)  # off the lock (t_7c5ed02d)
         return True
 
     def restore_route(self, entry: SessionEntry, *, expected_session_id: str) -> bool:
@@ -1351,7 +1373,8 @@ class SessionStore(
             if current is None or current.session_id != expected_session_id:
                 return False
             self._entries[entry.session_key] = entry
-            self._save()
+            data, generation = self._snapshot_routing_locked()
+        self._persist_routing_data(data, generation)  # off the lock (t_7c5ed02d)
         if self._persistence_for_key(entry.session_key):
             self._reopen_session_row(entry.session_key, entry.session_id)
         self._announce_route(entry.session_key, entry)
@@ -1403,6 +1426,9 @@ class SessionStore(
                         if preserve_prompt_pin and "terminal_cwd" in old_entry.metadata else {}
                     ),
                 )
+        # The CAS publish queued its routing write rather than doing it under the lock
+        # (t_7c5ed02d); land it before the row bookkeeping that assumes it durable.
+        self._persist_deferred_routing_saves()
         if refused:
             return None
         if old_entry.session_id == target_session_id:

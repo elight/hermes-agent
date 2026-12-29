@@ -638,6 +638,15 @@ class StoreHolder:
         finally:
             self._read_budget.release()
 
+    def schema_cookie(self) -> int:
+        """The store's schema change counter (``PRAGMA schema_version``), read on this holder's
+        read path. SQLite bumps it on every committed DDL and never on a data-only commit, so it
+        is the cheap staleness fence the serve browse pool compares between requests: an unmoved
+        cookie means the drift probe's answer cannot have changed. A closed holder raises — the
+        pool treats any error as 'unknown' and opens a fresh handle rather than trusting it."""
+        with self._read_ctx(reopen=False) as conn:
+            return int(conn.execute("PRAGMA schema_version").fetchone()[0])
+
     def _checkout_read_conn(self) -> Optional[sqlite3.Connection]:
         """Borrow a read connection, opening on a miss; None when the read path is unavailable.
         A pool hit costs no permit (the connection already holds one)."""

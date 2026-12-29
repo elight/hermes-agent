@@ -25,6 +25,7 @@ intent of the fallback is preserved.
 """
 
 import os
+from pathlib import Path
 
 import pytest
 
@@ -58,17 +59,30 @@ DEMO_VENV_ARGV = [
 AMBIGUOUS_ARGV = ["hermes", "gateway", "run"]
 
 
-def _install_fake_proc(monkeypatch, tmp_path, unreadable_pids=(), fd_pids=()):
+def _install_fake_proc(
+    monkeypatch, tmp_path, unreadable_pids=(), fd_pids=(), euids=None, with_status=True
+):
     """Redirect the module's /proc access to an inert fake tree.
 
     PIDs in ``unreadable_pids`` raise PermissionError on their fd dir
     (cross-user process); PIDs in ``fd_pids`` expose an empty-but-listable
     fd dir whose single descriptor fails readlink with EACCES
     (uninspectable-descriptor branch).
+
+    ``euids`` maps a pid to the effective uid the fake ``status`` file should
+    report; pids not listed default to this process's own euid.  Without
+    ``with_status`` no status file is written and the proc-dir-owner fallback
+    resolves through the fake tree (dir owner == this uid).  Both paths keep
+    the scan deterministic on a host where pid 222 may exist for real.
     """
     proc_root = tmp_path / "proc"
-    for pid in set(unreadable_pids) | set(fd_pids):
-        (proc_root / str(pid)).mkdir(parents=True, exist_ok=True)
+    pids = set(unreadable_pids) | set(fd_pids)
+    for pid in pids:
+        pid_dir = proc_root / str(pid)
+        pid_dir.mkdir(parents=True, exist_ok=True)
+        if with_status:
+            uid = (euids or {}).get(pid, os.geteuid())
+            (pid_dir / "status").write_text(f"Name:\thermes\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
     for pid in fd_pids:
         (proc_root / str(pid) / "fd").mkdir(exist_ok=True)
         (proc_root / str(pid) / "fd" / "3").touch(exist_ok=True)
@@ -91,6 +105,15 @@ def _install_fake_proc(monkeypatch, tmp_path, unreadable_pids=(), fd_pids=()):
         return _REAL_READLINK(str(path).replace("/proc", str(proc_root)))
 
     monkeypatch.setattr(state_holders.os, "readlink", _readlink)
+
+    _REAL_OPEN = getattr(state_holders, "open", open)  # uid-gate seam; builtin pre-gate
+
+    def _open(file, *args, **kwargs):
+        if isinstance(file, str) and file.startswith("/proc/"):
+            file = str(proc_root / file[len("/proc/"):])
+        return _REAL_OPEN(file, *args, **kwargs)
+
+    monkeypatch.setattr(state_holders, "open", _open, raising=False)
 
 
 def errno_value(name):
@@ -238,3 +261,135 @@ class TestUninspectableHolderInstanceScope:
             monkeypatch, {222: ["/home/u/.hermes/venv/bin/hermes", "gateway", "run"]})
         holders = state_holders.foreign_state_db_holders(db_path)
         assert [pid for pid, _ in holders] == [222]
+
+
+@pytest.mark.platforms("linux")
+class TestForeignUidScope:
+    """Cross-uid processes cannot hold a store behind 0700 directories.
+
+    Field shape (hermes-vm): user ``libby`` runs ``venv/bin/python -m
+    hermes_cli.main gateway run`` on that account's own stores.  The argv
+    carries no ``--hermes-home``/``--profile`` selection (HOME comes from that
+    account's environment), so ``_argv_scoped_to_other_home`` cannot prove it
+    targets another home, and the unreadable fd table made it an uninspectable
+    holder of EVERY store this account scans — poisoning ~30 tests with
+    "cannot prove the database is quiet" and 503 held_store refusals.
+    The uid gate settles it at the kernel level instead: a process running
+    under a different effective uid cannot have a descriptor on a file whose
+    ancestor directories deny group/other traversal.
+    """
+
+    # The foreign account's gateway, verbatim in argv shape: hermes-shaped,
+    # no home/profile selector — exactly what argv-scoping cannot dismiss.
+    FOREIGN_GATEWAY_ARGV = [
+        "/home/libby/.hermes/hermes-agent/venv/bin/python",
+        "-m", "hermes_cli.main", "gateway", "run",
+    ]
+
+    def _foreign_euid(self):
+        """An effective uid guaranteed to differ from ours (this test never runs as root)."""
+        other = os.geteuid() + 1000
+        return 12345 if other == os.geteuid() else other
+
+    def test_cross_uid_gateway_shape_is_not_an_uninspectable_holder(
+        self, tmp_path, monkeypatch
+    ):
+        """RED: foreign-euid pid + ambiguous hermes argv + unreadable fd dir → no holder."""
+        db_path = tmp_path / "state.db"
+        _install_fake_proc(
+            monkeypatch, tmp_path, unreadable_pids=(222,),
+            euids={222: self._foreign_euid()},
+        )
+        _install_fake_argv(monkeypatch, {222: self.FOREIGN_GATEWAY_ARGV})
+
+        assert state_holders.foreign_state_db_holders(db_path) == []
+
+    def test_same_uid_ambiguous_argv_stays_fail_closed(self, tmp_path, monkeypatch):
+        """The safety property survives: a SAME-uid unprovable process is still a holder."""
+        db_path = tmp_path / "state.db"
+        _install_fake_proc(monkeypatch, tmp_path, unreadable_pids=(222,))
+        _install_fake_argv(monkeypatch, {222: AMBIGUOUS_ARGV})
+
+        holders = state_holders.foreign_state_db_holders(db_path)
+        assert [pid for pid, _ in holders] == [222]
+        assert holders[0][1].startswith("uninspectable holder:")
+
+    def test_unreadable_euid_stays_fail_closed(self, tmp_path, monkeypatch):
+        """A foreign-looking shape whose uid cannot be resolved stays suspicious."""
+        db_path = tmp_path / "state.db"
+        _install_fake_proc(
+            monkeypatch, tmp_path, unreadable_pids=(222,), with_status=False
+        )
+        _install_fake_argv(monkeypatch, {222: self.FOREIGN_GATEWAY_ARGV})
+        # The proc-dir-owner fallback must also be unresolvable: as if the pid vanished.
+        real_stat = state_holders.os.stat
+
+        def _stat(path, *args, **kwargs):
+            if str(path) == "/proc/222":
+                raise FileNotFoundError(errno_value("ENOENT"), str(path))
+            return real_stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(state_holders.os, "stat", _stat)
+
+        holders = state_holders.foreign_state_db_holders(db_path)
+        assert [pid for pid, _ in holders] == [222]
+
+    def test_cross_uid_holder_of_a_dac_open_store_still_counts(
+        self, tmp_path, monkeypatch
+    ):
+        """The dismissal is licensed by DAC, not by uid alone.
+
+        When the store is reachable — every ancestor traversable by other and
+        the file itself world-readable — a cross-uid process CAN legitimately
+        hold it, so the unreadable fd table keeps its fail-closed suspicion
+        even for a foreign uid.  The tree must be built outside pytest's tmp
+        root: pytest creates ``pytest-N``/``tmp_path`` 0700, and that ancestor
+        alone would make the store DAC-protected no matter what the leaf
+        directory is chmod-ed to.
+        """
+        open_root = Path(f"/tmp/hermes-holder-dacopen-{os.getpid()}-{id(self)}")
+        db_path = open_root / "state.db"
+        open_root.mkdir(mode=0o755, exist_ok=False)
+        try:
+            db_path.write_bytes(b"")
+            os.chmod(db_path, 0o644)
+            _install_fake_proc(
+                monkeypatch, tmp_path, unreadable_pids=(222,),
+                euids={222: self._foreign_euid()},
+            )
+            _install_fake_argv(monkeypatch, {222: self.FOREIGN_GATEWAY_ARGV})
+
+            holders = state_holders.foreign_state_db_holders(db_path)
+            assert [pid for pid, _ in holders] == [222]
+        finally:
+            db_path.unlink(missing_ok=True)
+            open_root.rmdir()
+
+    def test_candidate_owning_the_dac_protected_store_is_never_dismissed(
+        self, tmp_path, monkeypatch
+    ):
+        """A 0700 directory blocks everyone EXCEPT its owner - the owner stays.
+
+        Review defect 1 (PR #238 round 1): the DAC proof counted a 0700
+        ancestor / 0600 file as blocking a candidate that IS the owner, so a
+        root scanner (sudo hermes sessions ... in a container without
+        CAP_SYS_PTRACE, where the owner's /proc/<pid>/fd is unreadable)
+        dismissed the store owner's own live gateway and let maintenance run
+        under a live writer. Both proof legs must be judged against the
+        candidate's effective uid: ownership voids the proof.
+        Red at 38a45449a8; green once the legs compare st_uid.
+        """
+        db_path = tmp_path / "state.db"
+        db_path.touch()
+        os.chmod(tmp_path, 0o700)
+        os.chmod(db_path, 0o600)
+        owner_euid = os.stat(tmp_path).st_uid  # candidate == store owner
+        monkeypatch.setattr(state_holders.os, "geteuid", lambda: 0)  # root scanner
+        _install_fake_proc(
+            monkeypatch, tmp_path, unreadable_pids=(222,), euids={222: owner_euid}
+        )
+        _install_fake_argv(monkeypatch, {222: self.FOREIGN_GATEWAY_ARGV})
+
+        holders = state_holders.foreign_state_db_holders(db_path)
+        assert [pid for pid, _ in holders] == [222]
+        assert holders[0][1].startswith("uninspectable holder:")

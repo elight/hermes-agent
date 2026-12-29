@@ -15,11 +15,17 @@ TERMINAL_PROVIDER_REASONS = frozenset({
 
 def turn_exit_code(
     result, *, kanban_worker: bool, credentials_rate_limited: bool = False,
-    credentials_terminal: bool = False,
+    credentials_terminal: bool = False, owner_wire_loss: bool = False,
     transient_reasons=TRANSIENT_PROVIDER_REASONS, terminal_reasons=TERMINAL_PROVIDER_REASONS,
 ) -> int:
     """Preserve completion, interruption and retryable/terminal provider outcomes."""
     if not isinstance(result, dict):
+        if owner_wire_loss and kanban_worker:
+            # Only this leg can see it, and that is the point: the flag comes from an exception
+            # raised before any turn result existed, and a turn that produced a result proved its
+            # owner wire still worked.
+            from hermes_cli.kanban_db import KANBAN_OWNER_WIRE_LOSS_EXIT_CODE
+            return KANBAN_OWNER_WIRE_LOSS_EXIT_CODE
         if credentials_rate_limited and kanban_worker:
             from hermes_cli.kanban_db import KANBAN_RATE_LIMIT_EXIT_CODE
             return KANBAN_RATE_LIMIT_EXIT_CODE
@@ -40,6 +46,32 @@ def turn_exit_code(
             from hermes_cli.kanban_db import KANBAN_TERMINAL_PROVIDER_EXIT_CODE
             return KANBAN_TERMINAL_PROVIDER_EXIT_CODE
     return 1
+
+
+def is_owner_wire_loss(exc) -> bool:
+    """True when *exc*, or a cause of it, is one of the owner-wire raise sites.
+
+    Delegated to ``hermes_cli.owner_wire_loss`` so every reader shares one exception identity;
+    imported here rather than at module scope because this module is imported by CLI views that
+    must not pay for the worker/persistence side. The rules that matter live with the marker:
+    membership is the ``OwnerWireLoss`` class, decided where the error is raised, and no message is
+    ever read — the owner's generic ``managed_worker_failed`` frame reason covered 5 ordinary card
+    bugs among the 43 census deaths, and ``GatewayClientError('owner_unavailable')`` is what
+    ``hermes_cli.cron`` raises when it cannot reach a session owner at all."""
+    from hermes_cli.owner_wire_loss import is_owner_wire_loss as _marker_match
+    return _marker_match(exc)
+
+
+def worker_failure_flags(exc) -> dict:
+    """``turn_exit_code`` kwargs for an exception raised before any turn result exists.
+
+    The owner-wire check runs first on purpose: an owner that stopped answering is not this
+    profile's credential wall, and the two must not be confused — booking a host stall as the
+    quota wall would hide it behind a cooldown, and booking it as a terminal provider error would
+    park the card for an operator who has nothing to fix."""
+    if is_owner_wire_loss(exc):
+        return {"owner_wire_loss": True}
+    return credential_failure_flags(exc)
 
 
 def credential_failure_flags(exc) -> dict:

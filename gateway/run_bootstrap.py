@@ -1031,6 +1031,15 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
             # READY only once adapters, cron and housekeeping run; missing systemd state just disables watchdog.
             publish_gateway_runtime_ready(runner)
             runner._start_systemd_watchdog()
+            # Backstop for THIS gateway's own cgroup (t_fd4b6abb): a sibling transient service
+            # measures hermes-gateway.service as a whole and survives the gateway being
+            # throttled or OOM-killed, so it can name and contain runaways the per-job
+            # registry scopes (#176) never saw. Best-effort by design: no systemd-run, no
+            # memory cap, or a disabled guard leaves the gateway exactly as it was before.
+            from gateway.memory_guard import start_memory_guard_for_runner
+            from gateway.run import _best_effort
+            _best_effort(lambda: start_memory_guard_for_runner(runner),
+                         "memory guard spawn failed (non-fatal): %s")
             if idle_exit:
                 from gateway.run_idle_exit import arm_unmanaged_idle_exit
                 arm_unmanaged_idle_exit(runner)
