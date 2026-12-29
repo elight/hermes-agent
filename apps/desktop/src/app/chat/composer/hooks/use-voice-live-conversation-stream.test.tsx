@@ -63,6 +63,7 @@ afterEach(() => {
 async function play(frames: Frame[]) {
   const stream = renderMessageStream(SID)
   let busy = false
+  let spokenBeforeComplete: string[] = []
   const messages = () => stream.state().messages
 
   const hook = renderHook(
@@ -103,6 +104,10 @@ async function play(frames: Frame[]) {
   })
 
   for (const [type, payload] of frames) {
+    if (type === 'message.complete') {
+      spokenBeforeComplete = [...transport.spoken]
+    }
+
     act(() => {
       stream.handleEvent({ payload, session_id: SID, type } as GatewayEvent)
     })
@@ -127,7 +132,7 @@ async function play(frames: Frame[]) {
     await vi.advanceTimersByTimeAsync(2000)
   })
 
-  return { spoken: [...transport.spoken] }
+  return { spoken: [...transport.spoken], spokenBeforeComplete }
 }
 
 const D = (text: string): Frame => ['message.delta', { text }]
@@ -146,9 +151,13 @@ const INTERIM_PREFIX = 'You have seven tasks. Two are urgent.'
 const INTERIM_SUFFIX = ' The rest can wait. Start with billing.'
 const SHORT_INTERIM_PREFIX = 'You have seven tasks.'
 const LONG_INTERIM_SUFFIX = ' Two are urgent. The rest can wait. Start with billing.'
+const REPORT_PREFIX = 'The report is '
+const REPORT_SUFFIX = 'Read the guide. Start with installation.'
+const REPORT_ANSWER = `${REPORT_PREFIX}${REPORT_SUFFIX}`
+const SPACED_ANSWER = 'All seven are open. Two are urgent.'
 const noteOrAnswer = (note: string, answer: string) => [answer, `${note} ${answer}`]
 
-const cases: Record<string, { frames: Frame[]; wants: string[] }> = {
+const cases: Record<string, { frames: Frame[]; wants: string[]; wantBeforeComplete?: string }> = {
   'control: no tool, long answer': { frames: [S, D(A), C(A)], wants: [A] },
   'control: no tool, short answer': { frames: [S, D(SHORT), C(SHORT)], wants: [SHORT] },
   'one-sentence note sealed, then long answer': {
@@ -184,6 +193,20 @@ const cases: Record<string, { frames: Frame[]; wants: string[] }> = {
     frames: [S, D(SHORT_INTERIM_PREFIX), I(SHORT_INTERIM_PREFIX), D(LONG_INTERIM_SUFFIX), C(A)],
     wants: [A]
   },
+  'uppercase continuation after interim': {
+    frames: [S, D(REPORT_PREFIX), I(REPORT_PREFIX), D(REPORT_SUFFIX), C(REPORT_ANSWER)],
+    wants: [REPORT_ANSWER]
+  },
+  'ambiguous spaced answer after punctuated note waits for settle': {
+    frames: [S, D(N1), I(N1), D(` ${SPACED_ANSWER}`), C(SPACED_ANSWER)],
+    wants: [SPACED_ANSWER],
+    wantBeforeComplete: ''
+  },
+  'clear tool boundary with spaced answer': {
+    frames: [S, D(N1), I(N1), TS, TC, D(` ${SPACED_ANSWER}`), C(SPACED_ANSWER)],
+    wants: [SPACED_ANSWER],
+    wantBeforeComplete: 'All seven are open.'
+  },
   'interim frames off, one-sentence note, answer': { frames: [S, D(N1), TS, TC, D(A), C(A)], wants: [A] },
   'interim frames off, one-sentence note, short answer': {
     frames: [S, D(N1), TS, TC, D(SHORT), C(SHORT)],
@@ -206,12 +229,16 @@ const cases: Record<string, { frames: Frame[]; wants: string[] }> = {
 describe('useVoiceLiveConversation streamed answers', () => {
   for (const [name, testCase] of Object.entries(cases)) {
     it(name, async () => {
-      const { spoken } = await play(testCase.frames)
+      const { spoken, spokenBeforeComplete } = await play(testCase.frames)
       // The hook may split one answer at sentence boundaries. Joining the raw
       // arguments must reproduce the exact spoken text, including spaces.
       const actual = spoken.join('')
 
       expect(testCase.wants).toContain(actual)
+
+      if (testCase.wantBeforeComplete !== undefined) {
+        expect(spokenBeforeComplete.join('')).toBe(testCase.wantBeforeComplete)
+      }
     })
   }
 })

@@ -349,7 +349,7 @@ interface LiveSpeechTurn {
   /** Text after each tool-call or sealed-note boundary; the last group is the final answer. */
   groups: string[]
   boundaryCount: number
-  holdFinalForContinuation: boolean
+  holdFinalForAmbiguousBubbles: boolean
 }
 
 const SEALED_BOUNDARY_RE = /[.!?…。！？؟]["'”’)\]]*(?=\s|$)|\n{2,}(?=\S)/g
@@ -409,25 +409,6 @@ function appendLiveSpeechRun(groups: string[], boundaryCount: number, parts: Cha
   groups[boundaryCount] = previous ? `${previous} ${text}` : text
 }
 
-function isInterimContinuation(message: ChatMessage, nextMessage: ChatMessage | undefined): boolean {
-  if (!message.interim || !nextMessage || message.parts.some(part => part.type === 'tool-call')) {
-    return false
-  }
-
-  const currentText = chatMessageText(message).trim()
-  const nextText = chatMessageText(nextMessage)
-
-  if (!currentText || !nextText) {
-    return false
-  }
-
-  return (
-    nextText.trimStart().startsWith(currentText) ||
-    /^\s/.test(nextText) ||
-    /^[\p{Ll}]/u.test(nextText)
-  )
-}
-
 function isInterimNoteBoundary(message: ChatMessage, nextMessage: ChatMessage | undefined): boolean {
   if (!message.interim || message.parts.some(part => part.type === 'tool-call')) {
     return false
@@ -463,7 +444,7 @@ function liveSpeechTurn(messages: ChatMessage[]): LiveSpeechTurn {
   const assistantMessages = messages.filter(message => message.role === 'assistant' && !message.hidden)
   const groups = ['']
   let boundaryCount = 0
-  let holdFinalForContinuation = false
+  let hasTool = false
 
   for (const [index, message] of assistantMessages.entries()) {
     let run: ChatMessagePart[] = []
@@ -479,6 +460,7 @@ function liveSpeechTurn(messages: ChatMessage[]): LiveSpeechTurn {
       run = []
 
       if (part.type === 'tool-call') {
+        hasTool = true
         boundaryCount += 1
         groups[boundaryCount] ??= ''
       }
@@ -488,17 +470,18 @@ function liveSpeechTurn(messages: ChatMessage[]): LiveSpeechTurn {
 
     const nextMessage = assistantMessages[index + 1]
 
-    if (isInterimContinuation(message, nextMessage)) {
-      holdFinalForContinuation = true
-    }
-
     if (isInterimNoteBoundary(message, nextMessage)) {
       boundaryCount += 1
       groups[boundaryCount] ??= ''
     }
   }
 
-  return { assistantMessages, groups, boundaryCount, holdFinalForContinuation }
+  return {
+    assistantMessages,
+    groups,
+    boundaryCount,
+    holdFinalForAmbiguousBubbles: !hasTool && assistantMessages.length > 1
+  }
 }
 
 function joinLiveSpeechGroups(groups: string[]): string {
@@ -506,7 +489,7 @@ function joinLiveSpeechGroups(groups: string[]): string {
 }
 
 function selectLiveAnswerText(
-  { groups, boundaryCount, holdFinalForContinuation }: LiveSpeechTurn,
+  { groups, boundaryCount, holdFinalForAmbiguousBubbles }: LiveSpeechTurn,
   turnRunning: boolean
 ): string {
   const finalGroup = groups[boundaryCount] ?? ''
@@ -514,7 +497,7 @@ function selectLiveAnswerText(
   const spokenEarlier = earlierGroups.filter(group => runningAnswerText(group).length > 0)
 
   if (turnRunning) {
-    const final = holdFinalForContinuation ? '' : runningAnswerText(finalGroup)
+    const final = holdFinalForAmbiguousBubbles ? '' : runningAnswerText(finalGroup)
 
     return joinLiveSpeechGroups([...spokenEarlier, ...(final ? [final] : [])])
   }
