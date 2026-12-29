@@ -67,6 +67,7 @@ _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "ip6-localhost", "
 # Per-route ``signature`` pin -> the header families it accepts. Body-only V1 is in none: always rejected.
 _SIGNATURE_SCHEMES: dict[str, frozenset[str]] = {
     "generic": frozenset({"v2", "standard"}),
+    "grafana": frozenset({"v2"}),
     "github": frozenset({"github"}),
     "gitlab": frozenset({"gitlab", "standard"}),
     "linear": frozenset({"linear"}),
@@ -901,6 +902,11 @@ class WebhookAdapter(BasePlatformAdapter):
         if family is None:
             logger.debug("[webhook] Secret configured but no signature header found")
             return False
+        if scheme == "grafana" and present["v1"] and present["v2"]:
+            # A Grafana route is a single-scheme contract: never let the legacy header provide a
+            # downgrade path, even when a valid V2 signature and timestamp are also present.
+            logger.warning("[webhook] Route '%s' sent mixed V1 and V2 signatures; rejecting", route_name)
+            return False
         if family == "v1":
             # Body-only: rejecting it leaves no replayable migration exception after the in-memory
             # delivery cache expires.
@@ -926,7 +932,8 @@ class WebhookAdapter(BasePlatformAdapter):
         if family == "gitlab":
             return secrets_match(present["gitlab"], secret)
         # Generic V2: hex HMAC-SHA256 of "<timestamp>.<body>", X-Webhook-Timestamp required. Presence of
-        # the V2 header COMMITS to V2 — no fallback to V1 on a missing/bad timestamp.
+        # the V2 header COMMITS to V2 — no fallback to V1 on a missing/bad timestamp. Grafana's pinned
+        # route uses its documented colon separator instead; every other route keeps the period form.
         v2_timestamp = headers.get("X-Webhook-Timestamp", "")
         if not v2_timestamp:
             logger.warning("[webhook] Route '%s' sent X-Webhook-Signature-V2 with no X-Webhook-Timestamp — "
@@ -935,7 +942,8 @@ class WebhookAdapter(BasePlatformAdapter):
         if not _timestamp_fresh(
                 v2_timestamp, "[webhook] Route '%s' generic HMAC V2 timestamp outside replay window", route_name):
             return False
-        return secrets_match(present["v2"], _hex_hmac(secret, v2_timestamp.encode() + b"." + body))
+        delimiter = b":" if scheme == "grafana" else b"."
+        return secrets_match(present["v2"], _hex_hmac(secret, v2_timestamp.encode() + delimiter + body))
 
     # --- Prompt rendering ---
 

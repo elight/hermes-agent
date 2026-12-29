@@ -94,6 +94,8 @@ Routes define how different webhook sources are handled. Each route is a named e
 | `coalesce` | No | Debounce rapid distinct events on the same logical entity into one agent run. Block with a required `key` (payload field or template identifying the entity, e.g. `pull_request.number`), optional `window_seconds` (quiet window, default 30) and `max_wait_seconds` (dispatch cap, default 300). See [Event Coalescing](#event-coalescing). Mutually exclusive with `deliver_only` and `cron_job`. |
 | `mirror_to_session` | No | Default `false`. When `true`, after a successful delivery to a chat platform the delivered message is also written into that chat's session transcript (as a labelled user turn, the same way continuable cron briefs are), so when you reply in that chat the agent knows what it just sent you. See [Replying to a delivery](#replying-to-a-delivery). |
 
+`grafana` is a manual-only route pin for Grafana's timestamped colon form (`<timestamp>:<body>`). Set it directly in the route configuration or subscription JSON; the CLI and dashboard signature selectors do not offer it. `hermes webhook test` still signs an existing manually pinned route correctly.
+
 ### Full example
 
 ```yaml
