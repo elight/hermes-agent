@@ -29,8 +29,10 @@ UPDATES_DEFAULTS = {
     # disk this key exists to protect). Quick state snapshots always stay in
     # <HERMES_HOME>/state-snapshots/ so ``/snapshot restore`` keeps working.
     "backup_staging_dir": "",
-    # Uncommitted source-tree changes during NON-interactive updates (desktop, gateway — no TTY;
-    # interactive updates always stash and ask). refuse (default) = abort before anything moves
+    # Uncommitted source-tree changes during NON-interactive updates (nobody to ask: no TTY and
+    # no gateway prompt — cron, desktop, agent launches — or any --yes run). An interactive
+    # terminal and `hermes update --gateway` always stash and ask: the human who ran the update
+    # answers on the terminal or in chat. refuse (default) = abort before anything moves
     # and name the edits: a dirty install checkout is a hot-patch that belongs in the clone that
     # is the source of truth for the repo, and the old autostash hid it by ferrying it onto the
     # new build. stash = stash, pull, restore on top (conflicts stay in a git stash); a
