@@ -1069,6 +1069,7 @@ Candidate rule: a row is touched when any file it changed intersects the file di
 - `0e17f8328c`: `applies clean`.
 - `6b2e59fe66`: `applies clean`.
 - `c42b0634df`: `applies clean`.
+- `ea3ca574ef`: `conflict fixed` (conflict files: hermes_cli/kanban_db/__init__.py; proof: tests/hermes_cli/test_kanban_db.py, tests/hermes_cli/test_kanban_project_link.py).
 - `2633652fc9`: `applies clean`.
 - `74240f4ff0`: `applies clean`.
 - `442e544f01`: `applies clean`.
