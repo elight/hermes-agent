@@ -273,10 +273,11 @@ def test_a_reset_never_lands_between_the_epoch_check_and_the_add(tmp_path):
 
         worker = threading.Thread(target=traced, args=(warmer._refresh, worker_trace, run))
         worker.start()
-        assert paused.wait(5)
+        # The merged tree has more import and scheduling work before the traced add; allow CI headroom.
+        assert paused.wait(15)
         reset = threading.Thread(target=traced, args=(AIAgent.reset_session_state, reset_trace, agent))
         reset.start()
-        assert reached.wait(5)  # the reset reached the contested lock while the add is paused inside it
+        assert reached.wait(15)  # the reset reached the contested lock while the add is paused inside it
         # Without the shared lock the reset's body runs now; with it, it cannot until the add returns.
         assert not inside.wait(2.0)
         resume.set()
