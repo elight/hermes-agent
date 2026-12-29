@@ -100,6 +100,9 @@ from plugins.platforms.matrix.adapter_html import _latex_to_tokens, _pre_sanitiz
 from plugins.platforms.matrix.session_proxy import matrix_redaction_proxy
 from plugins.platforms.matrix.voice_mention import ParkedVoices, VoiceGate, has_voice_marker, is_voice_event
 from plugins.platforms.matrix import ask_ledger as _ask_ledger, drop_marker as _drop_marker, echo_guard as _echo_guard, mautrix_compat as _mc
+from plugins.platforms.matrix.alert_routing import (
+    AlertRoutingError, route_adapter_message, route_standalone_payload,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1382,30 +1385,60 @@ class MatrixAdapter(BasePlatformAdapter):
                         chat_id, hash_for_log(content), len(content))
             logger.debug("Matrix: suppressed send content: %.160s", content)
             return SendResult(success=True)
+        formatted_content = self.format_message(content)
+        route_metadata = dict(metadata or {})
+        if not route_metadata.get("alert_redirect"):
+            # Decide before splitting: a mention in a later chunk must redirect
+            # the earlier chunks too, rather than leaking them to the original room.
+            whole_content = self._build_text_message_content(formatted_content)
+            routed = await route_adapter_message(self, str(chat_id), whole_content, metadata=route_metadata)
+            if routed is not None:
+                return routed
+        route_metadata["alert_route_checked"] = True
+        metadata = route_metadata
         last_event_id = None
         for chunk in self.truncate_message(
-                self.format_message(content), self.max_message_length, len_fn=self.message_len_fn):
+                formatted_content, self.max_message_length, len_fn=self.message_len_fn):
+            if route_metadata.get("alert_redirect"):
+                deputy = str(route_metadata.get("alert_deputy") or "")
+                if deputy and deputy not in chunk:
+                    chunk = f"{deputy}\n{chunk}"
             msg_content = self._build_text_message_content(chunk)
             await self._resolve_bare_mentions(chat_id, msg_content, chunk)
+            if route_metadata.get("alert_redirect"):
+                deputy = str(route_metadata.get("alert_deputy") or "")
+                if deputy:
+                    msg_content["m.mentions"] = {"user_ids": [deputy]}
             self._apply_relation_metadata(msg_content, reply_to=reply_to, metadata=metadata)
             try:
-                last_event_id = await self._send_room_message(chat_id, msg_content)
+                last_event_id = await self._send_room_message(chat_id, msg_content, metadata=metadata)
                 logger.info("Matrix: sent event %s to %s", last_event_id, chat_id)
+            except AlertRoutingError as exc:
+                logger.error("Matrix: alert redirect failed for %s: %s", chat_id, exc)
+                return SendResult(success=False, error=str(exc))
             except Exception as exc:
                 if not (self._encryption and getattr(self._client, "crypto", None)):
                     logger.error("Matrix: failed to send to %s: %s", chat_id, exc)
                     return SendResult(success=False, error=str(exc))
                 try:  # E2EE error: retry once after sharing keys
                     await self._client.crypto.share_keys()
-                    last_event_id = await self._send_room_message(chat_id, msg_content)
+                    last_event_id = await self._send_room_message(chat_id, msg_content, metadata=metadata)
                     logger.info("Matrix: sent event %s to %s (after key share)", last_event_id, chat_id)
                 except Exception as retry_exc:
                     logger.error("Matrix: failed to send to %s after retry: %s", chat_id, retry_exc)
                     return SendResult(success=False, error=str(retry_exc))
         return SendResult(success=True, message_id=last_event_id)
 
-    async def _send_room_message(self, chat_id: str, msg_content: dict[str, Any]) -> str:
+    async def _send_room_message(
+        self, chat_id: str, msg_content: dict[str, Any], *, metadata: Optional[dict] = None,
+    ) -> str:
         """Send one m.room.message event (45s cap) and return its event ID as str."""
+        msg_content.setdefault("m.mentions", {})
+        routed = await route_adapter_message(self, str(chat_id), msg_content, metadata=metadata)
+        if routed is not None:
+            if not routed.success:
+                raise AlertRoutingError(routed.error or "alert redirect failed")
+            return routed.message_id or ""
         event_id = await asyncio.wait_for(
             self._client.send_message_event(RoomID(chat_id), EventType.ROOM_MESSAGE, msg_content), timeout=45)
         return str(event_id)
@@ -1487,9 +1520,9 @@ class MatrixAdapter(BasePlatformAdapter):
             msg_content.pop("formatted_body", None)
             msg_content["body"] = ""
             if _content_bytes(msg_content) > _MAX_CONTENT_BYTES:
-                # Many distinct mentions: the top-level list only drives this edit's notifications,
-                # while m.new_content keeps the full list, so the duplicate goes rather than the edit.
-                msg_content.pop("m.mentions", None)
+                # Keep the field present: Synapse 1.165 can infer a push from a bare
+                # localpart when m.mentions is absent.  An empty field is safe.
+                msg_content["m.mentions"] = {}
             room = _MAX_CONTENT_BYTES - _content_bytes(msg_content)
             # JSON escaping grows a character at most sixfold (\u00XX).
             fallback = formatted.encode("utf-8")[: max(0, room // 6)].decode("utf-8", "ignore")
@@ -1638,6 +1671,8 @@ class MatrixAdapter(BasePlatformAdapter):
         label: str) -> SendResult:
         """Send *text*, register ``make_prompt(message_id, requester, expires_at)`` under
         the resulting event, then seed the bot's reaction controls (recording their IDs)."""
+        if label == "approval":
+            metadata = {**(metadata or {}), "is_approval_prompt": True}
         result = await self.send(chat_id, text, metadata=metadata)
         if not result.success or not result.message_id:
             return result
@@ -1865,7 +1900,7 @@ class MatrixAdapter(BasePlatformAdapter):
             if audio_metadata:
                 msg_content["org.matrix.msc1767.audio"] = audio_metadata
         self._apply_relation_metadata(msg_content, reply_to=reply_to, metadata=metadata)
-        return await self._send_content_event(room_id, msg_content)
+        return await self._send_content_event(room_id, msg_content, metadata=metadata)
 
     async def _room_needs_encrypted_upload(self, room_id: str) -> bool:
         """E2EE on, Olm machine loaded, and the state store says the room is encrypted."""
@@ -1883,8 +1918,14 @@ class MatrixAdapter(BasePlatformAdapter):
         return SendResult(
             success=False, error=f"Media file exceeds Matrix limit ({size} > {self._max_media_bytes} bytes)")
 
-    async def _send_content_event(self, room_id: str, msg_content: dict[str, Any]) -> SendResult:
+    async def _send_content_event(
+        self, room_id: str, msg_content: dict[str, Any], *, metadata: Optional[dict] = None,
+    ) -> SendResult:
         """Send a prebuilt m.room.message payload, mapping exceptions to SendResult."""
+        msg_content.setdefault("m.mentions", {})
+        routed = await route_adapter_message(self, str(room_id), msg_content, metadata=metadata)
+        if routed is not None:
+            return routed
         try:
             event_id = await self._client.send_message_event(RoomID(room_id), EventType.ROOM_MESSAGE, msg_content)
             return SendResult(success=True, message_id=str(event_id))
@@ -3002,6 +3043,20 @@ class MatrixAdapter(BasePlatformAdapter):
                     return len(ids)
         return None
 
+    async def _get_room_member_ids(self, room_id: str) -> Optional[list[str]]:
+        """Joined MXIDs for alert routing; None when the homeserver cannot provide them."""
+        state_store = getattr(self._client, "state_store", None) if self._client else None
+        if state_store:
+            with suppress(Exception):
+                members = await state_store.get_members(room_id)
+                if members is not None:
+                    return [str(member) for member in members]
+        method = _mc.joined_members_method(getattr(self, "_client", None))
+        if method is not None:
+            with suppress(Exception):
+                return _mc.joined_member_ids(await method(room_id))
+        return None
+
     async def _get_room_state_value(self, room_id: str, event_type: str, key: str) -> Optional[str]:
         """Fetch a stripped string field from a room state event, or None."""
         if not self._client or not hasattr(self._client, "get_state_event"):
@@ -3101,7 +3156,7 @@ class MatrixAdapter(BasePlatformAdapter):
 
     def _build_text_message_content(self, text: str, msgtype: str = "m.text") -> dict[str, Any]:
         """Build Matrix text content with HTML and outbound mention metadata."""
-        msg_content: dict[str, Any] = {"msgtype": msgtype, "body": text}
+        msg_content: dict[str, Any] = {"msgtype": msgtype, "body": text, "m.mentions": {}}
         mention_user_ids = self._extract_outbound_mentions(text)
         if mention_user_ids:
             msg_content["m.mentions"] = {"user_ids": mention_user_ids}
@@ -3192,6 +3247,7 @@ class MatrixAdapter(BasePlatformAdapter):
         matches exactly one *joined* member of the target room (never the sender), so a typo
         or a member-less handle stays literal text instead of firing a bogus notification.
         """
+        msg_content.setdefault("m.mentions", {})
         handles = self._bare_mention_handles(text)
         if not handles:
             return
@@ -3495,6 +3551,14 @@ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_f
                     return {"success": True, "platform": "matrix", "chat_id": chat_id,
                             "message_id": data.get("event_id")}
             for payload in _standalone_payloads(message):
+                routed = await route_standalone_payload(pconfig, chat_id, payload)
+                if routed is not None:
+                    event_id, error = routed
+                    if error:
+                        return send_error(error)
+                    result = {"success": True, "platform": "matrix", "chat_id": chat_id,
+                              "message_id": event_id}
+                    continue
                 try:
                     result = await asyncio.wait_for(_do_send(payload), timeout=30)
                 except TimeoutError:
@@ -3514,7 +3578,11 @@ def _standalone_payloads(message: str) -> list[dict[str, Any]]:
         import markdown as _md
     payloads = []
     for chunk in BasePlatformAdapter.truncate_message(message, MATRIX_MAX_MESSAGE_LENGTH_CEILING, _utf8_len):
-        payload = {"msgtype": "m.text", "body": chunk}
+        mention_ids = list(dict.fromkeys(match.group(1) for match in _OUTBOUND_MENTION_RE.finditer(chunk)))
+        mentions: dict[str, Any] = {"user_ids": mention_ids} if mention_ids else {}
+        if re.search(r"(?<![\w/])@room(?![\w:.-])", chunk):
+            mentions["room"] = True
+        payload = {"msgtype": "m.text", "body": chunk, "m.mentions": mentions}
         if _md is not None:
             tokenized, tex_store = _latex_to_tokens(chunk)
             html = _md.markdown(tokenized, extensions=["fenced_code", "tables"])

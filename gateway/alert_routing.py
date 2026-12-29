@@ -1,0 +1,379 @@
+"""Pure pm-first routing decisions for outgoing agent messages.
+
+The policy is data, not a second config system.  Callers load it from the shared
+Hermes root; this module only decides and formats.  No Matrix or cron imports are
+needed here, which keeps the decision table cheap to test.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+from collections.abc import Mapping
+from copy import deepcopy
+from pathlib import Path
+from urllib.parse import unquote
+
+SEND = "send"
+REDIRECT = "redirect"
+logger = logging.getLogger(__name__)
+
+
+def _get(obj, key, default=None):
+    if isinstance(obj, Mapping):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
+def _text(value) -> str:
+    return "" if value is None else str(value)
+
+
+def _localpart(mxid: str) -> str:
+    return _text(mxid).lstrip("@").split(":", 1)[0].casefold()
+
+
+def _protected_ids(policy: Mapping) -> list[str]:
+    return [_text(value) for value in (policy.get("protected") or []) if _text(value)]
+
+
+def _origin_value(origin, *names, default=""):
+    for name in names:
+        value = _get(origin, name)
+        if value not in (None, ""):
+            return value
+    return default
+
+
+def _room_value(room, *names, default=None):
+    for name in names:
+        value = _get(room, name)
+        if value not in (None, ""):
+            return value
+    return default
+
+
+def _room_id(room) -> str:
+    if isinstance(room, str):
+        return room
+    return _text(_room_value(room, "id", "room_id", "chat_id", default=""))
+
+
+def _room_members(room) -> list[str]:
+    raw = _room_value(room, "member_ids", "members", "joined_members", default=[]) or []
+    if isinstance(raw, Mapping):
+        raw = list(raw)
+    members = []
+    for member in raw:
+        if isinstance(member, Mapping):
+            member = _room_value(member, "user_id", "mxid", "id", default="")
+        elif not isinstance(member, str):
+            member = getattr(member, "user_id", getattr(member, "mxid", ""))
+        if _text(member):
+            members.append(_text(member))
+    return members
+
+
+def _content_parts(content):
+    if not isinstance(content, Mapping):
+        return _text(content), "", {}, False
+    new_content = content.get("m.new_content")
+    if isinstance(new_content, Mapping) and new_content.get("body") is not None:
+        body = _text(new_content.get("body"))
+    else:
+        body = _text(content.get("body", content.get("text", "")))
+    formatted = _text(content.get("formatted_body", ""))
+    mentions = content.get("m.mentions")
+    return body, formatted, mentions if isinstance(mentions, Mapping) else {}, "m.mentions" in content
+
+
+def _mentions_have_protected(mentions: Mapping, protected: list[str]) -> bool:
+    folded = {value.casefold() for value in protected}
+    localparts = {_localpart(value) for value in protected}
+    for mention in mentions.get("user_ids", []) or []:
+        value = _text(mention)
+        if value.casefold() in folded:
+            return True
+        if ":" not in value and _localpart(value) in localparts:
+            return True
+    return False
+
+
+def _text_has_protected(text: str, protected: list[str]) -> bool:
+    if not text or not protected:
+        return False
+    variants = (text, unquote(text))
+    folded_protected = [value.casefold() for value in protected]
+    for value in variants:
+        folded = value.casefold()
+        if any(item in folded for item in folded_protected):
+            return True
+        for protected_id in protected:
+            local = re.escape(_localpart(protected_id))
+            # A full MXID, a bare @localpart, or a matrix.to pill all count.
+            if re.search(rf"(?<![\w/])@{local}(?![\w-])", value, flags=re.IGNORECASE):
+                return True
+            if re.search(rf"matrix\.to/#/@?{local}:", value, flags=re.IGNORECASE):
+                return True
+    return False
+
+
+def _has_room_mention(body: str, formatted: str, mentions: Mapping) -> bool:
+    if mentions.get("room") is True:
+        return True
+    pattern = r"(?<![\w/])@room(?![\w:.-])"
+    return bool(re.search(pattern, body, flags=re.IGNORECASE)
+                or re.search(pattern, formatted, flags=re.IGNORECASE))
+
+
+def _is_two_person_with_protected(room, protected: list[str]) -> bool:
+    members = _room_members(room)
+    folded = {value.casefold() for value in protected}
+    has_protected = any(member.casefold() in folded for member in members)
+    explicit = _room_value(room, "with_protected", "protected_member", default=None)
+    if explicit is not None:
+        has_protected = bool(explicit)
+    if not has_protected:
+        return False
+    count = _room_value(room, "member_count", "joined_member_count", default=None)
+    if count is None:
+        count = len(members) if members else None
+    try:
+        return count is not None and int(count) <= 2
+    except (TypeError, ValueError):
+        return False
+
+
+def _evaluate(policy: Mapping, seat: str, origin, room, content) -> tuple[str, str]:
+    if str(policy.get("mode", "off")).lower() not in {"log", "on"}:
+        return SEND, "off"
+    if _get(origin, "redirect", False) or _get(origin, "alert_redirect", False):
+        return SEND, "redirect_guard"
+    if seat in (policy.get("exempt_seats") or []):
+        return SEND, "exempt_seat"
+    if _get(origin, "exec_approval", False) or _get(origin, "is_approval_prompt", False):
+        return SEND, "exec_approval"
+    if _get(origin, "kanban_notice", False):
+        return SEND, "kanban_notice"
+
+    protected = _protected_ids(policy)
+    protected_folded = {value.casefold() for value in protected}
+    actor = _text(_origin_value(origin, "actor_id", "user_id", "started_by"))
+    origin_chat = _text(_origin_value(origin, "chat_id", "room_id", "origin_chat_id"))
+    kind = _text(_origin_value(origin, "kind", "source")).lower()
+    is_agent_turn = kind in {"agent_turn", "gateway_turn", "message"} or bool(_get(origin, "agent_turn", False))
+    if (is_agent_turn and actor.casefold() in protected_folded
+            and origin_chat and origin_chat == _room_id(room)):
+        return SEND, "evan_turn_same_room"
+
+    cron = bool(_get(origin, "cron", False)) or kind == "cron"
+    requests_room = bool(_get(origin, "requests_room", False) or _get(room, "is_requests", False))
+    if requests_room and not cron:
+        return SEND, "requests_room"
+    job_id = _text(_origin_value(origin, "job_id", "cron_job_id"))
+    if cron and job_id in (policy.get("allowed_jobs") or []):
+        return SEND, "allowed_job"
+
+    body, formatted, mentions, has_mentions = _content_parts(content)
+    delivery_platform = _text(_origin_value(
+        origin, "delivery_platform", "target_platform", "platform", default="")).lower()
+    if not delivery_platform:
+        delivery = _text(_origin_value(origin, "deliver", "delivery"))
+        delivery_platform = delivery.split(":", 1)[0].strip().lower()
+    if cron and delivery_platform in {"push", "homeassistant"}:
+        return REDIRECT, "cron_push_target"
+    if _mentions_have_protected(mentions, protected) or _text_has_protected(body, protected) \
+            or _text_has_protected(formatted, protected):
+        return REDIRECT, "protected_mention"
+    if _has_room_mention(body, formatted, mentions):
+        return REDIRECT, "room_mention"
+    if _is_two_person_with_protected(room, protected):
+        return REDIRECT, "two_person_room"
+    # Synapse 1.165 can infer a push from a bare localpart when the field is
+    # absent.  An explicit empty field is the safe form and does not trigger it.
+    if not has_mentions:
+        for protected_id in protected:
+            local = re.escape(_localpart(protected_id))
+            if re.search(rf"(?<![\w]){local}(?![\w-])", body, flags=re.IGNORECASE):
+                return REDIRECT, "missing_mentions_bare_name"
+    return SEND, "no_notification"
+
+
+def evaluate_alert_route(policy: Mapping, seat: str, origin, room, content) -> tuple[str, str]:
+    """Return ``(action, rule)`` with one evaluation of the policy."""
+    return _evaluate(policy, seat, origin, room, content)
+
+
+def decide_alert_route(policy: Mapping, seat: str, origin, room, content) -> str:
+    """Return ``send`` or ``redirect`` for one outgoing message."""
+    return _evaluate(policy, seat, origin, room, content)[0]
+
+
+def route_rule(policy: Mapping, seat: str, origin, room, content) -> str:
+    """Return the stable reason for the decision, for logs and tests."""
+    return _evaluate(policy, seat, origin, room, content)[1]
+
+
+def _neutralize(text: str, protected: list[str]) -> str:
+    result = text
+    for protected_id in protected:
+        local = _localpart(protected_id)
+        # Remove a whole pill/link when possible, then remove any remaining
+        # full or encoded MXID and @localpart token.
+        result = re.sub(
+            rf"\[[^\]]*\]\((?:https?://)?matrix\.to/#/[^)]*{re.escape(protected_id)}[^)]*\)",
+            "Evan", result, flags=re.IGNORECASE)
+        result = re.sub(re.escape(protected_id), "Evan", result, flags=re.IGNORECASE)
+        result = re.sub(rf"(?<![\w/])@{re.escape(local)}(?![\w-])", "Evan", result, flags=re.IGNORECASE)
+        from urllib.parse import quote
+        result = result.replace(quote(protected_id, safe=""), "Evan")
+    return re.sub(r"(?<![\w/])@room(?![\w:.-])", "room", result, flags=re.IGNORECASE)
+
+
+def build_redirect_content(policy: Mapping, seat: str, origin, room, content) -> dict:
+    """Build a new ALERTS payload; never reuse the original room or mentions."""
+    body, formatted, _mentions, _has_mentions = _content_parts(content)
+    source = _text(_origin_value(origin, "job_name", "job_id"))
+    if not source:
+        source = _room_id(room) or _text(_origin_value(origin, "chat_id")) or "unknown"
+    if seat in (policy.get("redact_body_seats") or []):
+        body_text = f"{seat} {source} needs attention"
+    else:
+        body_text = _neutralize(body or formatted, _protected_ids(policy))
+    deputy = _text(policy.get("deputy"))
+    text = f"{deputy}\n{body_text}\nRedirected from {seat}, {source}"
+    return {
+        "msgtype": "m.text",
+        "body": text,
+        "m.mentions": {"user_ids": [deputy] if deputy else []},
+    }
+
+
+_POLICY_CACHE: dict[str, tuple[tuple, dict]] = {}
+_POLICY_ERROR_CACHE: set[tuple] = set()
+
+
+def _off_policy() -> dict:
+    return {
+        "version": 1,
+        "mode": "off",
+        "protected": [],
+        "deputy": "",
+        "room": "",
+        "exempt_seats": [],
+        "redact_body_seats": [],
+        "allowed_jobs": [],
+    }
+
+
+def policy_file_path() -> Path:
+    """The shared-root policy path, resolved at call time for profile scopes."""
+    from hermes_constants import get_default_hermes_root
+
+    return Path(get_default_hermes_root()) / "state" / "alert-routing.json"
+
+
+def _validate_policy(raw) -> dict:
+    if not isinstance(raw, Mapping) or raw.get("version") != 1:
+        raise ValueError("alert routing policy must be a version 1 object")
+    mode = str(raw.get("mode", "")).lower()
+    if mode not in {"off", "log", "on"}:
+        raise ValueError("alert routing mode must be off, log, or on")
+    if not isinstance(raw.get("protected"), list) or not all(
+            isinstance(item, str) and item.strip() for item in raw["protected"]):
+        raise ValueError("alert routing protected must be a list of non-empty strings")
+    for key in ("deputy", "room"):
+        if not isinstance(raw.get(key), str) or not raw[key].strip():
+            raise ValueError(f"alert routing {key} must be a non-empty string")
+    for key in ("exempt_seats", "redact_body_seats", "allowed_jobs"):
+        value = raw.get(key)
+        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+            raise ValueError(f"alert routing {key} must be a list of strings")
+    return deepcopy(dict(raw))
+
+
+def _policy_key(path: Path) -> str:
+    return str(path.expanduser().absolute())
+
+
+def _log_policy_error(key: str, signature: tuple, error: Exception) -> None:
+    marker = (key, signature)
+    if marker in _POLICY_ERROR_CACHE:
+        return
+    _POLICY_ERROR_CACHE.add(marker)
+    logger.error("Could not read alert routing policy %s: %s", key, error)
+
+
+def load_policy(path=None) -> dict:
+    """Load the current policy, retaining the last good copy on a broken file."""
+    target = Path(path) if path is not None else policy_file_path()
+    key = _policy_key(target)
+    try:
+        stat = target.stat()
+    except FileNotFoundError:
+        _POLICY_CACHE.pop(key, None)
+        return _off_policy()
+    except OSError as error:
+        _log_policy_error(key, (), error)
+        cached = _POLICY_CACHE.get(key)
+        return deepcopy(cached[1]) if cached else _off_policy()
+    signature = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
+    cached = _POLICY_CACHE.get(key)
+    if cached and cached[0] == signature:
+        return deepcopy(cached[1])
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+        policy = _validate_policy(raw)
+    except (OSError, ValueError, TypeError) as error:
+        _log_policy_error(key, signature, error)
+        return deepcopy(cached[1]) if cached else _off_policy()
+    _POLICY_CACHE[key] = (signature, policy)
+    return deepcopy(policy)
+
+
+def _append_jsonl(path: Path, record: Mapping) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(dict(record), ensure_ascii=False, sort_keys=True) + "\n"
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(line)
+
+
+def record_log_decision(policy: Mapping, seat: str, origin, room, rule: str, *, path=None) -> None:
+    """Write one body-free line when the policy is in log mode."""
+    if str(policy.get("mode", "off")).lower() != "log":
+        return
+    target = Path(path) if path is not None else policy_file_path()
+    job = _text(_origin_value(origin, "job_name", "job_id"))
+    room_id = _room_id(room) or _text(_origin_value(origin, "chat_id"))
+    _append_jsonl(target.with_name("alert-routing.jsonl"), {
+        "seat": seat,
+        "job": job,
+        "room": room_id,
+        "rule": rule,
+    })
+
+
+def record_undelivered(
+    policy: Mapping,
+    seat: str,
+    origin,
+    room,
+    content,
+    error: Exception | str,
+    *,
+    rule: str = "redirect",
+    path=None,
+) -> None:
+    """Preserve a failed redirect for a later operator, without another send."""
+    target = Path(path) if path is not None else policy_file_path()
+    job = _text(_origin_value(origin, "job_name", "job_id"))
+    room_id = _room_id(room) or _text(_origin_value(origin, "chat_id"))
+    _append_jsonl(target.with_name("alert-undelivered.jsonl"), {
+        "seat": seat,
+        "job": job,
+        "room": room_id,
+        "rule": rule,
+        "error": _text(error),
+        "content": content,
+    })
