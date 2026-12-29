@@ -238,6 +238,7 @@ const sidebars: SidebarsConfig = {
                   key: 'skills-bundled-note-taking',
                   collapsed: true,
                   items: [
+                    'user-guide/skills/bundled/note-taking/note-taking-forget',
                     'user-guide/skills/bundled/note-taking/note-taking-obsidian',
                   ],
                 },
