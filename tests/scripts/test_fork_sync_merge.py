@@ -510,12 +510,21 @@ def _suite_row(state: str, updated_minutes_ago: int | None) -> dict:
 
 
 def _fake_gh_paths(rig: Rig, status: dict, commit_minutes_ago: int | None = 1,
-                   commit_fail: bool = False) -> None:
-    """Fake ``gh`` answering the two endpoints check-ci reads.
+                   commit_fail: bool = False, woodpecker: bool = True,
+                   woodpecker_fail: bool = False) -> None:
+    """Fake ``gh`` answering every endpoint check-ci reads.
 
     ``commit_minutes_ago=None`` omits the commit-date clock entirely;
     ``commit_fail`` makes that endpoint exit non-zero (gh/rate-limit stand-in).
+    ``woodpecker=False`` answers the 404 of a tip tree that carries no
+    ``.woodpecker/``; ``woodpecker_fail`` answers a non-404 error (unreadable tree).
     """
+    if woodpecker_fail:
+        woodpecker_cmd = "printf '%s\\n' 'upstream API hiccup' >&2; exit 1"
+    elif not woodpecker:
+        woodpecker_cmd = "printf '%s\\n' 'gh: HTTP 404: Not Found' >&2; exit 1"
+    else:
+        woodpecker_cmd = "printf '%s\\n' '[{\"name\":\"gate.yaml\"}]'"
     if commit_fail:
         commit_cmd = "exit 1"
     elif commit_minutes_ago is None:
@@ -525,6 +534,7 @@ def _fake_gh_paths(rig: Rig, status: dict, commit_minutes_ago: int | None = 1,
         commit_cmd = f"printf '%s\\n' '{date}'"
     rig.fake("gh", "#!/bin/sh\n"
                   'case "$*" in\n'
+                  f"  *\"/contents/.woodpecker\"*) {woodpecker_cmd} ;;\n"
                   f"  *\"/status\"*) printf '%s\\n' '{json.dumps(status)}' ;;\n"
                   f"  *) {commit_cmd} ;;\n"
                   "esac\n")
@@ -644,6 +654,103 @@ def test_check_ci_unreadable_clock_stays_quiet_but_says_so(tmp_path):
     assert proc.returncode == 0, proc.stdout
     assert "event=ci_stuck_clock_unavailable" in proc.stdout
     assert rig.cards(proc) == []
+
+
+# --- CI-less tips: the fork left per-PR CI (card t_b91f4ddc) -------------------
+
+def _base_home_config(tmp_path: Path, text: str) -> None:
+    home = tmp_path / "fakehome" / ".hermes"
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "config.yaml").write_text(text, encoding="utf-8")
+
+
+def test_check_ci_configless_old_tip_stays_quiet(tmp_path):
+    # Woodpecker skips a commit whose tree has no .woodpecker/: no build and no
+    # status can ever post, so an old tip is health here, not the 163-shaped hole.
+    rig = build_rig(tmp_path)
+    assert rig.run("merge-main").returncode == 0
+    _fake_gh_paths(rig, {"state": "pending", "statuses": []},
+                   commit_minutes_ago=240, woodpecker=False)
+
+    proc = rig.run("check-ci")
+    assert proc.returncode == 0, proc.stdout
+    assert "event=ci_ok_or_pending" in proc.stdout
+    assert "no_ci=tree" in proc.stdout
+    assert rig.cards(proc) == []
+
+
+@pytest.mark.parametrize("config_text", [
+    "kanban:\n  pr_hold:\n    no_ci_repos:\n      - elight/hermes-agent\n",
+    "kanban:\n  pr_hold:\n    no_ci_repos:\n    - elight/hermes-agent\n",
+    "kanban:\n  pr_hold:\n    no_ci_repos: [elight/Hermes-Agent]\n",
+])
+def test_check_ci_no_ci_repo_config_stays_quiet_in_base_home(tmp_path, config_text):
+    # The config signal is the fallback when GitHub cannot answer for the tip
+    # tree at all (woodpecker_fail): the cron runs in the base home, where
+    # kanban.pr_hold.no_ci_repos marks the repo. All three writers' shapes
+    # count: indented, dedented, and inline.
+    rig = build_rig(tmp_path)
+    _base_home_config(tmp_path, config_text)
+    assert rig.run("merge-main").returncode == 0
+    _fake_gh_paths(rig, {"state": "pending", "statuses": []},
+                   commit_minutes_ago=240, woodpecker_fail=True)
+
+    proc = rig.run("check-ci")
+    assert proc.returncode == 0, proc.stdout
+    assert "event=ci_ok_or_pending" in proc.stdout
+    assert "no_ci=config" in proc.stdout
+    assert rig.cards(proc) == []
+
+
+def test_check_ci_config_signal_resolves_base_home_under_profile(tmp_path):
+    # HERMES_HOME may name a profile dir (t_738a242f); the reader must still
+    # find the BASE-home config, the one the cron writes and reads.
+    rig = build_rig(tmp_path)
+    _base_home_config(tmp_path, "kanban:\n  pr_hold:\n"
+                                "    no_ci_repos:\n      - elight/hermes-agent\n")
+    assert rig.run("merge-main").returncode == 0
+    _fake_gh_paths(rig, {"state": "pending", "statuses": []},
+                   commit_minutes_ago=240, woodpecker_fail=True)
+
+    proc = rig.run("check-ci", extra_env={"HERMES_HOME": str(
+        tmp_path / "fakehome" / ".hermes" / "profiles" / "tester")})
+    assert proc.returncode == 0, proc.stdout
+    assert "no_ci=config" in proc.stdout
+    assert rig.cards(proc) == []
+
+
+def test_check_ci_no_ci_repos_does_not_silence_ci_carrying_tip(tmp_path):
+    # Specific evidence outranks a coarse exemption: the repo is listed in
+    # no_ci_repos, but THIS tip's tree carries .woodpecker/ and no status ever
+    # posted — the 163-shaped hole must still card (card item 2). Silence here
+    # would reopen the exact failure this feature exists to close.
+    rig = build_rig(tmp_path)
+    _base_home_config(tmp_path, "kanban:\n  pr_hold:\n"
+                                "    no_ci_repos:\n      - elight/hermes-agent\n")
+    assert rig.run("merge-main").returncode == 0
+    target = rig.remote_sha("nmm")
+    _fake_gh_paths(rig, {"state": "pending", "statuses": []}, commit_minutes_ago=240)
+
+    proc = rig.run("check-ci")
+    assert proc.returncode == 14, proc.stdout
+    assert "reason=no-build" in proc.stdout
+    cards = rig.cards(proc)
+    assert len(cards) == 1
+    assert cards[0]["kind"] == "ci-stuck"
+    assert cards[0]["key"] == f"fork-sync:ci-stuck:{target}"
+
+
+def test_check_ci_unreadable_tree_keeps_old_no_build_detection(tmp_path):
+    # An unreadable tree never invents "CI-less": the 163-shaped-hole card is
+    # exactly what makes a repo-with-config tip still visible when gh errors.
+    rig = build_rig(tmp_path)
+    assert rig.run("merge-main").returncode == 0
+    _fake_gh_paths(rig, {"state": "pending", "statuses": []},
+                   commit_minutes_ago=240, woodpecker_fail=True)
+
+    proc = rig.run("check-ci")
+    assert proc.returncode == 14, proc.stdout
+    assert "reason=no-build" in proc.stdout
 
 
 # --- card CLI contract -----------------------------------------------------------
