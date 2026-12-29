@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Callable
 
+from hermes_cli.agent_lane import guarded_install_verb, mutates_plugins
 from hermes_cli.subcommands._shared import add_json_flag
 
 
@@ -220,4 +221,5 @@ def build_plugins_parser(subparsers, *, cmd_plugins: Callable) -> None:
             "(config_schema and requires_env). Without a terminal, prints them instead.")
     plugins_config.add_argument("name", help="Plugin name or key to configure")
 
-    plugins_parser.set_defaults(func=cmd_plugins)
+    plugins_parser.set_defaults(
+        func=guarded_install_verb("hermes plugins install|update|remove", mutates_plugins)(cmd_plugins))
