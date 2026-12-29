@@ -36,6 +36,19 @@ _TRANSIENT_HTTP_NEEDLES = _TRANSIENT_OSERROR_NEEDLES + (
 _TRANSIENT_ERRNOS = frozenset({
     errno.ECONNREFUSED, errno.ECONNRESET, errno.EHOSTUNREACH, errno.ENETUNREACH, errno.ENETDOWN,
     errno.ETIMEDOUT, errno.EAGAIN})
+# SDK-generic connect failures. openai/anthropic/httpx wrap every connect failure in a
+# cause-free ``APIConnectionError("Connection error.")``, and text-only callers — cron's
+# failed-result wrapper (cron/scheduler.py::_final_response_from_result re-raises the agent's
+# error text as a bare RuntimeError) and format_runtime_provider_error's chain collapse —
+# leave that summary as the whole message. Safe as bare-text needles only because every
+# caller reads this predicate as permission to re-try: the unreachable ladder additionally
+# requires zero completed API calls (cron/unreachable_retry.py), and preflight merely allows
+# a fallback. Evidence: kanban t_e58dfda0 (Dec 4 2026, 21:00 wrap-up lost in an outage).
+_GENERIC_CONNECT_NEEDLES = (
+    "connection error", "connection refused", "connection aborted", "connection reset",
+    "connection timed out", "network is unreachable", "no route to host",
+    "failed to establish a new connection",
+)
 
 
 def _is_transient_provider_resolve_error(exc: BaseException) -> bool:
@@ -70,8 +83,9 @@ def _is_transient_provider_resolve_error(exc: BaseException) -> bool:
                 return True
             if any(needle in msg for needle in _TRANSIENT_OSERROR_NEEDLES):
                 return True
-        # Bare exceptions that carry the raw DNS text (format_runtime_provider_error).
-        if any(needle in msg for needle in _DNS_FAILURE_NEEDLES):
+        # Bare exceptions carrying raw DNS text (format_runtime_provider_error), or the
+        # cause-free SDK connect summary re-raised by a text-only caller (kanban t_e58dfda0).
+        if any(needle in msg for needle in _DNS_FAILURE_NEEDLES + _GENERIC_CONNECT_NEEDLES):
             return True
         cur = cur.__cause__ or cur.__context__
     return False
