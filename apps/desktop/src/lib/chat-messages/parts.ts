@@ -344,25 +344,13 @@ export interface UnspokenTurnSpeech {
   text: string
 }
 
-/**
- * Collect every unspoken assistant bubble after `lastSpokenId`, in order.
- *
- * A turn with tool calls produces several assistant bubbles — narration
- * ("Let me check…") sealed as interims, then the final answer as a fresh
- * bubble. Voice conversation speaks a turn through ONE live session bound to
- * one response id, so it needs all of that text as a single growing string;
- * selecting only one bubble silently drops everything after it. The blank-line
- * join is a sentence boundary for the server's cutter, so a sealed bubble's
- * tail is flushed as soon as the next bubble starts.
- *
- * If `lastSpokenId` is missing or stale (session id assigned mid-turn,
- * live-tail rewrite missed), do **not** fall back to index -1 — that replays
- * every earlier assistant turn as one speech string. Bound to the current
- * turn (assistant bubbles after the last user message) instead. Hidden user
- * rows count: a widget intent (`display_kind: hidden`) is a real turn for the
- * agent even though no bubble renders. A slice with no user row (mid-turn
- * interims only) still collects those assistants.
- */
+interface LiveSpeechTurn {
+  assistantMessages: ChatMessage[]
+  /** Text after each tool-call boundary; the last group is the final answer. */
+  groups: string[]
+  toolCount: number
+}
+
 const SEALED_BOUNDARY_RE = /[.!?…。！？؟]["'”’)\]]*(?=\s|$)|\n{2,}(?=\S)/g
 
 function runningAnswerText(text: string): string {
@@ -375,12 +363,6 @@ function runningAnswerText(text: string): string {
   // Two sealed sentences distinguish an answer from a short working note.
   // Return the growing text so the existing cutter can hold its partial tail.
   return boundaries >= 2 ? text : ''
-}
-
-function hasOpenTool(message: ChatMessage): boolean {
-  return message.parts.some(
-    part => part.type === 'tool-call' && part.result === undefined && part.completedAt === undefined
-  )
 }
 
 const SPEECH_SENTENCE_END_RE = /[.!?…。！？؟]["'”’)\]]*$/
@@ -404,13 +386,111 @@ function speechPartsText(parts: ChatMessagePart[]): string {
   }, '')
 }
 
-function answerTextAfterTool(message: ChatMessage): string {
-  const toolAt = message.parts.findLastIndex(part => part.type === 'tool-call')
-  const parts = toolAt >= 0 ? message.parts.slice(toolAt + 1) : message.parts
+function appendLiveSpeechRun(groups: string[], toolCount: number, parts: ChatMessagePart[]): void {
+  const text = speechPartsText(parts).trim()
 
-  return speechPartsText(parts).trim()
+  if (!text) {
+    return
+  }
+
+  const previous = groups[toolCount] ?? ''
+  groups[toolCount] = previous ? `${previous}\n\n${text}` : text
 }
 
+function liveSpeechTurn(messages: ChatMessage[]): LiveSpeechTurn {
+  const assistantMessages = messages.filter(message => message.role === 'assistant' && !message.hidden)
+  const groups = ['']
+  let toolCount = 0
+
+  for (const message of assistantMessages) {
+    let run: ChatMessagePart[] = []
+
+    for (const part of message.parts) {
+      if (part.type === 'text') {
+        run.push(part)
+
+        continue
+      }
+
+      appendLiveSpeechRun(groups, toolCount, run)
+      run = []
+
+      if (part.type === 'tool-call') {
+        toolCount += 1
+        groups[toolCount] ??= ''
+      }
+    }
+
+    appendLiveSpeechRun(groups, toolCount, run)
+  }
+
+  return { assistantMessages, groups, toolCount }
+}
+
+function joinLiveSpeechGroups(groups: string[]): string {
+  return groups.filter(Boolean).join('\n\n')
+}
+
+function selectLiveAnswerText({ groups, toolCount }: LiveSpeechTurn, turnRunning: boolean): string {
+  const finalGroup = groups[toolCount] ?? ''
+  const earlierGroups = groups.slice(0, toolCount)
+  const spokenEarlier = earlierGroups.filter(group => runningAnswerText(group).length > 0)
+
+  if (turnRunning) {
+    const final = runningAnswerText(finalGroup)
+
+    return joinLiveSpeechGroups([...spokenEarlier, ...(final ? [final] : [])])
+  }
+
+  if (finalGroup) {
+    return joinLiveSpeechGroups([...spokenEarlier, finalGroup])
+  }
+
+  // No answer followed the last tool. A short note-only turn was withheld
+  // while running and gets its one fallback here; an already spoken long note
+  // stays in the same position instead of being replaced by a new fallback.
+  return joinLiveSpeechGroups(spokenEarlier.length > 0 ? spokenEarlier : earlierGroups)
+}
+
+function collectLiveAnswerSpeech(messages: ChatMessage[], turnRunning: boolean): UnspokenTurnSpeech | null {
+  const turn = liveSpeechTurn(messages)
+  const id = turn.assistantMessages[0]?.id
+  const text = selectLiveAnswerText(turn, turnRunning)
+
+  if (!id || !text) {
+    return null
+  }
+
+  return {
+    id,
+    pending: Boolean(turn.assistantMessages.at(-1)?.pending),
+    text
+  }
+}
+
+/**
+ * Collect every unspoken assistant bubble after `lastSpokenId`, in order.
+ *
+ * A turn with tool calls produces several assistant bubbles — narration
+ * ("Let me check…") sealed as interims, then the final answer as a fresh
+ * bubble. Voice conversation speaks a turn through ONE live session bound to
+ * one response id, so it needs all of that text as a single growing string;
+ * selecting only one bubble silently drops everything after it. The blank-line
+ * join is a sentence boundary for the server's cutter, so a sealed bubble's
+ * tail is flushed as soon as the next bubble starts.
+ *
+ * If `lastSpokenId` is missing or stale (session id assigned mid-turn,
+ * live-tail rewrite missed), do **not** fall back to index -1 — that replays
+ * every earlier assistant turn as one speech string. Bound to the current
+ * turn (assistant bubbles after the last user message) instead. Hidden user
+ * rows count: a widget intent (`display_kind: hidden`) is a real turn for the
+ * agent even though no bubble renders. A slice with no user row (mid-turn
+ * interims only) still collects those assistants.
+ *
+ * `answerOnly` is the GPT-Live path. It keeps the first assistant id for the
+ * whole turn and builds a grow-only text plan; short pre-answer notes are
+ * withheld, while a note-only turn gets its fallback at settle.
+ */
 export function collectUnspokenTurnSpeech(
   messages: ChatMessage[],
   lastSpokenId: string | null,
@@ -426,11 +506,17 @@ export function collectUnspokenTurnSpeech(
     }
   }
 
+  const turnMessages = messages.slice(spokenIndex + 1)
+
+  if (answerOnly) {
+    return collectLiveAnswerSpeech(turnMessages, turnRunning)
+  }
+
   let id: string | null = null
   let pending = false
   const parts: string[] = []
 
-  for (const message of messages.slice(spokenIndex + 1)) {
+  for (const message of turnMessages) {
     if (message.role !== 'assistant' || message.hidden) {
       continue
     }
@@ -442,24 +528,8 @@ export function collectUnspokenTurnSpeech(
       continue
     }
 
-    let selected = text
-
-    if (answerOnly) {
-      const answer = answerTextAfterTool(message)
-
-      if (turnRunning) {
-        selected = hasOpenTool(message) ? '' : runningAnswerText(answer)
-      } else {
-        // A completed turn with no text after its last tool still gets its
-        // original answer rather than being left silent.
-        selected = answer || text
-      }
-    }
-
-    if (selected) {
-      id ??= message.id
-      parts.push(selected)
-    }
+    id ??= message.id
+    parts.push(text)
   }
 
   if (!id) {

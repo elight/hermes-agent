@@ -76,4 +76,36 @@ describe('live voice answer selection', () => {
 
     expect(selected?.text).toBe('First answer sentence. Second answer sentence. Third partial')
   })
+
+  it('keeps the id and text prefix stable when the turn settles', () => {
+    const note = {
+      id: 'note',
+      role: 'assistant',
+      parts: [{ type: 'text', text: 'I will check the task list.' }],
+      pending: false,
+      interim: true
+    } as unknown as ChatMessage
+
+    const answer = {
+      id: 'answer',
+      role: 'assistant',
+      parts: [
+        { type: 'tool-call', toolCallId: 'tc', toolName: 'read_file', args: {}, argsText: '{}', result: 'ok' },
+        { type: 'text', text: 'You have seven tasks. Two are urgent.' }
+      ],
+      pending: true
+    } as unknown as ChatMessage
+
+    const running = collectUnspokenTurnSpeech([note, answer], null, { answerOnly: true, turnRunning: true })
+
+    const settled = collectUnspokenTurnSpeech([note, { ...answer, pending: false }], null, {
+      answerOnly: true,
+      turnRunning: false
+    })
+
+    expect(running?.id).toBe('note')
+    expect(settled?.id).toBe(running?.id)
+    expect(settled?.text.startsWith(running?.text ?? '')).toBe(true)
+    expect(settled?.text).toBe('You have seven tasks. Two are urgent.')
+  })
 })
