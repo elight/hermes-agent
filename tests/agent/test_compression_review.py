@@ -435,20 +435,90 @@ class TestF6ExecutorSaturation:
             db.close()
 
 
+class _FakeMonotonicClock:
+    """A thread-safe clock whose reads only advance when the test says so."""
+
+    def __init__(self):
+        self._now = 0.0
+        self._lock = threading.Lock()
+
+    def monotonic(self):
+        with self._lock:
+            return self._now
+
+    def advance(self, seconds):
+        with self._lock:
+            self._now += seconds
+
+    def advance_to(self, target):
+        with self._lock:
+            if target < self._now:
+                raise AssertionError(f"clock moved backwards: {self._now} -> {target}")
+            self._now = target
+
+class _ClockFuture:
+    """Advance virtual time when the host asks a still-running future to wait."""
+
+    def __init__(self, inner, clock, progress):
+        self._inner = inner
+        self._clock = clock
+        self._progress = progress
+        self._first_result = True
+        self.timeouts = []
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    def result(self, timeout=None):
+        if self._inner.done():
+            return self._inner.result(timeout=timeout)
+        self.timeouts.append(timeout)
+        if self._first_result:
+            self._first_result = False
+            assert self._progress.wait(timeout=10), "worker did not report progress"
+            # The worker advanced the clock to 0.25 s and touched progress.
+            # Finish this first wait at the requested virtual deadline;
+            # wait_started is zero in this test.
+            self._clock.advance_to(timeout)
+        else:
+            self._clock.advance(timeout)
+        raise concurrent.futures.TimeoutError
+
+
 class TestS3IdleChargedFromLastProgress:
-    def test_silence_cannot_approach_double_idle_timeout(self):
-        """Progress early in an interval must not extend silence to ~2x idle."""
+    def test_silence_cannot_approach_double_idle_timeout(self, monkeypatch):
+        """Progress early in an interval must not extend silence to ~2x idle.
+
+        The clock and future are scripted so executor startup and host load
+        cannot change the measurement. The real worker, fence, executor and
+        timeout loop still run; only their time source is deterministic.
+        """
         _drain_admission_slots()
-        idle = 0.4
+        idle = 1.0
+        clock = _FakeMonotonicClock()
+        progress = threading.Event()
         release = threading.Event()
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        real_submit = executor.submit
+        futures = []
+
+        def submit(fn, *args, **kwargs):
+            future = _ClockFuture(
+                real_submit(fn, *args, **kwargs), clock, progress
+            )
+            futures.append(future)
+            return future
 
         def worker(fence: CompressionCommitFence):
-            time.sleep(0.05)
+            clock.advance(0.25)
             fence.touch_progress()  # early progress, then total silence
+            progress.set()
             assert release.wait(timeout=10)
             return ([], "late")
 
-        t0 = time.monotonic()
+        monkeypatch.setattr(cc, "time", clock)
+        monkeypatch.setattr(executor, "submit", submit)
+        monkeypatch.setattr(cc, "_get_compress_timeout_executor", lambda: executor)
         try:
             _msgs, prompt = run_compress_context_with_progress_timeout(
                 worker=worker,
@@ -458,17 +528,20 @@ class TestS3IdleChargedFromLastProgress:
                 total_ceiling_seconds=5.0,
                 stall_fallback=False,
             )
+            assert prompt == "fb"
+            assert len(futures) == 1
+            # The first check sees only 0.75 s since progress and continues for
+            # the remaining 0.25 s. A full-interval retry would wait until 2.0 s.
+            assert futures[0].timeouts == [1.0, 0.25]
+            assert clock.monotonic() == pytest.approx(1.25)
+            assert clock.monotonic() < idle * 1.8
+            # Prove the worker is still parked while these assertions run.
+            assert not release.is_set()
+            assert not futures[0].done()
         finally:
-            elapsed = time.monotonic() - t0
             release.set()
-        assert prompt == "fb"
-        # Old behavior waited a full interval from the CHECK (~2x idle ≈
-        # 0.85s+). New behavior times out ~idle after the last progress
-        # (~0.45s). Allow generous slack while still excluding ~2x.
-        assert elapsed < idle * 1.8, (
-            f"silence exceeded ~2x idle budget shape: {elapsed:.2f}s"
-        )
-        _drain_admission_slots()
+            executor.shutdown(wait=True)
+            _drain_admission_slots()
 
 
 class TestRound2MidCommitLeaseRelease:
