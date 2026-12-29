@@ -1073,8 +1073,13 @@ def _(rid, params: dict) -> dict:
     current = str(params.get("current_session_id") or "")
     # ``_finalized`` sessions linger until the reaper pops them (they inflated the footer). Do NOT filter on
     # the WS-detached sentinel: detached is attachable until grace-reap, and ``hermes --tui`` rides stdio.
-    # Keep insertion order (focused must not jump).
-    rows = [_session_live_item(sid, session, current) for sid, session in snapshot if not session.get("_finalized")]
+    # Internal-source rows (kanban/tool/oneshot) are hidden by the same ``_denied_source`` the human
+    # store listings apply: their ids sit in no profile store, and publishing them here is what fed
+    # the companion's cross-store ``GET /api/sessions/{id}`` 404 sweep (t_da1b711f). A live session
+    # dict carries ``source`` the same way a store row does (``compute_host`` stamps it at
+    # ``_init_session``). Keep insertion order (focused must not jump).
+    rows = [_session_live_item(sid, session, current) for sid, session in snapshot
+            if not session.get("_finalized") and not _denied_source(session)]
     return _ok(rid, {"sessions": rows})
 
 

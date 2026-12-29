@@ -145,8 +145,12 @@ def _own_profile_read(server: Any, req: dict, home: str) -> dict:
     with server._sessions_lock:
         live = list(server._sessions.items())
     current = str(params.get("current_session_id") or "")
+    # The same INTERNAL_LISTING_SOURCES predicate the direct ``session.active_list`` handler and the
+    # human store listings apply (``server._denied_source``, published by the methods_session split
+    # bind): internal-source ids resolve in no store and only ever produced the companion's 404 sweep.
     rows = [server._session_live_item(sid, session, current) for sid, session in live
-            if not session.get("_finalized") and Path(session.get("profile_home") or server._launch_home()).resolve()
+            if not session.get("_finalized") and not server._denied_source(session)
+            and Path(session.get("profile_home") or server._launch_home()).resolve()
             == Path(home).resolve()]
     return {"jsonrpc": "2.0", "id": req.get("id"), "result": {"sessions": rows}}
 
