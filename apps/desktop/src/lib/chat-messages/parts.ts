@@ -349,6 +349,7 @@ interface LiveSpeechTurn {
   /** Text after each tool-call or sealed-note boundary; the last group is the final answer. */
   groups: string[]
   boundaryCount: number
+  holdFinalForContinuation: boolean
 }
 
 const SEALED_BOUNDARY_RE = /[.!?…。！？؟]["'”’)\]]*(?=\s|$)|\n{2,}(?=\S)/g
@@ -408,17 +409,31 @@ function appendLiveSpeechRun(groups: string[], boundaryCount: number, parts: Cha
   groups[boundaryCount] = previous ? `${previous} ${text}` : text
 }
 
+function isInterimContinuation(message: ChatMessage, nextMessage: ChatMessage | undefined): boolean {
+  if (!message.interim || !nextMessage || message.parts.some(part => part.type === 'tool-call')) {
+    return false
+  }
+
+  const currentText = chatMessageText(message).trim()
+  const nextText = chatMessageText(nextMessage)
+
+  if (!currentText || !nextText) {
+    return false
+  }
+
+  return (
+    nextText.trimStart().startsWith(currentText) ||
+    /^\s/.test(nextText) ||
+    /^[\p{Ll}]/u.test(nextText)
+  )
+}
+
 function isInterimNoteBoundary(message: ChatMessage, nextMessage: ChatMessage | undefined): boolean {
   if (!message.interim || message.parts.some(part => part.type === 'tool-call')) {
     return false
   }
 
   const currentText = chatMessageText(message).trim()
-
-  if (SPEECH_SENTENCE_END_RE.test(currentText)) {
-    return true
-  }
-
   const nextText = nextMessage ? chatMessageText(nextMessage) : ''
 
   // With no next bubble yet, keep the boundary. A later lowercase or
@@ -429,9 +444,14 @@ function isInterimNoteBoundary(message: ChatMessage, nextMessage: ChatMessage | 
 
   // The authoritative final frame can replace a provisional suffix with the
   // full answer. A next text that starts with this interim text is the same
-  // response, even when the replacement starts with an uppercase letter.
-  if (nextText.trimStart().startsWith(currentText)) {
+  // response, even when the replacement starts with an uppercase letter or the
+  // interim text already ends at a sentence boundary.
+  if (currentText && nextText.trimStart().startsWith(currentText)) {
     return false
+  }
+
+  if (SPEECH_SENTENCE_END_RE.test(currentText)) {
+    return true
   }
 
   // An unpunctuated interim followed by a lowercase or whitespace continuation
@@ -443,6 +463,7 @@ function liveSpeechTurn(messages: ChatMessage[]): LiveSpeechTurn {
   const assistantMessages = messages.filter(message => message.role === 'assistant' && !message.hidden)
   const groups = ['']
   let boundaryCount = 0
+  let holdFinalForContinuation = false
 
   for (const [index, message] of assistantMessages.entries()) {
     let run: ChatMessagePart[] = []
@@ -465,26 +486,35 @@ function liveSpeechTurn(messages: ChatMessage[]): LiveSpeechTurn {
 
     appendLiveSpeechRun(groups, boundaryCount, run)
 
-    if (isInterimNoteBoundary(message, assistantMessages[index + 1])) {
+    const nextMessage = assistantMessages[index + 1]
+
+    if (isInterimContinuation(message, nextMessage)) {
+      holdFinalForContinuation = true
+    }
+
+    if (isInterimNoteBoundary(message, nextMessage)) {
       boundaryCount += 1
       groups[boundaryCount] ??= ''
     }
   }
 
-  return { assistantMessages, groups, boundaryCount }
+  return { assistantMessages, groups, boundaryCount, holdFinalForContinuation }
 }
 
 function joinLiveSpeechGroups(groups: string[]): string {
   return groups.filter(Boolean).join(' ')
 }
 
-function selectLiveAnswerText({ groups, boundaryCount }: LiveSpeechTurn, turnRunning: boolean): string {
+function selectLiveAnswerText(
+  { groups, boundaryCount, holdFinalForContinuation }: LiveSpeechTurn,
+  turnRunning: boolean
+): string {
   const finalGroup = groups[boundaryCount] ?? ''
   const earlierGroups = groups.slice(0, boundaryCount)
   const spokenEarlier = earlierGroups.filter(group => runningAnswerText(group).length > 0)
 
   if (turnRunning) {
-    const final = runningAnswerText(finalGroup)
+    const final = holdFinalForContinuation ? '' : runningAnswerText(finalGroup)
 
     return joinLiveSpeechGroups([...spokenEarlier, ...(final ? [final] : [])])
   }

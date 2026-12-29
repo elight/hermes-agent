@@ -142,6 +142,10 @@ const N2 = 'Let me check the files. I will read two of them.'
 const A = 'You have seven tasks. Two are urgent. The rest can wait. Start with billing.'
 const SHORT = 'All seven are open.'
 const SPLIT = 'You have seven open tasks.'
+const INTERIM_PREFIX = 'You have seven tasks. Two are urgent.'
+const INTERIM_SUFFIX = ' The rest can wait. Start with billing.'
+const SHORT_INTERIM_PREFIX = 'You have seven tasks.'
+const LONG_INTERIM_SUFFIX = ' Two are urgent. The rest can wait. Start with billing.'
 const noteOrAnswer = (note: string, answer: string) => [answer, `${note} ${answer}`]
 
 const cases: Record<string, { frames: Frame[]; wants: string[] }> = {
@@ -170,6 +174,14 @@ const cases: Record<string, { frames: Frame[]; wants: string[] }> = {
   },
   'interim long answer fragments without tool': {
     frames: [S, D(A.slice(0, 50)), I(A.slice(0, 50)), D(A.slice(50)), C(A)],
+    wants: [A]
+  },
+  'interim answer fragments ending at a sentence boundary': {
+    frames: [S, D(INTERIM_PREFIX), I(INTERIM_PREFIX), D(INTERIM_SUFFIX), C(A)],
+    wants: [A]
+  },
+  'short interim prefix with longer continuation': {
+    frames: [S, D(SHORT_INTERIM_PREFIX), I(SHORT_INTERIM_PREFIX), D(LONG_INTERIM_SUFFIX), C(A)],
     wants: [A]
   },
   'interim frames off, one-sentence note, answer': { frames: [S, D(N1), TS, TC, D(A), C(A)], wants: [A] },
