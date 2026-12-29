@@ -443,7 +443,7 @@ def _stop_systemd_unit(unit_name: str, *, no_block: bool = False) -> bool:
     membership audit added by PR #534. Session killers still call ``scope_stop_authorized``
     before reaching this wrapper; this function itself only performs the requested stop.
     """
-    from gateway.systemd_scope import _stop_systemd_unit as _stop_gateway_unit
+    from gateway.systemd_scope import _stop_systemd_unit as _stop_gateway_unit  # health: allow PLC0415 -- upstream merge step (t_52020f03): lazy compatibility wrapper avoids the gateway/systemd_scope-cgroup import cycle
 
     return _stop_gateway_unit(unit_name, no_block=no_block)
 
@@ -537,13 +537,13 @@ def scope_member_pids(unit: str) -> list[int]:
 
 
 def _pid_alive(pid: int) -> bool:
-    from gateway.status import _pid_exists
+    from gateway.status import _pid_exists  # health: allow PLC0415 -- upstream merge step (t_52020f03): call-time PID probe keeps gateway.status out of cgroup initialization
 
     return _pid_exists(pid)
 
 
 def _recorded_start_time(pid: int) -> Optional[int]:
-    from gateway.status import get_process_start_time
+    from gateway.status import get_process_start_time  # health: allow PLC0415 -- upstream merge step (t_52020f03): call-time fingerprint probe keeps gateway.status out of cgroup initialization
 
     return get_process_start_time(pid)
 
@@ -552,7 +552,7 @@ def member_wall_start(pid: int) -> Optional[float]:
     """Wall-clock birth of a pid, or None when unreadable. An unreadable birth
     proves nothing: the caller must treat that member as unprovable, never as ours."""
     try:
-        import psutil
+        import psutil  # health: allow PLC0415 -- upstream merge step (t_52020f03): optional probe dependency; missing psutil must return unknown
 
         return psutil.Process(pid).create_time()
     except Exception:  # health: allow BLE001 -- an unreadable birth is not proof of ownership
@@ -562,7 +562,7 @@ def member_wall_start(pid: int) -> Optional[float]:
 def pid_is_descendant(pid: int, ancestor_pid: int, max_depth: int = 24) -> bool:
     """True when ``pid``'s live parent chain reaches ``ancestor_pid``."""
     try:
-        import psutil
+        import psutil  # health: allow PLC0415 -- upstream merge step (t_52020f03): optional ancestry dependency; unreadable psutil must fail closed to False
 
         proc = psutil.Process(pid)
         for _ in range(max_depth):

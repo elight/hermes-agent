@@ -134,7 +134,7 @@ class ProcessCheckpointMixin:
             ProcessSession, _CHECKPOINT_FIELDS, _checkpoint_path,
             _CHECKPOINT_DEFAULTS, _WATCHER_ROUTE_KEYS,
         )
-        from tools.process_registry_cgroup import scope_stop_authorized_for
+        from tools.process_registry_cgroup import scope_stop_authorized_for  # health: allow PLC0415 -- upstream merge step (t_52020f03): recovery-only authorization keeps the registry/cgroup import lazy
         from terminal_backends.process_registry_output_log import adoptable_log
 
         self._recover_ran = True  # satisfies ensure_recovered() for this process
