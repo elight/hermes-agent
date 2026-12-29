@@ -778,7 +778,19 @@ def _resolve_hermes_bin_dir() -> str | None:
 def _prepend_hermes_bin_dir(existing_path: str) -> str:
     """Prepend the hermes install dir to ``existing_path`` if missing. A sealed payload's
     launcher dir moves to the front even when already listed: a login PATH can list
-    another install's ``hermes`` ahead of it."""
+    another install's ``hermes`` ahead of it.
+
+    PATH precedence (fork decision t_75b7d4f0, DAEMON-FIRST with shadowing — not replacement):
+    the gateway's own install dir leads every child's PATH, including a local session client's
+    (``agent.session_client_env``), but it inserts only when the PATH never listed it. A client
+    PATH that already lists this install — the everyday local attach, which launched this very
+    gateway from it — keeps its head and order untouched; a client that never listed it gets it
+    as entry 0, its own dirs following in order. The rule buys the invariant three fixes
+    converged on (#50534, #92998, payload 3383a1d8b33): bare ``hermes`` in a child resolves to
+    THIS install, never to a stale lookalike ahead of it on the inherited PATH. The client still
+    wins for every name this dir does not carry and for every non-PATH toolchain var
+    (NVM_DIR, VIRTUAL_ENV, GEM_HOME, ...). Pinned by tests/gateway/test_session_client_env.py
+    and tests/tools/test_local_env_blocklist.py."""
     bin_dir = _resolve_hermes_bin_dir()
     if bin_dir and _HERMES_BIN_DIR_IS_PAYLOAD:
         rest = [entry for entry in existing_path.split(os.pathsep) if entry and entry != bin_dir]
@@ -895,7 +907,9 @@ def _make_run_env(env: dict) -> dict:
     """Build a run environment with a sane PATH and provider-var stripping, from
     :func:`routed_terminal_base` so the backend's own ``env`` and the served profile's own names
     are what the child sees. A local session's client toolchain (PATH, venv, nvm/pyenv/conda:
-    ``agent.session_client_env``) replaces the daemon's beneath the backend's own ``env``."""
+    ``agent.session_client_env``) replaces the daemon's beneath the backend's own ``env``; the
+    gateway's own install dir still leads the merged PATH when that PATH never listed it
+    (``_prepend_hermes_bin_dir``, fork decision t_75b7d4f0)."""
     from agent.session_client_env import toolchain_environ
     base = routed_terminal_base()
     run_env = _scrubbed_env(

@@ -304,16 +304,22 @@ async def test_a_copied_staged_receipt_is_never_judged_by_its_own_filtered_map(t
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, reason="fork debt t_75b7d4f0: daemon hermes-bin-dir prepend beats client PATH precedence")
 async def test_configured_toolchain_names_a_local_client_omitted_never_leak_from_the_daemon(tmp_path, monkeypatch):
     """Client A exported a configured extra (``terminal.client_env_passthrough``) and auto-started the
     gateway, seeding the daemon's environment; client B's session, which did not export it, runs its tools
-    without it. PATH is the documented exception (a client that sent none keeps the gateway's)."""
+    without it. PATH is the documented exception (a client that sent none keeps the gateway's), and its
+    head follows the daemon-first decision recorded in ``_prepend_hermes_bin_dir`` (fork decision
+    t_75b7d4f0): the gateway's install dir leads a PATH that never listed it (so bare ``hermes`` runs
+    this install), while a client PATH that already lists it keeps its own head untouched — and every
+    non-PATH toolchain name stays the client's."""
     import sys
     from gateway.session_policy import policy_scope
     from tools.code_execution_env import _build_child_env
+    from tools.environments import local as local_mod
     from tools.environments.local import _make_run_env
     from tools.process_registry import ProcessRegistry
+    monkeypatch.setattr(local_mod, '_HERMES_BIN_DIR', '/opt/hermes/bin')  # the gateway's own install dir
+    monkeypatch.setattr(local_mod, '_HERMES_BIN_DIR_IS_PAYLOAD', False)
     home = _home(tmp_path, _CONFIG + 'terminal: {client_env_passthrough: [GEM_HOME]}\n')
     monkeypatch.setenv('GEM_HOME', '/alpha')
     monkeypatch.setenv('PATH', '/daemon/bin:/usr/bin:/bin')
@@ -324,14 +330,17 @@ async def test_configured_toolchain_names_a_local_client_omitted_never_leak_from
             envs = (_make_run_env({}), ProcessRegistry._spawn_env({}), _build_child_env(
                 rpc_endpoint='s', rpc_token='t', tmpdir=str(tmp_path), child_python=sys.executable))
             backend = _make_run_env({'GEM_HOME': '/configured'})['GEM_HOME']  # terminal.env still wins
-        return [env.get('GEM_HOME') for env in envs], envs[0]['PATH'].split(':')[0], backend
+        return [env.get('GEM_HOME') for env in envs], envs[0]['PATH'].split(':')[:2], backend
     try:
         _, mine = _create(owner, connection.actor, home, 'a', client_env={'GEM_HOME': '/a', 'PATH': '/client/bin'})
         _, other = _create(owner, connection.actor, home, 'b', client_env={'PATH': '/client/bin'})
         _, bare = _create(owner, connection.actor, home, 'c', client_env={})
-        assert seen(mine) == (['/a'] * 3, '/client/bin', '/configured')
-        assert seen(other) == ([None] * 3, '/client/bin', '/configured')
-        assert seen(bare) == ([None] * 3, '/daemon/bin', '/configured')
+        # A client that lists the gateway's install dir keeps its own head (shadowing, not reordering).
+        _, listed = _create(owner, connection.actor, home, 'l', client_env={'PATH': '/client/bin:/opt/hermes/bin'})
+        assert seen(mine) == (['/a'] * 3, ['/opt/hermes/bin', '/client/bin'], '/configured')
+        assert seen(other) == ([None] * 3, ['/opt/hermes/bin', '/client/bin'], '/configured')
+        assert seen(bare) == ([None] * 3, ['/opt/hermes/bin', '/daemon/bin'], '/configured')
+        assert seen(listed) == ([None] * 3, ['/client/bin', '/opt/hermes/bin'], '/configured')
         assert _make_run_env({})['GEM_HOME'] == '/alpha'  # messaging/cron/Desktop: the gateway's own
     finally:
         await connection.close()
@@ -339,12 +348,15 @@ async def test_configured_toolchain_names_a_local_client_omitted_never_leak_from
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, reason="fork debt t_75b7d4f0: daemon hermes-bin-dir prepend beats client PATH precedence")
 async def test_host_values_apply_only_over_a_gateway_proven_local_attach(tmp_path, monkeypatch):
     """Toolchain and path-valued values are the client's only when the gateway itself proves the attach is
     on its host: the connection redeemed a ticket minted over the gateway's private control socket
     (``run_api``: ``native_bootstrap``). Any other attach keeps the gateway's values and is told so;
-    non-path behaviour values apply for any authenticated client. A client-sent flag never counts."""
+    non-path behaviour values apply for any authenticated client. A client-sent flag never counts.
+    PATH's head follows the daemon-first decision recorded in ``_prepend_hermes_bin_dir`` (fork decision
+    t_75b7d4f0): the gateway's install dir — here ``/opt/hermes/bin`` — leads every child's PATH when that
+    PATH never listed it, with the client's (local attach) or the daemon's (any other) entries following
+    in order; a client PATH that already lists it keeps its own head (pinned in the sibling test)."""
     from gateway import session_policy
     from gateway.session_controls import AuthorityConnection
     from gateway.session_local import local_session_info
@@ -353,7 +365,10 @@ async def test_host_values_apply_only_over_a_gateway_proven_local_attach(tmp_pat
     from gateway.session_worker_construct import session_prefill
     from hermes_cli.runtime_provider import resolve_requested_provider
     from persistence.core.errors import AuthorityRefusal
+    from tools.environments import local as local_mod
     from tools.environments.local import _make_run_env
+    monkeypatch.setattr(local_mod, '_HERMES_BIN_DIR', '/opt/hermes/bin')  # the gateway's own install dir
+    monkeypatch.setattr(local_mod, '_HERMES_BIN_DIR_IS_PAYLOAD', False)
     home = _home(tmp_path, 'platform_toolsets: {cli: []}\nmodel: {default: m}\n')  # no configured provider
     repo = tmp_path / 'repo'
     (repo / '.hermes' / 'plugins' / 'mine').mkdir(parents=True)
@@ -377,18 +392,18 @@ async def test_host_values_apply_only_over_a_gateway_proven_local_attach(tmp_pat
         policy = restore_policy(owner.persistence.bindings.receipt(ref.session_id).policy)
         with policy_scope(policy, authority=owner):
             run = _make_run_env({})
-            seen = (run['PATH'].split(':')[0], run.get('NVM_DIR'), _turn_prompt(owner, policy),
+            seen = (*run['PATH'].split(':')[:2], run.get('NVM_DIR'), _turn_prompt(owner, policy),
                     resolve_requested_provider())
         return policy, seen, session_prefill(owner, policy, ref.session_id), local_session_info(owner, ref)
     try:
         policy, seen, prefill, info = await create(local, 'here')
         assert policy.client_env() == sent
-        assert seen == ('/client/bin', '/client/nvm', 'P', 'openrouter')
+        assert seen == ('/opt/hermes/bin', '/client/bin', '/client/nvm', 'P', 'openrouter')
         assert prefill == [{'role': 'user', 'content': 'client'}]
         assert 'project plugins' in info['config_warning']
         policy, seen, prefill, info = await create(remote, 'there')
         assert policy.client_env() == {'HERMES_EPHEMERAL_SYSTEM_PROMPT': 'P', 'HERMES_INFERENCE_PROVIDER': 'openrouter'}
-        assert seen == ('/daemon/bin', None, 'P', 'openrouter')
+        assert seen == ('/opt/hermes/bin', '/daemon/bin', None, 'P', 'openrouter')
         assert prefill == [{'role': 'user', 'content': 'gateway'}]
         assert 'not attached to this gateway locally' in info['config_warning']
         assert 'project plugins' not in info['config_warning']
