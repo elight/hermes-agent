@@ -376,12 +376,18 @@ def _browser_running_on(user_data_dir: str) -> bool:
 
 def _devtools_endpoint_live(port: int, path: str) -> bool:
     """The port answers ``/json/version`` with the browser id the DevToolsActivePort file names (the file
-    outlives a crashed Chromium and its port can be recycled by another CDP server)."""
+    outlives a crashed Chromium and its port can be recycled by another CDP server). A loopback dial consults
+    no environment: ``trust_env=False`` skips the proxy env AND the user's netrc lookup (the same doctrine as
+    ``loopback_request_kwargs``, which skips proxies) — a recycled 127.0.0.1 port must never receive saved
+    logins, and a guarded hermetic test home must not turn netrc-probe I/O into a refused read."""
     try:
         import requests
         from agent.proxy_bypass import loopback_request_kwargs
         url = f"http://127.0.0.1:{port}/json/version"
-        ws = str(requests.get(url, timeout=2, **loopback_request_kwargs(url)).json().get("webSocketDebuggerUrl") or "")
+        with requests.Session() as probe:
+            probe.trust_env = False
+            body = probe.get(url, timeout=2, **loopback_request_kwargs(url)).json()
+        ws = str(body.get("webSocketDebuggerUrl") or "")
     except Exception:  # health: allow BLE001 -- any probe failure means "not a live browser on this port"
         return False
     return ws.endswith(path)
