@@ -706,4 +706,6 @@ def _resolve_child_runtime(
     child_max_tokens = getattr(parent_agent, "max_tokens", None)
     if isinstance(child_max_tokens, int):
         kwargs["max_tokens"] = child_max_tokens
+    if not override_provider and not override_base_url and not override_acp_command and not model:
+        kwargs["warm_identifier"] = getattr(parent_agent, "warm_identifier", None)
     return kwargs

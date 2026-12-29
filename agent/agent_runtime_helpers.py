@@ -33,7 +33,7 @@ from agent.error_classifier import FailoverReason
 from agent.credential_pool_model_cooldowns import record_plan_window, usage_allowance_spent
 from agent.retry_utils import parse_retry_after_seconds, reset_delay_from_message
 from agent.agent_runtime_helpers_placeholders import _INTERRUPTED_PLACEHOLDER
-from agent.primary_runtime_snapshot import _build_primary_runtime_snapshot
+from agent.primary_runtime_snapshot import _build_primary_runtime_snapshot, _restore_route_identity, _set_route_identity
 from utils import base_url_host_matches, base_url_hostname, env_var_enabled, atomic_json_write
 from session_rules.turns import _msg_has_payload, repair_message_sequence
 logger = logging.getLogger(__name__)
@@ -676,9 +676,7 @@ def recover_with_credential_pool(
 def _apply_primary_runtime_fields(agent, rt: dict[str, Any]) -> None:
     """Copy the identity/transport fields of a ``_primary_runtime`` snapshot onto ``agent``
     (shared by transport recovery and turn-start restore; the caller rebuilds the client)."""
-    agent.model = rt["model"]
-    agent.provider = rt["provider"]
-    agent.requested_provider = rt.get("requested_provider", agent.provider)
+    _restore_route_identity(agent, rt)
     agent.base_url = rt["base_url"]           # setter updates _base_url_lower
     from hermes_cli.providers import is_actual_route
     agent.api_mode = "chat_completions" if is_actual_route(agent.provider, agent.base_url) else rt["api_mode"]
@@ -1634,7 +1632,7 @@ def _apply_switched_provider_request_overrides(agent, new_provider):
 
 # Pool reload is part of the switch and must be reversible on rollback, hence the pool fields.
 _SWITCH_SNAPSHOT_FIELDS = (
-    "model", "provider", "requested_provider", "base_url", "api_mode", "api_key", "client",
+    "model", "provider", "requested_provider", "warm_identifier", "base_url", "api_mode", "api_key", "client",
     "_anthropic_client", "_anthropic_api_key", "_anthropic_base_url", "_is_anthropic_oauth",
     "_config_context_length", "_reasoning_echo_flag", "runtime_capabilities",
     "_credential_pool", "_credential_pool_entry_id", *ROUTE_VERDICT_FIELDS,
@@ -1773,12 +1771,12 @@ def _build_switched_client(agent, new_provider, api_key, base_url, api_mode, new
     agent.client = agent._create_openai_client(dict(agent._client_kwargs), reason="switch_model", shared=True)
 
 
-def _swap_switch_runtime(agent, new_model, new_provider, api_key, base_url, api_mode, old_provider, old_norm, new_norm) -> None:
+def _swap_switch_runtime(agent, new_model, new_provider, api_key, base_url, api_mode, old_provider, old_norm, new_norm,
+                         warm_identifier=None) -> None:
     """Swap identity/transport fields, reload the pool, rebuild the client (rolled back by the caller on error)."""
     # Clear the per-config override so the new model's context window is re-resolved.
     agent._config_context_length = None
-    agent.model = new_model
-    agent.provider = agent.requested_provider = new_provider
+    _set_route_identity(agent, new_model, new_provider, new_provider, warm_identifier)
     # Re-read reasoning_echo so the flag reflects the new primary model (see _reasoning_echo_opt_in).
     agent._reasoning_echo_flag = agent._read_reasoning_echo_from_config()
     # Empty base_url while the provider changes means upstream resolution failed; falling back to
@@ -1933,7 +1931,8 @@ def _persist_switch_billing_route(agent) -> None:
 
 
 def switch_model(
-    agent, new_model, new_provider, api_key='', base_url='', api_mode='', capabilities=None
+    agent, new_model, new_provider, api_key='', base_url='', api_mode='', capabilities=None,
+    warm_identifier=None,
 ):
     """Switch the model/provider in-place for a live agent (rebuild clients, caching flags,
     compressor). Mirrors ``_try_activate_fallback()`` but also updates ``_primary_runtime`` so
@@ -1955,7 +1954,8 @@ def switch_model(
     snapshot = _snapshot_switch_state(agent)
     try:
         _swap_switch_runtime(
-            agent, new_model, new_provider, api_key, base_url, api_mode, old_provider, old_norm, new_norm
+            agent, new_model, new_provider, api_key, base_url, api_mode, old_provider, old_norm, new_norm,
+            warm_identifier=warm_identifier,
         )
     except Exception:
         _restore_switch_snapshot(agent, snapshot)

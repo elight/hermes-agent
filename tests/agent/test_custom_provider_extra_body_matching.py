@@ -40,12 +40,15 @@ class TestModelMatches:
             provider_key="gpud-cachyos",
             base_url="http://192.168.1.164:8080/v1",
         )
-        assert _custom_provider_model_matches("qwen4-35b-a3b", entry)
+        assert _custom_provider_model_matches(
+            "qwen4-35b-a3b", entry, warm_identifier="cachyos:warm"
+        )
         got = _custom_provider_extra_body_for_agent(
             provider="custom:gpud-cachyos",
             model="qwen4-35b-a3b",
             base_url="http://192.168.1.164:8080/v1",
             custom_providers=[entry],
+            warm_identifier="cachyos:warm",
         )
         assert got == {"service_tier": "flex"}
 
@@ -82,3 +85,28 @@ class TestExtraBodyResolution:
             base_url=BASE, custom_providers=[entry],
         )
         assert got is None
+
+    def test_ordinary_model_does_not_inherit_warm_entry_extra_body(self):
+        warm = _entry(
+            model="cachyos:warm",
+            provider_key="gpud-cachyos",
+            base_url=BASE,
+            extra_body={"service_tier": "flex"},
+        )
+        plain = _entry(
+            model="plain",
+            provider_key="plain",
+            base_url=BASE,
+            extra_body={"service_tier": "priority"},
+        )
+        got = _custom_provider_extra_body_for_agent(
+            provider="custom", model="plain", base_url=BASE,
+            custom_providers=[warm, plain],
+        )
+        assert got == {"service_tier": "priority"}
+
+        warm_only = _custom_provider_extra_body_for_agent(
+            provider="custom", model="plain", base_url=BASE,
+            custom_providers=[warm],
+        )
+        assert warm_only is None

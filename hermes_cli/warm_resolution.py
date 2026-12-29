@@ -212,75 +212,42 @@ def warm_explicit_api_key(requested, explicit_base_url, explicit_api_key, route:
     return None
 
 
-def _route_key(route: WarmRoute) -> tuple[str, str, str, str]:
-    return (route.box, str(route.provider).lower(), route.model, route.base_url.rstrip("/"))
+def _prepare_warm_fallback_model(fallback_model, *, selected_route: Optional[WarmRoute] = None):
+    """Keep fallback entries literal, deduplicating only by warm box.
 
-
-def _resolve_warm_fallback_model(
-    fallback_model,
-    *,
-    resolve_route: Callable,
-    resolve_runtime: Callable,
-    selected_route: Optional[WarmRoute] = None,
-):
+    No box lookup happens here. The fallback walker resolves each entry when it
+    is activated, so down and unknown boxes remain available to fail loudly at
+    use instead of disappearing during agent construction.
+    """
     if not fallback_model:
         return fallback_model
     entries = fallback_model if isinstance(fallback_model, list) else [fallback_model]
-    resolved_entries = []
-    seen_keys = {_route_key(selected_route)} if selected_route is not None else set()
-    # The primary may search the global warm chain when its own box is down.
-    # A fallback list entry is one route: with the default primary resolver,
-    # use the own-box resolver instead. Custom resolvers remain explicit seams.
-    entry_resolver = (
-        resolve_warm_route
-        if resolve_route is resolve_warm_route_with_fallback
-        else resolve_route
-    )
+    prepared = []
+    seen_boxes = {selected_route.box} if selected_route is not None else set()
     for entry in entries:
         if not isinstance(entry, dict):
             continue
         model = entry.get("model")
         if not isinstance(model, str) or not model.strip():
             continue
-        if _warm_box(model) is None:
-            # Ordinary entries are explicit user choices, not silent substitutions:
-            # keep them unchanged and in their original order.
-            resolved_entries.append(entry)
+        box = _known_warm_box(model)
+        if box is None:
+            # Ordinary and unknown entries stay unchanged and in order. Unknown
+            # warm names still fail when the walker tries to use them.
+            prepared.append(entry)
             continue
-        # A fallback entry denotes one box, not a request to search the
-        # global warm chain. A down box is dropped here so the next
-        # user-listed entry keeps its original position.
-        try:
-            route = entry_resolver(model)
-            if route is None or _route_key(route) in seen_keys:
-                continue
-            runtime = resolve_runtime(
-                requested=route.provider,
-                target_model=route.model,
-                explicit_base_url=route.base_url,
-            )
-        except WarmUnavailableError:
+        if box in seen_boxes:
             continue
-        except WarmResolutionError:
-            # A known box with broken provider configuration is an unavailable
-            # fallback; an unknown identifier still fails loudly when used.
-            if _known_warm_box(model) is None:
-                raise
-            continue
-        seen_keys.add(_route_key(route))
-        resolved_entry = dict(entry)
-        resolved_entry.update({
-            "provider": runtime.get("provider") or route.provider,
-            "requested_provider": route.provider,
-            "model": route.model,
-            "base_url": runtime.get("base_url") or route.base_url,
-            "api_key": runtime.get("api_key"),
-            "api_mode": runtime.get("api_mode") or entry.get("api_mode"),
-            "credential_pool": runtime.get("credential_pool"),
-            "request_overrides": runtime.get("request_overrides"),
-        })
-        resolved_entries.append(resolved_entry)
-    return resolved_entries
+        seen_boxes.add(box)
+        prepared.append(entry)
+    return prepared
+
+
+def _resolve_warm_fallback_model(
+    fallback_model, *, resolve_route=None, resolve_runtime=None, selected_route=None,
+):
+    """Compatibility shim for older probe/import callers; resolution is lazy."""
+    return _prepare_warm_fallback_model(fallback_model, selected_route=selected_route)
 
 
 def resolve_warm_agent_init(
@@ -324,23 +291,25 @@ def resolve_warm_agent_init(
     resolved = dict(init_kwargs)
     resolved.update({
         "model": route.model,
+        "warm_identifier": f"{route.box}:warm",
         "provider": runtime.get("provider") or route.provider,
         "requested_provider": route.provider,
         "base_url": runtime.get("base_url") or route.base_url,
         "api_key": runtime.get("api_key"),
-        "api_mode": runtime.get("api_mode"),
+        "api_mode": init_kwargs.get("api_mode") or runtime.get("api_mode"),
         "command": runtime.get("command"),
         "args": list(runtime.get("args") or []),
         "credential_pool": runtime.get("credential_pool"),
-        "request_overrides": init_kwargs.get("request_overrides") or runtime.get("request_overrides"),
+        "request_overrides": (
+            init_kwargs.get("request_overrides")
+            if init_kwargs.get("request_overrides") is not None
+            else runtime.get("request_overrides")
+        ),
         "capabilities": runtime.get("capabilities"),
     })
     if "fallback_model" in init_kwargs:
-        resolved["fallback_model"] = _resolve_warm_fallback_model(
-            init_kwargs.get("fallback_model"),
-            resolve_route=resolve_route,
-            resolve_runtime=resolve_runtime,
-            selected_route=route,
+        resolved["fallback_model"] = _prepare_warm_fallback_model(
+            init_kwargs.get("fallback_model"), selected_route=route,
         )
     return resolved
 
@@ -408,6 +377,7 @@ def resolve_warm_aux_route(
     route_resolver: Optional[Callable] = None,
     runtime_resolver: Optional[Callable] = None,
     fallback_entries: Optional[list[dict[str, Any]]] = None,
+    route_info: Optional[dict[str, Any]] = None,
 ) -> tuple[Optional[str], Optional[str], Optional[str], Optional[str], Optional[str]]:
     """Resolve a warm auxiliary route into the existing provider/model tuple.
 
@@ -416,6 +386,8 @@ def resolve_warm_aux_route(
     verbatim.  The main agent's startup resolver does not use this path and still never substitutes
     a paid provider on its own.
     """
+    if route_info is not None:
+        route_info["warm_identifier"] = None
     if fallback_entries is None:
         resolved = resolve_warm_agent_init(
             {
@@ -428,6 +400,8 @@ def resolve_warm_aux_route(
             route_resolver=route_resolver,
             runtime_resolver=runtime_resolver,
         )
+        if route_info is not None:
+            route_info["warm_identifier"] = resolved.get("warm_identifier")
         return _aux_route_tuple(resolved)
 
     entries = [
@@ -462,6 +436,8 @@ def resolve_warm_aux_route(
         except WarmUnavailableError as exc:
             last_unavailable = exc
             continue
+        if route_info is not None:
+            route_info["warm_identifier"] = resolved.get("warm_identifier")
         return _aux_route_tuple(resolved)
     if last_unavailable is not None:
         raise last_unavailable

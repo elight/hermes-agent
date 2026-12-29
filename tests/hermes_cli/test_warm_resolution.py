@@ -341,8 +341,8 @@ def test_agent_init_resolves_warm_fallbacks_and_keeps_ordinary_entries():
 
     assert resolved["fallback_model"][0] == {"provider": "openrouter", "model": "gpt-5"}
     assert len(resolved["fallback_model"]) == 2
-    assert resolved["fallback_model"][1]["model"] == "glimmer-1.5"
-    assert resolved["fallback_model"][1]["requested_provider"] == "custom:gpud"
+    assert resolved["fallback_model"][1]["model"] == "llmbox:warm"
+    assert "requested_provider" not in resolved["fallback_model"][1]
 
 
 def test_agent_init_warm_main_keeps_ordinary_fallbacks_in_order():
@@ -382,8 +382,8 @@ def test_agent_init_warm_main_keeps_ordinary_fallbacks_in_order():
     )
 
     assert resolved["fallback_model"][0] == {"provider": "claude-sub", "model": "opus-5.6"}
-    assert resolved["fallback_model"][1]["model"] == "glimmer-1.5"
-    assert resolved["fallback_model"][1]["requested_provider"] == "custom:gpud"
+    assert resolved["fallback_model"][1]["model"] == "llmbox:warm"
+    assert "requested_provider" not in resolved["fallback_model"][1]
     assert resolved["fallback_model"][2] == {"provider": "openrouter", "model": "gpt-5"}
     assert len(resolved["fallback_model"]) == 3
 
@@ -903,3 +903,94 @@ def test_agent_init_ordinary_primary_leaves_warm_fallbacks_literal():
 
     assert resolved["fallback_model"] == fallback
     assert warm_lookups == []
+
+
+def test_agent_init_warm_primary_keeps_fallback_entries_literal():
+    from hermes_cli.warm_resolution import WarmRoute, resolve_warm_agent_init
+
+    primary = WarmRoute(
+        "cachyos", "custom:gpud-cachyos", "cachy-A",
+        "http://cachyos.test/v1", "http://cachyos.test/gpu/warm",
+    )
+    fallback = [{
+        "provider": "custom:gpud",
+        "model": "llmbox:warm",
+        "api_mode": "anthropic_messages",
+        "request_overrides": {"extra_body": {"service_tier": "entry-tier"}},
+    }]
+
+    def route_resolver(identifier, **_kwargs):
+        assert identifier == "cachyos:warm"
+        return primary
+
+    resolved = resolve_warm_agent_init(
+        {"model": "cachyos:warm", "fallback_model": fallback},
+        route_resolver=route_resolver,
+        runtime_resolver=lambda **kwargs: {
+            "provider": "custom",
+            "requested_provider": kwargs["requested"],
+            "base_url": kwargs["explicit_base_url"],
+            "api_key": "box-key",
+            "api_mode": "chat_completions",
+        },
+    )
+
+    assert resolved["fallback_model"] == fallback
+
+
+def test_agent_init_preserves_explicit_warm_transport_and_overrides():
+    from hermes_cli.warm_resolution import WarmRoute, resolve_warm_agent_init
+
+    route = WarmRoute(
+        "cachyos", "custom:gpud-cachyos", "cachy-A",
+        "http://cachyos.test/v1", "http://cachyos.test/gpu/warm",
+    )
+    entry_overrides = {"extra_body": {"service_tier": "entry-tier"}}
+    resolved = resolve_warm_agent_init(
+        {
+            "model": "cachyos:warm",
+            "api_mode": "anthropic_messages",
+            "request_overrides": {},
+            "fallback_model": [{
+                "provider": "custom:gpud",
+                "model": "llmbox:warm",
+                "request_overrides": entry_overrides,
+            }],
+        },
+        route_resolver=lambda identifier, **_kwargs: route,
+        runtime_resolver=lambda **_kwargs: {
+            "provider": "custom",
+            "requested_provider": "custom:gpud-cachyos",
+            "base_url": route.base_url,
+            "api_key": "runtime-credential",
+            "api_mode": "chat_completions",
+            "request_overrides": {"extra_body": {"service_tier": "provider-tier"}},
+        },
+    )
+
+    assert resolved["api_mode"] == "anthropic_messages"
+    assert resolved["request_overrides"] == {}
+    assert resolved["fallback_model"][0]["request_overrides"] == entry_overrides
+
+
+def test_agent_init_records_selected_warm_identifier():
+    from hermes_cli.warm_resolution import WarmRoute, resolve_warm_agent_init
+
+    route = WarmRoute(
+        "llmbox", "custom:gpud", "glimmer-1.5",
+        "http://llmbox.test/v1", "http://llmbox.test/gpu/warm",
+    )
+    resolved = resolve_warm_agent_init(
+        {"model": "cachyos:warm"},
+        route_resolver=lambda identifier, **_kwargs: route,
+        runtime_resolver=lambda **_kwargs: {
+            "provider": "custom",
+            "requested_provider": "custom:gpud",
+            "base_url": route.base_url,
+            "api_key": "runtime-credential",
+            "api_mode": "chat_completions",
+        },
+    )
+
+    assert resolved["model"] == "glimmer-1.5"
+    assert resolved["warm_identifier"] == "llmbox:warm"

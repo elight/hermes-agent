@@ -158,7 +158,7 @@ def _log_missing_session_override(runner, skey, model) -> None:
 
 def _session_override_snapshot(override: dict) -> dict:
     runtime = {key: override.get(key) for key in (
-        "provider", "requested_provider", "api_key", "base_url", "api_mode",
+        "provider", "requested_provider", "warm_identifier", "api_key", "base_url", "api_mode",
         "max_tokens", "credential_pool", "request_overrides", "capabilities",
     )}
     runtime["capabilities"] = dict(runtime["capabilities"] or {})
@@ -335,7 +335,7 @@ class GatewayTurnPrepareMixin:
         # Tests bind this method onto bare namespaces, so no class-level tables here.
         runtime = {
             k: runtime_kwargs.get(k) for k in (
-                "api_key", "base_url", "provider", "requested_provider", "api_mode", "command", "args",
+                "api_key", "base_url", "provider", "requested_provider", "warm_identifier", "api_mode", "command", "args",
                 "credential_pool", "max_tokens", "capabilities",
             )
         }
@@ -354,7 +354,7 @@ class GatewayTurnPrepareMixin:
             })
             model = resolved["model"]
             for key in (
-                "api_key", "base_url", "provider", "requested_provider", "api_mode",
+                "api_key", "base_url", "provider", "requested_provider", "warm_identifier", "api_mode",
                 "command", "args", "credential_pool", "capabilities",
             ):
                 runtime[key] = resolved.get(key)

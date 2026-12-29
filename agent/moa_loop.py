@@ -1583,6 +1583,7 @@ def bind_moa_runtime(agent, preset_name: Any, api_key: Any = None) -> None:
     """
     agent.model = str(preset_name or "default")
     agent.provider = agent.requested_provider = "moa"
+    agent.warm_identifier = None
     agent.api_mode = "chat_completions"
     agent.api_key = api_key or "moa-virtual-provider"
     agent.base_url = "moa://local"

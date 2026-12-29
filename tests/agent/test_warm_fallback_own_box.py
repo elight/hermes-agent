@@ -144,7 +144,7 @@ def _make_agent(entries, base_url):
     return agent
 
 
-def test_warm_main_fallback_list_uses_each_entrys_own_box(monkeypatch):
+def test_warm_main_fallback_list_stays_literal_for_lazy_own_box_resolution(monkeypatch):
     _install_real_warm_resolver(monkeypatch, _ENTRIES, down={"cachyos"})
 
     from hermes_cli.warm_resolution import resolve_warm_agent_init
@@ -154,9 +154,12 @@ def test_warm_main_fallback_list_uses_each_entrys_own_box(monkeypatch):
         "fallback_model": _ENTRIES,
     })
 
-    assert [entry["model"] for entry in resolved["fallback_model"]] == ["paid-A", "llm-A"]
-    assert resolved["fallback_model"][0] == _ENTRIES[1]
-    assert resolved["fallback_model"][1]["requested_provider"] == "custom:gpud"
+    assert [entry["model"] for entry in resolved["fallback_model"]] == [
+        "cachyos:warm", "paid-A", "llmbox:warm",
+    ]
+    assert resolved["fallback_model"][0] == _ENTRIES[0]
+    assert resolved["fallback_model"][1] == _ENTRIES[1]
+    assert resolved["fallback_model"][2] == _ENTRIES[2]
 
 
 def test_ordinary_main_skips_down_warm_entry_and_uses_paid_next(monkeypatch):

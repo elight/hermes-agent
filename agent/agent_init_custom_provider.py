@@ -15,7 +15,9 @@ def _normalized_custom_base_url(value: Any) -> str:
     return value.strip().rstrip("/")
 
 
-def _custom_provider_model_matches(agent_model: str, entry: dict[str, Any]) -> bool:
+def _custom_provider_model_matches(
+    agent_model: str, entry: dict[str, Any], *, warm_identifier: Optional[str] = None
+) -> bool:
     agent_model_norm = str(agent_model or "").strip().lower()
     # Multi-model entries (`providers.<name>.models` mapping / legacy `models:` list):
     # matching ANY catalog entry counts, else a provider whose `model` differs from the
@@ -26,12 +28,18 @@ def _custom_provider_model_matches(agent_model: str, entry: dict[str, Any]) -> b
         return True
     provider_model = str(entry.get("model", "") or "").strip().lower()
     if provider_model.endswith(":warm"):
-        return True
+        # A resolved model is not enough to identify a warm route: an ordinary
+        # model can share the same provider and URL. Require the requested warm
+        # identifier, or the literal alias when resolution has not happened yet.
+        if warm_identifier is not None:
+            return str(warm_identifier).strip().lower() == provider_model
+        return agent_model_norm == provider_model
     return (not provider_model and not catalog) or provider_model == agent_model_norm
 
 
 def _custom_provider_extra_body_for_agent(
-    *, provider: str, model: str, base_url: str, custom_providers: list[dict[str, Any]]
+    *, provider: str, model: str, base_url: str, custom_providers: list[dict[str, Any]],
+    warm_identifier: Optional[str] = None,
 ) -> Optional[dict[str, Any]]:
     provider_norm = (provider or "").strip().lower()
     if provider_norm != "custom" and not provider_norm.startswith("custom:"):
@@ -57,7 +65,7 @@ def _custom_provider_extra_body_for_agent(
         if not isinstance(extra_body, dict) or not extra_body:
             continue
         if str(entry.get("model", "") or "").strip():
-            if _custom_provider_model_matches(model, entry):
+            if _custom_provider_model_matches(model, entry, warm_identifier=warm_identifier):
                 return dict(extra_body)
         elif fallback is None:
             fallback = dict(extra_body)
@@ -68,6 +76,7 @@ def _merge_custom_provider_extra_body(agent, custom_providers: list[dict[str, An
     extra_body = _custom_provider_extra_body_for_agent(
         provider=agent.provider, model=agent.model, base_url=agent.base_url,
         custom_providers=custom_providers,
+        warm_identifier=getattr(agent, "warm_identifier", None),
     )
     if not extra_body:
         return

@@ -6030,7 +6030,7 @@ def _named_custom_provider_present(name: str) -> bool:
 
 def _resolve_task_provider_model(
     task: str | None = None, provider: str | None = None, model: str | None = None, base_url: Optional[str] = None,
-    api_key: Optional[str] = None,
+    api_key: Optional[str] = None, route_info: Optional[dict[str, Any]] = None,
 ) -> tuple[str, Optional[str], Optional[str], Optional[str], Optional[str]]:
     """Determine (provider, model, base_url, api_key, api_mode) for a call.
 
@@ -6102,6 +6102,7 @@ def _resolve_task_provider_model(
         api_key=api_key,
         api_mode=resolved_api_mode,
         fallback_entries=fallback_entries,
+        route_info=route_info,
     )
     if base_url:
         kept = provider if _preserve_provider_with_base_url(provider) else "custom"
@@ -6242,6 +6243,7 @@ def _effective_aux_timeout(task: str, timeout: Optional[float]) -> float:
 
 def _with_custom_endpoint_extra_body(
     extra_body: Optional[dict], provider: str, model: Optional[str], base_url: Optional[str],
+    warm_identifier: Optional[str] = None,
 ) -> Optional[dict]:
     """Layer the destination custom provider's ``extra_body`` UNDER the task/caller body.
 
@@ -6259,6 +6261,7 @@ def _with_custom_endpoint_extra_body(
         inherited = _custom_provider_extra_body_for_agent(
             provider=provider or "", model=model or "", base_url=str(base_url),
             custom_providers=get_compatible_custom_providers(load_config_readonly()),
+            warm_identifier=warm_identifier,
         )
     except Exception:
         logger.debug("custom provider extra_body lookup failed for aux request", exc_info=True)
@@ -6585,7 +6588,7 @@ def _build_call_kwargs(
     max_tokens: Optional[int] = None, tools: Optional[list] = None, timeout: float = 30.0,
     extra_body: Optional[dict] = None, reasoning_config: Optional[dict] = None,
     base_url: Optional[str] = None, task: Optional[str] = None,
-    no_progress_timeout: Optional[float] = None,
+    no_progress_timeout: Optional[float] = None, warm_identifier: Optional[str] = None,
 ) -> dict:
     """Build kwargs for .chat.completions.create() with model/provider adjustments.
     ``no_progress_timeout`` is a Codex-Responses-only extra (consumed by
@@ -6595,7 +6598,9 @@ def _build_call_kwargs(
     if no_progress_timeout is not None:
         kwargs["no_progress_timeout"] = no_progress_timeout
     effective_base = base_url or (_current_custom_base_url() if provider == "custom" else "")
-    extra_body = _with_custom_endpoint_extra_body(extra_body, provider, model, effective_base)
+    extra_body = _with_custom_endpoint_extra_body(
+        extra_body, provider, model, effective_base, warm_identifier=warm_identifier
+    )
     # Per-model fixed/omitted temperature, then Opus 4.7+ sampling bans: it rejects any
     # non-default temperature/top_p/top_k, so drop silently rather than 400 when the aux model flips.
     fixed_temperature = _fixed_temperature_for_model(model, effective_base, provider)
@@ -7352,14 +7357,16 @@ def _prepare_aux_request(
     timeout: Optional[float], extra_body: Optional[dict], reasoning_config: Optional[dict],
     extra_headers: Optional[dict[str, str]], api_mode: Optional[str],
     route_info: Optional[dict[str, str]], async_mode: bool,
-    resolved_route: Optional[tuple] = None,
+    resolved_route: Optional[tuple] = None, warm_identifier: Optional[str] = None,
 ) -> _PreparedAuxRequest:
     """Shared head of call_llm/async_call_llm: resolve route + client, publish it, build request kwargs.
     Sync-only: compression fast lane, per-request ``extra_headers``, and ``base_info`` falling
     back to the resolved base_url when the client exposes none."""
+    selected_route_info = {}
     if resolved_route is None:
         resolved_route = _resolve_task_provider_model(
-            task, provider, model, base_url, api_key)
+            task, provider, model, base_url, api_key, route_info=selected_route_info)
+        warm_identifier = selected_route_info.get("warm_identifier")
     resolved_provider, resolved_model, resolved_base_url, resolved_api_key, resolved_api_mode = resolved_route
     if api_mode:
         resolved_api_mode = api_mode
@@ -7404,7 +7411,7 @@ def _prepare_aux_request(
         request_provider, final_model, messages, temperature=temperature, max_tokens=max_tokens,
         tools=tools, timeout=effective_timeout, extra_body=effective_extra_body,
         reasoning_config=reasoning_config, base_url=base_info or resolved_base_url, task=task,
-        no_progress_timeout=no_progress_timeout)
+        no_progress_timeout=no_progress_timeout, warm_identifier=warm_identifier)
     if extra_headers:
         kwargs["extra_headers"] = dict(extra_headers)
     # Convert image blocks for Anthropic-compatible endpoints (e.g. MiniMax)
@@ -8016,6 +8023,7 @@ def _plan_aux_call(
     timeout: Optional[float], extra_body: Optional[dict], reasoning_config: Optional[dict],
     extra_headers: Optional[dict[str, str]], api_mode: Optional[str],
     route_info: Optional[dict[str, str]], resolved_route: Optional[tuple] = None,
+    warm_identifier: Optional[str] = None,
 ) -> tuple[_PreparedAuxRequest, dict[str, Any], dict[str, Any]]:
     """Shared head of both call impls: prepare the request and bundle the kwargs the recovery
     drivers pass to ``_retry_same_provider_*`` / ``_call_fallback_candidate_*``. One immutable
@@ -8028,7 +8036,7 @@ def _plan_aux_call(
         max_tokens=max_tokens, tools=tools, timeout=timeout, extra_body=extra_body,
         reasoning_config=reasoning_config, extra_headers=extra_headers,
         api_mode=api_mode, route_info=route_info, async_mode=async_mode,
-        resolved_route=resolved_route,
+        resolved_route=resolved_route, warm_identifier=warm_identifier,
     )
     candidate_kwargs = dict(
         task=task, messages=messages, temperature=temperature, max_tokens=max_tokens,
@@ -8288,8 +8296,10 @@ async def _async_call_llm_impl(
     import asyncio
     # Resolve provider/model and any warm-box HTTP off the event loop. Planning also
     # runs in a worker because fallback walks can perform the same blocking lookup.
+    selected_route_info = {}
     resolved_route = await asyncio.to_thread(
-        _resolve_task_provider_model, task, provider, model, base_url, api_key
+        _resolve_task_provider_model, task, provider, model, base_url, api_key,
+        route_info=selected_route_info,
     )
     # Worker planning and ladder advancement use the same owner-loop context so the
     # loop-bound async client cache remains valid without moving requests off-loop.
@@ -8301,6 +8311,7 @@ async def _async_call_llm_impl(
         extra_body=extra_body, reasoning_config=reasoning_config,
         extra_headers=None, api_mode=None, route_info=route_info,
         resolved_route=resolved_route,
+        warm_identifier=selected_route_info.get("warm_identifier"),
     )
     client, kwargs, request_provider = req.client, req.kwargs, req.request_provider
     _force_stream_async = _provider_requires_stream(request_provider, req.base_info or req.resolved_base_url)
