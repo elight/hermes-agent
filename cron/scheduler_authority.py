@@ -1,12 +1,137 @@
-"""Transport-only cron execution; output/delivery remain with the firing scheduler."""
+"""Transport-only cron execution; output/delivery remain with the firing scheduler.
+
+The gateway documents ``storage_unavailable`` as the one refusal reason its clients are
+expected to retry (``gateway/session_controls.py``: "Clients retry on ``storage_unavailable``
+... a retrying client must not flood the log" — the gateway rate-limits its own log for
+exactly this client). ``submit_fire`` honours that contract: a fire the owner refused for
+state-store contention and that ``recover`` proves was never admitted (zero API calls, zero
+side effects) is re-submitted after a short backoff instead of burning the occurrence
+(kanban t_6798e77f, Dec 6 post-reboot stampede). An exhausted backoff hands the fire to the
+cross-run ladder (``cron/unreachable_retry.py``) rather than consuming the schedule.
+"""
 import asyncio
 import hashlib
 import json
+import logging
+import sqlite3
 import uuid
+
+logger = logging.getLogger(__name__)
+
+# In-run backoff between re-submits of a fire the owner refused with the retryable
+# storage reason. Sized against the Dec 6 incident (t_6798e77f): the gateway died
+# 13:45Z, and boot recovery (deferred ``state_db_integrity`` ok at 17:38:37Z, then
+# ``kanban dispatcher spawned=8`` at 17:39:34Z) held the state.db writer for minutes
+# while the scheduler's catch-up stampede re-claimed every overdue job. Contentions
+# shorter than this ladder resolve in-run; longer ones fall through to the cross-run
+# 5/15/30-minute ladder, which needs the fire booked as an unreachable failure first.
+SUBMIT_RETRY_DELAYS_SECONDS = (15, 30, 60)
 
 
 class CronExecutionUnknown(RuntimeError):
     """The owner may have accepted this fire; never book it as failed or re-fire."""
+
+
+def retryable_storage_refusal(exc) -> bool:
+    """True when the owner refused for state-store contention — the one refusal reason
+    the gateway documents as client-retryable (``gateway/session_controls.py``).
+
+    A remote refusal arrives as ``GatewayRPCError('storage_unavailable')`` (wire code
+    5001, raised at ``persistence/sqlite/_state/write.py`` ``WriterMutexTimeout``). An
+    in-process owner raises the storage error itself: ``WriterMutexTimeout`` subclasses
+    ``sqlite3.Error``, the store raises ``STORE_FAILURES``, and a store refusal is an
+    ``AuthorityRefusal`` whose ``reason`` is ``storage_unavailable``."""
+    from persistence.core.errors import STORE_FAILURES
+    from hermes_cli.gateway_client import GatewayRPCError
+    if isinstance(exc, GatewayRPCError):
+        return str(exc) == 'storage_unavailable'
+    if getattr(exc, 'reason', None) == 'storage_unavailable':
+        return True
+    return isinstance(exc, (sqlite3.Error, *STORE_FAILURES))
+
+
+def storage_retry_enabled(cfg=None) -> bool:
+    """``cron.retry_storage_refusal`` — default ON (spend-neutral: only fires when the
+    owner definitively never admitted the fire; same convention as ``cron.retry_unreachable``)."""
+    if cfg is None:
+        try:
+            from hermes_cli.config import load_config
+
+            cfg = load_config() or {}
+        except Exception as exc:  # health: allow BLE001 -- config unreadable keeps the reliability default, as cron.unreachable_retry.retry_enabled
+            logger.debug('storage-retry config read failed: %s', exc)
+            return True
+    cron_cfg = (cfg or {}).get('cron')
+    if not isinstance(cron_cfg, dict):
+        return True
+    return cron_cfg.get('retry_storage_refusal') is not False
+
+
+async def _retry_sleep(delay: float) -> None:
+    """Test seam for the backoff wait (mirrors ``cron.engine_wake``'s injected ``sleep``)."""
+    await asyncio.sleep(delay)
+
+
+async def _await_storage_backoff(job_id, refusals: int) -> bool:
+    """Wait the next rung of the submit backoff ladder; False when it is exhausted or off.
+
+    The gateway rate-limits its own storage-refusal log for retrying clients, so a
+    re-submit costs wall time on this fire, not a log flood."""
+    if not storage_retry_enabled() or refusals >= len(SUBMIT_RETRY_DELAYS_SECONDS):
+        return False
+    delay = SUBMIT_RETRY_DELAYS_SECONDS[refusals]
+    logger.info("Job '%s': owner refused submit with the retryable storage reason — "
+                're-submitting in %ds (in-run retry %d/%d)',
+                job_id, delay, refusals + 1, len(SUBMIT_RETRY_DELAYS_SECONDS))
+    await _retry_sleep(delay)
+    return True
+
+
+async def submit_fire(call, params, record, job, owner, save):
+    """Submit one fire; return ``(receipt, None)``, the booked ``(None, result)``, or raise.
+
+    A returned owner exception is definite; a transport disconnect is not — only the
+    definite path verifies absence via ``recover`` and may re-submit. Even an owner error
+    after commit must retain the admitted identity, so an error whose absence cannot be
+    verified propagates (the firer's journal turns it into ``CronExecutionUnknown``).
+
+    A storage refusal whose ``recover`` verdict is ``missing`` is a definite
+    non-admission: zero API calls, zero side effects, so re-submitting the identical
+    params cannot double anything. After the in-run ladder is exhausted the refusal
+    books as today's failure, but flagged ``_model_unreachable`` so the same tail that
+    arms the Cowork 5/15/30-minute re-run (``cron/unreachable_retry.py``) re-arms this
+    occurrence instead of letting the schedule consume it."""
+    refusals = 0
+    while True:
+        try:
+            return await call('submit', params), None
+        except Exception as exc:  # health: allow BLE001 -- classification must see every error shape the RPC channel or owner can raise (moved boundary, verbatim from observe()); narrowing the tuple would reclassify unexpected errors away from the recover check
+            from hermes_cli.gateway_client import GatewayRPCError
+            from storage_user_copy import error_type_name
+            # A returned owner exception is definite; a transport disconnect is not. Even an
+            # owner error after commit must retain the admitted identity, so verify its absence.
+            if owner is None and not isinstance(exc, GatewayRPCError):
+                raise
+            state = await call('recover', params)
+            if state['status'] != 'missing':
+                if state['status'] not in {'queued', 'started', 'terminal'}:
+                    raise
+                # Admitted before the answer was lost: observe it through the recovered receipt.
+                return {'session_id': state['session_id'], 'admission_id': state['admission_id']}, None
+            retryable = retryable_storage_refusal(exc)
+            if retryable and await _await_storage_backoff(job['id'], refusals):
+                refusals += 1
+                continue
+            if retryable:
+                # Backoff exhausted (or switched off) on a proven non-admission: hand the
+                # occurrence to the cross-run ladder, which gates applicability itself.
+                job['_model_unreachable'] = True
+            error = f'{error_type_name(exc)}: {exc}'
+            result = [False, f'# Cron Job: {job["id"]} (FAILED)\n\n{error}\n', '', error]
+            record['refusal'] = result
+            record['job'] = dict(job)
+            await save()
+            return None, tuple(result)
 
 
 def journal_path(job_id, request_id):
@@ -87,27 +212,9 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
         nonlocal attempted
         attempted = True
         await save()
-        try:
-            receipt = await call('submit', params)
-        except Exception as exc:
-            from hermes_cli.gateway_client import GatewayRPCError
-            # A returned owner exception is definite; a transport disconnect is not. Even an
-            # owner error after commit must retain the admitted identity, so verify its absence.
-            if owner is not None or isinstance(exc, GatewayRPCError):
-                state = await call('recover', params)
-                if state['status'] == 'missing':
-                    error = f'{error_type_name(exc)}: {exc}'
-                    result = [False, f'# Cron Job: {job["id"]} (FAILED)\n\n{error}\n', '', error]
-                    record['refusal'] = result
-                    record['job'] = dict(job)
-                    await save()
-                    return tuple(result)
-                if state['status'] not in {'queued', 'started', 'terminal'}:
-                    raise
-                # Admitted before the answer was lost: observe it through the recovered receipt.
-                receipt = {'session_id': state['session_id'], 'admission_id': state['admission_id']}
-            else:
-                raise
+        receipt, booked = await submit_fire(call, params, record, job, owner, save)
+        if booked is not None:
+            return booked
         record['receipt'] = receipt
         await save()
         delay, progress = .1, None
