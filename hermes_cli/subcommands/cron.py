@@ -18,6 +18,21 @@ def _catch_up_flag(value: str) -> bool:
     return value == "on"
 
 
+def _add_fallback_flags(parser, *, for_edit: bool = False) -> None:
+    parser.add_argument(
+        "--fallback", dest="fallback", action="append", metavar="PROVIDER=MODEL",
+        help="The job's OWN backup route, repeatable; walk order = flag order (e.g. "
+             "--fallback gpud=opus-5.5 --fallback custom:gozer=flashnext). A job that pins "
+             "its own model gets NO fallback unless you name one here: unattended runs never "
+             "silently change models."
+             + (" Pass --fallback '' to clear the list." if for_edit else ""))
+    parser.add_argument(
+        "--no-fallback", dest="no_fallback", action="store_true",
+        help="Store an explicit never: the job walks no backup, not even the global "
+             "fallback_providers when unpinned. (A pinned job without --fallback already "
+             "has none.)")
+
+
 def _add_catch_up(parser) -> None:
     parser.add_argument(
         "--catch-up", dest="catch_up", type=_catch_up_flag, metavar="{on,off}",
@@ -104,6 +119,7 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
             "`hermes model` changes never touch it. Ignored when --model is given.")
     cron_create.add_argument("--provider", dest="model_provider",
         help="Inference provider paired with --model (e.g. 'openrouter', 'nous').")
+    _add_fallback_flags(cron_create)
     cron_create.add_argument("--reasoning-effort", dest="reasoning_effort",
         help="Pin this job's reasoning (thinking) effort: none, minimal, low, "
             "medium, high, xhigh, max, or ultra. Overrides agent.reasoning_effort "
@@ -186,6 +202,7 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
         help="Release the job's model pin so it follows the main agent model again.")
     cron_edit.add_argument("--provider", dest="model_provider",
         help="Inference provider paired with --model. Pass empty string to clear.")
+    _add_fallback_flags(cron_edit, for_edit=True)
     cron_edit.add_argument("--reasoning-effort", dest="reasoning_effort",
         help="Pin this job's reasoning (thinking) effort: none, minimal, low, "
             "medium, high, xhigh, max, or ultra. Pass empty string to clear "

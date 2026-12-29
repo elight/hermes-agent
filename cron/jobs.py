@@ -40,6 +40,7 @@ from cron.jobs_model_pin import _main_model_pin
 from cron.jobs_normalize import (
     _normalize_base_url, _normalize_context_from, _normalize_failure_deliver, _normalize_job_optional_text,
 )
+from cron.job_fallback import _normalize_job_fallback_providers
 from cron import jobs_time
 from cron.scheduler_ownership import _claim_owner_is_dead
 from cron import extra_fire, jobs_error_text, store_health
@@ -1734,6 +1735,9 @@ _CREATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     "grace_minutes": jobs_time.normalize_grace_minutes,
     "catch_up": _normalize_catch_up,
     "wrap_response": normalize_wrap_response,
+    # Per-job backup list: raises on malformed entries before the merge; [] is a stored
+    # explicit never; None/'' clears back to the default rule (cron/job_fallback.py).
+    "fallback_providers": _normalize_job_fallback_providers,
 }
 _UPDATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     # [] is an explicit zero-tool allowlist and must survive the update path as [] too (#82010).
@@ -1749,6 +1753,7 @@ _UPDATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     "grace_minutes": jobs_time.normalize_grace_minutes,
     "catch_up": _normalize_catch_up,
     "wrap_response": normalize_wrap_response,
+    "fallback_providers": _normalize_job_fallback_providers,
 }
 
 
@@ -1786,6 +1791,7 @@ def create_job(
     model: Optional[str] = None,
     provider: Optional[str] = None,
     base_url: Optional[str] = None,
+    fallback_providers: Optional[list] = None,
     script: Optional[str] = None,
     context_from: Optional[str | list[str]] = None,
     enabled_toolsets: Optional[list[str]] = None,
@@ -1816,7 +1822,10 @@ def create_job(
     interpreter: absolute/``~`` Python for ``.py`` script/monitor_script, validated at run time
     (a venv can be rebuilt or moved after creation). timezone: IANA key pinning the schedule's
     wall clock (None/'' = inherit the profile zone). grace_minutes: catch-up window override
-    (0 = never catch up). wrap_response: None inherits cron.wrap_response, a bool overrides it."""
+    (0 = never catch up). wrap_response: None inherits cron.wrap_response, a bool overrides it.
+    fallback_providers: the job's OWN backup list ([{provider, model, base_url?}]) — the
+    operator's explicit ask to fall back; a pinned job without it gets none, as always.
+    Grammar/tri-state: cron/job_fallback.py."""
     if not isinstance(paused, bool):
         raise ValueError("paused must be a boolean.")
     if paused_reason is not None and not isinstance(paused_reason, str):
@@ -1908,6 +1917,9 @@ def create_job(
         ("failure_deliver", f["failure_deliver"]), ("interpreter", f["interpreter"]),
         ("timezone", f["timezone"]), ("grace_minutes", f["grace_minutes"]),
         ("catch_up", f["catch_up"]), ("wrap_response", f["wrap_response"]),
+        # Opt-in like the rest: absent when never set, [] when the operator said never,
+        # the walk list when they named backups (cron/job_fallback.py owns the grammar).
+        ("fallback_providers", f["fallback_providers"]),
     ):
         if value is not None:
             job[key] = value
