@@ -13,7 +13,7 @@ from tests.fixtures.storage_seed import seed_messages, seed_session
 
 ROOT = Path(__file__).resolve().parents[2]
 # The agent core: everything a worker's AIAgent runs (tools open their own handles, or refuse).
-CORE = [ROOT / current_path('run_agent.py'), *sorted((ROOT / current_path('agent')).glob('*.py'))]
+CORE = [ROOT / current_path('run_agent.py'), *sorted((ROOT / current_path('agent')).rglob('*.py'))]
 
 
 def _core_session_db_calls():
