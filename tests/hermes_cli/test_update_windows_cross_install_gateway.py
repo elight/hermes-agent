@@ -20,6 +20,8 @@ from hermes_cli import main as cli_main
 from hermes_cli import update_cmd
 from hermes_cli import update_cmd_windows
 
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+
 
 @pytest.fixture
 def host_gateways(tmp_path):
@@ -35,8 +37,11 @@ def host_gateways(tmp_path):
     base = {k: v for k, v in os.environ.items()
             if k not in ("HERMES_HOME", "HOME", "USERPROFILE", "LOCALAPPDATA")}
     procs = {
-        name: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"],
-                               env={**base, **extra}, stdin=subprocess.DEVNULL)
+        name: subprocess.Popen(
+            [sys.executable, "-I", "-c",
+             f"import sys; sys.path.insert(0, {str(_REPO_ROOT)!r}); "
+             "import time; time.sleep(120)"],
+            env={**base, **extra}, stdin=subprocess.DEVNULL)
         for name, extra in installs.items()
     }
     try:

@@ -15,6 +15,11 @@ from pathlib import Path
 import hermes_cli.update_receipt as ur
 
 
+def _source_argv() -> list[str]:
+    """Source evidence for a fake gateway running this checkout."""
+    return [str(Path(__file__).resolve().parents[2] / "hermes_cli" / "main.py")]
+
+
 def _setup(monkeypatch, tmp_path, record: dict):
     home = tmp_path / ".hermes"
     home.mkdir(exist_ok=True)
@@ -27,6 +32,9 @@ def _setup(monkeypatch, tmp_path, record: dict):
         "hermes_cli.profiles._get_profiles_root", lambda: tmp_path / "no-profiles"
     )
     monkeypatch.setattr("gateway.control_socket.identify_gateway", lambda h, **k: None)
+    # The pytest process is the fake gateway. Its state record must name the
+    # checkout under test rather than letting the interpreter's location decide.
+    record.setdefault("argv", _source_argv())
     (home / "gateway_state.json").write_text(json.dumps(record), encoding="utf-8")
     return home
 

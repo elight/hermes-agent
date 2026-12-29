@@ -1150,15 +1150,23 @@ def test_reclaim_task_resets_running_to_ready(kanban_home, monkeypatch):
                 state["alive"] = False
 
         monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: state["alive"])
+        # A live worker with a recorded start-time fingerprint (this process):
+        # reclaim may signal only a PID it can prove is still its worker.
+        # A NULL worker_started_at is a legacy row and is refused (#534).
+        from gateway.status import get_process_start_time
+        import os as _os
+        worker_pid = _os.getpid()
+        worker_started_at = get_process_start_time(worker_pid)
+        assert worker_started_at is not None
         conn.execute(
             "UPDATE tasks SET status='running', claim_lock=?, claim_expires=?, "
-            "worker_pid=? WHERE id=?",
-            (lock, future, 12345, t),
+            "worker_pid=?, worker_started_at=? WHERE id=?",
+            (lock, future, worker_pid, worker_started_at, t),
         )
         conn.execute(
             "INSERT INTO task_runs (task_id, status, claim_lock, claim_expires, "
             "worker_pid, started_at) VALUES (?, 'running', ?, ?, ?, ?)",
-            (t, lock, future, 12345, int(time.time())),
+            (t, lock, future, worker_pid, int(time.time())),
         )
         run_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
         conn.execute("UPDATE tasks SET current_run_id=? WHERE id=?", (run_id, t))
