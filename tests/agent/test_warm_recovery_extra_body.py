@@ -412,3 +412,27 @@ def test_auto_unavailable_client_uses_attached_fallback_destination(monkeypatch)
 
     assert prepared.warm_identifier == "cachyos:warm"
     assert prepared.kwargs.get("extra_body") == {"service_tier": "flex"}
+
+
+def test_ladder_lock_gate_uses_provider_not_display_label(monkeypatch):
+    seen = []
+    monkeypatch.setattr(aux, "_lock_gate", lambda provider, **_kwargs: seen.append(provider))
+    req = SimpleNamespace(
+        resolved_provider="auto",
+        resolved_api_mode="chat_completions",
+        resolved_base_url="https://openrouter.ai/api/v1",
+        final_model="test/model",
+    )
+    fallback_label = "fallback_providers[0](openrouter)"
+    fallback_step = aux._LadderStep(
+        "fallback",
+        (SimpleNamespace(base_url="https://openrouter.ai/api/v1"), "test/model", fallback_label),
+    )
+    retry_step = aux._LadderStep(
+        "retry_same_provider", (fallback_label, "test/model", ())
+    )
+
+    _kind, _args, _kwargs = aux._ladder_step_call(fallback_step, req, {}, {})
+    _kind, _args, _kwargs = aux._ladder_step_call(retry_step, req, {}, {})
+
+    assert seen == ["openrouter", "openrouter"]

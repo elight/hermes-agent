@@ -8099,7 +8099,7 @@ def _plan_aux_call(
         tools=tools, effective_timeout=req.effective_timeout,
         effective_extra_body=req.effective_extra_body, reasoning_config=reasoning_config,
     )
-    _lock_gate(req.resolved_provider, model=req.final_model, base_url=req.resolved_base_url,
+    _lock_gate(_fallback_provider_from_label(req.resolved_provider), model=req.final_model, base_url=req.resolved_base_url,
                component=f"auxiliary:{task or 'llm'}")  # scope item 3: refuse before building
     retry_kwargs = dict(candidate_kwargs, resolved_base_url=req.resolved_base_url,
                         resolved_api_key=req.resolved_api_key,
@@ -8139,12 +8139,12 @@ def _ladder_step_call(
         return "call", step.args, dict(provider=req.resolved_provider, api_mode=req.resolved_api_mode)
     if step.kind == "retry_same_provider":
         retry_provider, retry_model, repairs = step.args
-        _lock_gate(retry_provider, model=retry_model or req.final_model, base_url=req.resolved_base_url,
+        _lock_gate(_fallback_provider_from_label(retry_provider), model=retry_model or req.final_model, base_url=req.resolved_base_url,
                    component="auxiliary:ladder")
         return "retry", (), dict(retry_kwargs, resolved_provider=retry_provider, resolved_model=retry_model,
                                  repairs=repairs)
     fb_client, fb_model, fb_label = step.args
-    _lock_gate(fb_label, model=fb_model or req.final_model, component="auxiliary:ladder",
+    _lock_gate(_fallback_provider_from_label(fb_label), model=fb_model or req.final_model, component="auxiliary:ladder",
                base_url=str(getattr(fb_client, "base_url", "") or ""))
     return "fallback", (fb_client, fb_model, fb_label), candidate_kwargs
 
