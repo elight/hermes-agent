@@ -3733,16 +3733,21 @@ def _auth_refresh_provider_for_route(
 
 
 def _fallback_chain_entry(task: Optional[str], fb_label: str) -> Optional[dict[str, Any]]:
-    """Resolve the ``fallback_chain`` entry a ``fallback_chain[<i>](<provider>)`` label points at,
-    or None when the label is not a configured-chain candidate or the index no longer resolves."""
+    """Resolve the configured entry behind a fallback_chain/fallback_providers label."""
     if not task or not fb_label:
         return None
-    m = re.match(r"fallback_chain\[(\d+)\]", fb_label)
-    if not m:
+    match = re.match(r"(fallback_chain|fallback_providers)\[(\d+)\]", fb_label)
+    if not match:
         return None
     try:
-        chain = _get_auxiliary_task_config(task).get("fallback_chain")
-        entry = chain[int(m.group(1))] if isinstance(chain, list) else None
+        if match.group(1) == "fallback_chain":
+            chain = _get_auxiliary_task_config(task).get("fallback_chain")
+        else:
+            from hermes_cli.config import load_config_readonly
+            from hermes_cli.fallback_config import get_fallback_chain
+
+            chain = get_fallback_chain(load_config_readonly())
+        entry = chain[int(match.group(2))] if isinstance(chain, list) else None
     except Exception:
         return None
     return entry if isinstance(entry, dict) else None
@@ -4370,7 +4375,7 @@ def _try_main_fallback_chain(
                 continue
             logger.info("Auxiliary %s: %s on %s — main fallback chain to %s (%s)",
                         task or "call", reason, failed_provider or "auto", label, resolved_model or fb_model)
-            return fb_client, resolved_model or fb_model, fb_provider
+            return fb_client, resolved_model or fb_model, label
         tried.append(label)
     if tried:
         logger.debug("Auxiliary %s: main fallback chain exhausted (tried: %s)", task or "call", ", ".join(tried))
@@ -4563,6 +4568,20 @@ def _classification_provider(client: Any, fallback: str, main_runtime: Optional[
 # client (auth, base URL, headers, API format) from (provider, model). Never read auth env vars ad-hoc.
 
 
+def _preserve_fallback_destination_on_async_conversion(func):
+    """Keep the selected fallback route attached to every async client wrapper."""
+    @functools.wraps(func)
+    def wrapped(sync_client, model, is_vision: bool = False):
+        async_client, async_model = func(sync_client, model, is_vision=is_vision)
+        with contextlib.suppress(AttributeError, TypeError):
+            destination = getattr(sync_client, "_hermes_fallback_destination", None)
+            if destination is not None and async_client is not sync_client:
+                async_client._hermes_fallback_destination = destination
+        return async_client, async_model
+    return wrapped
+
+
+@_preserve_fallback_destination_on_async_conversion
 def _to_async_client(sync_client, model: str, is_vision: bool = False):
     """Sync client → async counterpart, preserving Codex routing (``is_vision`` keeps the endpoint's vision headers)."""
     from openai import AsyncOpenAI
@@ -7404,10 +7423,30 @@ def _prepare_aux_request(
         if isinstance(client, (CodexAuxiliaryClient, AsyncCodexAuxiliaryClient)) else None
     )
     request_provider = effective_provider or resolved_provider
+    # A fallback display label is useful for relay and lane bookkeeping, but it is
+    # not the provider identity used to select entry-level request settings.
+    # Prefer the destination attached by _resolve_fallback_entry; reconstruct it
+    # from a configured fallback label only when no attachment survived a rebuild.
+    destination = getattr(client, "_hermes_fallback_destination", None)
+    request_label = str(request_provider or "")
+    if not isinstance(destination, _FallbackDestination) and (
+        request_label.startswith("fallback_chain[")
+        or request_label.startswith("fallback_providers[")
+        or request_label.startswith("main-agent(")
+    ):
+        destination = _fallback_destination(task, client, final_model, request_label)
+    kwargs_provider = request_provider
+    kwargs_base_url = str(getattr(client, "base_url", "") or "") or resolved_base_url
+    if isinstance(destination, _FallbackDestination):
+        kwargs_provider = destination.provider
+        kwargs_base_url = destination.base_url or kwargs_base_url
+        # The selected destination is authoritative, including an explicit
+        # ordinary (non-warm) fallback that must clear the primary's alias.
+        warm_identifier = destination.warm_identifier
     if not async_mode:
         compression_config = _get_auxiliary_task_config(task) if task == "compression" else {}  # authoritative: no aux route
         _, effective_extra_body = _compression_fast_lane_controls(
-            task, actual_provider=request_provider, actual_model=final_model,
+            task, actual_provider=kwargs_provider, actual_model=final_model,
             requested_provider=provider, requested_model=model, route_config=compression_config,
             leak_guard_config=compression_config, max_tokens=max_tokens,
             extra_body=effective_extra_body,
@@ -7425,9 +7464,9 @@ def _prepare_aux_request(
     # Client's actual base_url so endpoint-specific temperature overrides work on
     # auto-detected routes (api.moonshot.ai vs api.kimi.com/coding).
     kwargs = _build_call_kwargs(
-        request_provider, final_model, messages, temperature=temperature, max_tokens=max_tokens,
+        kwargs_provider, final_model, messages, temperature=temperature, max_tokens=max_tokens,
         tools=tools, timeout=effective_timeout, extra_body=effective_extra_body,
-        reasoning_config=reasoning_config, base_url=base_info or resolved_base_url, task=task,
+        reasoning_config=reasoning_config, base_url=kwargs_base_url, task=task,
         no_progress_timeout=no_progress_timeout, warm_identifier=warm_identifier)
     if extra_headers:
         kwargs["extra_headers"] = dict(extra_headers)
@@ -8066,7 +8105,7 @@ def _plan_aux_call(
                         resolved_api_key=req.resolved_api_key,
                         resolved_api_mode=req.resolved_api_mode, main_runtime=main_runtime,
                         final_model=req.final_model, extra_headers=extra_headers,
-                        warm_identifier=warm_identifier or getattr(req, "warm_identifier", None))
+                        warm_identifier=getattr(req, "warm_identifier", warm_identifier))
     return req, retry_kwargs, candidate_kwargs
 
 

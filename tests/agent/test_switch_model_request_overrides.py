@@ -115,3 +115,24 @@ def test_switch_endpoint_mismatch_does_not_inherit():
     )
     arh._apply_switched_provider_request_overrides(a, "custom:main-think")
     assert "extra_body" not in a.request_overrides  # base_url mismatch -> cleared
+
+
+def test_switch_to_warm_route_uses_stored_warm_identifier():
+    base_url = "http://10.0.0.1:8000/v1"
+    a = _agent(
+        model="resolved-warm",
+        base_url=base_url,
+        request_overrides={},
+        custom_providers=[{
+            "name": "cachyos",
+            "provider_key": "gpud-cachyos",
+            "base_url": base_url,
+            "model": "cachyos:warm",
+            "extra_body": {"service_tier": "flex"},
+        }],
+    )
+    a.warm_identifier = "cachyos:warm"
+
+    arh._apply_switched_provider_request_overrides(a, "custom:gpud-cachyos")
+
+    assert a.request_overrides["extra_body"] == {"service_tier": "flex"}

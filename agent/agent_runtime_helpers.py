@@ -1621,7 +1621,7 @@ def _apply_switched_provider_request_overrides(agent, new_provider):
             custom_providers = []
     new_extra_body = _custom_provider_extra_body_for_agent(
         provider=new_provider, model=getattr(agent, "model", "") or "",
-        base_url=getattr(agent, "base_url", "") or "", custom_providers=custom_providers or [],
+        base_url=getattr(agent, "base_url", "") or "", custom_providers=custom_providers or [], warm_identifier=getattr(agent, "warm_identifier", None),
     )
     overrides = dict(getattr(agent, "request_overrides", {}) or {})
     overrides.pop("extra_body", None)  # always drop the previous provider's extra_body

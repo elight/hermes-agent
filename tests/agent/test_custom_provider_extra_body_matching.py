@@ -56,6 +56,21 @@ class TestModelMatches:
         e = _entry(models={"GPT-5.6-Terra": {}})
         assert _custom_provider_model_matches("gpt-5.6-terra", e)
 
+    def test_warm_catalog_entry_is_scoped_to_its_own_route(self):
+        entry = _entry(
+            model="cachyos:warm",
+            provider_key="gpud-cachyos",
+            models={"ordinary-model": {}, "cachy-A": {}},
+        )
+        assert not _custom_provider_model_matches("ordinary-model", entry)
+        assert not _custom_provider_model_matches(
+            "cachy-A", entry, warm_identifier="gozer:warm"
+        )
+        assert _custom_provider_model_matches(
+            "cachy-B", entry, warm_identifier="cachyos:warm"
+        )
+        assert _custom_provider_model_matches("cachyos:warm", entry)
+
 
 class TestExtraBodyResolution:
     def test_multi_model_provider_yields_extra_body(self):
@@ -110,3 +125,30 @@ class TestExtraBodyResolution:
             custom_providers=[warm],
         )
         assert warm_only is None
+
+    def test_bare_named_custom_alias_matches_only_its_own_entry(self):
+        warm = _entry(
+            name="My Gateway",
+            model="cachyos:warm",
+            provider_key="gpud-cachyos",
+            base_url=BASE,
+            extra_body={"service_tier": "flex"},
+        )
+        got = _custom_provider_extra_body_for_agent(
+            provider="gpud-cachyos", model="cachy-B", base_url=BASE,
+            custom_providers=[warm], warm_identifier="cachyos:warm",
+        )
+        assert got == {"service_tier": "flex"}
+        display_alias = _custom_provider_extra_body_for_agent(
+            provider="my-gateway", model="cachy-B", base_url=BASE,
+            custom_providers=[warm], warm_identifier="cachyos:warm",
+        )
+        assert display_alias == {"service_tier": "flex"}
+        assert _custom_provider_extra_body_for_agent(
+            provider="unknown-provider", model="cachy-B", base_url=BASE,
+            custom_providers=[warm], warm_identifier="cachyos:warm",
+        ) is None
+        assert _custom_provider_extra_body_for_agent(
+            provider="gpud-cachyos", model="cachy-B", base_url="https://other.example/v1",
+            custom_providers=[warm], warm_identifier="cachyos:warm",
+        ) is None
