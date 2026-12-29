@@ -71,14 +71,15 @@ def _current_environment(tmp_path, monkeypatch, members):
 
 
 @pytest.mark.parametrize("member_shape", ["paths", "sources"])
-# Fork debt t_508b8dd1: t_fa5d1f82 (perf) made the native-route currency probe an in-process
-# direct read; these two params still pin the older worker-route contract. strict=True so a
-# contract decision (either way) flips XPASS RED. Card carries both resolutions.
-@pytest.mark.parametrize("route", [
-    pytest.param("worker", marks=pytest.mark.xfail(
-        strict=True, reason="fork debt t_508b8dd1: direct currency read (t_fa5d1f82) vs worker-route pin")),
-    "direct", "foreign-runtime",
-])
+# Routing contract (decision card t_508b8dd1; shipped by t_fa5d1f82, pinned by
+# tests/pm/test_client_venv_direct_first.py): the currency probe reads the checker
+# in-process whenever the caller's own tree owns the answer — readiness to spawn a PM
+# worker is NOT a routing input, only (a) the root belongs to this repo's checker and
+# (b) `pm.install` imports. Only a foreign root keeps the worker child. The probe is
+# read-only (snapshot equality below), so acquiring the PM runtime on native routes is
+# forbidden, not merely unnecessary: it would pay ~1.2 s of child startup per ask for
+# an answer the caller can speak itself.
+@pytest.mark.parametrize("route", ["native-not-runtime", "native-runtime", "foreign-runtime"])
 def test_currency_probe_preserves_union_and_candidate_inputs(client, tmp_path, monkeypatch, isolated_python,
                                                             member_shape, route):
     import json
@@ -99,10 +100,10 @@ def test_currency_probe_preserves_union_and_candidate_inputs(client, tmp_path, m
         "venv", Venv(repo).expected_stamp(recorded, plugin_dirs=members), recorded,
         environment=environment,
     )
-    monkeypatch.setattr(client, "is_runtime", lambda: route != "worker")
+    monkeypatch.setattr(client, "is_runtime", lambda: route != "native-not-runtime")
     if route == "foreign-runtime":
         monkeypatch.setattr(paths, "repo_root", lambda: tmp_path / "other-project")
-    root_args = {"project_root": repo} if route != "worker" else {}
+    root_args = {"project_root": repo} if route != "native-not-runtime" else {}
     acquisitions = []
 
     def ready_runtime(*, bootstrap, cache):
@@ -111,7 +112,9 @@ def test_currency_probe_preserves_union_and_candidate_inputs(client, tmp_path, m
         return isolated_python
 
     monkeypatch.setattr("pm.runtime.runtime_python", ready_runtime)
-    if route != "direct":
+    if route == "foreign-runtime":
+        # The child is the only route that may answer here: the engine must never run
+        # in the caller for a root this repo's checker does not own.
         engine = importlib.import_module("pm.install")
         monkeypatch.setattr(engine, "venv_is_current", lambda **kw: pytest.fail("probe ran in caller"))
     def snapshot():
@@ -133,7 +136,7 @@ def test_currency_probe_preserves_union_and_candidate_inputs(client, tmp_path, m
     assert not client.venv_is_current(extras=["new-extra"], plugins=Members(members), **root_args)
     assert not client.venv_is_current(extras=recorded, plugins=Members([]), **root_args)
     assert snapshot() == before, "currency queries changed dependency state"
-    assert bool(acquisitions) is (route != "direct")
+    assert bool(acquisitions) is (route == "foreign-runtime")
     pins.set_pin("uv", "unrelated", {"any": {"url": "https://example.invalid/uv", "sha256": "3" * 64}})
     pins.save()
     unchanged = snapshot()
