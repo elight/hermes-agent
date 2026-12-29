@@ -416,10 +416,20 @@ def _stop_systemd_unit(unit_name: str, *, no_block: bool = False) -> bool:
     --no-block``), for shutdown and restart paths that must not spend the unit's
     ``TimeoutStopSec`` on an escapee that ignores SIGTERM.
 
+    Every attempted stop logs one WARNING naming the unit and its current member
+    pids (t_f9d1e6b0): this stop is a tree-wide SIGKILL, and a DEBUG-only trace made
+    the incident's collateral kills unattributable — gateway.log is the only audit
+    surface on hosts without user journald. Session-scoped kills gate themselves
+    first through ``scope_stop_authorized``; this log covers every stop.
+
     See #70716.
     """
     import shutil
 
+    from tools.process_registry_cgroup import _pid_list_shape, scope_member_pids
+
+    held = _pid_list_shape(scope_member_pids(unit_name))
+    logger.warning("stopping systemd scope %s (holding %s)", unit_name, held)
     binary = shutil.which("systemctl")
     if binary is None:
         return False
@@ -436,9 +446,9 @@ def _stop_systemd_unit(unit_name: str, *, no_block: bool = False) -> bool:
             stderr = (result.stderr or b"").decode(errors="replace").strip()
             if any(marker in stderr.lower() for marker in ("not loaded", "not found", "does not exist")):
                 return True
-            logger.debug("systemctl --user stop %s exited %d: %s", unit_name, result.returncode, stderr)
+            logger.warning("systemctl --user stop %s exited %d: %s", unit_name, result.returncode, stderr)
             return False
         return True
-    except (OSError, subprocess.SubprocessError) as exc:
-        logger.debug("systemctl --user stop %s failed: %s", unit_name, exc)
+    except Exception as exc:  # health: allow BLE001 -- every stop failure must be visible, never escape cleanup
+        logger.warning("systemctl --user stop %s failed: %s", unit_name, exc)
         return False
