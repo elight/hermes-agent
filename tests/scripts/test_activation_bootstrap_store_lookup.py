@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 
@@ -38,6 +39,7 @@ def _ask(
     hermes_home: Path | str | None,
     runtime_dir: Path | None,
     function: str = "hermes_bootstrap_python",
+    extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess:
     """Source scripts/_activation.sh and print the function's answer for a
     checkout that has no ``.venv``/``venv`` of its own."""
@@ -48,6 +50,8 @@ def _ask(
         env["HERMES_HOME"] = str(hermes_home)
     if runtime_dir is not None:
         env["HERMES_RUNTIME_DIR"] = str(runtime_dir)
+    if extra_env:
+        env.update(extra_env)
     return subprocess.run(
         ["bash", "-c", f'set -u; . "$1"; {function} "$2" sh', "activation",
          str(ACTIVATION), str(repo)],
@@ -190,3 +194,74 @@ def test_compose_env_reports_the_miss_once_with_the_searched_paths(tmp_path: Pat
         "  " + str(tmp_path / "home" / ".hermes" / "tools" / "python-*" / "bin" / "python3")
         in run.stderr
     )
+
+
+QUIET = {"HERMES_BOOTSTRAP_QUIET": "1"}
+
+
+def test_quiet_knob_silences_a_total_miss_for_probe_callers(tmp_path: Path) -> None:
+    """A probe caller treats a miss as a routine outcome and reports the rc
+    itself; for it the resolver returns 1 and says nothing (card t_b788fce3:
+    the searched-paths report fired mid-run on run_tests.sh's store probe and
+    read as a fatal setup failure even though the run fell back to a
+    different store)."""
+    runtime_store = tmp_path / "runtime-store"
+    runtime_store.mkdir()
+
+    run = _ask(tmp_path, hermes_home=None, runtime_dir=runtime_store, extra_env=QUIET)
+
+    assert run.returncode == 1
+    assert run.stdout == ""
+    assert run.stderr == ""
+
+
+def test_quiet_knob_changes_nothing_on_a_hit(tmp_path: Path) -> None:
+    """The knob silences the miss report only; a hit still prints the
+    interpreter on stdout with an empty stderr."""
+    store_python = _make_store_interpreter(tmp_path / "home" / ".hermes" / "tools", "3.12.11")
+
+    run = _ask(tmp_path, hermes_home=None, runtime_dir=None, extra_env=QUIET)
+
+    assert run.returncode == 0, run.stderr
+    assert Path(run.stdout.strip()) == store_python
+    assert run.stderr == ""
+
+
+def _bash_function(text: str, name: str) -> str:
+    """Body of a top-level ``name() {`` (or ``name() (``) shell function."""
+    start = re.search(rf"^{re.escape(name)}\(\) [({{]$", text, re.MULTILINE)
+    assert start, f"{name}() not found at top level"
+    end = re.search(r"^[)}]$", text[start.end():], re.MULTILINE)
+    assert end, f"end of {name}() not found"
+    return text[start.end():start.end() + end.start()]
+
+
+def test_run_tests_store_probe_asks_the_resolver_to_stay_quiet() -> None:
+    """scripts/run_tests.sh probes stores through _store_has_pins, where a
+    store with no interpreters is a normal outcome both callers fall back
+    from — that call site must pass HERMES_BOOTSTRAP_QUIET=1 on the resolver
+    line. _pm_store is NOT quiet: its miss ends the run, so the report earns
+    its place there."""
+    text = (REPO / "scripts" / "run_tests.sh").read_text(encoding="utf-8")
+
+    probe = _bash_function(text, "_store_has_pins")
+    resolver_lines = [line for line in probe.splitlines() if "hermes_bootstrap_python" in line]
+    assert len(resolver_lines) == 1, probe
+    assert "HERMES_BOOTSTRAP_QUIET=1" in resolver_lines[0], resolver_lines[0]
+    assert "HERMES_RUNTIME_DIR=" in resolver_lines[0], resolver_lines[0]
+
+    assert "HERMES_BOOTSTRAP_QUIET" not in _bash_function(text, "_pm_store")
+
+
+def test_real_callers_never_set_the_quiet_knob() -> None:
+    """The report stays verbatim for every real caller: none of the activation
+    chain's files sets HERMES_BOOTSTRAP_QUIET, so their misses still print the
+    headline and the searched list. The loud default itself is pinned by the
+    report tests above (a total miss, and hermes_compose_env)."""
+    for rel in ("activate", "scripts/_activation.sh", "scripts/relock.sh",
+                "scripts/ci/local_step.sh", "scripts/run-in-hermes-env"):
+        text = (REPO / rel).read_text(encoding="utf-8")
+        setters = [line for line in text.splitlines()
+                   if not line.lstrip().startswith("#")
+                   and re.search(r"\bHERMES_BOOTSTRAP_QUIET=", line)]
+        assert not setters, f"{rel} sets the quiet knob: {setters}"
