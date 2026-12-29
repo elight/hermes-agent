@@ -103,6 +103,19 @@ sessions still have zero `kanban_*` schema footprint unless configured.
 - **Isolation:** board is the hard boundary (workers get
   `HERMES_KANBAN_BOARD` pinned in env); tenant is a soft namespace
   within a board for workspace-path + memory-key isolation.
+- **Card sizing by assignee model** (decomposer + orchestrator mode):
+  the decomposer roster tags every profile with the model it actually
+  runs (`~/.hermes/profiles/<name>/config.yaml`, `model.default` +
+  `model.provider` — `hermes profile list` prints it too) and names the
+  fleet main model (`model.default` in the default home's
+  `config.yaml`). A profile whose model is NOT the fleet main model
+  runs a different engine: its cards must be smaller and fully
+  self-contained — one file set per card, explicit acceptance criteria,
+  exactly one repo per card, every fact pasted into the body (never
+  assume reviewer-side or sibling context). Never hardcode model names
+  into cards; resolve them from those configs. A model-allocation
+  pointer (llmbox `services/model-allocations/current`) names the
+  resource profile in force — it is NOT the live model.
 
 Project-linked tasks (worktree + branch by default under a Project's primary folder, when it has one):
 `references/projects-and-folders.md`.

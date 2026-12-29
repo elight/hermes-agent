@@ -2,7 +2,8 @@
 
 Invoked by ``hermes kanban decompose [task_id | --all]`` and the gateway
 dispatcher's auto-decompose path. Reads the profile roster (with
-descriptions), asks the auxiliary LLM for a task graph in JSON, then
+descriptions and per-profile models), asks the auxiliary LLM for a task
+graph in JSON, then
 atomically creates the children, links them under the root, and flips the
 root ``triage -> todo``. The root stays alive as parent of every leaf child so
 it wakes back up when the graph completes and its assignee (the orchestrator
@@ -74,6 +75,15 @@ Rules:
     and the system will route to the default_assignee.
   - Each child task body is what a fresh worker will read with no other
     context — be specific about goal, approach, and acceptance criteria.
+  - Size each card to the engine its assignee actually runs. The roster
+    tags every profile with its model, and the "Fleet main model" line
+    names the board's main engine. If an assignee's model DIFFERS from the
+    fleet main model (or the main model is unknown), its cards must be
+    smaller and fully self-contained: one file set per card, explicit
+    acceptance criteria, exactly one repository per card, and every fact
+    the worker needs pasted into the body — never assume reviewer-side or
+    sibling-card context. Never hardcode model names into a card; the
+    roster and the fleet main line are the source of truth.
   - Feature tag: every child automatically inherits the root card's feature
     slug (shown as "Feature" below), so a feature's cards and PRs group
     together. Do NOT invent per-child tags — decomposition keeps the tag.
@@ -114,6 +124,8 @@ Available profiles (assignees you may pick from):
 {roster}
 
 Default assignee (used when no profile fits a task): {default_assignee}
+
+Fleet main model (the engine the board's main profiles run): {main_model}
 """
 
 
@@ -166,7 +178,10 @@ def _resolve_profile_from_cfg(cfg: dict, key: str, *, fallback: Optional[str] = 
 
 def _build_roster() -> tuple[list[dict], set[str]]:
     """``(roster_for_prompt, valid_assignee_names)``; entries are
-    ``{name, description, has_description}``."""
+    ``{name, description, has_description, model, provider}``. The model tags
+    come from each profile's own ``config.yaml`` (read by
+    ``profiles.list_profiles``) — the decomposer sizes cards by engine, so a
+    model name is NEVER hardcoded here."""
     try:
         all_profiles = profiles_mod.list_profiles()
     except Exception as exc:
@@ -179,6 +194,8 @@ def _build_roster() -> tuple[list[dict], set[str]]:
             "name": p.name,
             "description": desc or f"(no description; profile named {p.name!r})",
             "has_description": bool(desc),
+            "model": (p.model or "").strip(),
+            "provider": (p.provider or "").strip(),
         })
     return roster, {p.name for p in all_profiles}
 
@@ -186,10 +203,44 @@ def _build_roster() -> tuple[list[dict], set[str]]:
 def _format_roster(roster: list[dict]) -> str:
     if not roster:
         return "  (no profiles installed — decomposer cannot route work)"
-    return "\n".join(
-        f"  - {entry['name']}{'' if entry['has_description'] else ' ⚠ undescribed'}: {entry['description']}"
-        for entry in roster
-    )
+    lines = []
+    for entry in roster:
+        model = entry.get("model") or ""
+        provider = entry.get("provider") or ""
+        model_tag = f"{provider}/{model}" if provider and model else (model or "unknown")
+        lines.append(
+            f"  - {entry['name']} (model: {model_tag})"
+            f"{'' if entry['has_description'] else ' ⚠ undescribed'}: {entry['description']}"
+        )
+    return "\n".join(lines)
+
+
+def _fleet_main_model() -> str:
+    """The fleet main model: ``model.default`` (+ provider) of the OS account's
+    default Hermes home ``config.yaml`` — resolved from config, never hardcoded.
+
+    ``account_default_hermes_home()`` deliberately ignores a profile-pinned
+    ``HERMES_HOME``: the decomposer runs inside whatever profile hosts the
+    dispatcher, but "fleet main" is the ROOT config, not the running profile's.
+    Empty string when unreadable — the prompt then tells the LLM to assume
+    off-main assignees and keep cards small. (A model-allocation pointer file,
+    e.g. llmbox ``services/model-allocations/current``, names the in-force
+    RESOURCE profile, not the live model, and must never be used here.)
+    """
+    try:
+        from hermes_constants import account_default_hermes_home
+        from hermes_cli.profiles import _load_yaml_dict
+        cfg: dict = _load_yaml_dict(account_default_hermes_home() / "config.yaml") or {}
+    except Exception as exc:  # health: allow BLE001 -- fail-closed-by-design: an unreadable root config degrades to "" (prompt falls back to "assume off-main, keep cards small"), never breaks decomposition
+        logger.debug("decompose: fleet main model unreadable: %s", exc, exc_info=True)
+        return ""
+    raw_model = cfg.get("model")
+    model_cfg: dict = raw_model if isinstance(raw_model, dict) else {}
+    default = str(model_cfg.get("default") or "").strip()
+    if not default:
+        return ""
+    provider = str(model_cfg.get("provider") or "").strip()
+    return f"{provider}/{default}" if provider else default
 
 
 def _normalize_assignee_choice(assignee: object, *, default_assignee: str, valid_names: set[str]) -> str:
@@ -210,6 +261,9 @@ class _Routing:
     auto_promote: bool
     roster: list[dict]
     valid_names: set[str]
+    # Fleet main model string for the prompt's card-sizing rule; "" when the
+    # root config is unreadable (see _fleet_main_model).
+    main_model: str = ""
 
 
 def _load_routing(*, root_assignee: Optional[str] = None) -> _Routing:
@@ -226,6 +280,7 @@ def _load_routing(*, root_assignee: Optional[str] = None) -> _Routing:
         auto_promote=bool(kanban_cfg.get("auto_promote_children", True)),
         roster=roster,
         valid_names=valid_names,
+        main_model=_fleet_main_model(),
     )
 
 
@@ -331,6 +386,10 @@ def decompose_task(
             **_task_prompt_fields(task),
             roster=_format_roster(routing.roster),
             default_assignee=routing.default_assignee,
+            main_model=(
+                routing.main_model
+                or "unknown — assume every assignee may run a non-main model and keep cards small"
+            ),
         ),
         max_tokens=4000, timeout=timeout or 180, log=logger,
     )

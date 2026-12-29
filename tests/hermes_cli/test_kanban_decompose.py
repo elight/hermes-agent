@@ -296,3 +296,79 @@ def test_decompose_prompt_carries_canonical_clone_worktree_rule(kanban_home):
     assert "verbatim" in lowered
 
 
+
+def test_fleet_main_model_resolves_from_root_config(tmp_path, monkeypatch):
+    """The sizing rule must resolve the fleet main model from the OS
+    account's default Hermes home config (never a hardcoded name, never the
+    allocation pointer file). Shapes: provider+default, default-only, absent."""
+    import hermes_constants
+
+    root = tmp_path / "root-home"
+    root.mkdir()
+    monkeypatch.setattr(hermes_constants, "account_default_hermes_home", lambda: root)
+
+    (root / "config.yaml").write_text(
+        'model:\n  default: "mainy"\n  provider: "provx"\n', encoding="utf-8"
+    )
+    assert decomp._fleet_main_model() == "provx/mainy"
+
+    (root / "config.yaml").write_text('model:\n  default: "mainy"\n', encoding="utf-8")
+    assert decomp._fleet_main_model() == "mainy"
+
+    (root / "config.yaml").unlink()
+    assert decomp._fleet_main_model() == ""
+
+
+def test_decompose_prompt_tags_roster_models_and_fleet_main(kanban_home, monkeypatch):
+    """Cards handed to a profile that does NOT run the fleet main model must
+    be smaller and fully self-contained (t_73d53fcb, 1017 era: code-monkey on
+    a smaller engine). For the LLM to apply that rule it needs the data: the
+    roster tags each profile with its own model (from the profile config) and
+    the user prompt names the fleet main model (from the root config).
+    Contract test on semantic anchors, like the canonical-clone rule test.
+    """
+    import hermes_constants
+
+    monkeypatch.setattr(
+        hermes_constants, "account_default_hermes_home", lambda: kanban_home
+    )
+    (kanban_home / "config.yaml").write_text(
+        'model:\n  default: "mainy"\n  provider: "provx"\n', encoding="utf-8"
+    )
+
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="ship a feature", triage=True)
+
+    llm_payload = jsonlib.dumps({
+        "fanout": True,
+        "rationale": "test split",
+        "tasks": [{"title": "build", "body": "code it", "assignee": "engineer", "parents": []}],
+    })
+
+    patches = _patch_list_profiles(["orchestrator", "engineer"])
+    for p in patches:
+        p.start()
+    try:
+        with patch(
+            "agent.auxiliary_client.call_llm",
+            return_value=_fake_aux_response(llm_payload),
+        ) as mock_llm:
+            outcome = decomp.decompose_task(tid, author="me")
+    finally:
+        for p in patches:
+            p.stop()
+    assert outcome.ok, outcome.reason
+
+    messages = mock_llm.call_args.kwargs["messages"]
+    system = next(m["content"] for m in messages if m["role"] == "system")
+    user = next(m["content"] for m in messages if m["role"] == "user")
+    lowered = system.lower()
+    # Rule present in the system prompt (semantic anchors, reword-safe).
+    assert "size each card" in lowered
+    assert "one file set per card" in lowered
+    assert "exactly one repository per card" in lowered
+    assert "reviewer-side" in lowered
+    # Data present in the user prompt: per-profile model tags + fleet main.
+    assert "(model: p/m)" in user  # _patch_list_profiles profiles: model m, provider p
+    assert "Fleet main model" in user
+    assert "provx/mainy" in user
