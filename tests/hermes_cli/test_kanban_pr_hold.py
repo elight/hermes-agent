@@ -41,13 +41,19 @@ def kanban_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def _config(monkeypatch: pytest.MonkeyPatch, **pr_hold_cfg) -> None:
-    """Real profile presence; ``kanban.pr_hold`` block exactly as configured."""
+    """Real profile presence; ``kanban.pr_hold`` block exactly as configured.
+
+    Pinned at both seams: ``load_config`` still answers the board-wide kanban
+    keys (``review_dispatch``), while the ``pr_hold`` block itself is read from
+    the base home through the config document reader (t_92a20bb1)."""
     import hermes_cli.config as cfgmod
+    import hermes_cli.config_backend as backend
     import hermes_cli.profiles as profmod
 
     monkeypatch.setattr(profmod, "profile_exists", lambda name: True)
     cfg = {"kanban": {"review_dispatch": True, "pr_hold": dict(pr_hold_cfg)}}
     monkeypatch.setattr(cfgmod, "load_config", lambda *a, **k: cfg)
+    monkeypatch.setattr(backend, "read_config_doc_readonly", lambda path: cfg)
 
 
 def _stub_prs(monkeypatch: pytest.MonkeyPatch, states: dict) -> None:

@@ -328,10 +328,13 @@ _CI_SENTENCE = ("CI must be green at the head you merge; never force-push "
 
 
 def _pin_no_ci(monkeypatch, repos):
-    import hermes_cli.config as cfgmod
+    """Pin the no-CI membership at its own seam. NOT the config reader: these
+    tests also drive the seat table (t_92a20bb1 moved the pr_hold read onto the
+    same base-home document reader the seat table uses, and a reader patch would
+    blind ``load_reviewer_roles`` at the same path)."""
+    import hermes_cli.pr_pipeline as pp
 
-    monkeypatch.setattr(cfgmod, "load_config", lambda *a, **k: {
-        "kanban": {"pr_hold": {"no_ci_repos": list(repos)}}})
+    monkeypatch.setattr(pp, "pr_hold_block", lambda: {"no_ci_repos": list(repos)})
 
 
 def test_deployer_seat_attestation_wording_for_no_ci_repo(conn, seat, monkeypatch):

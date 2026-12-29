@@ -269,6 +269,26 @@ entries:
     area: kanban-dispatch
     date: 2026-12-15
 
+  # ── base-home authority for kanban.pr_hold (t_92a20bb1) — a gate fired from a
+  #    profile seat must pick the same lane as one fired from the base home: the
+  #    block is board ship policy, resolved at the base home like reviewer_roles.
+  #    Measured divergence: PR #427 deploy leg under HERMES_HOME=profiles/ops.
+  - path: hermes_cli/pr_pipeline.py
+    card: t_92a20bb1
+    intent: pr_hold_block resolves kanban.pr_hold at the BASE home; seat-scoped load_config re-laned the same PR head
+    area: deploy-gates
+    date: 2026-12-18
+  - path: hermes_cli/kanban_db_dispatch/pr_hold.py
+    card: t_92a20bb1
+    intent: hold clocks and reviewer seat ride the same base-home seam; the gateway seat home must not steer board policy
+    area: kanban-dispatch
+    date: 2026-12-18
+  - path: tests/hermes_cli/test_deploy_gate_home_split.py
+    card: t_92a20bb1
+    intent: base/profile home split pins the lane choice end-to-end through deploy_gate.main
+    area: deploy-gates
+    date: 2026-12-18
+
   # ── drift-leg re-home (t_8234ba65) — the Woodpecker divergence-guard step died with the
   #    per-PR CI exit (PR #439). scripts/check now runs the offline drift check on every
   #    gated tree, so the markers-vs-ledger and house-deleted pins stay mechanical.
