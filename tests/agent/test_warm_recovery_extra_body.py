@@ -132,3 +132,37 @@ def test_live_fallback_check_preserves_warm_entry_extra_body(monkeypatch):
     fc.check_entry_live(entry, result)
 
     assert sent.get("extra_body") == {"service_tier": "flex"}
+
+
+def test_fallback_auth_rebuild_preserves_warm_entry_extra_body(monkeypatch):
+    _patch_warm_entry(monkeypatch)
+    monkeypatch.setattr(
+        aux,
+        "_replan_synchronous_cache_sections",
+        lambda messages, tools, destination: (messages, tools),
+    )
+    monkeypatch.setattr(aux, "_fallback_entry_timeout", lambda *_args: None)
+    monkeypatch.setattr(aux, "_get_auxiliary_task_config", lambda _task: {})
+    monkeypatch.setattr(aux, "_fallback_chain_entry", lambda *_args: WARM_ENTRY)
+    client = SimpleNamespace(base_url=BASE_URL)
+    client._hermes_fallback_destination = aux._fallback_destination_from_entry(
+        WARM_ENTRY, client, "cachy-B"
+    )
+
+    _destination, _kwargs, rebuild = aux._plan_fallback_candidate(
+        client,
+        "cachy-B",
+        "fallback_chain[0](custom:gpud-cachyos)",
+        task="compression",
+        effective_timeout=1.0,
+        apply_fast_lane=False,
+        messages=_messages(),
+        tools=None,
+        temperature=None,
+        max_tokens=None,
+        effective_extra_body={},
+        reasoning_config=None,
+    )
+    _retry_destination, retry_kwargs = rebuild("custom:gpud-cachyos", client, "cachy-C")
+
+    assert retry_kwargs.get("extra_body") == {"service_tier": "flex"}
