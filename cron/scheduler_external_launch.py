@@ -82,18 +82,15 @@ def _wait_for_external_cron_worker_body(
         current = _sched.get_execution(execution_id)
         if current and current.get("status") in _sched.FIRER_FINISHED_STATES:
             return True
-        # If the adopted worker died without terminalizing, its owner is
-        # now provably gone. Recover to ``unknown`` rather than routing the
-        # exception through the pre-handoff dispatch-failure path, which
-        # would falsely assert that no side effect could have happened.
-        #
-        # Record the cause THIS waiter observed instead of letting the blanket
-        # sweep stamp "Scheduler restarted ...", and then RAISE: the sweep leaves
-        # the row terminal, so returning success here made _sched.run_one_job skip
-        # mark_job_run entirely and the job's fire claim outlived its lost
-        # execution, refusing the next manual fire with "Job is already being
-        # fired" (#128509). Raising routes the existing post-handoff bookkeeping
-        # instead: retire the claim and report the uncertain run, not a pre-dispatch failure.
+        from cron.scheduler_adoption import raise_if_never_adopted
+        from cron.scheduler_diagnostics import external_worker_stderr_tail
+
+        stderr_tail = external_worker_stderr_tail(stderr_path) if stderr_path is not None else ""
+        raise_if_never_adopted(current, returncode, stderr_tail)
+        # The adopted worker died without terminalizing: recover to ``unknown``, not the
+        # pre-handoff dispatch-failure path (which would assert no side effect ran). Record the cause
+        # THIS waiter observed instead of the sweep's "Scheduler restarted ...", then RAISE: the post-handoff
+        # bookkeeping retires the claim and reports the uncertain run.
         from cron.scheduler_worker_failure import external_worker_exited_reason
 
         reason = external_worker_exited_reason(returncode)
@@ -104,11 +101,6 @@ def _wait_for_external_cron_worker_body(
             current = _sched.get_execution(execution_id)
             if current and current.get("status") in _sched.FIRER_FINISHED_STATES:
                 return True
-        stderr_tail = ""
-        if stderr_path is not None:
-            from cron.scheduler_diagnostics import external_worker_stderr_tail
-
-            stderr_tail = external_worker_stderr_tail(stderr_path)
         raise RuntimeError(f"{reason}{stderr_tail}")
 
 
@@ -124,11 +116,14 @@ def _wait_for_external_cron_worker(
     handoff_files: tuple[Path, ...] = (),
     stderr_path: Optional[Path] = None,
 ) -> bool:
-    from cron import scheduler as _sched  # late-bound test seams (t_3adfb2f2)
+    from cron import scheduler as _sched
+    from cron.scheduler_adoption import WorkerNeverAdoptedError
     try:
         return _sched._wait_for_external_cron_worker_body(
             process, execution_id=execution_id, stderr_path=stderr_path
         )
+    except WorkerNeverAdoptedError:
+        raise  # nothing ran: the dispatcher still owns the failure report
     except Exception as wait_error:
         raise _ExternalWorkerPostHandoffError(str(wait_error)) from wait_error
     finally:
@@ -186,6 +181,8 @@ def _launch_external_cron_worker(job: dict) -> bool:
     ]
 
     from agent.secret_scope import is_multiplex_active
+    from cron.scheduler_authority import (
+        external_worker_is_restart_safe, external_worker_work_label, job_executes_in_gateway)
     from cron.scheduler_provider import routed_profile_fire
     from terminal_backends.local import build_subprocess_env, strip_launch_profile_env
     from gateway.systemd_scope import (
@@ -304,8 +301,8 @@ def _launch_external_cron_worker(job: dict) -> bool:
             stderr_path.unlink(missing_ok=True)
             raise
 
-        with _sched._running_lock:
-            _sched._restart_safe_waiter_job_ids.add(_sched._inflight_key(job_id))
+        _sched._note_restart_safe_waiter(
+            job_id, restart_safe=external_worker_is_restart_safe(job, dispatch.mode))
 
         # Same window the dead-owner recovery ledger grants a pending handoff: a cold
         # worker start (imports + secret hydration) measures ~10-12s in the field, and
@@ -346,16 +343,18 @@ def _launch_external_cron_worker(job: dict) -> bool:
                     )
                     break
                 logger.info(
-                    "Cron job '%s' handed to restart-safe worker pid=%s execution=%s dispatch=%s",
+                    "Cron job '%s' handed to external worker pid=%s execution=%s dispatch=%s work=%s",
                     job_id,
                     acknowledgement.get("pid"),
                     execution_id,
                     dispatch.mode,
+                    external_worker_work_label(job),
                 )
                 _sched._record_external_cron_worker(
                     job_id,
                     acknowledgement.get("pid") or process.pid,
                     scope_isolated=dispatch.mode == "scoped",
+                    executes_in_worker=not job_executes_in_gateway(job),
                 )
                 handoff = (
                     process,
@@ -477,7 +476,8 @@ def _run_external_worker_payload(payload_path: Path, ack_path: Path) -> bool:
         set_multiplex_active,
         set_secret_scope,
     )
-    from cron.executions import adopt_claimed_execution
+    from cron.scheduler_adoption import adopt_with_retry
+    from cron.fire_claim_loss import adopt_worker_fire_claim
     from hermes_cli.env_loader import hydrate_profile_secret_sources
     from hermes_constants import (
         reset_hermes_home_override,
@@ -515,7 +515,7 @@ def _run_external_worker_payload(payload_path: Path, ack_path: Path) -> bool:
         register_config_hooks(
             "Cron external worker: config hook registration failed", level=logging.WARNING)
         with _sched.use_cron_store(profile_home):
-            if adopt_claimed_execution(execution_id) is None:
+            if adopt_with_retry(execution_id) is None:
                 logger.error(
                     "Cron external worker refused execution %s: durable ownership "
                     "could not be established",
@@ -546,6 +546,9 @@ def _run_external_worker_payload(payload_path: Path, ack_path: Path) -> bool:
                     "Cron external worker could not publish ready acknowledgement for %s",
                     execution_id,
                 )
+                return False
+            # After the ack: a refusal settles the row, and the acknowledged waiter sees it finished.
+            if not adopt_worker_fire_claim(job, execution_id):
                 return False
             old_external_execution = os.environ.get("_HERMES_CRON_EXTERNAL_WORKER")
             os.environ["_HERMES_CRON_EXTERNAL_WORKER"] = execution_id

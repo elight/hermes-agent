@@ -183,6 +183,11 @@
     "kind": "bare_which"
   },
   {
+    "path": "hermes_cli/pr_pipeline.py",
+    "symbol": "_gh_cli_token",
+    "kind": "bare_which"
+  },
+  {
     "path": "hermes_cli/profiles/__init__.py",
     "symbol": "create_wrapper_script",
     "kind": "bare_which"

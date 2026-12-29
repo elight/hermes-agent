@@ -529,7 +529,7 @@ class TestSpawnGating:
 # docs drift (card t_fd4b6abb: docs are part of the change, not an afterthought)
 # ---------------------------------------------------------------------------
 
-CONFIG_DOCS = Path(__file__).resolve().parents[2] / "website" / "docs" / "user-guide" / "configuration.md"
+CONFIG_DOCS = Path(__file__).resolve().parents[2] / "apps" / "docs" / "content" / "en" / "user-guide" / "configuration.mdx"
 
 
 def test_memory_guard_config_block_is_documented():
@@ -541,7 +541,7 @@ def test_memory_guard_config_block_is_documented():
 
     text = CONFIG_DOCS.read_text()
     marker = "## Gateway Memory Guard"
-    assert marker in text, "website/docs/user-guide/configuration.md lost its Gateway Memory Guard section"
+    assert marker in text, "apps/docs/content/en/user-guide/configuration.mdx lost its Gateway Memory Guard section"
     section = text.split(marker, 1)[1].split("\n## ", 1)[0]
     for field in dataclasses.fields(MemoryGuardConfig):
         assert field.name in section, (

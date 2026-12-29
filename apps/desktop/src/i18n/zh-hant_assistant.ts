@@ -6,6 +6,16 @@ export const zhHantAssistant = {
     mcpSetup: {
       launchCommand: target => `將執行：${target}`,
       launchRemote: target => `將連線：${target}`,
+      updateTitle: '更新 MCP 伺服器',
+      updated: server => `已更新 ${server}`,
+      disableTitle: '停用 MCP 伺服器',
+      removeTitle: '移除 MCP 伺服器',
+      updateAction: '更新',
+      disableAction: '停用',
+      removeAction: '移除',
+      disabled: server => `已停用 ${server}`,
+      removed: server => `已移除 ${server}`,
+      launchPrevious: target => `先前：${target}`,
       launchEnv: keys => `環境變數：${keys}`,
       launchCwd: dir => `工作目錄：${dir}`
     },
@@ -43,6 +53,8 @@ export const zhHantAssistant = {
       thought: '已思考',
       thoughtBriefly: '思考了片刻',
       thoughtFor: duration => `思考了 ${duration}`,
+      worked: '已工作',
+      workedFor: duration => `工作了 ${duration}`,
       turnDuration: duration => `本輪耗時 ${duration}`,
       today: time => `今天，${time}`,
       yesterday: time => `昨天，${time}`,
@@ -143,6 +155,11 @@ export const zhHantAssistant = {
         model_not_found: {
           title: (_provider, model) => `${model || '此模型'}無法使用`,
           body: (provider, model) => `${provider} 未在你的帳戶上提供${model ? ` ${model}` : '此模型'}。請選擇其他模型。`
+        },
+        data_policy_denied: {
+          title: '此聊天需要不使用你的資料訓練的模型',
+          body: (provider, model) =>
+            `此聊天包含來自已連接應用程式的結果。${provider} 上的${model ? ` ${model}` : '此模型'}可能會用你的資料進行訓練，因此 Hermes 沒有傳送。請選擇不訓練的模型，或開始新的聊天。`
         },
         provider_policy_blocked: {
           title: (provider, model) => `${provider} 設定封鎖了${model ? ` ${model}` : '此模型'}`,
@@ -263,6 +280,12 @@ export const zhHantAssistant = {
       errorRetryScheduledCancel: '取消',
       errorStartNewSession: '開始新工作階段',
       errorSwitchProvider: '切換服務商',
+      errorUpgradePlan: '升級方案',
+      errorChooseCompressionModel: '選擇壓縮模型',
+      errorDataPolicyFreeModel: {
+        title: '免費模型無法讀取此聊天',
+        body: '此聊天包含來自已連接應用程式的結果，而免費模型可能會用你的資料進行訓練。升級方案後即可使用不訓練的模型，或開始一個不含該結果的新聊天。'
+      },
       errorConnectProvider: '使用其他服務商',
       errorSignInAgain: provider => `重新登入 ${provider}`,
       errorOauthExpired: provider => `你的 ${provider} 登入已過期或被撤銷。請重新登入以繼續聊天。`,

@@ -139,7 +139,10 @@ def _stamped_project_tree(db, params, **kwargs):
     from tui_gateway.project_tree import stamp_profile
 
     def build():
-        tree, active_id = _build_project_tree(db, **kwargs)
+        from persistence_assembly import open_long_read
+
+        with open_long_read(db) as reader:
+            tree, active_id = _build_project_tree(reader, **kwargs)
         stamp_profile(tree["projects"], _response_profile_name(params.get("profile")))
         return tree, active_id
     key = (str(get_hermes_home()), str(params.get("profile") or ""), tuple(sorted(kwargs.items())))
@@ -163,8 +166,10 @@ def _(rid, params: dict) -> dict:
         with _profile_db(params) as db:
             if db is None:
                 return _ok(rid, {"projects": [], "active_id": None, "scoped_session_ids": []})
+            from persistence_assembly import open_long_read
             from tui_gateway.project_tree_paging import handle_projects_tree_paged
-            return handle_projects_tree_paged(rid, params, db)
+            with open_long_read(db) as reader:
+                return handle_projects_tree_paged(rid, params, reader)
     # Bounded-staleness response cache (8919): the build scans up to session_limit rows and
     # resolves every cwd; the GIL makes that seconds per poll. A hit copies and returns.
     # The tree reads BOTH stores — sessions from the profile's state.db, projects/discovered
@@ -200,36 +205,50 @@ def _(rid, params: dict) -> dict:
         # tree has no cheap partial answer, so the no-prior-material leg always builds
         # whole. The bounded cache's value here is the stale serve on a proven-change
         # miss, not a budgeted scan.
-        # The rebuild reads through the pooled browse reader (8909's seam): a fresh
-        # read-only open per rebuild cost 0.23-0.30 s against the pooled 0.07-0.08 s
-        # measured on the fleet's worst profile, and rebuilds are now background legs.
+        # The rebuild reads through the profile store's long-read seam: a fresh read-only open per
+        # rebuild cost 0.23-0.30 s against the pooled 0.07-0.08 s measured on the fleet's worst
+        # profile, and rebuilds are now background legs. If that reader cannot open, the seam falls
+        # back to the shared store instead of returning an empty tree.
         # The scope override makes this closure safe to run on ANY thread (the SWR
         # refresh has no request context): projects.db, config and discovery all
         # resolve through the profile home this entry is keyed on.
         from agent.runtime_scope import bind_profile_scope
-        from persistence_assembly import open_browse_reader
+        from persistence_assembly import open_browse_reader, open_long_read, profile_scope, store_location
+        from tui_gateway.server import _profile_db
         # The replacement seam for a bare home override (HX016). hydrate_secrets=False:
         # this leg reads two stores and no credential; session_reaper's reader threads
         # set the precedent that a non-turn profile bind does not hydrate secrets.
         with bind_profile_scope(home, hydrate_secrets=False):
+            scope = profile_scope(home=home)
+            store_path = store_location(scope)
+            if store_path is None or not store_path.is_file():
+                return {"projects": [], "active_id": None, "scoped_session_ids": []}
             stack = contextlib.ExitStack()
             try:
                 reader = stack.enter_context(open_browse_reader(home))
-            except Exception as exc:  # health: allow BLE001 -- parity with the old `_profile_db` seam: ANY open failure (typed StoreUnavailable, OS, lock) is the transient empty-tree shape, logged, never an RPC error; only the OPEN is swallowed — a failing query still propagates exactly as it did on the yielded old handle
+            except Exception as exc:  # health: allow BLE001 -- a failed browse open is transient; the shared-store fallback below is the upstream long-read path
                 logger.warning("TUI projects.tree store unavailable for %s: %s", home, exc)
-                # An unavailable store is a transient error shape, not an answer — and
-                # a profile with no store has nothing to key on (roster doctrine: never
-                # cache what the signatures cannot vouch for: `opened["store"]` stays
-                # False and `cacheable` refuses the entry).
-                return {"projects": [], "active_id": None, "scoped_session_ids": []}
-            try:
-                opened["store"] = True
-                tree, active_id = _stamped_project_tree(
-                    None, params, preview_limit=preview_limit, hydrate=False,
-                    session_limit=session_limit, include_discovered=True,
-                    persistence=reader)
-            finally:
                 stack.close()
+                if not store_path.is_file():
+                    return {"projects": [], "active_id": None, "scoped_session_ids": []}
+                with _profile_db(params) as db:
+                    if db is None:
+                        return {"projects": [], "active_id": None, "scoped_session_ids": []}
+                    with open_long_read(db) as fallback:
+                        opened["store"] = True
+                        tree, active_id = _stamped_project_tree(
+                            None, params, preview_limit=preview_limit, hydrate=False,
+                            session_limit=session_limit, include_discovered=True,
+                            persistence=fallback)
+            else:
+                try:
+                    opened["store"] = True
+                    tree, active_id = _stamped_project_tree(
+                        None, params, preview_limit=preview_limit, hydrate=False,
+                        session_limit=session_limit, include_discovered=True,
+                        persistence=reader)
+                finally:
+                    stack.close()
         return {"projects": tree["projects"], "active_id": active_id,
                 "scoped_session_ids": tree["scoped_session_ids"]}
 
@@ -257,8 +276,10 @@ def _(rid, params: dict) -> dict:
         if db is None:
             return _ok(rid, {"project": None})
         if params.get("limit") is not None or params.get("cursor") is not None:
+            from persistence_assembly import open_long_read
             from tui_gateway.project_tree_paging import handle_project_sessions_paged
-            return handle_project_sessions_paged(rid, params, db, project_id)
+            with open_long_read(db) as reader:
+                return handle_project_sessions_paged(rid, params, reader, project_id)
         # Drill-in only needs the entered project: skip the zero-session discovery tier.
         tree, _active = _stamped_project_tree(
             db, params, preview_limit=0, hydrate=True,

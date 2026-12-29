@@ -6,7 +6,7 @@ new, re-reviewed PRs; ``removed.yaml`` is the kill list (installs of a removed n
 with the recorded reason). Full policy: ``plugin-catalog/README.md``.
 
 Live refresh: the docs build publishes the same data as ONE JSON document
-(``website/scripts/extract-plugins.py`` → ``/docs/api/plugin-catalog.json``, like the skills index), so
+(``apps/docs/scripts/extract-plugins.py`` → ``/docs/api/plugin-catalog.json``, like the skills index), so
 an installed Hermes sees new entries and removals without updating. The doc is built from the same merged
 directory on ``main``, so it is trusted only as served over HTTPS by the docs host or its GitHub Pages
 origin (redirects elsewhere are refused). A fetch failure reuses the last valid
@@ -753,8 +753,9 @@ def entries_from_live_payload(data: Any) -> Optional[list[PluginCatalogEntry]]:
             for e in entries]
 
 
-def live_cache_signature() -> Optional[str]:
-    """Fast freshness + content signature of ``cache/plugin-catalog.json`` when present and within TTL.
+def live_cache_signature(max_age: float = LIVE_CATALOG_TTL_SECONDS) -> Optional[str]:
+    """Fast freshness + content signature of ``cache/plugin-catalog.json`` when present and younger than
+    *max_age*.
 
     A content hash, not an mtime: a catalog refresh rewrites the payload verbatim (``generated_at`` is
     the docs build time, not the fetch time) and profile syncing rewrites the file too, so an mtime
@@ -766,7 +767,7 @@ def live_cache_signature() -> Optional[str]:
     cache = _live_cache_path()
     try:
         st = cache.stat()
-        if time.time() - st.st_mtime >= LIVE_CATALOG_TTL_SECONDS:
+        if time.time() - st.st_mtime >= max_age:
             return None
         digest = hashlib.sha256(cache.read_bytes()).hexdigest()
     except OSError:
@@ -774,13 +775,14 @@ def live_cache_signature() -> Optional[str]:
     return f"sha256:{digest}:{st.st_size}"
 
 
-def load_catalog_cached() -> Optional[list[PluginCatalogEntry]]:
-    """Merged catalog entries from the fresh on-disk live cache (within :data:`LIVE_CATALOG_TTL_SECONDS`),
-    with ZERO network I/O. Returns ``None`` when the cache is missing, expired, or unreadable."""
+def load_catalog_cached(max_age: float = LIVE_CATALOG_TTL_SECONDS) -> Optional[list[PluginCatalogEntry]]:
+    """Merged catalog entries from the on-disk live cache when younger than *max_age* (default
+    :data:`LIVE_CATALOG_TTL_SECONDS`), with ZERO network I/O. Returns ``None`` when the cache is missing,
+    older, or unreadable."""
     cache = _live_cache_path()
     try:
         st = cache.stat()
-        if time.time() - st.st_mtime >= LIVE_CATALOG_TTL_SECONDS:
+        if time.time() - st.st_mtime >= max_age:
             return None
         sig = (st.st_mtime_ns, st.st_size)
     except OSError:

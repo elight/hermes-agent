@@ -458,7 +458,7 @@ def test_slug_class_wordings_state_the_leading_char_rule():
 
     kanban_md = (
         Path(__file__).resolve().parents[2]
-        / "website" / "docs" / "user-guide" / "features" / "kanban.md")
+        / "apps" / "docs" / "content" / "en" / "user-guide" / "features" / "kanban.md")
     bullet = next(
         (line for line in kanban_md.read_text(encoding="utf-8").splitlines()
          if "**Feature tag**" in line), "")

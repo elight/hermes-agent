@@ -259,6 +259,21 @@ def _with_db(profile: Optional[str], fn: Callable, *, read_only: bool):
     return _with_session_maintenance(profile, run)
 
 
+# Transcript reads (a page, a prompt window, the timeline, one message) scale with the chat, not the
+# request: a long compaction lineage can still cost seconds, and on the loop's default executor a few of
+# them in flight held every other endpoint's ``asyncio.to_thread`` call (status, profiles, config) behind
+# them (#164919). Their own pool bounds that to transcript reads; a pool thread starts on first use.
+_TRANSCRIPT_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="transcript-read")
+
+
+async def _on_transcript_pool(fn: Callable, *args, **kwargs):
+    """``fn(*args, **kwargs)`` on the transcript pool, in this request's context (its profile scope), as
+    ``asyncio.to_thread`` would run it on the default executor."""
+    context = contextvars.copy_context()
+    return await asyncio.get_running_loop().run_in_executor(
+        _TRANSCRIPT_POOL, functools.partial(context.run, fn, *args, **kwargs))
+
+
 def _serving_profile(profile: Optional[str]) -> str:
     """The profile name rows are stamped with: the requested one, else the
     serving process's own — so default-profile rows never circulate unowned."""
@@ -1324,11 +1339,11 @@ async def get_session_message(
             return None
         return sid, row.as_wire_row()
 
-    result = await asyncio.to_thread(_with_db, profile, _read, read_only=True)
+    result = await _on_transcript_pool(_with_db, profile, _read, read_only=True)
     if result is None:
         raise HTTPException(status_code=404, detail="Message not found")
     sid, wire_row = result
-    projected = await asyncio.to_thread(
+    projected = await _on_transcript_pool(
         _project_for_display, [wire_row], home=_history_profile_home(profile),
         inline_images=inline_images)
     if not projected:

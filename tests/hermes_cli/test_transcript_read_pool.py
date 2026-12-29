@@ -1,10 +1,11 @@
 """A slow transcript read never holds the executor every other endpoint's ``asyncio.to_thread`` runs on
 (#164919, upstream 32ca0c45, card 8916).
 
-Opening a chat with ``GET /api/sessions/{id}/messages`` reads the compression lineage; on a long chat
-that read could take seconds, and a burst of opens (plus the client's retries after its 30 s timeout)
-parked every worker of the loop's default executor, so ``/api/config``, ``/api/profiles`` and the rest
-queued behind it. Transcript reads now run on their own 4-thread pool (``_TRANSCRIPT_POOL``).
+Desktop opens a chat with ``GET /api/sessions/{id}/messages``; on a long compaction lineage that read could take
+seconds, and a burst of opens (plus the client's retries after its 30 s timeout) parked every worker of the
+loop's default executor, so ``/api/config``, ``/api/profiles`` and the rest queued behind it until restart.
+The fork's transcript reads run on their own 4-thread pool (``_TRANSCRIPT_POOL``), keeping those endpoints
+responsive while a long lineage is read.
 """
 
 from __future__ import annotations
