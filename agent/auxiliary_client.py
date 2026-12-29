@@ -3565,6 +3565,7 @@ def _prepare_same_provider_retry(
     max_tokens: Optional[int], tools: Optional[list], effective_timeout: float,
     effective_extra_body: dict, reasoning_config: Optional[dict], async_mode: bool,
     extra_headers: Optional[dict[str, str]] = None, repairs: tuple = (),
+    warm_identifier: Optional[str] = None,
 ) -> tuple[Any, dict[str, Any]]:
     """Rebuild (client, request kwargs) for a same-provider retry after credential recovery. ``repairs``: the
     parameter rungs' strips the failed request already carried, re-applied so a stripped field stays stripped."""
@@ -3589,6 +3590,7 @@ def _prepare_same_provider_retry(
         temperature=temperature, max_tokens=max_tokens, tools=tools, timeout=effective_timeout,
         extra_body=effective_extra_body, reasoning_config=reasoning_config,
         base_url=retry_base or resolved_base_url, task=task,
+        warm_identifier=warm_identifier,
     )
     # Preserve per-request attribution headers (a profile's ``request_headers``) across the rebuilt-client
     # retry: dropping them would let a recovery retry silently lose capability gating (#60293).
@@ -3772,15 +3774,22 @@ def _fallback_provider_from_label(label: str) -> str:
     return match.group(1).strip() if match else str(label or "").strip()
 
 
+def _warm_identifier_from_model(value: Any) -> Optional[str]:
+    normalized = str(value or "").strip().lower()
+    return normalized if normalized.endswith(":warm") else None
+
+
 class _FallbackDestination(NamedTuple):
     provider: str
     base_url: str
     api_mode: Optional[str]
     model: Optional[str]
+    warm_identifier: Optional[str] = None
 
 
 def _complete_fallback_destination(
-    provider: str, base_url: str, api_mode: Optional[str], model: Optional[str]
+    provider: str, base_url: str, api_mode: Optional[str], model: Optional[str],
+    warm_identifier: Optional[str] = None,
 ) -> _FallbackDestination:
     if not api_mode:
         if _endpoint_speaks_anthropic_messages(base_url):
@@ -3792,7 +3801,7 @@ def _complete_fallback_destination(
                     requested=provider, explicit_base_url=base_url or None, target_model=model or ""
                 )
                 api_mode = str(runtime.get("api_mode") or "").strip() or None
-    return _FallbackDestination(provider, base_url, api_mode, model)
+    return _FallbackDestination(provider, base_url, api_mode, model, warm_identifier)
 
 
 def _fallback_destination_from_entry(
@@ -3802,7 +3811,11 @@ def _fallback_destination_from_entry(
     base_url = str(entry.get("base_url") or getattr(fb_client, "base_url", "") or "").strip()
     api_mode = str(entry.get("api_mode") or entry.get("transport") or "").strip() or None
     model = fb_model or str(entry.get("model") or "").strip() or None
-    return _complete_fallback_destination(provider, base_url, api_mode, model)
+    warm_identifier = (
+        _warm_identifier_from_model(entry.get("warm_identifier"))
+        or _warm_identifier_from_model(entry.get("model"))
+    )
+    return _complete_fallback_destination(provider, base_url, api_mode, model, warm_identifier)
 
 
 def _fallback_destination(
@@ -3817,6 +3830,7 @@ def _fallback_destination(
         return _fallback_destination_from_entry(entry, fb_client, fb_model)
     return _complete_fallback_destination(
         _fallback_provider_from_label(fb_label), str(getattr(fb_client, "base_url", "") or ""), None, fb_model,
+        warm_identifier=_warm_identifier_from_model(fb_model),
     )
 
 
@@ -3852,7 +3866,9 @@ def _fallback_request_kwargs(
     fb_kwargs = _build_call_kwargs(
         destination.provider, destination.model, fallback_messages,
         temperature=temperature, max_tokens=fallback_max_tokens, tools=fallback_tools, timeout=effective_timeout,
-        extra_body=fallback_extra_body, reasoning_config=reasoning_config, base_url=destination.base_url, task=task)
+        extra_body=fallback_extra_body, reasoning_config=reasoning_config, base_url=destination.base_url, task=task,
+        warm_identifier=destination.warm_identifier,
+    )
     return fb_kwargs
 
 
@@ -3885,7 +3901,7 @@ def _plan_fallback_candidate(
     def _rebuild(provider: str, client: Any, model: Optional[str]) -> tuple[_FallbackDestination, dict[str, Any]]:
         retry_destination = _FallbackDestination(
             provider, destination.base_url or str(getattr(client, "base_url", "") or ""),
-            destination.api_mode, model or destination.model,
+            destination.api_mode, model or destination.model, destination.warm_identifier,
         )
         return retry_destination, _fallback_request_kwargs(retry_destination, **common)
 
@@ -7348,6 +7364,7 @@ class _PreparedAuxRequest(NamedTuple):
     effective_timeout: float
     effective_extra_body: dict[str, Any]
     base_info: str
+    warm_identifier: Optional[str] = None
 
 
 def _prepare_aux_request(
@@ -7421,7 +7438,7 @@ def _prepare_aux_request(
     return _PreparedAuxRequest(
         client, final_model, kwargs, resolved_provider, request_provider, resolved_model,
         resolved_base_url, resolved_api_key, resolved_api_mode, effective_timeout,
-        effective_extra_body, base_info)
+        effective_extra_body, base_info, warm_identifier)
 
 
 def _outcome(call: Callable[..., Any], *args: Any, **kwargs: Any) -> tuple[Any, Optional[Exception]]:
@@ -8048,7 +8065,8 @@ def _plan_aux_call(
     retry_kwargs = dict(candidate_kwargs, resolved_base_url=req.resolved_base_url,
                         resolved_api_key=req.resolved_api_key,
                         resolved_api_mode=req.resolved_api_mode, main_runtime=main_runtime,
-                        final_model=req.final_model, extra_headers=extra_headers)
+                        final_model=req.final_model, extra_headers=extra_headers,
+                        warm_identifier=warm_identifier or getattr(req, "warm_identifier", None))
     return req, retry_kwargs, candidate_kwargs
 
 

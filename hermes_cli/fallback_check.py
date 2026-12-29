@@ -192,7 +192,10 @@ def check_entry_static(entry: dict[str, Any]) -> EntryCheck:
 
 def check_entry_live(entry: dict[str, Any], result: EntryCheck) -> EntryCheck:
     """Send one minimal completion for ``entry`` (already statically ready) and record the verdict."""
-    from agent.auxiliary_client import _build_call_kwargs, _create_with_progress_once, _elapsed_ms, _provider_requires_stream
+    from agent.auxiliary_client import (
+        _build_call_kwargs, _create_with_progress_once, _elapsed_ms, _provider_requires_stream,
+        _warm_identifier_from_model,
+    )
     from hermes_cli.fallback_config import resolve_entry_api_key
     from hermes_cli.timeouts import get_provider_request_timeout
     from agent.error_classifier import classify_api_error
@@ -211,8 +214,13 @@ def check_entry_live(entry: dict[str, Any], result: EntryCheck) -> EntryCheck:
         secrets += _secret_values(getattr(client, "api_key", None))
         base_url = str(getattr(client, "base_url", "") or "")
         timeout = get_provider_request_timeout(provider, model) or _LIVE_TIMEOUT_S
+        warm_identifier = (
+            _warm_identifier_from_model(entry.get("model"))
+            or _warm_identifier_from_model(result.model)
+        )
         kwargs = _build_call_kwargs(provider, model, list(_LIVE_PROMPT),
-                                    max_tokens=_LIVE_MAX_TOKENS, timeout=timeout, base_url=base_url)
+                                    max_tokens=_LIVE_MAX_TOKENS, timeout=timeout, base_url=base_url,
+                                    warm_identifier=warm_identifier)
         started = time.monotonic()  # provider latency, not SDK import / client construction
         raw = _create_with_progress_once(client, kwargs, None, provider=provider,
                                          force_stream=_provider_requires_stream(provider, base_url))
