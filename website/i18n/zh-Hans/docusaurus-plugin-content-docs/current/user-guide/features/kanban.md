@@ -597,6 +597,14 @@ hermes kanban gc [--event-retention-days N]            # 工作区 + 旧事件 +
 
 `--max-retries` 是调度器的每任务熔断器覆盖。`--max-retries 1` 在第一次不成功的尝试后阻塞任务，而 `--max-retries 3` 允许两次重试并在第三次失败时阻塞。省略它则使用 `config.yaml` 中的 `kanban.failure_limit`，然后是内置默认值。
 
+### 重生守卫（Respawn guard）
+
+当任务在上一次运行中遇到配额/认证/429 错误（`blocker_auth`）、在守卫窗口内成功完成过一次运行（`recent_success`）、或最近的任务评论链接到了一个 GitHub PR（`active_pr`）时，调度器会拒绝重新启动（re-spawn）这个就绪任务。两种冷却会在从不计入卡片失败的情况下暂缓卡片：配额墙重排队之后的 `rate_limit_cooldown`，以及宿主机拒绝放置 worker（没有 restart-safe 的 systemd scope —— 详见英文页 "Workers and systemd cgroups" 一节）之后的 `infrastructure_cooldown`；两者共享 `HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS` 窗口（默认 300 秒）。第三种暂缓覆盖那些从未到达其 profile owner 的 worker：当一张卡片上最近两次运行都以 `crashed` 结束、且 owner 从未接纳该尝试（该运行没有 `owner_admitted` 回执）时，下一次调度会等 `HERMES_KANBAN_ATTACH_BACKOFF_SECONDS`（默认 45 秒；`0` 关闭此机制）走完，而不是在下一个 tick 立即重新启动。分类依据是那个缺失的回执，绝不是错误文本，因此仅仅引用了 owner 拒绝消息的卡片缺陷不会拖慢自己的重试；单次死亡从不造成任何延迟，健康卡片的时间安排也完全不受影响。这可以防止在等待人工跟进期间，同一缺陷或任务上反复爆发 worker 风暴。参见[事件参考](#event-reference)中的 `respawn_guarded` 行。
+
+要了解一个就绪卡片为何没有启动 worker，运行 `hermes kanban dispatch --dry-run` —— 输出会为每张被暂缓的卡片列出 `Guarded (<reason>): <task id>`（使用 `--json` 时还包括 `respawn_guarded`、`rate_limited`、`skipped_locked`、`memory_pressure`）。gateway 和独立守护进程的 "dispatcher stuck" 警告同样会点名上一个 tick 拦回了什么，例如 `Last tick held back: active_pr=1`。
+
+`recent_success` 与 `active_pr` 只把守 **ready** 通道（lane）—— 它们是审查交接的输入，而不是针对交接的信号。`attach_backoff` 则两条通道都把守：一个 profile owner 永不回应的审查 worker，消耗掉的墙钟时间（约 300 秒）和 spawn 槽位与 ready 通道的 worker 完全相同。要让审查者、关闭者或其他恢复用 profile 接手一张 PR 已经打开的卡片，可以用 `hermes kanban request-review <id>` 把它移入审查通道（从 `ready` 和 `running` 都接受；审查通道的 spawn 不受这两个守卫中任何一个的约束），或者用 `hermes kanban assign <id> <profile>` 把 ready 卡片交给该 profile：在 PR 评论*之后*记录的交接 —— 操作者重新指派、审查者 request changes 的裁定、或 review reopen —— 会为卡片上现在点名的那个 profile 解除 `active_pr`，因为那个 PR 正是它必须处理的工作。只有换到*另一个* profile 才算数：重新指派给同一个 profile、取消指派、或调度器自身的 `kanban.default_assignee` 填充都不解除守卫，因此打开该 PR 的 assignee 在崩溃、回收或空操作重指派之后，仍然不会被重新启动去对着自己的 PR 干活；而在交接之后发布的更新的 PR 评论会再次开始守卫。成功之后一次刻意的重新排队（拖动 `done→ready`、`unblock`、重新晋升）同样会解除 `recent_success`，所以手动重跑永远不会被静默扣留整个窗口期。
+
 ## `/kanban` 斜杠命令 {#kanban-slash-command}
 
 每个 `hermes kanban <action>` 动词也可以作为 `/kanban <action>` 访问 —— 从交互式 `hermes chat` 会话内部**以及**从任何 gateway 平台（Telegram、Discord、Slack、WhatsApp、Signal、Matrix、Mattermost、电子邮件、SMS）。两个界面都调用完全相同的 `hermes_cli.kanban.run_slash()` 入口点，该入口点复用 `hermes kanban` argparse 树，因此参数界面、标志和输出格式在 CLI、`/kanban` 和 `hermes kanban` 之间完全相同。你不必离开聊天来驱动看板。
@@ -816,7 +824,7 @@ hermes kanban runs t_abcd
 
 `tasks` 上的两个可空列为 v2 工作流路由保留：`workflow_template_id`（此任务属于哪个模板）和 `current_step_key`（该模板中哪个步骤处于活动状态）。v1 内核忽略它们用于路由，但允许客户端写入它们，因此 v2 版本可以添加路由机制而无需另一次 schema 迁移。
 
-## 事件参考
+## 事件参考 {#event-reference}
 
 每次转换都向 `task_events` 追加一行。每行携带一个可选的 `run_id`，以便 UI 可以按尝试分组事件。类型分为三个集群，便于过滤（`hermes kanban watch --kinds completed,gave_up,timed_out`）：
 
@@ -851,7 +859,7 @@ hermes kanban runs t_abcd
 | `crashed` | `{pid, claimer}` | Worker PID 不再存活但 TTL 尚未过期。 |
 | `timed_out` | `{pid, elapsed_seconds, limit_seconds, sigkill}` | 超过 `max_runtime_seconds`；调度器发送 SIGTERM（5 秒宽限后发送 SIGKILL）并重新排队。 |
 | `stale` | `{elapsed_seconds, last_heartbeat_at, heartbeat_age_seconds, timeout_seconds, pid, terminated}` | 任务运行时间超过 `kanban.dispatch_stale_timeout_seconds`（默认 4 小时）**且**最近一小时内没有 `kanban_heartbeat`。调度器向本地 worker（如有）发送 SIGTERM，将任务重置为 `ready` 重新调度。**不**增加失败计数器（stale 是调度器端的缺席检测，不是 worker 故障）。运行长时间操作的 Worker 应至少每小时调用一次 `kanban_heartbeat` 以避免此情况。 |
-| `respawn_guarded` | `{reason}` | 调度器拒绝在本 tick 重新启动此就绪任务。原因：`blocker_auth`（上次失败是配额/认证/429 错误 —— 等待速率窗口重置）、`recent_success`（最近一小时内有完成的运行 —— 在重新运行前等待审查）、`active_pr`（最近的评论中出现 GitHub PR URL —— 先前的 worker 已经打开了 PR）。任务保持在 `ready`；下一个 tick 有另一次启动机会。如果底层条件持续存在，正常的 `consecutive_failures` 熔断器将在 `failure_limit` 次失败后通过 `gave_up` 自动阻塞。 |
+| `respawn_guarded` | `{reason}` | 调度器拒绝在本 tick 重新启动此就绪任务。原因：`infrastructure_cooldown`（宿主机拒绝了上一次 spawn —— 没有 restart-safe 的 systemd scope —— 且冷却期尚未走完；从不计入卡片失败）、`rate_limit_cooldown`（上一次运行撞上配额墙；同一个冷却窗口，从不计入）、`blocker_auth`（上次失败是配额/认证/429 错误 —— 等待速率窗口重置）、`recent_success`（最近一小时内有完成的运行 —— 在重新运行前等待审查）、`active_pr`（最近的评论中出现 GitHub PR URL —— 先前的 worker 已经打开了 PR）、`attach_backoff`（此卡片最近两次运行都以 `crashed` 结束，且其 profile owner 从未接纳这些尝试 —— 该运行没有 `owner_admitted` 回执 —— 且距较新的一次死亡 `HERMES_KANBAN_ATTACH_BACKOFF_SECONDS`（默认 45 秒）尚未走完；宿主机无法把 worker attach 上去，因此重试被拉开间隔，而不是在下一个 tick 立即重新启动。从不计入卡片失败，且单次这样的死亡永远不会扣留卡片）。任务保持在 `ready`；下一个 tick 有另一次启动机会。如果底层条件持续存在，正常的 `consecutive_failures` 熔断器将在 `failure_limit` 次失败后通过 `gave_up` 自动阻塞。 |
 | `spawn_failed` | `{error, failures}` | 一次启动尝试失败（PATH 缺失、工作区无法挂载等）。计数器递增；任务返回 `ready` 重试。 |
 | `protocol_violation` | `{pid, claimer, exit_code}` | Worker 在任务仍处于 `running` 状态时成功退出，通常是因为它回答了问题而没有调用 `kanban_complete` 或 `kanban_block`。调度器还会立即发出 `gave_up` 并自动阻塞，而不是重试。 |
 | `gave_up` | `{failures, effective_limit, limit_source, error}` | N 次连续不成功尝试后熔断器触发。任务以最后一个错误自动阻塞。有效限制解析为任务 `max_retries`，然后是调度器 `failure_limit` / `kanban.failure_limit`，然后是内置默认值。 |
