@@ -53,6 +53,17 @@ def installs_root() -> Path:
     return dependency_home_root() / "installs"
 
 
+def shared_generation_root() -> Path:
+    """The pool of content-keyed generations shared by checkouts of one repository.
+
+    Not an install-state directory: it holds no ``inputs/.project-root`` record, so the
+    orphan-state sweep leaves it alone. Never relocate the pool: a published generation
+    embeds its absolute path (interpreter shebangs, uv's editable finder), so the pool
+    directory's name is part of those paths' contract.
+    """
+    return installs_root() / "generations"
+
+
 def named_install_state_dir() -> Path | None:
     """The state folder a launcher named for this process (``HERMES_INSTALL_STATE_DIR``), else ``None``.
 
@@ -381,8 +392,10 @@ def _recorded_venv(project_root: Path) -> Path | None:
     if not isinstance(value, str):
         raise RuntimeError("invalid dependency environment path")
     environment = Path(value).resolve()
-    generations = install_state_dir(project_root) / "environments"
-    if not environment.is_relative_to(generations.resolve()) or not (environment / "pyvenv.cfg").is_file():
+    allowed = {(install_state_dir(project_root) / "environments").resolve(),
+               shared_generation_root().resolve()}  # reading a shared pool is never gated by the flag
+    if not any(environment.is_relative_to(root) for root in allowed) \
+            or not (environment / "pyvenv.cfg").is_file():
         raise RuntimeError(f"dependency environment is missing or outside this install: {environment}")
     return environment
 

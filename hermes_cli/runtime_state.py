@@ -158,6 +158,10 @@ def lease_dirs(generation: Path) -> list[Path]:
         return [parent.parent / "leases" / "environments" / generation.name, old]
     if parent.name == "generations" and parent.parent.name == "pm-runtime":
         return [parent.parent.parent / "leases" / "pm-runtime" / generation.name, old]
+    if parent.name == "generations" and parent.parent.name == "installs":
+        # The shared pool: content-keyed generations at installs/generations/<fingerprint>,
+        # leased beside the pool exactly like a checkout's own generations are.
+        return [parent.parent / "leases" / "generations" / generation.name, old]
     return [old]
 
 
