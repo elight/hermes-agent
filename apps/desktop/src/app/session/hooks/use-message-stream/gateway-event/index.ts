@@ -25,6 +25,7 @@ import { handleLifecycleEvent } from './lifecycle'
 import { handleMessageStreamEvent } from './message-stream'
 import { handleOnboardingEvent } from './onboarding'
 import { handlePluginCardEvent } from './plugin-card'
+import { handleSessionChangedEvent } from './session-changed'
 import { handleControlEvent } from './session-control'
 import { handleSessionInfoEvent, handleSessionUpdatedEvent } from './session-info'
 import { handleStatusEvent } from './status'
@@ -86,6 +87,7 @@ const PROVIDER_WAIT_SUPERSEDING_EVENT_TYPES = new Set([
 // whether it did, so dispatch stops at the first taker.
 const HANDLERS: GatewayEventHandler[] = [
   handleLifecycleEvent,
+  handleSessionChangedEvent,
   handleFreeTierEvent,
   handleOnboardingEvent,
   handleSessionInfoEvent,
