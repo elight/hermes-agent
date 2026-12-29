@@ -29,6 +29,20 @@ from scripts.code_health.config import ENFORCEMENT
 REPO = Path(__file__).resolve().parents[2]
 
 
+def _load_check_module():
+    """Load the extensionless runner for behavioural tests of its subprocess boundary."""
+    loader = importlib.machinery.SourceFileLoader("_scripts_check_timeout_test", str(REPO / "scripts/check"))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[loader.name] = mod
+    try:
+        loader.exec_module(mod)
+    finally:
+        sys.modules.pop(loader.name, None)
+    return mod
+
+
 def _load_guard_scripts() -> tuple[str, ...]:
     loader = importlib.machinery.SourceFileLoader("_scripts_check_mod", str(REPO / "scripts/check"))
     spec = importlib.util.spec_from_loader(loader.name, loader)
@@ -500,6 +514,93 @@ def test_divergence_drift_leg_tracks_markers_and_ledger(tmp_path):
     assert "1 file(s) are tracked under it again" in zombie.stdout, zombie.stdout
 
 
+def test_sequential_guard_runner_honours_explicit_timeout(tmp_path, monkeypatch):
+    import threading
+
+    from scripts.code_health import guard_runner
+
+    release = threading.Event()
+
+    def _hanging_guard(_root, _index):
+        release.wait(10.0)
+        return 0, "done"
+
+    monkeypatch.setattr(guard_runner, "_can_fork_parallel", lambda _count: False)
+    monkeypatch.setitem(guard_runner.IN_PROCESS_GUARDS, "_test_explicit_timeout", _hanging_guard)
+    try:
+        try:
+            results = guard_runner.run_guards(["_test_explicit_timeout"], tmp_path, timeout_s=0.2)
+        except TypeError:
+            results = {}
+        result = results.get("_test_explicit_timeout", (0, ""))
+        assert result[0] == 1
+        assert "timed out after 0.2s" in result[1]
+    finally:
+        release.set()
+
+
+def test_forked_guard_runner_reports_timeout(tmp_path, monkeypatch):
+    import multiprocessing
+    import threading
+
+    from scripts.code_health import guard_runner
+
+    release = threading.Event()
+
+    def _hanging_guard(_root, _index):
+        release.wait(10.0)
+        return 0, "done"
+
+    monkeypatch.setattr(guard_runner, "_can_fork_parallel", lambda _count: True)
+    monkeypatch.setattr(guard_runner, "_available_cpus", lambda: 1)
+    monkeypatch.setitem(guard_runner.IN_PROCESS_GUARDS, "_test_fork_timeout", _hanging_guard)
+    try:
+        try:
+            results = guard_runner.run_guards(["_test_fork_timeout"], tmp_path, timeout_s=0.2)
+        except multiprocessing.TimeoutError:
+            results = {}
+        result = results.get("_test_fork_timeout", (0, ""))
+        assert result[0] == 1
+        assert "timed out after 0.2s" in result[1]
+    finally:
+        release.set()
+
+
+def test_fork_pool_bounds_workers_for_memory_limited_hosts(tmp_path, monkeypatch):
+    from scripts.code_health import guard_runner
+
+    seen = {}
+    names = [f"_test_{i}" for i in range(12)]
+
+    class _Result:
+        def get(self, **_kwargs):
+            return [(name, (0, "")) for name in names]
+
+    class _Pool:
+        def __init__(self, processes):
+            seen["processes"] = processes
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def map_async(self, _func, _ordered, **_kwargs):
+            return _Result()
+
+    class _Context:
+        def Pool(self, processes):
+            return _Pool(processes)
+
+    monkeypatch.setattr(guard_runner, "_can_fork_parallel", lambda _count: True)
+    monkeypatch.setattr(guard_runner, "_available_cpus", lambda: 28)
+    monkeypatch.setattr(guard_runner.multiprocessing, "get_context", lambda _kind: _Context())
+    results = guard_runner.run_guards(names, tmp_path, timeout_s=1)
+    assert seen["processes"] == 2
+    assert set(results) == set(names)
+
+
 # --- F21: profile regex rules see executable code, not prose -----------------------------------
 
 
@@ -554,6 +655,109 @@ def test_tooling_failure_exits_2_without_a_traceback(tmp_path, monkeypatch, caps
     assert cli.main(["--base", base, "--head", "HEAD"]) == 2
     err = capsys.readouterr().err
     assert err.startswith("code health:") and "npm" in err
+
+
+# --- subprocess wall-clock budget --------------------------------------------------------
+
+
+def test_external_runner_uses_the_raised_default_budget(monkeypatch):
+    mod = _load_check_module()
+    seen = {}
+
+    def fake_run(*args, **kwargs):
+        seen.update(kwargs)
+        return subprocess.CompletedProcess(args[0], 0, "", "")
+
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    mod._run(mod._Job([sys.executable, "-c", "pass"]))
+    assert seen["timeout"] == 3600.0
+
+
+def test_timeout_flag_is_forwarded_to_the_job_runner(monkeypatch):
+    mod = _load_check_module()
+    seen = {}
+
+    def fake_run_all(args):
+        seen["timeout"] = args.timeout_seconds
+        return {}
+
+    monkeypatch.setattr(mod, "_run_all", fake_run_all)
+    try:
+        rc = mod.main(["--only", "shebangs", "--timeout-seconds", "12.5"])
+    except SystemExit as exc:
+        rc = exc.code
+    assert rc == 0
+    assert seen["timeout"] == 12.5
+
+
+def test_timeout_flag_reaches_external_and_guard_lanes(monkeypatch):
+    mod = _load_check_module()
+    jobs = {
+        "footguns": mod._Job(["guard"], in_process="footguns"),
+        "health": mod._Job(["health"]),
+    }
+    seen = {}
+
+    def fake_jobs(*_args, **kwargs):
+        budget = kwargs.get("timeout_s", mod.DEFAULT_TIMEOUT_S)
+        for job in jobs.values():
+            job.timeout_s = budget
+        return jobs
+
+    def fake_run(job):
+        seen["external"] = job.timeout_s
+        return 0, ""
+
+    def fake_run_guards(names, _root, on_started=None, timeout_s=None):
+        seen["guard"] = timeout_s
+        if on_started is not None:
+            on_started()
+        return {name: (0, "") for name in names}
+
+    monkeypatch.setattr(mod, "_jobs", fake_jobs)
+    monkeypatch.setattr(mod, "_run", fake_run)
+    monkeypatch.setattr(mod, "run_guards", fake_run_guards)
+    args = mod.argparse.Namespace(
+        staged=False, commit=None, only=list(jobs), base=None, timeout_seconds=12.5,
+    )
+    mod._run_all(args)
+    assert seen == {"external": 12.5, "guard": 12.5}
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "nan", "inf"])
+def test_timeout_flag_rejects_non_positive_or_non_finite_budgets(monkeypatch, value):
+    mod = _load_check_module()
+    called = False
+
+    def fake_run_all(_args):
+        nonlocal called
+        called = True
+        return {}
+
+    monkeypatch.setattr(mod, "_run_all", fake_run_all)
+    try:
+        rc = mod.main(["--only", "shebangs", "--timeout-seconds", value])
+    except SystemExit as exc:
+        rc = exc.code
+    assert rc == 2
+    assert not called
+
+
+def test_external_runner_reports_timeout_as_a_lane_failure(monkeypatch):
+    mod = _load_check_module()
+
+    def fake_run(*args, **kwargs):
+        raise subprocess.TimeoutExpired(args[0], kwargs["timeout"])
+
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    try:
+        result = mod._run(mod._Job(["health"], timeout_s=0.25))
+    except subprocess.TimeoutExpired:
+        result = None
+    assert result is not None
+    code, output = result
+    assert code == 124
+    assert "timed out after 0.25s" in output
 
 
 # --- single-process concurrent guard runner ---------------------------------------------------
