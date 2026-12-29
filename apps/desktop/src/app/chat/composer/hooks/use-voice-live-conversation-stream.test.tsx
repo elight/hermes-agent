@@ -132,6 +132,7 @@ async function play(frames: Frame[]) {
 
 const D = (text: string): Frame => ['message.delta', { text }]
 const I = (text: string): Frame => ['message.interim', { text, already_streamed: true }]
+const R = (text: string): Frame => ['reasoning.delta', { text }]
 const TS: Frame = ['tool.start', { tool_id: 'c1', name: 'read_file', args: {} }]
 const TC: Frame = ['tool.complete', { tool_id: 'c1', name: 'read_file', args: {}, result: 'ok' }]
 const C = (text: string): Frame => ['message.complete', { text }]
@@ -140,6 +141,7 @@ const N1 = 'I will check the task list.'
 const N2 = 'Let me check the files. I will read two of them.'
 const A = 'You have seven tasks. Two are urgent. The rest can wait. Start with billing.'
 const SHORT = 'All seven are open.'
+const SPLIT = 'You have seven open tasks.'
 const noteOrAnswer = (note: string, answer: string) => [answer, `${note} ${answer}`]
 
 const cases: Record<string, { frames: Frame[]; wants: string[] }> = {
@@ -156,6 +158,19 @@ const cases: Record<string, { frames: Frame[]; wants: string[] }> = {
   'two-sentence note sealed, then answer': {
     frames: [S, D(N2), I(N2), TS, TC, D(A), C(A)],
     wants: noteOrAnswer(N2, A)
+  },
+  'sealed note then answer without tool': { frames: [S, D(N1), I(N1), D(A), C(A)], wants: [A] },
+  'reasoning between answer fragments': {
+    frames: [S, D('You have seven'), R('thinking'), D(' open tasks.'), C(SPLIT)],
+    wants: [SPLIT]
+  },
+  'interim answer fragments without tool': {
+    frames: [S, D('You have seven'), I('You have seven'), D(' open tasks.'), C(SPLIT)],
+    wants: [SPLIT]
+  },
+  'interim long answer fragments without tool': {
+    frames: [S, D(A.slice(0, 50)), I(A.slice(0, 50)), D(A.slice(50)), C(A)],
+    wants: [A]
   },
   'interim frames off, one-sentence note, answer': { frames: [S, D(N1), TS, TC, D(A), C(A)], wants: [A] },
   'interim frames off, one-sentence note, short answer': {

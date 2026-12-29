@@ -346,9 +346,9 @@ export interface UnspokenTurnSpeech {
 
 interface LiveSpeechTurn {
   assistantMessages: ChatMessage[]
-  /** Text after each tool-call boundary; the last group is the final answer. */
+  /** Text after each tool-call or sealed-note boundary; the last group is the final answer. */
   groups: string[]
-  toolCount: number
+  boundaryCount: number
 }
 
 const SEALED_BOUNDARY_RE = /[.!?…。！？؟]["'”’)\]]*(?=\s|$)|\n{2,}(?=\S)/g
@@ -386,23 +386,65 @@ function speechPartsText(parts: ChatMessagePart[]): string {
   }, '')
 }
 
-function appendLiveSpeechRun(groups: string[], toolCount: number, parts: ChatMessagePart[]): void {
+function appendLiveSpeechRun(groups: string[], boundaryCount: number, parts: ChatMessagePart[]): void {
   const text = speechPartsText(parts).trim()
 
   if (!text) {
     return
   }
 
-  const previous = groups[toolCount] ?? ''
-  groups[toolCount] = previous ? `${previous}\n\n${text}` : text
+  const previous = groups[boundaryCount] ?? ''
+
+  // A run join is not a sentence boundary. Blank lines are normalized to
+  // punctuation for speech, which would split a sentence around reasoning.
+  if (previous && text.startsWith(previous)) {
+    // The authoritative final frame can replace a provisional suffix with the
+    // full answer. Replace only on that prefix relationship; otherwise append.
+    groups[boundaryCount] = text
+
+    return
+  }
+
+  groups[boundaryCount] = previous ? `${previous} ${text}` : text
+}
+
+function isInterimNoteBoundary(message: ChatMessage, nextMessage: ChatMessage | undefined): boolean {
+  if (!message.interim || message.parts.some(part => part.type === 'tool-call')) {
+    return false
+  }
+
+  const currentText = chatMessageText(message).trim()
+
+  if (SPEECH_SENTENCE_END_RE.test(currentText)) {
+    return true
+  }
+
+  const nextText = nextMessage ? chatMessageText(nextMessage) : ''
+
+  // With no next bubble yet, keep the boundary. A later lowercase or
+  // whitespace continuation can rejoin it without shrinking spoken text.
+  if (!nextText) {
+    return true
+  }
+
+  // The authoritative final frame can replace a provisional suffix with the
+  // full answer. A next text that starts with this interim text is the same
+  // response, even when the replacement starts with an uppercase letter.
+  if (nextText.trimStart().startsWith(currentText)) {
+    return false
+  }
+
+  // An unpunctuated interim followed by a lowercase or whitespace continuation
+  // is an answer fragment. A new uppercase sentence is a separate answer.
+  return !/^\s/.test(nextText) && !/^[\p{Ll}]/u.test(nextText)
 }
 
 function liveSpeechTurn(messages: ChatMessage[]): LiveSpeechTurn {
   const assistantMessages = messages.filter(message => message.role === 'assistant' && !message.hidden)
   const groups = ['']
-  let toolCount = 0
+  let boundaryCount = 0
 
-  for (const message of assistantMessages) {
+  for (const [index, message] of assistantMessages.entries()) {
     let run: ChatMessagePart[] = []
 
     for (const part of message.parts) {
@@ -412,28 +454,33 @@ function liveSpeechTurn(messages: ChatMessage[]): LiveSpeechTurn {
         continue
       }
 
-      appendLiveSpeechRun(groups, toolCount, run)
+      appendLiveSpeechRun(groups, boundaryCount, run)
       run = []
 
       if (part.type === 'tool-call') {
-        toolCount += 1
-        groups[toolCount] ??= ''
+        boundaryCount += 1
+        groups[boundaryCount] ??= ''
       }
     }
 
-    appendLiveSpeechRun(groups, toolCount, run)
+    appendLiveSpeechRun(groups, boundaryCount, run)
+
+    if (isInterimNoteBoundary(message, assistantMessages[index + 1])) {
+      boundaryCount += 1
+      groups[boundaryCount] ??= ''
+    }
   }
 
-  return { assistantMessages, groups, toolCount }
+  return { assistantMessages, groups, boundaryCount }
 }
 
 function joinLiveSpeechGroups(groups: string[]): string {
-  return groups.filter(Boolean).join('\n\n')
+  return groups.filter(Boolean).join(' ')
 }
 
-function selectLiveAnswerText({ groups, toolCount }: LiveSpeechTurn, turnRunning: boolean): string {
-  const finalGroup = groups[toolCount] ?? ''
-  const earlierGroups = groups.slice(0, toolCount)
+function selectLiveAnswerText({ groups, boundaryCount }: LiveSpeechTurn, turnRunning: boolean): string {
+  const finalGroup = groups[boundaryCount] ?? ''
+  const earlierGroups = groups.slice(0, boundaryCount)
   const spokenEarlier = earlierGroups.filter(group => runningAnswerText(group).length > 0)
 
   if (turnRunning) {
