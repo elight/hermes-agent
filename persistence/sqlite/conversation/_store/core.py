@@ -16,6 +16,11 @@ logger = logging.getLogger("hermes_state")
 _MAX_SAFE_MESSAGES = 20_000  # resume/export guard default
 
 
+# The JSON texts the lifted marker keys can appear as inside a stored ``model_config``
+# cell; see the decode gate in :func:`_session_row_dict` (t_80ca7a94).
+_MARKER_KEY_TEXTS = ('"_branched_from"', '"_reset_from"')
+
+
 class SessionResumeTooLargeError(ValueError):
     def __init__(
         self, message_count: int, limit: int = _MAX_SAFE_MESSAGES, scope: str = "across its lineage",
@@ -140,10 +145,16 @@ def _session_row_dict(row: sqlite3.Row) -> dict[str, Any]:
         raw = data.get("model_config")
         cfg = None
         if isinstance(raw, str) and raw:
-            try:
-                cfg = json.loads(raw)
-            except (TypeError, ValueError):
-                cfg = None
+            # Decoding is only needed when the cell could hold a marker key at all:
+            # JSON spells a key either in literal text or via an escape sequence
+            # (json.loads accepts \uXXXX and, beyond the spec, \U…), so a payload
+            # with neither cannot decode _reset_from/_branched_from — parsing it
+            # would only spend the listing's decode budget (t_80ca7a94).
+            if any(text in raw for text in _MARKER_KEY_TEXTS) or "\\u" in raw or "\\U" in raw:
+                try:
+                    cfg = json.loads(raw)
+                except (TypeError, ValueError):
+                    cfg = None
         elif isinstance(raw, dict):
             cfg = raw
         if isinstance(cfg, dict):

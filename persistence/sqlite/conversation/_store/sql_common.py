@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from typing import Optional
+
 from persistence.conversation.messages import QUEUED_PROMPT_METADATA_KEY
 from persistence.sqlite._schema_ddl import _BRANCH_CHILD_SQL, _RESET_CHILD_SQL, _sql_json_extract, _sql_literal
 from persistence.sqlite.conversation._store.rules import (
@@ -29,7 +31,14 @@ def escape_like(text: str) -> str:
     return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
-_PREVIEW_CONTENT_SQL = "REPLACE(REPLACE(m.content, X'0A', ' '), X'0D', ' ')"
+def _sql_fold_newlines(expression: str) -> str:
+    """*expression* with LF and CR folded to spaces. Both replacements preserve length, so a
+    bounded slice commutes with the fold: fold-then-slice is byte-identical to
+    slice-then-fold — the basis for capping preview materialization (t_80ca7a94)."""
+    return f"REPLACE(REPLACE({expression}, X'0A', ' '), X'0D', ' ')"
+
+
+_PREVIEW_CONTENT_SQL = _sql_fold_newlines("m.content")
 
 
 # User-invoked and gateway auto-load scaffolds both get the head+tail excerpt window:
@@ -41,6 +50,7 @@ _PREVIEW_SCAFFOLDED_SQL = (
 
 
 _SQL_WHITESPACE = "CHAR(9) || CHAR(10) || CHAR(13) || CHAR(32)"
+_SQL_WS_CHARS = "(CHAR(9), CHAR(10), CHAR(13), CHAR(32))"
 
 
 def _sql_ltrim_whitespace(expression: str) -> str:
@@ -51,9 +61,31 @@ def _sql_trim_whitespace(expression: str) -> str:
     return f"TRIM({expression}, {_SQL_WHITESPACE})"
 
 
-def _sql_starts_with(expression: str, prefixes: tuple[str, ...]) -> str:
+def _sql_not_leading_whitespace(expression: str) -> str:
+    """One-character probe: whether *expression* starts with a non-whitespace character
+    (empty strings probe true, and every comparison against an empty slice answers false on
+    both sides of a guard, so the guard is safe for them too). LTRIM/TRIM materialize a full
+    copy of their input even when there is nothing to trim — the probe is what lets the
+    preview projection skip that copy (t_80ca7a94)."""
+    return f"SUBSTR({expression}, 1, 1) NOT IN {_SQL_WS_CHARS}"
+
+
+def _sql_starts_with(expression: str, prefixes: tuple[str, ...],
+                    *, fast_expression: Optional[str] = None) -> str:
+    """Whether *expression*, leading whitespace trimmed, starts with one of *prefixes*.
+
+    When the payload does not START with whitespace, LTRIM hands its input back byte for
+    byte, so the raw head compares against the same literals and the trim copy is skipped;
+    whitespace-leading payloads take the original trim path. ``fast_expression`` names a
+    bounded equivalent of *expression* (e.g. a prefix-windowed SUBSTR) for the guard path;
+    every input evaluates to the same boolean either way (t_80ca7a94)."""
+    head = fast_expression or expression
+    fast = "(" + " OR ".join(
+        f"SUBSTR({head}, 1, {len(p)}) = {_sql_literal(p)}" for p in prefixes) + ")"
     trimmed = _sql_ltrim_whitespace(expression)
-    return "(" + " OR ".join(f"SUBSTR({trimmed}, 1, {len(p)}) = {_sql_literal(p)}" for p in prefixes) + ")"
+    slow = "(" + " OR ".join(
+        f"SUBSTR({trimmed}, 1, {len(p)}) = {_sql_literal(p)}" for p in prefixes) + ")"
+    return f"(CASE WHEN {_sql_not_leading_whitespace(head)} THEN {fast} ELSE {slow} END)"
 
 
 def _sql_after_marker(marker: str) -> str:
@@ -74,9 +106,19 @@ _PREVIEW_STANDALONE_SUMMARY_SQL = _sql_starts_with("m.content", _PREVIEW_SUMMARY
 
 _PREVIEW_MERGED_AFTER_SQL = _sql_after_marker(_MERGED_SUMMARY_DELIMITER)
 
+# The merged check only ever reads the prefix window after the delimiter; the guarded
+# comparison uses that bounded slice, the trim fallback keeps the unbounded one (t_80ca7a94).
+_PREVIEW_MERGED_AFTER_HEAD_SQL = (
+    f"SUBSTR(m.content, INSTR(m.content, {_sql_literal(_MERGED_SUMMARY_DELIMITER)})"
+    f" + {len(_MERGED_SUMMARY_DELIMITER)},"
+    f" {max(len(prefix) for prefix in _PREVIEW_SUMMARY_PREFIXES)})")
+
+_MERGED_PREFIX_MATCH_SQL = _sql_starts_with(
+    _PREVIEW_MERGED_AFTER_SQL, _PREVIEW_SUMMARY_PREFIXES,
+    fast_expression=_PREVIEW_MERGED_AFTER_HEAD_SQL)
 
 _PREVIEW_MERGED_SUMMARY_SQL = (f"(INSTR(m.content, {_sql_literal(_MERGED_SUMMARY_DELIMITER)}) > 0"
-    f" AND {_sql_starts_with(_PREVIEW_MERGED_AFTER_SQL, _PREVIEW_SUMMARY_PREFIXES)})")
+    f" AND {_MERGED_PREFIX_MATCH_SQL})")
 
 
 _PREVIEW_MERGED_PRIOR_SQL = _sql_trim_whitespace(
@@ -95,25 +137,53 @@ _PREVIEW_MERGED_PRIOR_UNWRAPPED_SQL = (f"CASE WHEN SUBSTR({_PREVIEW_MERGED_PRIOR
 _PREVIEW_FORCE_USER_REMAINDER_SQL = _sql_after_marker(_SUMMARY_END_MARKER)
 
 
+# The force-user remainder is non-blank as soon as the character right after the end marker
+# is non-whitespace; the one-character probe answers that without TRIM's full-copy materialize
+# of the whole remainder (t_80ca7a94). An empty remainder probes to '' and takes the original
+# LENGTH path; every input answers the same boolean either way.
+_PREVIEW_FORCE_USER_REMAINDER_NONBLANK_SQL = (
+    f"CASE"
+    f" WHEN SUBSTR(m.content, INSTR(m.content, {_sql_literal(_SUMMARY_END_MARKER)})"
+    f" + {len(_SUMMARY_END_MARKER)}, 1) <> ''"
+    f" AND SUBSTR(m.content, INSTR(m.content, {_sql_literal(_SUMMARY_END_MARKER)})"
+    f" + {len(_SUMMARY_END_MARKER)}, 1) NOT IN {_SQL_WS_CHARS}"
+    f" THEN 1 ELSE LENGTH({_sql_trim_whitespace(_PREVIEW_FORCE_USER_REMAINDER_SQL)}) > 0 END")
+
+
 # Pure compaction rows are ineligible; force-user-leading and merged carriers only when authentic content survives.
 # A display_kind="hidden" row is model-facing scaffolding the gateway never paints; the preview must not paint it either.
 _PREVIEW_ELIGIBLE_SQL = (f"(COALESCE(m.display_kind, '') <> 'hidden'"
     f" AND ((NOT {_PREVIEW_STANDALONE_SUMMARY_SQL} AND NOT {_PREVIEW_MERGED_SUMMARY_SQL})"
     f" OR ({_PREVIEW_STANDALONE_SUMMARY_SQL} AND INSTR(m.content, {_sql_literal(_SUMMARY_END_MARKER)}) > 0"
-    f" AND LENGTH({_sql_trim_whitespace(_PREVIEW_FORCE_USER_REMAINDER_SQL)}) > 0)"
+    f" AND {_PREVIEW_FORCE_USER_REMAINDER_NONBLANK_SQL})"
     f" OR ({_PREVIEW_MERGED_SUMMARY_SQL}"
     f" AND LENGTH({_sql_trim_whitespace(_PREVIEW_MERGED_PRIOR_UNWRAPPED_SQL)}) > 0)))")
 
 
+# Head window: the first non-whitespace-led _PREVIEW_HEAD_CHARS characters, newlines folded.
+# A payload that does not start with whitespace never needs the LTRIM copy, and both folds
+# preserve length, so the guarded branch folds a 63-character slice instead of the whole
+# message; whitespace-leading payloads keep the original full pipeline. Byte-identical for
+# every input (t_80ca7a94 row-projection budget).
+_PREVIEW_HEAD_SQL = (
+    f"CASE WHEN {_sql_not_leading_whitespace('m.content')}"
+    f" THEN SUBSTR({_sql_fold_newlines(f'SUBSTR(m.content, 1, {_PREVIEW_HEAD_CHARS})')},"
+    f" 1, {_PREVIEW_HEAD_CHARS})"
+    f" ELSE SUBSTR({_sql_ltrim_whitespace(_PREVIEW_CONTENT_SQL)}, 1, {_PREVIEW_HEAD_CHARS}) END")
+
+
 # ``_preview_raw`` SELECT for every listing query (scaffolded rows: head + tail around SKILL_EXCERPT_JOINT).
+# Every scaffold window slices before folding (length-preserving folds commute with slicing), so the
+# only full-content fold left anywhere in the hot projection is the whitespace-leading head fallback.
 _PREVIEW_RAW_SELECT = (
     f"CASE WHEN {_PREVIEW_STANDALONE_SUMMARY_SQL} THEN {_PREVIEW_FORCE_USER_REMAINDER_SQL}"
     f" WHEN {_PREVIEW_MERGED_SUMMARY_SQL} THEN {_PREVIEW_MERGED_PRIOR_UNWRAPPED_SQL}"
     f" WHEN {_PREVIEW_SCAFFOLDED_SQL} AND LENGTH(m.content) > {_PREVIEW_SCAFFOLD_WINDOW * 2}"
-    f" THEN SUBSTR({_PREVIEW_CONTENT_SQL}, 1, {_PREVIEW_SCAFFOLD_WINDOW}) || '{SKILL_EXCERPT_JOINT}'"
-    f" || SUBSTR({_PREVIEW_CONTENT_SQL}, -{_PREVIEW_SCAFFOLD_WINDOW})"
-    f" WHEN {_PREVIEW_SCAFFOLDED_SQL} THEN SUBSTR({_PREVIEW_CONTENT_SQL}, 1, {_PREVIEW_SCAFFOLD_WINDOW * 2})"
-    f" ELSE SUBSTR({_sql_ltrim_whitespace(_PREVIEW_CONTENT_SQL)}, 1, {_PREVIEW_HEAD_CHARS}) END")
+    f" THEN SUBSTR({_sql_fold_newlines(f'SUBSTR(m.content, 1, {_PREVIEW_SCAFFOLD_WINDOW})')}, 1, {_PREVIEW_SCAFFOLD_WINDOW})"
+    f" || '{SKILL_EXCERPT_JOINT}'"
+    f" || SUBSTR({_sql_fold_newlines(f'SUBSTR(m.content, -{_PREVIEW_SCAFFOLD_WINDOW})')}, 1, {_PREVIEW_SCAFFOLD_WINDOW})"
+    f" WHEN {_PREVIEW_SCAFFOLDED_SQL} THEN SUBSTR({_sql_fold_newlines(f'SUBSTR(m.content, 1, {_PREVIEW_SCAFFOLD_WINDOW * 2})')}, 1, {_PREVIEW_SCAFFOLD_WINDOW * 2})"
+    f" ELSE {_PREVIEW_HEAD_SQL} END")
 
 
 def _sql_preview_raw(session_id_expr: str = "s.id") -> str:

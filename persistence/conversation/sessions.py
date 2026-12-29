@@ -247,6 +247,23 @@ def is_corrupt_model_config(raw: Any) -> bool:
     return False
 
 
+def parse_model_config_and_corruption(raw: Any) -> tuple[dict[str, Any], bool]:
+    """``(parse_model_config(raw), is_corrupt_model_config(raw))`` from ONE decode.
+
+    Both answers are decided by the same ``json.loads`` of the same cell; listing rows
+    pay for a single decode instead of one per question (t_80ca7a94 row-conversion
+    budget). Equal to the two helpers composed, including that deeply nested JSON
+    propagates ``RecursionError`` out of the decode rather than being reported corrupt,
+    and that non-text ``raw`` is only dict-copied, never encoded or decoded."""
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+        except ValueError:  # a str decode can only otherwise succeed or hit this
+            return {}, True
+        return (dict(parsed), False) if isinstance(parsed, dict) else ({}, False)
+    return (dict(raw), False) if isinstance(raw, dict) else ({}, False)
+
+
 def session_yolo_enabled(model_config: Any) -> bool:
     """The persisted YOLO flag of a session's ``model_config``; ``False`` on any parse failure."""
     return bool(parse_model_config(model_config).get(YOLO_KEY))
