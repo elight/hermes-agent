@@ -111,7 +111,7 @@ def _validate_batch_ops(operations, default_name, tool_error):
         names.append(nm)
         if act == "create" and nm in names[:-1]:
             return fail(i, f": create for '{nm}' must precede that skill's other ops.")
-        if (preflight := _background_review_preflight(act, nm)) is not None:
+        if (preflight := _background_review_preflight(act, nm, category=op.get("category"))) is not None:
             return None, json.dumps(preflight, ensure_ascii=False)
     # Clobber guard: a DESTRUCTIVE op (create/write_file/remove_file/full rewrite) on
     # a file an earlier op touched would SILENTLY discard its work — reject it.
