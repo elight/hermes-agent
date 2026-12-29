@@ -9,9 +9,10 @@ import asyncio
 import logging
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import copy_context
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import AsyncIterator, Dict, List, Optional, Set, Tuple
 from tools.mcp_tool_common import _core, _parse_boolish, mcp_server_enabled
 from tools import mcp_tool_config as _config
 from tools import mcp_tool_errors as _errors
@@ -185,6 +186,23 @@ async def _connect_server(name: str, config: dict) -> _core.MCPServerTask:
     return server
 
 
+_LAZY_RECONNECT_WAKE_CAP_SEC = 60.0
+
+
+def _lazy_reconnect_wait_seconds(server: _core.MCPServerTask) -> float:
+    """Wake budget for a tool call that wakes a recycled stdio server: floor at the historical
+    15 s, raised to the server's own ``connect_timeout`` when larger — a cold npm pair boot
+    measured 10.6-11.8 s and karakeep configures 180 s, so a fixed 15 s would fail the first
+    call after a reap — capped at 60 s so a wedged child cannot hold a turn open forever.
+    Garbage values fall back to the floor."""
+    raw_timeout = (getattr(server, "_config", None) or {}).get("connect_timeout")
+    try:
+        configured = float(raw_timeout) if raw_timeout is not None else 0.0
+    except (TypeError, ValueError):
+        configured = 0.0
+    return min(max(_core._RECYCLED_RECONNECT_TIMEOUT, configured), _LAZY_RECONNECT_WAKE_CAP_SEC)
+
+
 def _request_lazy_reconnect(server_name: str, server: _core.MCPServerTask) -> bool:
     """Wake a recycled stdio server and wait briefly for a fresh session."""
     loop = _loop._running_loop() if server._is_recycled_stdio() else None
@@ -197,8 +215,10 @@ def _request_lazy_reconnect(server_name: str, server: _core.MCPServerTask) -> bo
 
     loop.call_soon_threadsafe(_wake)
 
+    budget = _lazy_reconnect_wait_seconds(server)
+
     async def _await_ready() -> bool:
-        deadline = time.monotonic() + _core._RECYCLED_RECONNECT_TIMEOUT
+        deadline = time.monotonic() + budget
         while time.monotonic() < deadline:
             if server.session is not None and server._ready.is_set():
                 return True
@@ -206,19 +226,80 @@ def _request_lazy_reconnect(server_name: str, server: _core.MCPServerTask) -> bo
         return False
 
     try:
-        return bool(_loop._run_on_mcp_loop(_await_ready, timeout=_core._RECYCLED_RECONNECT_TIMEOUT))
+        # Outer timeout exceeds the inner deadline so the graceful False always wins the race.
+        return bool(_loop._run_on_mcp_loop(_await_ready, timeout=budget + 5.0))
     except Exception as exc:
         logger.warning("MCP server '%s': lazy reconnect after stdio recycle failed: %s", server_name, exc)
         return False
 
 
 def _resolve_server_lazy(name: str, config: dict) -> bool:
-    """True when ``mcp_servers.<name>.lazy`` defers connect to first tool use (default off).
+    """True when ``mcp_servers.<name>.lazy`` defers connect to first tool use.
 
-    Gated per-server by ``mcp_servers.<name>.lazy`` in config (default OFF), following the same per-server
+    Gated per-server by ``mcp_servers.<name>.lazy`` in config, following the same per-server
     key pattern as ``idle_timeout_seconds``. Design from #56832 (Vansh5632).
+
+    With NO explicit key, stdio servers fall back to ``mcp.lazy_stdio_bootstrap`` (default ON,
+    t_6e9db496): boot discovery booted every npm pair serially (42 × 10.6-11.8 s) just to read
+    tool lists that the per-profile schema cache already has. This only DEFERS the connect —
+    ``_register_lazy_from_cache`` still boots eagerly when the cache entry is missing/stale, and
+    HTTP servers never take the default (they spawn no child, so they cost neither processes nor
+    boot seconds). An explicit key, either way, always wins.
     """
-    return _parse_boolish(config.get("lazy", False), default=False)
+    if "lazy" in config:
+        return _parse_boolish(config.get("lazy"), default=False)
+    if "url" in config or "command" not in config:
+        return False
+    try:
+        from hermes_cli.config import load_config
+        raw = (load_config().get("mcp") or {}).get("lazy_stdio_bootstrap", True)
+    except Exception:
+        logger.debug("MCP lazy-config read failed; defaulting stdio bootstrap to lazy", exc_info=True)
+        return True
+    return _parse_boolish(raw, default=True)
+
+
+def reap_stdio_after_discovery_enabled() -> bool:
+    """``mcp.reap_stdio_after_discovery`` (default ON, t_6e9db496): startup discovery must spawn
+    every configured stdio server to read its tool list (42 sequential npm boots of 10.6-11.8 s
+    in the incident gateway), and with no reaper those children sat resident for the life of the
+    process (13 leaked ``npm exec rea`` processes 2h16m post-boot). When ON, boot latches a
+    forced recycle on the connected stdio servers once discovery ends; tools stay registered and
+    the first real call reconnects lazily (reaper policy from t_37c21b98)."""
+    try:
+        from hermes_cli.config import load_config
+        raw = (load_config().get("mcp") or {}).get("reap_stdio_after_discovery", True)
+    except Exception:
+        logger.debug("MCP reap-config read failed; defaulting the boot reap ON", exc_info=True)
+        return True
+    return _parse_boolish(raw, default=True)
+
+
+async def reap_stdio_after_discovery() -> None:
+    """Latch the forced stdio recycle and wait (off-loop) for the discovery-era children to
+    die. Executor thread: ``recycle_stdio_servers`` blocks on session-drop; the event loop it
+    wakes is the MCP loop, not this one."""
+    if not reap_stdio_after_discovery_enabled():
+        return
+    loop = asyncio.get_running_loop()
+    reaped = await loop.run_in_executor(None, copy_context().run, _lifecycle.recycle_stdio_servers)
+    if reaped:
+        logger.info("MCP boot reap: recycled %d stdio server(s) after discovery", reaped)
+
+
+@asynccontextmanager
+async def unattended_discovery_scope() -> AsyncIterator[None]:
+    """Boot-discovery scope for unattended processes: interactive OAuth stays suppressed for the
+    whole pass, and on exit — single-profile early return, multiplex tail after EVERY profile
+    pass (cross-profile adoption has then deduped shared connections and a profile whose pass
+    failed cannot strand children the others did connect), or a raise mid-pass — the
+    discovery-era stdio children are recycled (t_6e9db496)."""
+    from tools.mcp_oauth import suppress_interactive_oauth
+    try:
+        with suppress_interactive_oauth():
+            yield
+    finally:
+        await reap_stdio_after_discovery()
 
 
 def _note_connect_failure(name: str, exc: BaseException) -> str:
@@ -410,10 +491,31 @@ def _select_new_servers(servers: dict[str, dict]) -> dict[str, dict]:
     return new_servers
 
 
+# t_6e9db496: restart_with_new_inputs must RE-CONNECT eagerly (its contract is
+# "returns only once reconnected"); a warm schema cache must not turn that pass
+# into a lazy registration. Restart is serialized under _RESTART_LOCK; a
+# concurrent ordinary discovery pass racing into eager mode is harmless (eager
+# is the pre-lazy behavior everywhere).
+_FORCE_EAGER_REGISTRATION = False
+
+
+@contextmanager
+def _forced_eager_registration():
+    global _FORCE_EAGER_REGISTRATION
+    previous = _FORCE_EAGER_REGISTRATION
+    _FORCE_EAGER_REGISTRATION = True
+    try:
+        yield
+    finally:
+        _FORCE_EAGER_REGISTRATION = previous
+
+
 def _register_lazy_from_cache(new_servers: dict[str, dict]) -> tuple[dict[str, dict], int, int]:
     """Register ``lazy: true`` servers from a valid schema-cache entry without connecting
     (missing/stale entry or failed registration -> eager). Returns (eager servers, lazy tool
     count, lazy server count)."""
+    if _FORCE_EAGER_REGISTRATION:
+        return dict(new_servers), 0, 0
     # A missing or stale cache entry falls back to the normal eager connect below (which write-through
     # refreshes the cache for next time). See #56832.
     eager_servers: dict[str, dict] = dict(new_servers)
@@ -807,7 +909,10 @@ def restart_mcp_servers_with_new_inputs(names: set[str]) -> list[str]:
             _registration._remove_server_scope(key, scope)
         for name in changed:
             _clear_connect_failure(name)
-        discover_mcp_tools()
+        # Reconnect eagerly: a warm schema cache must not make this pass lazy-register
+        # and return "restarted" with no live connection (t_6e9db496).
+        with _forced_eager_registration():
+            discover_mcp_tools()
         return changed
 
 
