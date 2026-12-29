@@ -1,7 +1,7 @@
 """Pure pm-first routing decisions for outgoing agent messages.
 
-The policy is data, not a second config system.  Callers load it from the shared
-Hermes root; this module only decides and formats.  No Matrix or cron imports are
+The policy is data, not a second config system. Callers load it from the shared
+Hermes root; this module only decides and formats. No Matrix or cron imports are
 needed here, which keeps the decision table cheap to test.
 """
 
@@ -13,7 +13,7 @@ import re
 from collections.abc import Mapping
 from copy import deepcopy
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 SEND = "send"
 REDIRECT = "redirect"
@@ -111,7 +111,6 @@ def _text_has_protected(text: str, protected: list[str]) -> bool:
             return True
         for protected_id in protected:
             local = re.escape(_localpart(protected_id))
-            # A full MXID, a bare @localpart, or a matrix.to pill all count.
             if re.search(rf"(?<![\w/])@{local}(?![\w-])", value, flags=re.IGNORECASE):
                 return True
             if re.search(rf"matrix\.to/#/@?{local}:", value, flags=re.IGNORECASE):
@@ -130,13 +129,16 @@ def _has_room_mention(body: str, formatted: str, mentions: Mapping) -> bool:
 def _is_two_person_with_protected(room, protected: list[str]) -> bool:
     members = _room_members(room)
     folded = {value.casefold() for value in protected}
-    has_protected = any(member.casefold() in folded for member in members)
+    direct_target = _room_id(room).casefold() in folded
+    has_protected = direct_target or any(member.casefold() in folded for member in members)
     explicit = _room_value(room, "with_protected", "protected_member", default=None)
     if explicit is not None:
-        has_protected = bool(explicit)
+        has_protected = has_protected or bool(explicit)
     if not has_protected:
         return False
     count = _room_value(room, "member_count", "joined_member_count", default=None)
+    if count is None and (direct_target or _room_value(room, "chat_type", default="") == "dm"):
+        count = 2
     if count is None:
         count = len(members) if members else None
     try:
@@ -167,11 +169,11 @@ def _evaluate(policy: Mapping, seat: str, origin, room, content) -> tuple[str, s
             and origin_chat and origin_chat == _room_id(room)):
         return SEND, "evan_turn_same_room"
 
-    cron = bool(_get(origin, "cron", False)) or kind == "cron"
+    job_id = _text(_origin_value(origin, "job_id", "cron_job_id"))
+    cron = bool(_get(origin, "cron", False)) or kind == "cron" or bool(job_id)
     requests_room = bool(_get(origin, "requests_room", False) or _get(room, "is_requests", False))
     if requests_room and not cron:
         return SEND, "requests_room"
-    job_id = _text(_origin_value(origin, "job_id", "cron_job_id"))
     if cron and job_id in (policy.get("allowed_jobs") or []):
         return SEND, "allowed_job"
 
@@ -191,7 +193,7 @@ def _evaluate(policy: Mapping, seat: str, origin, room, content) -> tuple[str, s
     if _is_two_person_with_protected(room, protected):
         return REDIRECT, "two_person_room"
     # Synapse 1.165 can infer a push from a bare localpart when the field is
-    # absent.  An explicit empty field is the safe form and does not trigger it.
+    # absent. An explicit empty field is the safe form and does not trigger it.
     if not has_mentions:
         for protected_id in protected:
             local = re.escape(_localpart(protected_id))
@@ -219,28 +221,27 @@ def _neutralize(text: str, protected: list[str]) -> str:
     result = text
     for protected_id in protected:
         local = _localpart(protected_id)
-        # Remove a whole pill/link when possible, then remove any remaining
-        # full or encoded MXID and @localpart token.
+        # Replace a whole matrix.to pill before replacing the identifiers in it.
         result = re.sub(
-            rf"\[[^\]]*\]\((?:https?://)?matrix\.to/#/[^)]*{re.escape(protected_id)}[^)]*\)",
+            rf"\[[^\]]*\]\([^)]*matrix\.to/#/[^)]*(?:{re.escape(protected_id)}|{re.escape(local)})[^)]*\)",
             "Evan", result, flags=re.IGNORECASE)
         result = re.sub(re.escape(protected_id), "Evan", result, flags=re.IGNORECASE)
-        result = re.sub(rf"(?<![\w/])@{re.escape(local)}(?![\w-])", "Evan", result, flags=re.IGNORECASE)
-        from urllib.parse import quote
+        result = re.sub(rf"(?<![\w/])@?{re.escape(local)}(?![\w-])", "Evan", result, flags=re.IGNORECASE)
         result = result.replace(quote(protected_id, safe=""), "Evan")
     return re.sub(r"(?<![\w/])@room(?![\w:.-])", "room", result, flags=re.IGNORECASE)
 
 
-def build_redirect_content(policy: Mapping, seat: str, origin, room, content) -> dict:
+def build_redirect_content(policy: Mapping, seat: str, origin, room, content, *, force_redact: bool = False) -> dict:
     """Build a new ALERTS payload; never reuse the original room or mentions."""
     body, formatted, _mentions, _has_mentions = _content_parts(content)
     source = _text(_origin_value(origin, "job_name", "job_id"))
     if not source:
         source = _room_id(room) or _text(_origin_value(origin, "chat_id")) or "unknown"
-    if seat in (policy.get("redact_body_seats") or []):
+    if force_redact or seat in (policy.get("redact_body_seats") or []):
         body_text = f"{seat} {source} needs attention"
     else:
-        body_text = _neutralize(body or formatted, _protected_ids(policy))
+        original = body or re.sub(r"<[^>]+>", "", formatted)
+        body_text = _neutralize(original, _protected_ids(policy))
     deputy = _text(policy.get("deputy"))
     text = f"{deputy}\n{body_text}\nRedirected from {seat}, {source}"
     return {
@@ -302,7 +303,7 @@ def _log_policy_error(key: str, signature: tuple, error: Exception) -> None:
     if marker in _POLICY_ERROR_CACHE:
         return
     _POLICY_ERROR_CACHE.add(marker)
-    logger.error("Could not read alert routing policy %s: %s", key, error)
+    logger.error("Could not read alert routing policy %s: %s", key, error, exc_info=True)
 
 
 def load_policy(path=None) -> dict:
@@ -323,7 +324,7 @@ def load_policy(path=None) -> dict:
     if cached and cached[0] == signature:
         return deepcopy(cached[1])
     try:
-        raw = json.loads(target.read_text(encoding="utf-8"))
+        raw = json.loads(target.read_text(encoding="utf-8-sig"))
         policy = _validate_policy(raw)
     except (OSError, ValueError, TypeError) as error:
         _log_policy_error(key, signature, error)

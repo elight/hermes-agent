@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from typing import Any, List, Optional
 
 from gateway.inbound_reply_context import record_cron_delivery, recording_cron_delivery
+from cron.alert_routing import cron_alert_metadata, delivery_payload, route_cron_targets
 
 
 # Log-record parity with the origin module.
@@ -1322,6 +1323,8 @@ def _live_route_metadata(t: _TargetDelivery) -> tuple[Optional[str], dict, dict]
         if thread_id:
             media_metadata["thread_id"] = thread_id
 
+    route_metadata.update(cron_alert_metadata(job, t.platform_name))
+    media_metadata.update(cron_alert_metadata(job, t.platform_name))
     # Relay egress discriminators (scope_id / user_id) from the persisted origin: the adapter's caches are cold
     # after a restart. See cron/scheduler_delivery_origin.py.
     _origin.stamp_origin_discriminators(t, route_metadata, media_metadata)
@@ -1549,7 +1552,7 @@ def _deliver_via_live_adapter(
     """Deliver one target via the live gateway adapter; True once delivered. ``target_errors`` =
     this lane's soft failures (surfaced only if standalone also fails); ``delivery_errors`` =
     partial failures (media, thread fallback) that surface even on success."""
-    job = t.job
+    job, cleaned_text, media_files = delivery_payload(t, cleaned_text, media_files)
     route_thread_id, route_metadata, media_metadata = _live_route_metadata(t)
     delivered = False
     try:
@@ -1607,7 +1610,7 @@ def _deliver_standalone(
 ) -> Optional[bool]:
     """Standalone fallback for a target the live lane did not deliver; True once the text was sent,
     in full or in part (a split send that failed after a chunk landed)."""
-    job = t.job
+    job, content, media_files = delivery_payload(t, content, media_files)
     if t.is_relay:
         # Relay owns the destination and credential; a native retry could duplicate — fail closed.
         if not target_errors:
@@ -1920,7 +1923,7 @@ def _deliver_result(
     delivery_errors = list(skipped)
     reached = 0  # targets that received the text (bot chat / room / local count when error-free)
     suppressed_targets = 0  # local: `job` is snapshotted into durable deferred records mid-loop
-    for target in targets:
+    for target in route_cron_targets(job, targets, cleaned_delivery_content):
         # A failure notice for a platform that hides warning notifications is a suppressed
         # disposition, not a send; requested (non-failure) results are never gated.
         from gateway.warning_notifications import warning_notifications_enabled
@@ -1959,7 +1962,7 @@ def _deliver_result(
             continue
 
         t = _prepare_target_delivery(
-            job, target, adapters=adapters, loop=loop, config=config,
+            target.get("_alert_job", job), target, adapters=adapters, loop=loop, config=config,
             notify_delivery=notify_delivery,
             mirror_enabled=mirror_enabled, mirror_text=mirror_text, delivery_errors=delivery_errors)
         if t is None:

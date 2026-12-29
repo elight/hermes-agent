@@ -1377,7 +1377,7 @@ class MatrixAdapter(BasePlatformAdapter):
 
     async def send(
         self, chat_id: str, content: str, reply_to: Optional[str] = None,
-        metadata: Optional[dict[str, Any]] = None) -> SendResult:
+        metadata: Optional[dict[str, Any]] = None, max_message_length: Optional[int] = None) -> SendResult:
         if not content:
             return SendResult(success=True)
         if self._drops_non_conversational_send(content, metadata):
@@ -1398,7 +1398,7 @@ class MatrixAdapter(BasePlatformAdapter):
         metadata = route_metadata
         last_event_id = None
         for chunk in self.truncate_message(
-                formatted_content, self.max_message_length, len_fn=self.message_len_fn):
+                formatted_content, max_message_length or self.max_message_length, len_fn=self.message_len_fn):
             if route_metadata.get("alert_redirect"):
                 deputy = str(route_metadata.get("alert_deputy") or "")
                 if deputy and deputy not in chunk:
@@ -3522,7 +3522,8 @@ class MatrixAdapter(BasePlatformAdapter):
         return result
 
 
-async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_files=None, force_document=False):
+async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_files=None, force_document=False,
+                           routing_metadata=None):
     """standalone_sender_fn: out-of-process delivery via the Client-Server API (cron without gateway)."""
     extra = getattr(pconfig, "extra", {}) or {}
     try:
@@ -3550,8 +3551,31 @@ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_f
                     data = await resp.json()
                     return {"success": True, "platform": "matrix", "chat_id": chat_id,
                             "message_id": data.get("event_id")}
+            whole_payload = {
+                "msgtype": "m.text", "body": message, "m.mentions": _standalone_mentions(message),
+            }
+
+            async def post_redirect(target, redirected):
+                from plugins.platforms.matrix.alert_routing import _post_standalone
+
+                event_id = ""
+                for chunk in _standalone_payloads(redirected["body"]):
+                    chunk["m.mentions"] = redirected["m.mentions"]
+                    event_id = await _post_standalone(pconfig, target, chunk)
+                return event_id
+
+            routed = await route_standalone_payload(
+                pconfig, chat_id, whole_payload, post=post_redirect, metadata=routing_metadata,
+            )
+            if routed is not None:
+                event_id, error = routed
+                if error:
+                    return send_error(error)
+                return {"success": True, "platform": "matrix", "chat_id": chat_id, "message_id": event_id}
             for payload in _standalone_payloads(message):
-                routed = await route_standalone_payload(pconfig, chat_id, payload)
+                routed = await route_standalone_payload(
+                    pconfig, chat_id, payload, metadata={"alert_route_checked": True},
+                )
                 if routed is not None:
                     event_id, error = routed
                     if error:
@@ -3570,6 +3594,14 @@ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_f
         return send_error(f"Matrix send failed: {e}")
 
 
+def _standalone_mentions(message: str) -> dict[str, Any]:
+    mention_ids = list(dict.fromkeys(match.group(1) for match in _OUTBOUND_MENTION_RE.finditer(message)))
+    mentions: dict[str, Any] = {"user_ids": mention_ids} if mention_ids else {}
+    if re.search(r"(?<![\w/])@room(?![\w:.-])", message):
+        mentions["room"] = True
+    return mentions
+
+
 def _standalone_payloads(message: str) -> list[dict[str, Any]]:
     """One m.room.message content per chunk. The caller chunks on characters, and a chunk of
     non-Latin text can still exceed the homeserver's byte cap, so re-chunk on UTF-8 bytes."""
@@ -3578,10 +3610,7 @@ def _standalone_payloads(message: str) -> list[dict[str, Any]]:
         import markdown as _md
     payloads = []
     for chunk in BasePlatformAdapter.truncate_message(message, MATRIX_MAX_MESSAGE_LENGTH_CEILING, _utf8_len):
-        mention_ids = list(dict.fromkeys(match.group(1) for match in _OUTBOUND_MENTION_RE.finditer(chunk)))
-        mentions: dict[str, Any] = {"user_ids": mention_ids} if mention_ids else {}
-        if re.search(r"(?<![\w/])@room(?![\w:.-])", chunk):
-            mentions["room"] = True
+        mentions = _standalone_mentions(chunk)
         payload = {"msgtype": "m.text", "body": chunk, "m.mentions": mentions}
         if _md is not None:
             tokenized, tex_store = _latex_to_tokens(chunk)

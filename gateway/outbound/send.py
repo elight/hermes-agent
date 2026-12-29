@@ -500,7 +500,7 @@ async def _dispatch_on_gateway_loop(runner, make_coro, log_message):
 
 
 async def _send_via_adapter(platform, pconfig, chat_id, chunk, *, thread_id=None, media_files=None,
-                            force_document=False):
+                            force_document=False, routing_metadata=None):
     """Live in-process gateway adapter first, else the plugin's ``standalone_sender_fn`` (cron),
     else an error naming both; media uses the adapter's native media APIs under the same rules."""
     platform_name = platform.value if hasattr(platform, "value") else str(platform)
@@ -510,7 +510,8 @@ async def _send_via_adapter(platform, pconfig, chat_id, chunk, *, thread_id=None
         return {"error": str(e)}  # no standalone fallback: that would be the same refusal's bypass
     if adapter is not None:
         try:
-            metadata = {**({"thread_id": thread_id} if thread_id else {}),
+            metadata = {**(routing_metadata or {}),
+                        **({"thread_id": thread_id} if thread_id else {}),
                         **({"publish_topic": chat_id} if platform_name == "ntfy" and chat_id else {})} or None
             if media_files:  # always a dict result, returned as-is below
                 make_coro = lambda: _send_live_adapter_media(
@@ -676,7 +677,7 @@ _MEDIA_PLATFORMS_NOTE = "telegram, discord, matrix, weixin, signal, feishu, what
 
 
 async def _send_to_platform(platform, pconfig, chat_id, message, thread_id=None, media_files=None,
-                            force_document=False, mentions=None, args=None, notify=None):
+                            force_document=False, mentions=None, args=None, notify=None, routing_metadata=None):
     """Route to the platform sender, chunking long text with the adapters' splitter. Order matters:
     Telegram (chunks itself), plugin standalone sends, native chunked, generic text."""
     from gateway.config import Platform
@@ -690,6 +691,11 @@ async def _send_to_platform(platform, pconfig, chat_id, message, thread_id=None,
     from gateway.platforms.base import BasePlatformAdapter
     max_len = _platform_max_length(platform)
     chunks = BasePlatformAdapter.truncate_message(message, max_len) if max_len else [message]
+    if platform_name == "matrix":
+        return await _send_matrix_via_adapter(
+            pconfig, chat_id, message, media_files=media_files, thread_id=thread_id,
+            routing_metadata=routing_metadata, max_message_length=max_len,
+        )
     policy = _standalone_send_policy(platform_name)
     if policy is not None and (policy.all_sends or (policy.mentions and mentions) or (media_files and policy.media)):
         return await _send_plugin_standalone(platform_name, pconfig, chat_id, message, chunks, media_files,

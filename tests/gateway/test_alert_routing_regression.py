@@ -1,0 +1,400 @@
+"""Regression coverage for pm-first routing edge cases."""
+
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from gateway.config import PlatformConfig
+
+EVAN = "@evan:llmbox.tail291e4.ts.net"
+PM = "@pm:llmbox.tail291e4.ts.net"
+ALERTS = "!gTeWa5ICS1u39v72f3JVEcrPzRHzkYyubBm4lu3eN9o"
+ROOM = "!room:llmbox.tail291e4.ts.net"
+
+
+def _policy(mode="on"):
+    return {
+        "version": 1,
+        "mode": mode,
+        "protected": [EVAN],
+        "deputy": PM,
+        "room": ALERTS,
+        "exempt_seats": ["pm", "libby"],
+        "redact_body_seats": ["bones"],
+        "allowed_jobs": [],
+    }
+
+
+def _write_policy(path, mode="on"):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(_policy(mode)), encoding="utf-8")
+
+
+@pytest.fixture(autouse=True)
+def _clean_session(monkeypatch):
+    for name in (
+        "HERMES_SESSION_CHAT_ID", "HERMES_SESSION_USER_ID", "HERMES_SESSION_ACTOR_ID",
+        "HERMES_SESSION_PROFILE", "HERMES_CRON_SESSION",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    from gateway.session_context import reset_session_vars
+
+    reset_session_vars()
+    yield
+    reset_session_vars()
+
+
+def _pconfig():
+    return PlatformConfig(
+        enabled=True, token="token", extra={"homeserver": "https://matrix.example.org"},
+    )
+
+
+@pytest.mark.asyncio
+async def test_log_mode_sends_original_and_logs_only_redirect(tmp_path, monkeypatch):
+    from gateway import alert_routing
+    from plugins.platforms.matrix.alert_routing import route_standalone_payload
+
+    path = tmp_path / "state" / "alert-routing.json"
+    _write_policy(path, "log")
+    monkeypatch.setattr(alert_routing, "policy_file_path", lambda: path)
+    sent = []
+
+    async def post(room_id, content):
+        sent.append((room_id, content))
+        return "$event"
+
+    result = await route_standalone_payload(
+        _pconfig(), ROOM,
+        {"body": f"hello {EVAN}", "m.mentions": {"user_ids": [EVAN]}}, post=post,
+    )
+    assert result is None
+    assert sent == []
+    lines = path.with_name("alert-routing.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    record = json.loads(lines[0])
+    assert record["rule"] == "protected_mention"
+    assert "hello" not in lines[0]
+
+    result = await route_standalone_payload(
+        _pconfig(), ROOM, {"body": "ordinary report", "m.mentions": {}}, post=post,
+    )
+    assert result is None
+    assert len(path.with_name("alert-routing.jsonl").read_text(encoding="utf-8").splitlines()) == 1
+
+
+def test_policy_loads_utf8_bom(tmp_path):
+    from gateway.alert_routing import load_policy
+
+    path = tmp_path / "state" / "alert-routing.json"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"\xef\xbb\xbf" + json.dumps(_policy()).encode("utf-8"))
+    assert load_policy(path)["mode"] == "on"
+
+
+@pytest.mark.asyncio
+async def test_check_failure_fallback_does_not_copy_private_body(tmp_path, monkeypatch):
+    from gateway import alert_routing
+    from plugins.platforms.matrix.alert_routing import route_standalone_payload
+
+    path = tmp_path / "state" / "alert-routing.json"
+    _write_policy(path)
+    monkeypatch.setattr(alert_routing, "policy_file_path", lambda: path)
+
+    def broken(*args):
+        raise RuntimeError("decision broke")
+
+    monkeypatch.setattr(alert_routing, "evaluate_alert_route", broken)
+    sent = []
+
+    async def post(room_id, content):
+        sent.append((room_id, content))
+        return "$event"
+
+    result = await route_standalone_payload(
+        _pconfig(), ROOM,
+        {"body": f"private medication details for {EVAN}", "m.mentions": {"user_ids": [EVAN]}},
+        post=post,
+    )
+    assert result == ("$event", None)
+    assert sent[0][0] == ALERTS
+    assert "private medication details" not in sent[0][1]["body"]
+    assert "needs attention" in sent[0][1]["body"]
+    assert sent[0][1]["m.mentions"] == {"user_ids": [PM]}
+
+
+def test_standalone_full_pm_id_is_a_real_mention():
+    from plugins.platforms.matrix.adapter import _standalone_payloads
+
+    payloads = _standalone_payloads(f"hello {PM}")
+    assert payloads[0]["m.mentions"] == {"user_ids": [PM]}
+
+
+def test_kanban_worker_environment_does_not_create_cron_identity(monkeypatch):
+    from plugins.platforms.matrix.alert_routing import _origin, _standalone_origin
+
+    monkeypatch.setenv("HERMES_SESSION_CHAT_ID", "!origin:example.org")
+    monkeypatch.setenv("HERMES_SESSION_USER_ID", EVAN)
+    monkeypatch.setenv("HERMES_SESSION_ACTOR_ID", EVAN)
+    monkeypatch.setenv("HERMES_SESSION_PROFILE", "pm")
+    monkeypatch.setenv("HERMES_CRON_SESSION", "1")
+    adapter = SimpleNamespace(platform=SimpleNamespace(value="matrix"), _requests_room_id="")
+
+    for origin in (
+        _origin(adapter, ROOM, {}),
+        _standalone_origin(_pconfig(), ROOM)[1],
+    ):
+        assert origin["kind"] == "standalone"
+        assert origin["cron"] is False
+        assert origin["actor_id"] == ""
+        assert origin["chat_id"] == ""
+
+
+def test_live_cron_metadata_carries_job_and_target():
+    from cron.scheduler_delivery import _live_route_metadata
+
+    target = SimpleNamespace(
+        job={"id": "job-1", "name": "Disk watch"}, thread_id=None,
+        platform=SimpleNamespace(value="push"), platform_name="push",
+        runtime_adapter=None, chat_id="device", origin={}, origin_target=False,
+        origin_user_id=None, is_relay=False, notify_delivery=True,
+    )
+    _thread, metadata, _media = _live_route_metadata(target)
+    assert metadata["job_id"] == "job-1"
+    assert metadata["job_name"] == "Disk watch"
+    assert metadata["cron"] is True
+    assert metadata["delivery_platform"] == "push"
+
+
+def test_direct_matrix_target_is_treated_as_two_person_room():
+    from gateway.alert_routing import decide_alert_route
+
+    policy = _policy()
+    origin = {"kind": "agent_turn", "actor_id": "@ops:example.org", "chat_id": "!elsewhere"}
+    room = {"id": EVAN, "member_ids": [], "member_count": 2}
+    assert decide_alert_route(policy, "ops", origin, room, "ordinary report") == "redirect"
+
+
+def test_cron_phone_target_is_replaced_by_alerts_target(tmp_path, monkeypatch):
+    from cron import alert_routing as cron_routing
+    from gateway import alert_routing
+
+    path = tmp_path / "state" / "alert-routing.json"
+    _write_policy(path)
+    monkeypatch.setattr(alert_routing, "policy_file_path", lambda: path)
+    monkeypatch.setattr(cron_routing, "current_seat", lambda: "ops")
+    job = {"id": "job-1", "name": "Disk watch"}
+    target = {"platform": "push", "chat_id": "device", "thread_id": None}
+
+    routed = cron_routing.route_cron_targets(job, [target], "disk full")
+
+    assert len(routed) == 1
+    redirected = routed[0]
+    assert redirected["platform"] == "matrix"
+    assert redirected["chat_id"] == ALERTS
+    assert redirected["_alert_job"]["_alert_redirect"] is True
+    assert redirected["_alert_job"]["_alert_media"] == []
+    assert redirected["_alert_job"]["_alert_content"].startswith(PM)
+    assert redirected["_alert_job"]["_alert_content"].endswith("Redirected from ops, Disk watch")
+    metadata = cron_routing.cron_alert_metadata(redirected["_alert_job"], "matrix")
+    assert metadata["alert_redirect"] is True
+    assert metadata["alert_route_checked"] is True
+
+
+def test_cron_allowed_job_phone_target_stays_unchanged(tmp_path, monkeypatch):
+    from cron import alert_routing as cron_routing
+    from gateway import alert_routing
+
+    path = tmp_path / "state" / "alert-routing.json"
+    _write_policy(path)
+    policy = _policy()
+    policy["allowed_jobs"] = ["job-1"]
+    path.write_text(json.dumps(policy), encoding="utf-8")
+    monkeypatch.setattr(alert_routing, "policy_file_path", lambda: path)
+    monkeypatch.setattr(cron_routing, "current_seat", lambda: "ops")
+    target = {"platform": "homeassistant", "chat_id": "phone", "thread_id": None}
+
+    assert cron_routing.route_cron_targets(
+        {"id": "job-1", "name": "Reminder"}, [target], "ordinary report",
+    ) == [target]
+
+
+def test_cron_log_mode_phone_target_stays_and_logs(tmp_path, monkeypatch):
+    from cron import alert_routing as cron_routing
+    from gateway import alert_routing
+
+    path = tmp_path / "state" / "alert-routing.json"
+    _write_policy(path, "log")
+    monkeypatch.setattr(alert_routing, "policy_file_path", lambda: path)
+    monkeypatch.setattr(cron_routing, "current_seat", lambda: "ops")
+    target = {"platform": "push", "chat_id": "device", "thread_id": None}
+
+    assert cron_routing.route_cron_targets(
+        {"id": "job-1", "name": "Disk watch"}, [target], "private body",
+    ) == [target]
+    lines = path.with_name("alert-routing.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    assert json.loads(lines[0])["rule"] == "cron_push_target"
+    assert "private body" not in lines[0]
+
+
+def test_delivery_payload_applies_only_the_redirect_override():
+    from cron.alert_routing import delivery_payload
+
+    target = SimpleNamespace(job={"_alert_content": "pm body", "_alert_media": []})
+    job, content, media = delivery_payload(target, "original", ["attachment"])
+    assert job is target.job
+    assert content == "pm body"
+    assert media == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platform", ["push", "homeassistant"])
+async def test_standalone_cron_push_targets_redirect(tmp_path, monkeypatch, platform):
+    from cron.alert_routing import cron_alert_metadata
+    from gateway import alert_routing
+    from plugins.platforms.matrix.alert_routing import route_standalone_payload
+
+    path = tmp_path / "state" / "alert-routing.json"
+    _write_policy(path)
+    monkeypatch.setattr(alert_routing, "policy_file_path", lambda: path)
+    sent = []
+
+    async def post(room_id, content):
+        sent.append((room_id, content))
+        return "$event"
+
+    metadata = cron_alert_metadata({"id": "job-1", "name": "Disk watch"}, platform)
+    result = await route_standalone_payload(
+        _pconfig(), "device", {"body": "ordinary report", "m.mentions": {}},
+        post=post, metadata=metadata,
+    )
+    assert result == ("$event", None)
+    assert sent[0][0] == ALERTS
+    assert sent[0][1]["m.mentions"] == {"user_ids": [PM]}
+    assert sent[0][1]["body"].endswith("Redirected from default, Disk watch")
+
+
+@pytest.mark.asyncio
+async def test_redirect_metadata_prevents_a_second_redirect(tmp_path, monkeypatch):
+    from gateway import alert_routing
+    from plugins.platforms.matrix.alert_routing import route_standalone_payload
+
+    path = tmp_path / "state" / "alert-routing.json"
+    _write_policy(path)
+    monkeypatch.setattr(alert_routing, "policy_file_path", lambda: path)
+    sent = []
+
+    async def post(room_id, content):
+        sent.append((room_id, content))
+        return "$event"
+
+    result = await route_standalone_payload(
+        _pconfig(), ROOM, {"body": f"hello {EVAN}", "m.mentions": {"user_ids": [EVAN]}},
+        post=post, metadata={"alert_redirect": True, "alert_route_checked": True},
+    )
+    assert result is None
+    assert sent == []
+
+
+@pytest.mark.asyncio
+async def test_matrix_outer_send_does_not_prechunk_before_routing(monkeypatch):
+    from gateway.config import Platform
+    from gateway.outbound import send
+
+    calls = []
+
+    async def fake_send(*args, **kwargs):
+        calls.append(args[2])
+        return {"success": True}
+
+    monkeypatch.setattr(send, "_platform_max_length", lambda _platform: 5)
+    monkeypatch.setattr(send, "_standalone_send_policy", lambda _platform: None)
+    monkeypatch.setattr(send, "_send_matrix_via_adapter", fake_send)
+
+    result = await send._send_to_platform(
+        Platform.MATRIX, SimpleNamespace(enabled=True), "!room:example.org", "abcdefgh",
+    )
+
+    assert result["success"] is True
+    assert calls == ["abcdefgh"]
+
+
+@pytest.mark.parametrize("platform", ["push", "homeassistant"])
+def test_deliver_result_redirects_phone_target_before_standalone_send(tmp_path, monkeypatch, platform):
+    from cron import alert_routing as cron_routing
+    from cron import scheduler_delivery as delivery
+    from gateway import alert_routing
+    from gateway.config import GatewayConfig, Platform, PlatformConfig
+
+    path = tmp_path / "state" / "alert-routing.json"
+    _write_policy(path)
+    monkeypatch.setattr(alert_routing, "policy_file_path", lambda: path)
+    monkeypatch.setattr(cron_routing, "current_seat", lambda: "ops")
+    monkeypatch.delenv("_HERMES_CRON_EXTERNAL_WORKER", raising=False)
+    target = {"platform": platform, "chat_id": "device", "thread_id": None}
+    monkeypatch.setattr(delivery, "_resolve_delivery_targets", lambda *_args, **_kwargs: [target])
+    monkeypatch.setattr(delivery._sched, "load_config", lambda: {"cron": {"wrap_response": False}})
+    config = GatewayConfig()
+    config.platforms[Platform.MATRIX] = PlatformConfig(
+        enabled=True, token="token", extra={"homeserver": "https://matrix.example.org"},
+    )
+    monkeypatch.setattr("gateway.config.load_gateway_config", lambda: config)
+    calls = []
+
+    def fake_standalone(t, content, media_files):
+        calls.append((t.platform_name, t.chat_id, content, media_files, t.job))
+        return {"success": True, "message_id": "$event"}, None
+
+    monkeypatch.setattr(delivery, "_standalone_send", fake_standalone)
+    job = {"id": "job-1", "name": "Disk watch", "deliver": platform}
+
+    error = delivery._deliver_result(job, "disk full")
+
+    assert error is None
+    assert len(calls) == 1
+    platform_name, chat_id, content, media_files, delivered_job = calls[0]
+    assert (platform_name, chat_id) == ("matrix", ALERTS)
+    assert content.startswith(PM)
+    assert content.endswith("Redirected from ops, Disk watch")
+    assert media_files == []
+    assert delivered_job["_alert_redirect"] is True
+
+
+@pytest.mark.asyncio
+async def test_outbound_matrix_send_carries_cron_routing_metadata(monkeypatch):
+    from gateway.config import Platform
+    from gateway.outbound import send, senders
+
+    captured = {}
+
+    class Adapter:
+        async def send(self, chat_id, message, metadata=None, max_message_length=None):
+            captured.update({
+                "chat_id": chat_id, "message": message, "metadata": metadata,
+                "max_message_length": max_message_length,
+            })
+            return SimpleNamespace(success=True, message_id="$event")
+
+    monkeypatch.setattr(senders, "_live_adapter", lambda *args, **kwargs: (object(), Adapter()))
+    monkeypatch.setattr(send, "_platform_max_length", lambda _platform: 5)
+    metadata = {
+        "cron": True, "job_id": "job-1", "job_name": "Disk watch",
+        "delivery_platform": "matrix", "alert_redirect": True,
+        "alert_route_checked": True, "alert_deputy": PM,
+    }
+
+    result = await send._send_to_platform(
+        Platform.MATRIX, SimpleNamespace(enabled=True), "!room:example.org", "hello",
+        routing_metadata=metadata,
+    )
+
+    assert result["success"] is True
+    assert captured["metadata"]["cron"] is True
+    assert captured["metadata"]["job_id"] == "job-1"
+    assert captured["metadata"]["alert_redirect"] is True
+    assert captured["metadata"]["alert_deputy"] == PM
+    assert captured["max_message_length"] == 5

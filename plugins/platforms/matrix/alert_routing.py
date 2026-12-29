@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
-import re
+import logging
 from typing import Any
 from urllib.parse import quote
 
 from gateway import alert_routing as routing
 from gateway.platforms.base import SendResult
 
+logger = logging.getLogger(__name__)
+
 
 class AlertRoutingError(RuntimeError):
     """A redirect or its fallback could not be delivered."""
+
+
+def _flag(value: Any) -> bool:
+    return str(value).strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _seat(adapter) -> str:
@@ -19,21 +25,25 @@ def _seat(adapter) -> str:
     if owner:
         return str(owner)
     from gateway.session_context import bound_session_env
+
     profile = bound_session_env("HERMES_SESSION_PROFILE")
     if profile:
         return profile
     from hermes_constants import get_hermes_home, profile_name_for_home
+
     return profile_name_for_home(get_hermes_home()) or "default"
 
 
 def _origin(adapter, room_id: str, metadata: dict) -> dict:
     from gateway.session_context import bound_session_env
 
+    metadata = metadata or {}
     session_chat = bound_session_env("HERMES_SESSION_CHAT_ID")
-    cron_session = bool(bound_session_env("HERMES_CRON_SESSION"))
+    cron_session = bound_session_env("HERMES_CRON_SESSION")
     job_id = str(metadata.get("job_id") or metadata.get("cron_job_id") or "")
-    cron = cron_session or bool(job_id)
+    cron = _flag(cron_session) or _flag(metadata.get("cron")) or bool(job_id)
     actor = bound_session_env("HERMES_SESSION_ACTOR_ID") or bound_session_env("HERMES_SESSION_USER_ID")
+    requests_id = str(getattr(adapter, "_requests_room_id", "") or "")
     return {
         "kind": "cron" if cron else ("agent_turn" if session_chat else "standalone"),
         "actor_id": actor,
@@ -41,68 +51,123 @@ def _origin(adapter, room_id: str, metadata: dict) -> dict:
         "cron": cron,
         "job_id": job_id,
         "job_name": str(metadata.get("job_name") or ""),
-        "delivery_platform": str(metadata.get("platform") or getattr(adapter.platform, "value", "matrix")),
+        "delivery_platform": str(
+            metadata.get("delivery_platform") or metadata.get("platform")
+            or getattr(adapter.platform, "value", "matrix")
+        ).lower(),
         "exec_approval": bool(metadata.get("is_approval_prompt") or metadata.get("exec_approval")),
         "kanban_notice": bool(metadata.get("kanban_notice")),
-        "requests_room": str(room_id) == str(getattr(adapter, "_requests_room_id", "") or ""),
+        "requests_room": bool(metadata.get("requests_room")) or (bool(requests_id) and str(room_id) == requests_id),
         "redirect": bool(metadata.get("alert_redirect") or metadata.get("redirect")),
     }
 
 
-async def _room_context(adapter, room_id: str) -> dict:
-    room = {"id": str(room_id), "member_ids": [], "is_requests": False}
-    try:
-        identity = await adapter._resolve_room_identity(str(room_id))
+async def _room_context(adapter, room_id: str, policy: dict) -> dict:
+    room = {
+        "id": str(room_id),
+        "member_ids": [],
+        "is_requests": str(room_id) == str(getattr(adapter, "_requests_room_id", "") or ""),
+    }
+    resolver = getattr(adapter, "_resolve_room_identity", None)
+    if callable(resolver):
+        identity = await resolver(str(room_id))
         room["member_count"] = getattr(identity, "joined_member_count", None)
-    except Exception:
-        identity = None
-    try:
-        room["member_ids"] = list(await adapter._get_room_member_ids(str(room_id)) or [])
-        if room["member_ids"]:
-            room["member_count"] = len(room["member_ids"])
-    except Exception:
-        pass
-    room["is_requests"] = str(room_id) == str(getattr(adapter, "_requests_room_id", "") or "")
-    if str(room_id) in routing._protected_ids(routing.load_policy()):
+        if getattr(identity, "chat_type", None) == "dm":
+            room["chat_type"] = "dm"
+    member_resolver = getattr(adapter, "_get_room_member_ids", None)
+    if callable(member_resolver):
+        members = await member_resolver(str(room_id))
+        if members is not None:
+            room["member_ids"] = list(members)
+            if members:
+                room["member_count"] = len(room["member_ids"])
+    if str(room_id) in routing._protected_ids(policy):
         room["with_protected"] = True
         room["member_count"] = 2
     return room
 
 
-async def _send_redirect(adapter, policy: dict, seat: str, origin: dict, room: dict,
-                         original, redirected: dict, *, rule: str = "redirect") -> SendResult:
+def _result_ok(result: Any) -> bool:
+    if isinstance(result, dict):
+        return bool(result.get("success", True)) and not result.get("error")
+    if hasattr(result, "success"):
+        return bool(result.success)
+    return result is not None
+
+
+def _result_error(result: Any) -> str:
+    if isinstance(result, dict):
+        return str(result.get("error") or "matrix send failed")
+    return str(getattr(result, "error", None) or "matrix send failed")
+
+
+def _preserve_undelivered(policy, seat, origin, room, content, error, rule):
+    try:
+        routing.record_undelivered(policy, seat, origin, room, content, error, rule=rule)
+    except Exception as record_error:  # health: allow BLE001 -- a failed audit write must not hide the original failure
+        logger.error("Could not preserve undelivered alert: %s", record_error, exc_info=True)
+
+
+async def _retry_send(send_one, policy, seat, origin, room, content, *, rule: str):
     last_error = "matrix send failed"
     for _attempt in range(2):
         try:
-            result = await adapter.send(
-                policy["room"],
-                redirected["body"],
-                metadata={
-                    "alert_redirect": True,
-                    "alert_deputy": policy["deputy"],
-                    "notify": True,
-                    "job_id": origin.get("job_id", ""),
-                    "job_name": origin.get("job_name", ""),
-                },
-            )
-            if result.success:
-                return result
-            last_error = result.error or last_error
-        except Exception as error:  # the second attempt is the one retry allowed
+            result = await send_one()
+            if _result_ok(result):
+                return result, None
+            last_error = _result_error(result)
+        except Exception as error:  # health: allow BLE001 -- the redirect contract retries any sender failure once
             last_error = str(error)
-    routing.record_undelivered(policy, seat, origin, room, redirected, last_error, rule=rule)
-    return SendResult(success=False, error=f"alert redirect failed: {last_error}")
+            logger.warning("Matrix alert redirect attempt failed: %s", last_error, exc_info=True)
+    _preserve_undelivered(policy, seat, origin, room, content, last_error, rule)
+    return None, f"alert redirect failed: {last_error}"
+
+
+def _generic_redirect(policy: dict, seat: str, origin: dict, room: dict) -> dict:
+    deputy = str(policy.get("deputy") or "")
+    source = str(origin.get("job_name") or origin.get("job_id") or room.get("id") or "unknown")
+    return {
+        "msgtype": "m.text",
+        "body": f"{deputy}\n{seat} {source} needs attention\nRedirected from {seat}, {source}",
+        "m.mentions": {"user_ids": [deputy] if deputy else []},
+    }
+
+
+async def _send_redirect(adapter, policy: dict, seat: str, origin: dict, room: dict,
+                         original, redirected: dict, *, rule: str = "redirect") -> SendResult:
+    if not policy.get("room") or not policy.get("deputy"):
+        _preserve_undelivered(policy, seat, origin, room, redirected, "missing redirect destination", rule)
+        return SendResult(success=False, error="alert redirect failed: missing redirect destination")
+
+    async def send_one():
+        return await adapter.send(
+            policy["room"],
+            redirected["body"],
+            metadata={
+                "alert_redirect": True,
+                "alert_route_checked": True,
+                "alert_deputy": policy["deputy"],
+                "notify": True,
+                "job_id": origin.get("job_id", ""),
+                "job_name": origin.get("job_name", ""),
+            },
+        )
+
+    result, error = await _retry_send(
+        send_one, policy, seat, origin, room, redirected, rule=rule,
+    )
+    if error:
+        return SendResult(success=False, error=error)
+    return result
 
 
 async def _fallback(adapter, policy: dict, seat: str, origin: dict, room: dict,
                     original, error: Exception) -> SendResult:
-    try:
-        redirected = routing.build_redirect_content(policy, seat, origin, room, original)
-        return await _send_redirect(
-            adapter, policy, seat, origin, room, original, redirected, rule="check_error")
-    except Exception as fallback_error:
-        routing.record_undelivered(policy, seat, origin, room, original, fallback_error, rule="check_error")
-        return SendResult(success=False, error=f"alert routing check failed: {error}; {fallback_error}")
+    logger.error("Alert routing check failed: %s", error, exc_info=True)
+    redirected = _generic_redirect(policy, seat, origin, room)
+    return await _send_redirect(
+        adapter, policy, seat, origin, room, original, redirected, rule="check_error",
+    )
 
 
 async def route_adapter_message(adapter, room_id: str, content: dict, metadata=None):
@@ -110,53 +175,65 @@ async def route_adapter_message(adapter, room_id: str, content: dict, metadata=N
     content.setdefault("m.mentions", {})
     if metadata and metadata.get("alert_route_checked"):
         return None
-    policy = routing.load_policy()
-    if str(policy.get("mode", "off")).lower() == "off":
-        return None
-    metadata = dict(metadata or {})
-    seat = _seat(adapter)
-    origin = _origin(adapter, str(room_id), metadata)
-    if origin["redirect"]:
-        return None
-    room = await _room_context(adapter, str(room_id))
+    policy = routing._off_policy()
+    seat = str(getattr(adapter, "_owner_profile", "") or "unknown")
+    origin = {"kind": "standalone"}
+    room = {"id": str(room_id), "member_ids": []}
     try:
+        policy = routing.load_policy()
+        if str(policy.get("mode", "off")).lower() == "off":
+            return None
+        metadata = dict(metadata or {})
+        seat = _seat(adapter)
+        origin = _origin(adapter, str(room_id), metadata)
+        if origin["redirect"]:
+            return None
+        room = await _room_context(adapter, str(room_id), policy)
         action, rule = routing.evaluate_alert_route(policy, seat, origin, room, content)
-    except Exception as error:
+    except Exception as error:  # health: allow BLE001 -- any check error must fall back to pm, never lose the message
         return await _fallback(adapter, policy, seat, origin, room, content, error)
     if action == routing.SEND:
-        if str(policy.get("mode", "off")).lower() == "log":
-            try:
-                routing.record_log_decision(policy, seat, origin, room, rule)
-            except Exception as error:
-                # Audit failure must not suppress the original message.
-                import logging
-                logging.getLogger(__name__).error("Could not write alert routing log: %s", error)
+        return None
+    if str(policy.get("mode", "off")).lower() == "log":
+        try:
+            routing.record_log_decision(policy, seat, origin, room, rule)
+        except Exception as log_error:  # health: allow BLE001 -- an audit failure must not suppress the original message
+            logger.error("Could not write alert routing log: %s", log_error, exc_info=True)
         return None
     try:
         redirected = routing.build_redirect_content(policy, seat, origin, room, content)
-    except Exception as error:
+    except Exception as error:  # health: allow BLE001 -- formatting failure uses the redacted fallback
         return await _fallback(adapter, policy, seat, origin, room, content, error)
     return await _send_redirect(adapter, policy, seat, origin, room, content, redirected)
 
 
-def _standalone_origin(pconfig, room_id: str) -> tuple[str, dict]:
+def _standalone_origin(pconfig, room_id: str, metadata=None) -> tuple[str, dict]:
     from gateway.session_context import bound_session_env
     from hermes_constants import get_hermes_home, profile_name_for_home
 
+    metadata = metadata or {}
+    extra = getattr(pconfig, "extra", {}) or {}
     session_chat = bound_session_env("HERMES_SESSION_CHAT_ID")
-    cron = bool(bound_session_env("HERMES_CRON_SESSION"))
+    cron = _flag(bound_session_env("HERMES_CRON_SESSION")) or _flag(metadata.get("cron")) or _flag(extra.get("cron"))
+    job_id = str(metadata.get("job_id") or metadata.get("cron_job_id") or extra.get("job_id") or "")
+    cron = cron or bool(job_id)
     actor = bound_session_env("HERMES_SESSION_ACTOR_ID") or bound_session_env("HERMES_SESSION_USER_ID")
     seat = bound_session_env("HERMES_SESSION_PROFILE") or profile_name_for_home(get_hermes_home()) or "default"
-    extra = getattr(pconfig, "extra", {}) or {}
-    requests_room = str(extra.get("requests_room_id") or "")
+    requests_id = str(metadata.get("requests_room_id") or extra.get("requests_room_id") or "")
     return seat, {
         "kind": "cron" if cron else ("agent_turn" if session_chat else "standalone"),
         "actor_id": actor,
         "chat_id": session_chat,
         "cron": cron,
-        "delivery_platform": "matrix",
-        "requests_room": bool(requests_room and str(room_id) == requests_room),
-        "redirect": False,
+        "job_id": job_id,
+        "job_name": str(metadata.get("job_name") or extra.get("job_name") or ""),
+        "delivery_platform": str(
+            metadata.get("delivery_platform") or extra.get("delivery_platform") or "matrix"
+        ).lower(),
+        "exec_approval": bool(metadata.get("is_approval_prompt") or metadata.get("exec_approval")),
+        "kanban_notice": bool(metadata.get("kanban_notice")),
+        "requests_room": bool(metadata.get("requests_room")) or (bool(requests_id) and str(room_id) == requests_id),
+        "redirect": bool(metadata.get("alert_redirect") or metadata.get("redirect")),
     }
 
 
@@ -182,40 +259,60 @@ async def _post_standalone(pconfig, room_id: str, content: dict) -> str:
             return str(data.get("event_id") or "")
 
 
-async def route_standalone_payload(pconfig, room_id: str, payload: dict, post=None):
-    """Route one standalone payload; return ``(event_id, error)`` or None to use the normal lane."""
+async def _send_standalone_redirect(pconfig, policy, seat, origin, room, redirected, *, post=None, rule="redirect"):
+    if not policy.get("room") or not policy.get("deputy"):
+        _preserve_undelivered(policy, seat, origin, room, redirected, "missing redirect destination", rule)
+        return None, "alert redirect failed: missing redirect destination"
+    sender = post or (lambda target, content: _post_standalone(pconfig, target, content))
+
+    async def send_one():
+        return await sender(policy["room"], redirected)
+
+    return await _retry_send(send_one, policy, seat, origin, room, redirected, rule=rule)
+
+
+async def _fallback_standalone(pconfig, policy, seat, origin, room, original, error, *, post=None):
+    logger.error("Standalone alert routing check failed: %s", error, exc_info=True)
+    redirected = _generic_redirect(policy, seat, origin, room)
+    return await _send_standalone_redirect(
+        pconfig, policy, seat, origin, room, redirected, post=post, rule="check_error",
+    )
+
+
+async def route_standalone_payload(pconfig, room_id: str, payload: dict, post=None, metadata=None):
+    """Route one standalone payload; return ``(event_id, error)`` or None for the normal lane."""
     payload.setdefault("m.mentions", {})
-    policy = routing.load_policy()
-    if str(policy.get("mode", "off")).lower() == "off":
+    if metadata and metadata.get("alert_route_checked"):
         return None
-    seat, origin = _standalone_origin(pconfig, str(room_id))
-    protected = routing._protected_ids(policy)
+    policy = routing._off_policy()
+    seat = "unknown"
+    origin = {"kind": "standalone"}
     room = {"id": str(room_id), "member_ids": []}
-    if str(room_id) in protected:
-        room.update({"with_protected": True, "member_count": 2})
     try:
+        policy = routing.load_policy()
+        if str(policy.get("mode", "off")).lower() == "off":
+            return None
+        seat, origin = _standalone_origin(pconfig, str(room_id), metadata)
+        if origin["redirect"]:
+            return None
+        room["is_requests"] = bool(origin.get("requests_room"))
+        if str(room_id) in routing._protected_ids(policy):
+            room.update({"with_protected": True, "member_count": 2})
         action, rule = routing.evaluate_alert_route(policy, seat, origin, room, payload)
-    except Exception as error:
-        action, rule = routing.REDIRECT, "check_error"
+    except Exception as error:  # health: allow BLE001 -- any check error must fall back to pm, never lose the message
+        return await _fallback_standalone(pconfig, policy, seat, origin, room, payload, error, post=post)
     if action == routing.SEND:
-        if str(policy.get("mode", "off")).lower() == "log":
+        return None
+    if str(policy.get("mode", "off")).lower() == "log":
+        try:
             routing.record_log_decision(policy, seat, origin, room, rule)
+        except Exception as log_error:  # health: allow BLE001 -- an audit failure must not suppress the original message
+            logger.error("Could not write standalone alert routing log: %s", log_error, exc_info=True)
         return None
     try:
         redirected = routing.build_redirect_content(policy, seat, origin, room, payload)
-    except Exception:
-        redirected = {
-            "msgtype": "m.text",
-            "body": f"{policy['deputy']}\n{seat} needs attention\nRedirected from {seat}, {room_id}",
-            "m.mentions": {"user_ids": [policy["deputy"]]},
-        }
-    sender = post or (lambda target, content: _post_standalone(pconfig, target, content))
-    last_error = "matrix send failed"
-    for _attempt in range(2):
-        try:
-            event_id = await sender(policy["room"], redirected)
-            return event_id, None
-        except Exception as error:
-            last_error = str(error)
-    routing.record_undelivered(policy, seat, origin, room, redirected, last_error, rule=rule)
-    return None, f"alert redirect failed: {last_error}"
+    except Exception as error:  # health: allow BLE001 -- formatting failure uses the redacted fallback
+        return await _fallback_standalone(pconfig, policy, seat, origin, room, payload, error, post=post)
+    return await _send_standalone_redirect(
+        pconfig, policy, seat, origin, room, redirected, post=post, rule=rule,
+    )
