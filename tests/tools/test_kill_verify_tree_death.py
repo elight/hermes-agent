@@ -42,7 +42,8 @@ def test_kill_with_surviving_root_keeps_session_running():
     reg._running[s.id] = s
     try:
         _, _, save = _paused_registry_calls()
-        with patch.object(ProcessRegistry, "_host_pid_is_ours", return_value=True), \
+        with patch.object(ProcessRegistry, "_is_host_pid_alive", staticmethod(lambda pid: True)), \
+             patch.object(ProcessRegistry, "_safe_host_start_time", staticmethod(lambda pid: 777001)), \
              patch("psutil.Process", side_effect=Exception("gone")):
             result = reg.kill_process(s.id)
     finally:
@@ -71,7 +72,8 @@ def test_kill_with_surviving_descendant_keeps_session_running():
     parent.children.return_value = [kid]
     try:
         _, _, save = _paused_registry_calls()
-        with patch.object(ProcessRegistry, "_host_pid_is_ours", return_value=True), \
+        with patch.object(ProcessRegistry, "_is_host_pid_alive", staticmethod(lambda pid: True)), \
+             patch.object(ProcessRegistry, "_safe_host_start_time", staticmethod(lambda pid: 777001)), \
              patch("psutil.Process", return_value=parent):
             result = reg.kill_process(s.id)
     finally:
@@ -102,6 +104,73 @@ def test_kill_with_dead_tree_still_reports_killed():
     assert s.completion_reason == "killed"
     assert s.id not in reg._running
     assert s.id in reg._finished
+
+
+def _recovered_detached_session(sid="proc_killverify_detached", pid=424242, start=777001):
+    """A recovered session: no Popen handle, host-visible PID with a recorded
+    fingerprint — the shape `_probe_survivors` reads via ``_detached_host_fate``."""
+    return ProcessSession(
+        id=sid, command="sleep 999", task_id="t1", started_at=time.time(), detached=True,
+        pid=pid, pid_scope="host", host_start_time=start,
+    )
+
+
+def test_probe_counts_live_unverified_root_as_survivor_without_walking():
+    """Greptile #534 finding 3: a root whose identity became unprovable (probe
+    unreadable) is still ALIVE — fail-closed verification must count it, so the
+    kill can never write a killed receipt over a living process. Descendants are
+    not walked: after recycling, they would be a stranger's children."""
+    reg = ProcessRegistry()
+    s = _recovered_detached_session(sid="proc_pv_unverified")
+    with patch.object(ProcessRegistry, "_is_host_pid_alive", staticmethod(lambda pid: True)), \
+         patch.object(ProcessRegistry, "_safe_host_start_time", staticmethod(lambda pid: None)), \
+         patch.object(ProcessRegistry, "_live_descendants",
+                      side_effect=AssertionError("must not walk an unverified root")):
+        assert reg._probe_survivors(s) == [424242]
+
+
+def test_probe_still_counts_nothing_for_a_gone_root():
+    """Finding 3, other side: a positively dead root stays a non-survivor — the
+    killed contract is untouched for genuinely dead processes."""
+    reg = ProcessRegistry()
+    s = _recovered_detached_session(sid="proc_pv_gone")
+    with patch.object(ProcessRegistry, "_is_host_pid_alive", staticmethod(lambda pid: False)):
+        assert reg._probe_survivors(s) == []
+
+
+def test_kill_never_writes_killed_receipt_when_the_probe_turns_unverified():
+    """The full hole: the get() and signal-time probes prove the PID ours, the kill
+    leaves it running, and the post-kill probes can no longer read the start time
+    (fate flips to unverified). The old verification saw no survivors and booked
+    ``killed`` over a live process; now the kill reports incomplete and the session
+    stays supervised (t_52020f03, greptile #534 finding 3)."""
+    reg = ProcessRegistry()
+    s = _recovered_detached_session(sid="proc_killverify_unverified_e2e")
+    reg._running[s.id] = s
+    reads = []
+
+    def _start_then_unreadable(pid):
+        reads.append(pid)
+        # read 1: get()'s detached refresh; read 2: _signal_kill's fate (kill goes
+        # out). Every post-kill probe reads unverified from then on.
+        return 777001 if len(reads) <= 2 else None
+
+    try:
+        _t, _c, save = _paused_registry_calls()  # _terminate_host_pid is a no-op there
+        with patch.object(ProcessRegistry, "_is_host_pid_alive", staticmethod(lambda pid: True)), \
+             patch.object(ProcessRegistry, "_safe_host_start_time", staticmethod(_start_then_unreadable)):
+            result = reg.kill_process(s.id)
+    finally:
+        patch.stopall()
+    assert result["status"] == "error", result
+    assert "Kill incomplete" in result["error"]
+    assert result.get("survivors") == [424242], result
+    assert result.get("process_running") is True
+    assert s.exited is False
+    assert s.completion_reason != "killed"
+    assert s.id in reg._running
+    assert s.id not in reg._finished
+    save.assert_not_called()
 
 
 @pytest.mark.platforms("posix")  # POSIX signal escalation; Windows uses taskkill

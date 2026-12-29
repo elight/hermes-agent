@@ -345,8 +345,8 @@ def test_a_hosted_process_is_never_checkpointed_and_a_recovered_one_stays_its_ag
                                            "task_id": key, "sandbox_key": key, "pid": os.getpid(),
                                            "pid_scope": "host", "host_start_time": 1.0}]))
         restarted = ProcessRegistry()
-        monkeypatch.setattr(restarted, "_host_pid_is_ours", lambda *_a: True)
         monkeypatch.setattr(restarted, "_is_host_pid_alive", lambda *_a: True)
+        monkeypatch.setattr(restarted, "_safe_host_start_time", lambda _pid: 1.0)  # proves entry's fingerprint
         monkeypatch.setattr(restarted, "_refresh_detached_session", lambda s: s)
         assert restarted.recover_from_checkpoint() == 1
         assert "sleep 600" not in checkpoint.read_text()  # and the rewrite drops it from the host file

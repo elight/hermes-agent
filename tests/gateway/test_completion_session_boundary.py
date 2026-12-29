@@ -333,7 +333,8 @@ def test_parent_session_id_survives_checkpoint_recovery(tmp_path, monkeypatch):
     monkeypatch.setattr(pr_module, "_checkpoint_path", lambda: checkpoint)
 
     registry = ProcessRegistry()
-    monkeypatch.setattr(registry, "_host_pid_is_ours", lambda *_a: True)
+    monkeypatch.setattr(registry, "_is_host_pid_alive", lambda *_a: True)
+    monkeypatch.setattr(registry, "_safe_host_start_time", lambda _pid: 111.0)  # entry fingerprint proven
     monkeypatch.setattr(
         registry, "_write_checkpoint", lambda *_a, **_kw: None,
     )
