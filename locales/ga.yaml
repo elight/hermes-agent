@@ -761,6 +761,7 @@ gateway:
     steered_tail: ". Sroichfidh do theachtaireacht é tar éis an chéad ghlao uirlise eile."
     redirected_head: "↪ Rith reatha atreoraithe"
     redirected_tail: ". Déanfaidh mé coigeartú de réir do cheartúcháin."
+    ack_destination: " i {destination}"
     subagent_working_head: "⏳ Fo-ghníomhaire ag obair"
     compressing_head: "⏳ Ag dlúthú an chomhthéacs"
     queued_head: "⏳ I scuaine don chéad seal eile"

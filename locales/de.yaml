@@ -761,6 +761,7 @@ gateway:
     steered_tail: ". Ihre Nachricht kommt nach dem nächsten Tool-Aufruf an."
     redirected_head: "↪ Aktuellen Lauf umgelenkt"
     redirected_tail: ". Ich passe mich anhand Ihrer Korrektur an."
+    ack_destination: " in {destination}"
     subagent_working_head: "⏳ Subagent arbeitet"
     compressing_head: "⏳ Kontext wird komprimiert"
     queued_head: "⏳ Für den nächsten Zug eingereiht"

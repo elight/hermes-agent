@@ -761,6 +761,7 @@ gateway:
     steered_tail: ". Tu mensaje llegará tras la siguiente llamada a herramienta."
     redirected_head: "↪ Ejecución actual redirigida"
     redirected_tail: ". Me ajustaré según tu corrección."
+    ack_destination: " en {destination}"
     subagent_working_head: "⏳ Subagente trabajando"
     compressing_head: "⏳ Comprimiendo el contexto"
     queued_head: "⏳ En cola para el siguiente turno"
