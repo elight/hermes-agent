@@ -2563,18 +2563,17 @@ def _dequeue_pending_event(adapter, session_key: str) -> MessageEvent | None:
     return adapter.get_pending_message(session_key)
 
 
-_INTERRUPT_REASON_STOP = "Stop requested"
-_INTERRUPT_REASON_RESET = "Session reset requested"
-_INTERRUPT_REASON_TIMEOUT = "Execution timed out (inactivity)"
-# ``tool_reason`` for the inactivity timeout: attributes the stop to the gateway watchdog (#112647).
-_INTERRUPT_TOOL_REASON_TIMEOUT = "gateway inactivity watchdog"
-_INTERRUPT_REASON_EVICTED = "Session ended while the turn was running"
-# ``tool_reason`` for eviction / shutdown: these stops are system-issued, not user stops (#112647).
-_INTERRUPT_TOOL_REASON_EVICTED = "session evicted"
-_INTERRUPT_TOOL_REASON_GATEWAY_SHUTDOWN = "gateway shutdown"
-_INTERRUPT_REASON_SSE_DISCONNECT = "SSE client disconnected"
-_INTERRUPT_REASON_GATEWAY_SHUTDOWN = "Gateway shutting down"
-_INTERRUPT_REASON_GATEWAY_RESTART = "Gateway restarting"
+# Interrupt-reason copy lives in gateway.interrupt_reasons (t_d73cf27e: keeps the frozen giants'
+# line counts whole); re-exported so ``from gateway.run import _INTERRUPT_REASON_*`` stays valid.
+from gateway.interrupt_reasons import (
+    _CONTROL_INTERRUPT_MESSAGES,
+    _INTERRUPT_REASON_EVICTED, _INTERRUPT_REASON_GATEWAY_RESTART,
+    _INTERRUPT_REASON_GATEWAY_SHUTDOWN, _INTERRUPT_REASON_RESET,
+    _INTERRUPT_REASON_SSE_DISCONNECT, _INTERRUPT_REASON_STOP,
+    _INTERRUPT_REASON_TIMEOUT, _INTERRUPT_TOOL_REASON_EVICTED,
+    _INTERRUPT_TOOL_REASON_GATEWAY_SHUTDOWN, _INTERRUPT_TOOL_REASON_TIMEOUT,
+    _is_control_interrupt_message,
+)
 
 
 def _reap_gateway_turn_processes(
@@ -2714,20 +2713,6 @@ def _watch_gateway_turn_inactivity(
             worker_done=worker_done, timeout_fired=timeout_fired, cleanup_lock=cleanup_lock,
             is_still_current=is_still_current)
         return
-
-
-_CONTROL_INTERRUPT_MESSAGES = frozenset({
-    _INTERRUPT_REASON_STOP.lower(), _INTERRUPT_REASON_RESET.lower(),
-    _INTERRUPT_REASON_TIMEOUT.lower(), _INTERRUPT_REASON_SSE_DISCONNECT.lower(),
-    _INTERRUPT_REASON_EVICTED.lower(), _INTERRUPT_REASON_GATEWAY_SHUTDOWN.lower(),
-    _INTERRUPT_REASON_GATEWAY_RESTART.lower()})
-
-
-def _is_control_interrupt_message(message: Optional[str]) -> bool:
-    """Return True when an interrupt message is internal control flow."""
-    if not message:
-        return False
-    return " ".join(str(message).strip().split()).lower() in _CONTROL_INTERRUPT_MESSAGES
 
 
 def _strip_response_attachments_for_direct_send(response: str, adapter) -> str:
@@ -3074,7 +3059,12 @@ def _normalize_empty_agent_response(
         # isn't lost in silence. (#31884)
         if api_calls == 0:
             return t("gateway.errors.interrupted_before_start")
-        return response
+        # A turn its own gateway's stop/restart killed is not a user Stop: pure silence reads as a
+        # lost message (t_d73cf27e — the 2026-12-07 incident left only a 💭 edit). Deliver the same
+        # named notice the canonical settlement commits, as the reply text itself, so warning
+        # suppression can never hide an answer-replacement.
+        from gateway.session_settlement_recovery import owner_stop_notice
+        return owner_stop_notice({'result': agent_result}, 'interrupted') or response
     if api_calls > 0:
         # Hidden-reasoning-only retry exhaustion: the loop's sentinel text ("Codex response remained
         # incomplete after 3 continuation attempts") doubles as final_response, so it would be delivered

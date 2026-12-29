@@ -632,30 +632,37 @@ class GatewayStartupMixin:
         candidates = self._resume_pending_candidates(platform)
         if candidates is None:
             return 0
+        if not candidates:
+            logger.debug("Auto-resume: no resume-pending candidates%s",
+                         f" for platform {platform.value}" if platform is not None else "")
+            return 0
         scheduled = 0
+        skipped: list[tuple[str, str]] = []  # (session_key, why) — t_d73cf27e: never silently zero
         for entry in candidates:
             # Canonical admissions own restart decisions, including unknown pauses.
             # Legacy synthetic resume must not race their restored FIFO.
             from gateway.session_authorities import all_authorities, holds_admission
             if any(holds_admission(authority, entry.session_id) for authority in all_authorities(self)):
+                skipped.append((entry.session_key, "admission-owned"))
                 continue
             # Epoch math: the marker was stamped naive-local by the previous process, possibly
             # on the other side of a DST change; wall-clock subtraction is off by the shift.
             marker = entry.last_resume_marked_at or entry.updated_at
             if not _is_fresh_gateway_interruption(marker, window_secs=window):
+                skipped.append((entry.session_key, f"marker-stale(>{window:g}s)"))
                 continue
             # Already being resumed (e.g. scheduled at startup, still in-flight) — no second turn.
             if self._is_session_running(entry.session_key):
+                skipped.append((entry.session_key, "already-running"))
                 continue
             source = self._restored_source(entry)
             adapter = self._delivery_adapter_for(source)
             if adapter is None:
-                logger.debug(
-                    "Skipping auto-resume for %s: adapter not ready for %s", entry.session_key,
-                    getattr(source.platform, "value", source.platform),
-                )
+                skipped.append((entry.session_key,
+                                f"adapter-offline:{getattr(source.platform, 'value', source.platform)}"))
                 continue
             if not self._resume_owner_authorized(entry.session_key, source):
+                skipped.append((entry.session_key, "owner-unauthorized"))
                 continue
             # Claim the slot *before* spawning so an inbound message arriving before the task's first
             # await queues instead of building a duplicate AIAgent.
@@ -677,6 +684,15 @@ class GatewayStartupMixin:
             scheduled += 1
         if scheduled:
             logger.info("Scheduled auto-resume for %d restart-interrupted session(s)", scheduled)
+        if skipped:
+            # t_d73cf27e (2026-12-07): three resume_pending sessions sat through a boot with zero
+            # resume lines. A candidate that is not scheduled must always say why.
+            detail = ", ".join(f"{key}: {why}" for key, why in skipped[:10])
+            if len(skipped) > 10:
+                detail += f", … (+{len(skipped) - 10} more)"
+            level = logging.WARNING if not scheduled else logging.INFO
+            logger.log(level, "Auto-resume scheduled %d of %d resume-pending session(s); skipped — %s",
+                       scheduled, len(candidates), detail)
         return scheduled
 
     def _startup_should_abort(self) -> bool:

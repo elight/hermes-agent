@@ -3871,13 +3871,10 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         task so new messages (and interrupts) can arrive while an agent runs."""
         event._gateway_accepted = False
         if not self._message_handler:
-            # No handler = every inbound silently discarded on an adapter that still polls and sends;
-            # say so once per adapter (#102260).
-            if not getattr(self, "_no_message_handler_logged", False):
-                self._no_message_handler_logged = True
-                logger.error("[%s] Dropping inbound message: no gateway message handler is installed on this "
-                             "adapter. The adapter is connected and can send, but every inbound message is "
-                             "discarded.", self.name)
+            # No handler installed: a drain-window withdrawal spools the event and acknowledges it
+            # (never silent — t_d73cf27e); an adapter that was never wired says so once (#102260).
+            from gateway.platforms.base_inbound_no_handler import handle_inbound_without_handler
+            await handle_inbound_without_handler(self, event)
             return
 
         if event.allow_gateway_control:
