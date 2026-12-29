@@ -522,6 +522,26 @@ def uv_cache_dir() -> Path:
     return machine_cache
 
 
+def _seed_lock_for_build(project: Path, prior: dict, members: list[Path]) -> Path:
+    """The lock that seeds a new generation: the recorded one while it exists, else
+    the checkout's own lock.
+
+    The recorded lock lives inside a generation that can be wiped out from under
+    ``facts.json`` (pruning, manual cleanup, the fleet incident this documents). Reading
+    it regardless crashed ``pm install`` with a raw FileNotFoundError on the seed; the
+    checkout's pyproject/uv.lock still describe the core graph, so fall back to it and
+    announce that the rebuild re-resolves instead of replaying the plugin pins.
+    """
+    if not members or not prior.get("resolved_lock"):
+        return project / "uv.lock"
+    recorded = Path(prior["resolved_lock"])
+    if recorded.is_file():
+        return recorded
+    print(f"pm: the recorded dependency lock is gone ({recorded}); re-resolving this "
+          "environment from the checkout's pyproject.toml and uv.lock", file=sys.stderr)
+    return project / "uv.lock"
+
+
 @register
 class Venv(StatePackage):
     """The project venv: pyproject.toml + setup.py + uv.lock + enabled extras.
@@ -607,10 +627,13 @@ class Venv(StatePackage):
                 generations = install_state_dir(project) / "environments"
                 if (previous.parent != generations.resolve() or recorded != previous / "workspace" / "uv.lock"
                         or not recorded.is_file()):
-                    raise InstallError(self.name, "recorded dependency lock is missing; refusing to drop plugins")
+                    raise InstallError(
+                        self.name, f"recorded dependency lock is missing: {recorded}; refusing to "
+                                   "drop the plugins whose pins only it holds",
+                        "quarantine the retry marker and facts.json under the install state and "
+                        "run `hermes pm install` from the checkout to rebuild from its sources")
                 replay = recorded.parent
-            seed = (Path(prior["resolved_lock"]) if members and prior.get("resolved_lock")
-                    else project / "uv.lock")
+            seed = _seed_lock_for_build(project, prior, members)
             upgrade = (core_lock_upgrades(project / "uv.lock", seed, python=environment.python)
                        if seed != project / "uv.lock" else [])
             lock_and_sync(members, extras, root=generation / "workspace",
