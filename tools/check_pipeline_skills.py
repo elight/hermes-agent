@@ -110,7 +110,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--profiles-root",
         type=Path,
-        default=Path.home() / ".hermes" / "profiles",
+        default=Path.home() / ".hermes" / "profiles",  # health: allow HX001 -- profiles root, deliberately under the user's home, not any profile's home
         help="root holding <profile>/skills directories (default: ~/.hermes/profiles)",
     )
     parser.add_argument(
