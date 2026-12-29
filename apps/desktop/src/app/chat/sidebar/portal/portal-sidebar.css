@@ -1510,8 +1510,8 @@ button.portal-section-title:hover {
   outline-offset: -1px;
 }
 
-/* The CRT texture (Nous / Wallpaper / CRT / Dark, 16292:15600) dodges into the card's fill at
-   Figma's 306px width. The dodge is this pseudo's own `background-blend-mode` over a copy of the
+/* The CRT texture (Nous / Wallpaper / CRT / Dark, 16292:15600; HADESK-549) cover-fits the card so
+   widening the sidebar never leaves blank side bands. The dodge is this pseudo's own `background-blend-mode` over a copy of the
    card's ground: a `mix-blend-mode` layer instead takes its backdrop from the compositor, and when
    the card's collapse/expand animation promotes a layer inside the isolated heading (its `will-change`
    caret, its WAAPI outline and height) the backdrop can drop for a frame — that frame paints the raw
@@ -1523,7 +1523,7 @@ button.portal-section-title:hover {
   inset: 0;
   z-index: -1;
   background:
-    url('../../../../assets/sidebar-agent-crt.avif') center / 19.125rem auto no-repeat,
+    url('../../../../assets/sidebar-agent-crt.avif') center / cover no-repeat,
     var(--portal-agent-card-ground);
   background-blend-mode: color-dodge, normal, normal, normal;
   opacity: var(--portal-sidebar-agent-texture-opacity);
@@ -1667,6 +1667,29 @@ button.portal-section-title:hover {
 :is(.portal-agent-collapse, .portal-agent-new, .portal-agent-menu-trigger) svg {
   width: 0.875rem;
   height: 0.875rem;
+}
+
+/* The arrow's slot. While a search holds the card open the arrow is disabled and this wrapper takes
+   the hover and focus its tip needs (a disabled button gets neither). */
+.portal-sidebar .portal-agent-collapse-hold {
+  display: inline-flex;
+  flex-shrink: 0;
+  margin-inline-start: var(--portal-sidebar-agent-action-gap);
+  border-radius: var(--portal-radius-control);
+}
+
+/* The slot owns the gap so its focus ring hugs the arrow on both sides. */
+.portal-sidebar .portal-agent-collapse-hold > .portal-agent-collapse {
+  margin-inline-start: 0;
+}
+
+.portal-sidebar .portal-agent-collapse-hold > .portal-agent-collapse:disabled {
+  pointer-events: none;
+}
+
+.portal-sidebar .portal-agent-collapse-hold:focus-visible {
+  outline: var(--portal-focus-ring-width) solid var(--portal-focus-ring-color);
+  outline-offset: var(--portal-focus-ring-offset);
 }
 
 /* No hover on touch: the menu shows and carries the new chat, so the plus steps aside. */

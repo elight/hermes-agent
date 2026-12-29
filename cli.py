@@ -143,9 +143,6 @@ from hermes_cli.cli_render import (
     _wrap_panel_text_keep_ws,
 )
 from hermes_cli.cli_config_load import (
-    _AUXILIARY_TASK_ENV,
-    _CWD_PLACEHOLDERS,
-    _TERMINAL_ENV_MAPPINGS,
     _init_logging_and_display_from_config,
     _load_prefill_messages,
     _mirror_config_to_env,
@@ -885,7 +882,7 @@ class _ChatTurn:
     stream_callback: Optional[Any] = None
     stop_event: Optional[threading.Event] = None
     tts_normal_exit: bool = False
-    voice_prefix: str = ""
+    voice_input: bool = False
 from hermes_cli.cli_chat_turn_mixin import CLIChatTurnMixin
 
 

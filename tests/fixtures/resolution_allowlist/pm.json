@@ -28,10 +28,5 @@
     "path": "pm/shell.py",
     "symbol": "bash",
     "kind": "bare_which"
-  },
-  {
-    "path": "pm/workspace.py",
-    "symbol": "install_node_sidecar",
-    "kind": "bare_which"
   }
 ]

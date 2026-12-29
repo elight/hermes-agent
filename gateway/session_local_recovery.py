@@ -620,8 +620,10 @@ def reset_local_session(store, old_entry, session_id, now, display_name):
     handle.bindings.reset_target(epoch=epoch, parent_session_id=old_entry.session_id, entry=entry.to_dict())
     with store._lock:
         current = store._entries.get(old_entry.session_key)
-        if current is old_entry or (current is not None and current.session_id == old_entry.session_id):
-            _publish_local_route_locked(store, entry)
+        # A route dropped or moved while the reset committed stays as that later change left it.
+        if current is None or current.session_id != old_entry.session_id:
+            return None
+        _publish_local_route_locked(store, entry)
     return entry
 
 

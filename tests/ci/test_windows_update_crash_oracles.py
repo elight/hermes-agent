@@ -212,11 +212,11 @@ def test_cells_ran_manifest_records_step_verdicts(tmp_path, monkeypatch):
     j.step("install", lambda: "ok")
     j.step("mid_fetch", lambda: (_ for _ in ()).throw(RuntimeError("boom")))
     monkeypatch.delenv("HERMES_E2E_ARTIFACTS", raising=False)
-    crash._record_cells_ran(j)
-    assert not list(tmp_path.rglob(crash.CELLS_RAN_MANIFEST))
+    crash._record_cells_ran(j, "cli_kills")
+    assert not list(tmp_path.rglob("crash-cells-ran*"))
     monkeypatch.setenv("HERMES_E2E_ARTIFACTS", str(tmp_path / "artifacts"))
-    crash._record_cells_ran(j)
-    assert (tmp_path / "artifacts" / crash.CELLS_RAN_MANIFEST).read_text(encoding="utf-8") == (
+    crash._record_cells_ran(j, "cli_kills")
+    assert (tmp_path / "artifacts" / "crash-cells-ran-cli_kills.txt").read_text(encoding="utf-8") == (
         "install: ok\nmid_fetch: failed\n")
 
 
