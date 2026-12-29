@@ -1,0 +1,10 @@
+# Nightly smoke run with no deploy (card t_0f0c3c1c). The deploy path runs
+# the same script with --trigger deploy; flock in the script keeps the two
+# from racing. Nice=10 so a nightly run never starves the dashboard.
+[Unit]
+Description=Hermes staging smoke track (nightly baseline)
+
+[Service]
+Type=oneshot
+Nice=10
+ExecStart=%h/.hermes/bin/staging-smoke.sh --trigger nightly

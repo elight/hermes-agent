@@ -1,0 +1,6 @@
+# Runtime deps for the staging smoke track only (t_0f0c3c1c).
+# Installed on the staging VMs into ~/.venvs/smoke by deploy/staging/staging-setup.sh.
+# The suite is scripted Playwright: no LLM client belongs in this list.
+pytest
+pytest-base-url
+pytest-playwright
