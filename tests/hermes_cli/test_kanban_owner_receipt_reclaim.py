@@ -340,3 +340,83 @@ def test_an_earlier_runs_live_pid_does_not_hide_the_current_dead_run(board):
     board.event("t_ghost", run - 1, "spawned", {"pid": os.getpid()}, NOW - 100_000)
     board.conn.commit()
     assert [d.kind for d in board.diagnostics("t_ghost") if d.kind == "stale_running"] == ["stale_running"]
+
+
+# --- the approval_pending heartbeat flag is reclaim-neutral (t_13f5c0a6, D3) ------------------
+
+def _park(board, tid: str, run: int, *, approval_pending: bool) -> dict:
+    """A parked approval-wait heartbeat: the bridge's exact call shape."""
+    ok = kbd.heartbeat_worker(
+        board.conn, tid, expected_run_id=run,
+        extra_payload={"approval_pending": True} if approval_pending else None)
+    board.conn.commit()
+    assert ok
+    return board.state(tid)
+
+
+def _flagged_beat_is_payload_only(board, tid: str, plain_tid: str) -> None:
+    beats = {}
+    for t in (tid, plain_tid):
+        rows = board.conn.execute(
+            "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'heartbeat' ORDER BY id",
+            (t,)).fetchall()
+        beats[t] = [json.loads(r[0]) if r[0] else {} for r in rows]
+    assert beats[tid][-1] == {"approval_pending": True}
+    assert beats[plain_tid][-1] == {}
+    # Columns move identically for flagged and plain beats (stamp, do not starve).
+    flagged_hb = int(board.state(tid)["last_heartbeat_at"])
+    plain_hb = int(board.state(plain_tid)["last_heartbeat_at"])
+    assert abs(flagged_hb - plain_hb) <= 2
+
+
+def test_a_pending_approval_heartbeat_never_changes_reclaim_eligibility(board):
+    """The flag lives in the heartbeat EVENT PAYLOAD only. Reclaim reads columns,
+    so a parked worker must be reclaimed exactly like an unstamped one — the
+    wait self-terminates at approvals.timeout+60 s; a kill only re-parks the
+    respawn and burns the failure budget (t_b93ef155 D3)."""
+    # TTL (release_stale_claims): claim expired 15 h ago; a fresh flagged beat
+    # neither shields the card nor accelerates it.
+    flagged = board.dead_attempt("t_flag_ttl")
+    plain = board.dead_attempt("t_plain_ttl", worker_pid=_absent_pid(base=4_310_000))
+    _park(board, "t_flag_ttl", flagged, approval_pending=True)
+    _park(board, "t_plain_ttl", plain, approval_pending=False)
+    _flagged_beat_is_payload_only(board, "t_flag_ttl", "t_plain_ttl")
+    assert kb.release_stale_claims(board.conn) == 2
+    assert {board.state("t_flag_ttl")["status"], board.state("t_plain_ttl")["status"]} == {"ready"}
+
+    # Runtime (enforce_max_runtime): per-attempt elapsed over the cap while the
+    # flagged heartbeat is FRESH — the flag buys no extra grace.
+    flagged = board.dead_attempt("t_flag_rt", worker_pid=_absent_pid(base=4_320_000))
+    plain = board.dead_attempt("t_plain_rt", worker_pid=_absent_pid(base=4_330_000))
+    for tid in ("t_flag_rt", "t_plain_rt"):
+        board.conn.execute("UPDATE tasks SET max_runtime_seconds = 1 WHERE id = ?", (tid,))
+    board.conn.commit()
+    _park(board, "t_flag_rt", flagged, approval_pending=True)
+    _park(board, "t_plain_rt", plain, approval_pending=False)
+    assert set(kbd.enforce_max_runtime(board.conn, signal_fn=lambda *_: None)) == {
+        "t_flag_rt", "t_plain_rt"}
+
+    # Heartbeat TTL (detect_stale_running): a fresh beat — flagged or not —
+    # protects; the same beat aged past the gap — flagged or not — does not.
+    flagged = board.dead_attempt("t_flag_st", worker_pid=_absent_pid(base=4_340_000))
+    plain = board.dead_attempt("t_plain_st", worker_pid=_absent_pid(base=4_350_000))
+    _park(board, "t_flag_st", flagged, approval_pending=True)
+    _park(board, "t_plain_st", plain, approval_pending=False)
+    assert kbd.detect_stale_running(board.conn, stale_timeout_seconds=1,
+                                    signal_fn=lambda *_: None) == []
+    for tid in ("t_flag_st", "t_plain_st"):
+        board.conn.execute("UPDATE tasks SET last_heartbeat_at = ? WHERE id = ?",
+                           (NOW - 2 * 3600, tid))
+    board.conn.commit()
+    assert set(kbd.detect_stale_running(board.conn, stale_timeout_seconds=1,
+                                        signal_fn=lambda *_: None)) == {"t_flag_st", "t_plain_st"}
+
+    # Crash sweep (_reclaim_dead_workers): a parked worker whose client died is
+    # reclaimed the moment its pid is gone — the flag buys no protection, and a
+    # plain fresh beat buys none either.
+    flagged = board.dead_attempt("t_flag_cr", worker_pid=_absent_pid(base=4_360_000))
+    plain = board.dead_attempt("t_plain_cr", worker_pid=_absent_pid(base=4_370_000))
+    _park(board, "t_flag_cr", flagged, approval_pending=True)
+    _park(board, "t_plain_cr", plain, approval_pending=False)
+    sweep = kbd._reclaim_dead_workers(board.conn)
+    assert {"t_flag_cr", "t_plain_cr"} <= set(sweep.crashed)

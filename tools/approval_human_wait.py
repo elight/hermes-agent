@@ -131,6 +131,21 @@ def human_wait_window(session_key: str | None = None):
                     state.window_started = None
 
 
+def human_wait_pending(session_key: str | None = None) -> bool:
+    """True while a human-wait window is currently open for the session.
+
+    Lock-protected read of ``pending``; False when no entry exists. Same-process
+    read by design (t_13f5c0a6): the wait state and the kanban heartbeat bridge
+    live in one worker process — no cross-process plumbing. Consumers use this
+    to mark a still-ticking heartbeat as parked-on-approval; it must never be
+    treated as a kill signal (the wait self-terminates at approvals.timeout+60s).
+    """
+    key = _resolve_key(session_key)
+    with _human_wait_lock:
+        state = _human_wait_states.get(key)
+        return state is not None and state.pending > 0
+
+
 def human_wait_seconds(session_key: str | None = None) -> float:
     """Return total human-wait seconds recorded for the session: completed windows
     plus the currently open one (if any). Monotonically non-decreasing for the

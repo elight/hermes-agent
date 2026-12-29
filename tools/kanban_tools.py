@@ -783,9 +783,17 @@ def heartbeat_current_worker_from_env() -> bool:
     _auto_heartbeat_last_attempt = now
     try:
         from hermes_cli import kanban_db_dispatch as kbd
+        # A parked human-approval wait keeps this heartbeat ticking by design; the wait
+        # self-terminates at approvals.timeout+60 s and reclaim must never read the flag
+        # as a kill signal (t_b93ef155 D3). Stamp the event payload so triage can tell a
+        # live worker from a wedged-but-beating slot. Same-process read: the wait state
+        # lives in this worker's interpreter, beside the parked thread.
+        from tools.approval_human_wait import human_wait_pending
+        extra = {"approval_pending": True} if human_wait_pending() else None
         with _board(None, quiet_close=True) as (kb, conn):
             ops = ((kb.heartbeat_claim, {"claimer": os.environ.get("HERMES_KANBAN_CLAIM_LOCK")}),
-                   (kbd.heartbeat_worker, {"note": None, "expected_run_id": _worker_run_id(tid)}))
+                   (kbd.heartbeat_worker, {"note": None, "expected_run_id": _worker_run_id(tid),
+                                           "extra_payload": extra}))
             succeeded = True
             for fn, kwargs in ops:
                 op = fn.__name__
