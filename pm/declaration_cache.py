@@ -68,14 +68,24 @@ def _decode(value):
     return value
 
 
-def _store_root() -> Path:
+def _store_root() -> Path | None:
+    """PM's writable store, or ``None`` when this process cannot locate it.
+
+    The whole cache is best-effort (module docstring): an unresolvable store behaves exactly
+    like having no cache at all — every read computes fresh, every write is skipped. Failing
+    a build because its bookkeeping could not find a directory would be the bug.
+    """
     from pm import paths
 
-    return paths.writable_store_root()
+    try:
+        return paths.writable_store_root()
+    except Exception:  # health: allow BLE001 -- bookkeeping must never fail the operation it caches
+        return None
 
 
-def _cache_file() -> Path:
-    return _store_root() / CACHE_FILE_NAME
+def _cache_file() -> Path | None:
+    store = _store_root()
+    return None if store is None else store / CACHE_FILE_NAME
 
 
 def _source_identity() -> str:
@@ -144,8 +154,11 @@ def _load() -> dict:
     global _memory
     if _memory is None:
         _memory = {}
+        cache_file = _cache_file()
+        if cache_file is None:
+            return _memory
         try:
-            document = json.loads(_cache_file().read_text(encoding="utf-8"))
+            document = json.loads(cache_file.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return _memory
         if (isinstance(document, dict) and document.get("version") == 2
@@ -167,6 +180,8 @@ def _persist() -> None:
         _memory.update(entries)
     payload = json.dumps({"version": 2, "source": _source_identity(), "entries": entries})
     target = _cache_file()
+    if target is None:
+        return  # No locatable store: behave as if the cache did not exist.
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         temporary = target.with_name(f"{target.name}.{os.getpid()}.tmp")
