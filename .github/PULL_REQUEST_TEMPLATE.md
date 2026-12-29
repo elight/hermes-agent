@@ -1,5 +1,6 @@
 > [!IMPORTANT]
 > Write this in plain English a newcomer can follow: the first sentence says what this is and why it matters; explain every project-specific name in a short clause; spell out abbreviations; keep numbers and paths exact.
+<!-- house: t_8a08fdde — the plain-writing ask above is a house addition (PR #515); upstream's template lacks it and a clean merge of their wording would silently drop the ask -->
 
 ## What does this PR do?
 

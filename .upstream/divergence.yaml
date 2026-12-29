@@ -291,3 +291,27 @@ entries:
     intent: ty gate row withheld until the roll-forward lands lint_baseline.py + ty pin, then registered by follow-up (offline-green measured; no baseline-file re-home)
     area: upstream-guard
     date: 2026-12-16
+
+  # ── GitHub templates (t_8a08fdde) — plain-writing (ELI5) ask in the fork's issue and
+  #    PR templates (PR #515). Upstream's wording carries no such ask, so a clean merge
+  #    of upstream template edits would silently drop it; keep the ask and its markers.
+  - path: .github/PULL_REQUEST_TEMPLATE.md
+    card: t_8a08fdde
+    intent: opening blockquote asks writers for newcomer-plain English; upstream's template has no such ask
+    area: github-templates
+    date: 2026-12-19
+  - path: .github/ISSUE_TEMPLATE/bug_report.yml
+    card: t_8a08fdde
+    intent: plain-writing sentence prepended to the form description; upstream's description lacks it
+    area: github-templates
+    date: 2026-12-19
+  - path: .github/ISSUE_TEMPLATE/feature_request.yml
+    card: t_8a08fdde
+    intent: plain-writing sentence prepended to the form description; upstream's description lacks it
+    area: github-templates
+    date: 2026-12-19
+  - path: .github/ISSUE_TEMPLATE/setup_help.yml
+    card: t_8a08fdde
+    intent: plain-writing sentence prepended to the form description; upstream's description lacks it
+    area: github-templates
+    date: 2026-12-19

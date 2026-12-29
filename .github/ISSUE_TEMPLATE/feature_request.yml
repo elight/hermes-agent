@@ -1,4 +1,5 @@
 name: "✨ Feature Request"
+# house: t_8a08fdde — plain-writing sentence prepended to the description below (PR #515); upstream's wording lacks it
 description: "Write this in plain English a newcomer can follow: the first sentence says what this is and why it matters; explain every project-specific name in a short clause; spell out abbreviations; keep numbers and paths exact. Suggest a new feature or improvement."
 title: "[Feature]: "
 labels: ["enhancement"]
