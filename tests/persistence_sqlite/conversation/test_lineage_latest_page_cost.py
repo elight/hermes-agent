@@ -115,6 +115,40 @@ def test_cursor_walk_from_the_tip_is_the_whole_lineage_display(lineage):
     assert [(row["id"], row["content"]) for row in walked] == [(row["id"], row["content"]) for row in whole]
 
 
+def test_latest_page_keeps_tool_preview_reread(lineage, monkeypatch):
+    db, tip = lineage
+    timestamp = db._read_one("SELECT MAX(timestamp) FROM messages")[0] + 1.0
+    append_messages_batch(db, tip, [{
+        "role": "tool", "content": "Z" * 10000 + "PREVIEW_TAIL", "tool_name": "terminal",
+        "tool_call_id": "lineage-preview", "timestamp": timestamp,
+    }])
+
+    def read_page():
+        return get_messages_page(
+            db, tip, view=TranscriptView.DISPLAY, limit=PAGE, latest=True,
+            include_ancestors=True, tool_preview_chars=32, with_pagination=False,
+        )
+
+    original = transcript_paging.read_lineage_tail_page
+    calls = []
+    results = []
+
+    def spy(*args, **kwargs):
+        calls.append(kwargs)
+        result = original(*args, **kwargs)
+        results.append(result)
+        return result
+
+    monkeypatch.setattr(transcript_paging, "read_lineage_tail_page", spy)
+    fast = read_page()
+    assert calls
+    assert results[-1] is not None
+    monkeypatch.setattr(transcript_paging, "read_lineage_tail_page", lambda *_args, **_kwargs: None)
+    whole = read_page()
+    assert fast == whole
+    assert any(row.get("content_truncated") for row in fast[0])
+
+
 def _uid(db: StoreHolder, content: str) -> str:
     return db._read_one("SELECT message_uid FROM messages WHERE content = ?", (content,))[0]
 
