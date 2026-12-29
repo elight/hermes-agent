@@ -344,6 +344,190 @@ export interface UnspokenTurnSpeech {
   text: string
 }
 
+interface LiveSpeechTurn {
+  assistantMessages: ChatMessage[]
+  /** Text after each tool-call or sealed-note boundary; the last group is the final answer. */
+  groups: string[]
+  boundaryCount: number
+  holdFinalForAmbiguousBubbles: boolean
+}
+
+const SEALED_BOUNDARY_RE = /[.!?…。！？؟]["'”’)\]]*(?=\s|$)|\n{2,}(?=\S)/g
+
+function runningAnswerText(text: string): string {
+  let boundaries = 0
+
+  for (const _match of text.matchAll(SEALED_BOUNDARY_RE)) {
+    boundaries += 1
+  }
+
+  // Two sealed sentences distinguish an answer from a short working note.
+  // Return the growing text so the existing cutter can hold its partial tail.
+  return boundaries >= 2 ? text : ''
+}
+
+const SPEECH_SENTENCE_END_RE = /[.!?…。！？؟]["'”’)\]]*$/
+
+function speechPartsText(parts: ChatMessagePart[]): string {
+  const texts = parts
+    .filter((part): part is Extract<ChatMessagePart, { type: 'text' }> => part.type === 'text')
+    .map(part => part.text)
+    .filter(Boolean)
+
+  return texts.reduce((acc, text) => {
+    if (!acc || /\s$/.test(acc) || /^\s/.test(text)) {
+      return acc + text
+    }
+
+    if (SPEECH_SENTENCE_END_RE.test(acc) || /^\s*\n{2,}\s*/.test(text)) {
+      return `${acc}\n\n${text}`
+    }
+
+    return `${acc} ${text}`
+  }, '')
+}
+
+function appendLiveSpeechRun(groups: string[], boundaryCount: number, parts: ChatMessagePart[]): void {
+  const text = speechPartsText(parts).trim()
+
+  if (!text) {
+    return
+  }
+
+  const previous = groups[boundaryCount] ?? ''
+
+  // A run join is not a sentence boundary. Blank lines are normalized to
+  // punctuation for speech, which would split a sentence around reasoning.
+  if (previous && text.startsWith(previous)) {
+    // The authoritative final frame can replace a provisional suffix with the
+    // full answer. Replace only on that prefix relationship; otherwise append.
+    groups[boundaryCount] = text
+
+    return
+  }
+
+  groups[boundaryCount] = previous ? `${previous} ${text}` : text
+}
+
+function isInterimNoteBoundary(message: ChatMessage, nextMessage: ChatMessage | undefined): boolean {
+  if (!message.interim || message.parts.some(part => part.type === 'tool-call')) {
+    return false
+  }
+
+  const currentText = chatMessageText(message).trim()
+  const nextText = nextMessage ? chatMessageText(nextMessage) : ''
+
+  // With no next bubble yet, keep the boundary. A later lowercase or
+  // whitespace continuation can rejoin it without shrinking spoken text.
+  if (!nextText) {
+    return true
+  }
+
+  // The authoritative final frame can replace a provisional suffix with the
+  // full answer. A next text that starts with this interim text is the same
+  // response, even when the replacement starts with an uppercase letter or the
+  // interim text already ends at a sentence boundary.
+  if (currentText && nextText.trimStart().startsWith(currentText)) {
+    return false
+  }
+
+  if (SPEECH_SENTENCE_END_RE.test(currentText)) {
+    return true
+  }
+
+  // An unpunctuated interim followed by a lowercase or whitespace continuation
+  // is an answer fragment. A new uppercase sentence is a separate answer.
+  return !/^\s/.test(nextText) && !/^[\p{Ll}]/u.test(nextText)
+}
+
+function liveSpeechTurn(messages: ChatMessage[]): LiveSpeechTurn {
+  const assistantMessages = messages.filter(message => message.role === 'assistant' && !message.hidden)
+  const groups = ['']
+  let boundaryCount = 0
+  let hasTool = false
+
+  for (const [index, message] of assistantMessages.entries()) {
+    let run: ChatMessagePart[] = []
+
+    for (const part of message.parts) {
+      if (part.type === 'text') {
+        run.push(part)
+
+        continue
+      }
+
+      appendLiveSpeechRun(groups, boundaryCount, run)
+      run = []
+
+      if (part.type === 'tool-call') {
+        hasTool = true
+        boundaryCount += 1
+        groups[boundaryCount] ??= ''
+      }
+    }
+
+    appendLiveSpeechRun(groups, boundaryCount, run)
+
+    const nextMessage = assistantMessages[index + 1]
+
+    if (isInterimNoteBoundary(message, nextMessage)) {
+      boundaryCount += 1
+      groups[boundaryCount] ??= ''
+    }
+  }
+
+  return {
+    assistantMessages,
+    groups,
+    boundaryCount,
+    holdFinalForAmbiguousBubbles: !hasTool && assistantMessages.length > 1
+  }
+}
+
+function joinLiveSpeechGroups(groups: string[]): string {
+  return groups.filter(Boolean).join(' ')
+}
+
+function selectLiveAnswerText(
+  { groups, boundaryCount, holdFinalForAmbiguousBubbles }: LiveSpeechTurn,
+  turnRunning: boolean
+): string {
+  const finalGroup = groups[boundaryCount] ?? ''
+  const earlierGroups = groups.slice(0, boundaryCount)
+  const spokenEarlier = earlierGroups.filter(group => runningAnswerText(group).length > 0)
+
+  if (turnRunning) {
+    const final = holdFinalForAmbiguousBubbles ? '' : runningAnswerText(finalGroup)
+
+    return joinLiveSpeechGroups([...spokenEarlier, ...(final ? [final] : [])])
+  }
+
+  if (finalGroup) {
+    return joinLiveSpeechGroups([...spokenEarlier, finalGroup])
+  }
+
+  // No answer followed the last tool. A short note-only turn was withheld
+  // while running and gets its one fallback here; an already spoken long note
+  // stays in the same position instead of being replaced by a new fallback.
+  return joinLiveSpeechGroups(spokenEarlier.length > 0 ? spokenEarlier : earlierGroups)
+}
+
+function collectLiveAnswerSpeech(messages: ChatMessage[], turnRunning: boolean): UnspokenTurnSpeech | null {
+  const turn = liveSpeechTurn(messages)
+  const id = turn.assistantMessages[0]?.id
+  const text = selectLiveAnswerText(turn, turnRunning)
+
+  if (!id || !text) {
+    return null
+  }
+
+  return {
+    id,
+    pending: Boolean(turn.assistantMessages.at(-1)?.pending),
+    text
+  }
+}
+
 /**
  * Collect every unspoken assistant bubble after `lastSpokenId`, in order.
  *
@@ -362,10 +546,15 @@ export interface UnspokenTurnSpeech {
  * rows count: a widget intent (`display_kind: hidden`) is a real turn for the
  * agent even though no bubble renders. A slice with no user row (mid-turn
  * interims only) still collects those assistants.
+ *
+ * `answerOnly` is the GPT-Live path. It keeps the first assistant id for the
+ * whole turn and builds a grow-only text plan; short pre-answer notes are
+ * withheld, while a note-only turn gets its fallback at settle.
  */
 export function collectUnspokenTurnSpeech(
   messages: ChatMessage[],
-  lastSpokenId: string | null
+  lastSpokenId: string | null,
+  { answerOnly = false, turnRunning = false }: { answerOnly?: boolean; turnRunning?: boolean } = {}
 ): UnspokenTurnSpeech | null {
   let spokenIndex = lastSpokenId ? messages.findLastIndex(m => m.id === lastSpokenId) : -1
 
@@ -377,11 +566,17 @@ export function collectUnspokenTurnSpeech(
     }
   }
 
+  const turnMessages = messages.slice(spokenIndex + 1)
+
+  if (answerOnly) {
+    return collectLiveAnswerSpeech(turnMessages, turnRunning)
+  }
+
   let id: string | null = null
   let pending = false
   const parts: string[] = []
 
-  for (const message of messages.slice(spokenIndex + 1)) {
+  for (const message of turnMessages) {
     if (message.role !== 'assistant' || message.hidden) {
       continue
     }
