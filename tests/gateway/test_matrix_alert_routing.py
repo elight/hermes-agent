@@ -346,6 +346,74 @@ async def test_send_then_edit_updates_redirect_without_duplicate(tmp_path, monke
 
 
 @pytest.mark.asyncio
+async def test_split_redirect_edit_updates_every_chunk(tmp_path, monkeypatch):
+    adapter, _ = _adapter(tmp_path, monkeypatch)
+    adapter.max_message_length = 50
+    adapter._SPLIT_THRESHOLD = 40
+    sent = await adapter.send(ROOM, "x" * 120 + " " + EVAN)
+
+    assert sent.success
+    assert sent.message_id is not None
+    original_ids = [*sent.continuation_message_ids, sent.message_id]
+    assert len(original_ids) > 1
+    original_call_count = len(adapter._client.calls)
+
+    edited = await adapter.edit_message(ROOM, sent.message_id, "y" * 120 + " " + EVAN)
+
+    assert edited.success
+    new_calls = adapter._client.calls[original_call_count:]
+    assert len(new_calls) == len(original_ids)
+    assert [call[2]["m.relates_to"]["event_id"] for call in new_calls] == original_ids
+    assert all(call[0] == ALERTS for call in new_calls)
+    assert all(call[2]["m.mentions"] == {"user_ids": [PM]} for call in new_calls)
+
+
+@pytest.mark.asyncio
+async def test_split_redirect_edit_grows_logical_message(tmp_path, monkeypatch):
+    adapter, _ = _adapter(tmp_path, monkeypatch)
+    adapter.max_message_length = 50
+    adapter._SPLIT_THRESHOLD = 40
+    sent = await adapter.send(ROOM, "x" * 120 + " " + EVAN)
+    assert sent.success and sent.message_id is not None
+    original_ids = [*sent.continuation_message_ids, sent.message_id]
+    original_call_count = len(adapter._client.calls)
+
+    edited = await adapter.edit_message(ROOM, sent.message_id, "y" * 300 + " " + EVAN)
+
+    assert edited.success and edited.message_id is not None
+    new_calls = adapter._client.calls[original_call_count:]
+    edited_targets = [
+        call[2]["m.relates_to"]["event_id"] for call in new_calls
+        if "m.relates_to" in call[2]
+    ]
+    assert set(original_ids).issubset(edited_targets)
+    assert len(new_calls) > len(original_ids)
+
+    second_call_count = len(adapter._client.calls)
+    again = await adapter.edit_message(ROOM, edited.message_id, "z" * 300 + " " + EVAN)
+    assert again.success
+    assert len(adapter._client.calls) > second_call_count
+
+
+@pytest.mark.asyncio
+async def test_split_redirect_edit_shrinks_logical_message(tmp_path, monkeypatch):
+    adapter, _ = _adapter(tmp_path, monkeypatch)
+    adapter.max_message_length = 50
+    adapter._SPLIT_THRESHOLD = 40
+    sent = await adapter.send(ROOM, "x" * 120 + " " + EVAN)
+    assert sent.success and sent.message_id is not None
+    original_ids = [*sent.continuation_message_ids, sent.message_id]
+    original_call_count = len(adapter._client.calls)
+
+    edited = await adapter.edit_message(ROOM, sent.message_id, "y " + EVAN)
+
+    assert edited.success
+    new_calls = adapter._client.calls[original_call_count:]
+    assert [call[2]["m.relates_to"]["event_id"] for call in new_calls] == original_ids
+    assert all("x" * 20 not in call[2]["m.new_content"]["body"] for call in new_calls)
+
+
+@pytest.mark.asyncio
 async def test_split_adapter_send_preserves_all_ids_for_cron_receipt(tmp_path, monkeypatch):
     from gateway import rich_sent_store
     from gateway.inbound_reply_context import record_cron_delivery

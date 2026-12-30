@@ -1518,6 +1518,8 @@ class MatrixAdapter(BasePlatformAdapter):
         formatted = self.format_message(content)
         new_content = self._build_text_message_content(formatted)
         await self._resolve_bare_mentions(chat_id, new_content, formatted)
+        if redirect_context and len(redirect_context.get("event_ids", ())) > 1:
+            return await self._edit_split_redirect(redirect_context, new_content)
         msg_content: dict[str, Any] = {"msgtype": "m.text", "body": f"* {formatted}", "m.new_content": new_content}
         if "m.mentions" in new_content:
             msg_content["m.mentions"] = new_content["m.mentions"]
@@ -1578,6 +1580,84 @@ class MatrixAdapter(BasePlatformAdapter):
                 },
             )
         return await self._send_content_event(chat_id, msg_content)
+
+    async def _edit_split_redirect(
+        self, redirect_context: dict, new_content: dict[str, Any],
+    ) -> SendResult:
+        """Edit every event in a split redirected logical message."""
+        from gateway import alert_routing as routing
+
+        try:
+            redirected = routing.build_redirect_content(
+                redirect_context["policy"], redirect_context["seat"],
+                redirect_context["origin"], redirect_context["source_room"], new_content,
+            )
+        except Exception:  # health: allow BLE001 -- a failed edit must not lose the redirected update
+            logger.exception("Matrix alert edit redirect formatting failed")
+            redirected = routing.build_redirect_content(
+                redirect_context["policy"], redirect_context["seat"],
+                redirect_context["origin"], redirect_context["source_room"], new_content,
+                force_redact=True,
+            )
+        chunks = list(self.truncate_message(
+            redirected["body"], self.max_message_length, len_fn=self.message_len_fn,
+        )) or [""]
+        event_ids = [str(value) for value in redirect_context.get("event_ids", ()) if value is not None]
+        if not event_ids:
+            return SendResult(success=False, error="redirect edit context has no event ids")
+        deputy = str(redirect_context["deputy"])
+        for index, chunk in enumerate(chunks):
+            if deputy and deputy not in chunk:
+                chunks[index] = f"{deputy}\n{chunk}"
+        metadata = {
+            "alert_redirect": True,
+            "alert_route_checked": True,
+            "alert_deputy": deputy,
+        }
+        logical_ids: list[str] = []
+        for index in range(max(len(chunks), len(event_ids))):
+            chunk = chunks[index] if index < len(chunks) else ""
+            target_id = event_ids[index] if index < len(event_ids) else None
+            chunk_content = self._build_text_message_content(chunk)
+            chunk_content["m.mentions"] = {"user_ids": [deputy]} if deputy else {}
+            if target_id is None:
+                result = await self._send_content_event(
+                    redirect_context["room"], chunk_content, metadata=metadata,
+                )
+                logical_id = result.message_id
+            else:
+                payload: dict[str, Any] = {
+                    "msgtype": "m.text",
+                    "body": f"* {chunk}",
+                    "m.new_content": chunk_content,
+                    "m.mentions": chunk_content["m.mentions"],
+                    "m.relates_to": {"rel_type": "m.replace", "event_id": target_id},
+                }
+                if "formatted_body" in chunk_content:
+                    payload["format"] = "org.matrix.custom.html"
+                    payload["formatted_body"] = f"* {chunk_content['formatted_body']}"
+                result = await self._send_content_event(
+                    redirect_context["room"], payload, metadata=metadata,
+                )
+                logical_id = target_id
+            if not result.success:
+                return result
+            if logical_id is None:
+                return SendResult(success=False, error="redirect edit returned no event id")
+            logical_ids.append(str(logical_id))
+        if not logical_ids:
+            return SendResult(success=False, error="redirect edit produced no events")
+        context = {**redirect_context, "event_ids": logical_ids}
+        mapping = getattr(self, "_alert_redirect_events", None)
+        if mapping is not None:
+            source_room_id = str(redirect_context["source_room"].get("id") or "")
+            for event_id in logical_ids:
+                mapping[(source_room_id, event_id)] = context
+        return SendResult(
+            success=True,
+            message_id=logical_ids[-1],
+            continuation_message_ids=tuple(logical_ids[:-1]),
+        )
 
     async def send_image(
         self, chat_id: str, image_url: str, caption: Optional[str] = None, reply_to: Optional[str] = None,

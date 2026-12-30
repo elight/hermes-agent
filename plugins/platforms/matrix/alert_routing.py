@@ -179,6 +179,21 @@ def _remember_redirect(adapter, room: dict, policy: dict, seat: str, origin: dic
     if mapping is None:
         mapping = {}
         adapter._alert_redirect_events = mapping
+    continuation_ids = [
+        str(value) for value in (getattr(result, "continuation_message_ids", ()) or ())
+        if value is not None
+    ]
+    primary_id = getattr(result, "message_id", None)
+    event_ids = [*continuation_ids]
+    if primary_id is not None:
+        event_ids.append(str(primary_id))
+    raw = getattr(result, "raw_response", None)
+    if isinstance(raw, dict):
+        for key in ("message_ids", "delivered_message_ids"):
+            for event_id in raw.get(key) or ():
+                if event_id is not None and str(event_id) not in event_ids:
+                    event_ids.append(str(event_id))
+    ids = list(dict.fromkeys(event_ids))
     context = {
         "room": str(policy["room"]),
         "deputy": str(policy["deputy"]),
@@ -186,16 +201,10 @@ def _remember_redirect(adapter, room: dict, policy: dict, seat: str, origin: dic
         "seat": seat,
         "origin": origin,
         "source_room": room,
+        "event_ids": ids,
     }
-    ids = [getattr(result, "message_id", None)]
-    ids.extend(getattr(result, "continuation_message_ids", ()) or ())
-    raw = getattr(result, "raw_response", None)
-    if isinstance(raw, dict):
-        ids.extend(raw.get("message_ids") or ())
-        ids.extend(raw.get("delivered_message_ids") or ())
     for event_id in ids:
-        if event_id is not None:
-            mapping[(str(room.get("id") or ""), str(event_id))] = context
+        mapping[(str(room.get("id") or ""), str(event_id))] = context
     # Bounded best-effort edit context; normal sends never depend on this map.
     while len(mapping) > 512:
         mapping.pop(next(iter(mapping)))
