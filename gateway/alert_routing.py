@@ -117,7 +117,7 @@ def _bare_handle_pattern(protected_id: str, *, with_at: bool = True) -> re.Patte
     # A dot, colon, slash, or hyphen followed by more identity text means this
     # is another MXID/localpart, not the protected bare handle.
     return re.compile(
-        rf"(?<![A-Za-z0-9/@]){prefix}{local}(?![A-Za-z0-9-]|_[A-Za-z0-9_=./:-]|[.:/-][A-Za-z0-9_=./:-])",
+        rf"(?<![A-Za-z0-9/@]){prefix}{local}(?![A-Za-z0-9-]|_[A-Za-z0-9_=/-]|_[.:](?=[A-Za-z0-9_=./:-])|[.:/-][A-Za-z0-9_=./:-])",
         re.IGNORECASE,
     )
 
