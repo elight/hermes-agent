@@ -85,6 +85,16 @@ def _header_delivery_id(headers) -> str:
         "webhook-id", headers.get("X-Request-ID", uuid.uuid4().hex))))
 
 
+def _grafana_delivery_id(headers, body: bytes) -> Optional[str]:
+    """Derive a stable id from Grafana's authenticated timestamp and raw body."""
+    timestamp = headers.get("X-Webhook-Timestamp", "")
+    signature = headers.get("X-Webhook-Signature-V2", "")
+    if not timestamp or not signature:
+        return None
+    signed_content = timestamp.encode() + b":" + body
+    return "grafana-" + hashlib.sha256(signed_content).hexdigest()
+
+
 @dataclass(frozen=True)
 class _WebhookDeliveryIdentity:
     """Collision-free identity for one provider delivery on one routed webhook route."""
@@ -680,12 +690,20 @@ class WebhookAdapter(BasePlatformAdapter):
     async def _handle_webhook(self, request: web.Request) -> web.Response:
         """POST /webhooks/{route_name} — receive and process a webhook event."""
         route_name, route_config, profile, error_response = self._resolve_route(request)
-        if error_response is None:
-            raw_body, error_response = await self._read_authenticated_body(request, route_name, route_config)
         if error_response is not None:
             return error_response
+        assert route_config is not None
+        raw_body, error_response = await self._read_authenticated_body(request, route_name, route_config)
+        if error_response is not None:
+            return error_response
+        assert raw_body is not None
         headers = request.headers
         delivery_id = _header_delivery_id(headers)
+        if route_config.get("signature") == "grafana":
+            # Grafana has no delivery-id header. Its validated V2 headers authenticate the
+            # timestamp and raw body, so use that stable fingerprint instead of a fresh UUID or
+            # an unsigned optional X-Request-ID (which could be static or changed on replay).
+            delivery_id = _grafana_delivery_id(headers, raw_body) or delivery_id
         # A parked profile is retried, before any delivery id is recorded. The check resolves
         # ``profile_routes`` against the very source admission builds for this delivery.
         from gateway.platforms.webhook_ingress import parked_profile_refusal

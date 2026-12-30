@@ -17,7 +17,11 @@ from tests.waiting import async_wait_until
 
 
 SECRET = "unit-test-signing-key"
-BODY = b'{"event_type":"alert","value":1}'
+BODY = (
+    b'{"version":"1","groupKey":"{}:alertname:GrafanaRule","orgId":1,'
+    b'"state":"firing","alerts":[{"alertname":"GrafanaRule",'
+    b'"labels":{"cat":"test"},"status":"firing"}]}'
+)
 ROUTE = "monitoring-alert"
 
 
@@ -34,9 +38,9 @@ def _mac(data: bytes) -> str:
     return hmac.new(SECRET.encode(), data, hashlib.sha256).hexdigest()
 
 
-def _headers(timestamp: str, delimiter: str = ":") -> dict[str, str]:
+def _headers(timestamp: str, delimiter: str = ":", body: bytes = BODY) -> dict[str, str]:
     return {
-        "X-Webhook-Signature-V2": _mac(timestamp.encode() + delimiter.encode() + BODY),
+        "X-Webhook-Signature-V2": _mac(timestamp.encode() + delimiter.encode() + body),
         "X-Webhook-Timestamp": timestamp,
     }
 
@@ -145,7 +149,7 @@ def _app(adapter: WebhookAdapter) -> web.Application:
 
 
 @pytest.mark.asyncio
-async def test_grafana_replay_is_deduplicated():
+async def test_grafana_replay_without_request_id_is_deduplicated():
     adapter = _adapter()
     captured = []
 
@@ -157,14 +161,54 @@ async def test_grafana_replay_is_deduplicated():
     headers = {
         **_headers(timestamp),
         "Content-Type": "application/json",
-        "X-Request-ID": "grafana-replay",
     }
 
     async with TestClient(TestServer(_app(adapter))) as client:
         first = await client.post(f"/webhooks/{ROUTE}", data=BODY, headers=headers)
         replay = await client.post(f"/webhooks/{ROUTE}", data=BODY, headers=headers)
+        first_payload = await first.json()
+        replay_payload = await replay.json()
 
     assert [first.status, replay.status] == [202, 200]
+    assert replay_payload["status"] == "duplicate"
+    assert replay_payload["delivery_id"] == first_payload["delivery_id"]
     await async_wait_until(lambda: captured, what="the admitted Grafana event")
     assert len(captured) == 1
-    assert captured[0].message_id == "grafana-replay"
+    assert captured[0].message_id == first_payload["delivery_id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_id", [None, "static-grafana-request"])
+async def test_grafana_distinct_alerts_have_distinct_signed_identities(request_id):
+    adapter = _adapter()
+    captured = []
+
+    async def capture(event):
+        captured.append(event)
+
+    adapter.handle_message = capture
+    timestamp = str(int(time.time()))
+    other_body = BODY.replace(b'"cat":"test"', b'"cat":"other"')
+    headers = {"Content-Type": "application/json"}
+    if request_id is not None:
+        headers["X-Request-ID"] = request_id
+
+    async with TestClient(TestServer(_app(adapter))) as client:
+        first = await client.post(
+            f"/webhooks/{ROUTE}", data=BODY,
+            headers={**headers, **_headers(timestamp, body=BODY)},
+        )
+        second = await client.post(
+            f"/webhooks/{ROUTE}", data=other_body,
+            headers={**headers, **_headers(timestamp, body=other_body)},
+        )
+        first_payload = await first.json()
+        second_payload = await second.json()
+
+    assert [first.status, second.status] == [202, 202]
+    assert first_payload["delivery_id"] != second_payload["delivery_id"]
+    await async_wait_until(lambda: len(captured) == 2, what="both distinct Grafana events")
+    assert len(captured) == 2
+    assert {event.message_id for event in captured} == {
+        first_payload["delivery_id"], second_payload["delivery_id"],
+    }
