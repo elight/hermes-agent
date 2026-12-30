@@ -153,9 +153,43 @@ async def test_log_mode_sends_original_and_logs_only_redirect(tmp_path, monkeypa
 
     result = await route_standalone_payload(
         _pconfig(), ROOM, {"body": "ordinary report", "m.mentions": {}}, post=post,
+        room_context={
+            "member_ids": ["@ops:example.org", "@alice:example.org", "@third:example.org"],
+            "member_count": 3,
+        },
     )
     assert result is None
     assert len(path.with_name("alert-routing.jsonl").read_text(encoding="utf-8").splitlines()) == 1
+
+
+@pytest.mark.asyncio
+async def test_standalone_log_mode_membership_failure_keeps_original_and_logs(tmp_path, monkeypatch):
+    from gateway import alert_routing
+    from plugins.platforms.matrix.alert_routing import route_standalone_payload
+
+    path = tmp_path / "state" / "alert-routing.json"
+    _write_policy(path, "log")
+    monkeypatch.setattr(alert_routing, "policy_file_path", lambda: path)
+    sent = []
+
+    async def post(room_id, content):
+        sent.append((room_id, content))
+        return "$unexpected-redirect"
+
+    async def unreadable_room():
+        raise RuntimeError("membership unavailable")
+
+    result = await route_standalone_payload(
+        _pconfig(), ROOM, {"body": "ordinary report", "m.mentions": {}},
+        post=post, room_context=unreadable_room,
+    )
+
+    assert result is None
+    assert sent == []
+    lines = path.with_name("alert-routing.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    assert json.loads(lines[0])["rule"] == "check_error"
+    assert "ordinary report" not in lines[0]
 
 
 def test_policy_loads_utf8_bom(tmp_path):

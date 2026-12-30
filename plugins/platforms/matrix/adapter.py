@@ -3624,6 +3624,11 @@ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_f
                     return {"event_id": event_id, "delivered_message_ids": delivered_ids}
                 return event_id
 
+            async def resolve_room():
+                from plugins.platforms.matrix.alert_routing import _standalone_room_context
+
+                return await _standalone_room_context(pconfig, chat_id, session=session)
+
             def result_from_event(event_id):
                 if isinstance(event_id, dict):
                     ids = [
@@ -3644,6 +3649,7 @@ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_f
 
             routed = await route_standalone_payload(
                 pconfig, chat_id, whole_payload, post=post_redirect, metadata=routing_metadata,
+                room_context=resolve_room,
             )
             if routed is not None:
                 event_id, error = routed

@@ -113,6 +113,57 @@ async def test_libby_is_not_redirected(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_adapter_membership_failure_uses_redacted_pm_fallback(tmp_path, monkeypatch):
+    adapter, _ = _adapter(tmp_path, monkeypatch)
+    adapter._get_room_member_ids = AsyncMock(return_value=None)
+    adapter._resolve_room_identity = AsyncMock(return_value=SimpleNamespace(
+        chat_type="room", joined_member_count=None,
+    ))
+
+    result = await adapter.send(ROOM, "private ordinary body")
+
+    assert result.success
+    assert adapter._client.calls[0][0] == ALERTS
+    content = adapter._client.calls[0][2]
+    assert "private ordinary body" not in content["body"]
+    assert content["m.mentions"] == {"user_ids": [PM]}
+
+
+@pytest.mark.asyncio
+async def test_adapter_log_mode_membership_failure_keeps_original_and_logs(tmp_path, monkeypatch):
+    adapter, policy_path = _adapter(tmp_path, monkeypatch, mode="log")
+    adapter._get_room_member_ids = AsyncMock(return_value=None)
+    adapter._resolve_room_identity = AsyncMock(return_value=SimpleNamespace(
+        chat_type="room", joined_member_count=None,
+    ))
+
+    result = await adapter.send(ROOM, "private ordinary body")
+
+    assert result.success
+    assert adapter._client.calls[0][0] == ROOM
+    assert "private ordinary body" in adapter._client.calls[0][2]["body"]
+    lines = policy_path.with_name("alert-routing.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    assert json.loads(lines[0])["rule"] == "check_error"
+    assert "private ordinary body" not in lines[0]
+
+
+@pytest.mark.asyncio
+async def test_adapter_exempt_seat_does_not_require_membership(tmp_path, monkeypatch):
+    adapter, _ = _adapter(tmp_path, monkeypatch, seat="pm")
+    adapter._get_room_member_ids = AsyncMock(return_value=None)
+    adapter._resolve_room_identity = AsyncMock(return_value=SimpleNamespace(
+        chat_type="room", joined_member_count=None,
+    ))
+
+    result = await adapter.send(ROOM, f"ordinary report {EVAN}")
+
+    assert result.success
+    assert adapter._client.calls[0][0] == ROOM
+    assert EVAN in adapter._client.calls[0][2]["body"]
+
+
+@pytest.mark.asyncio
 async def test_edit_and_caption_redirect_as_text(tmp_path, monkeypatch):
     adapter, _ = _adapter(tmp_path, monkeypatch)
     result = await adapter.edit_message(ROOM, "$old", f"updated {EVAN}")
@@ -215,13 +266,17 @@ async def test_standalone_redirect_uses_pm_only(tmp_path, monkeypatch):
     assert EVAN not in sent[0][1]["body"]
 
 
-def _install_fake_aiohttp(monkeypatch, urls, *, fail_calls=()):
+def _install_fake_aiohttp(
+    monkeypatch, urls, *, fail_calls=(), members=None, member_status=200,
+    member_requests=None, payloads=None,
+):
     import aiohttp
 
     class Response:
-        def __init__(self, status, event_id):
+        def __init__(self, status, event_id, payload=None):
             self.status = status
             self.event_id = event_id
+            self.payload = payload
 
         async def __aenter__(self):
             return self
@@ -230,12 +285,17 @@ def _install_fake_aiohttp(monkeypatch, urls, *, fail_calls=()):
             return None
 
         async def json(self):
+            if self.payload is not None:
+                return self.payload
             return {"event_id": self.event_id}
 
         async def text(self):
             return "fake failure"
 
     state = {"calls": 0}
+    joined_members = members if members is not None else [
+        OPS, "@alice:example.org", "@third:example.org",
+    ]
 
     class Session:
         def __init__(self, *args, **kwargs):
@@ -247,9 +307,17 @@ def _install_fake_aiohttp(monkeypatch, urls, *, fail_calls=()):
         async def __aexit__(self, *exc):
             return None
 
+        def get(self, url, **kwargs):
+            if member_requests is not None:
+                member_requests.append(url)
+            payload = {"joined": {mxid: {} for mxid in joined_members}}
+            return Response(member_status, "", payload)
+
         def put(self, url, **kwargs):
             state["calls"] += 1
             urls.append(url)
+            if payloads is not None:
+                payloads.append(kwargs.get("json"))
             status = 500 if state["calls"] in fail_calls else 200
             return Response(status, f"$event{state['calls']}")
 
@@ -300,6 +368,57 @@ async def test_split_adapter_send_preserves_all_ids_for_cron_receipt(tmp_path, m
     assert len(seen) == 1
     assert set(filter(None, seen[0][1])) == set(ids)
     assert set(result.continuation_message_ids) == set(ids[:-1])
+
+
+@pytest.mark.asyncio
+async def test_standalone_two_person_room_redirects_without_a_mention(tmp_path, monkeypatch):
+    from plugins.platforms.matrix import adapter as matrix_adapter
+
+    _adapter(tmp_path, monkeypatch)
+    urls = []
+    member_requests = []
+    _install_fake_aiohttp(
+        monkeypatch, urls, members=[OPS, EVAN], member_requests=member_requests,
+    )
+    pconfig = PlatformConfig(
+        enabled=True, token="token",
+        extra={"homeserver": "https://matrix.example.org"},
+    )
+
+    result = await matrix_adapter._standalone_send(pconfig, ROOM, "ordinary report")
+
+    assert result["success"] is True
+    assert len(member_requests) == 1
+    assert member_requests[0].endswith("/joined_members")
+    assert urls
+    assert all("gTeWa5ICS1u39v72f3JVEcrPzRHzkYyubBm4lu3eN9o" in url for url in urls)
+
+
+@pytest.mark.asyncio
+async def test_standalone_membership_failure_uses_redacted_pm_fallback(tmp_path, monkeypatch):
+    from plugins.platforms.matrix import adapter as matrix_adapter
+
+    _adapter(tmp_path, monkeypatch)
+    urls = []
+    payloads = []
+    member_requests = []
+    _install_fake_aiohttp(
+        monkeypatch, urls, member_status=500, member_requests=member_requests,
+        payloads=payloads,
+    )
+    pconfig = PlatformConfig(
+        enabled=True, token="token",
+        extra={"homeserver": "https://matrix.example.org"},
+    )
+
+    result = await matrix_adapter._standalone_send(pconfig, ROOM, "private ordinary body")
+
+    assert result["success"] is True
+    assert len(member_requests) == 1
+    assert payloads
+    assert all("private ordinary body" not in payload["body"] for payload in payloads)
+    assert any("needs attention" in payload["body"] for payload in payloads)
+    assert all(payload["m.mentions"] == {"user_ids": [PM]} for payload in payloads)
 
 
 @pytest.mark.asyncio

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 import time
@@ -64,12 +65,49 @@ def _origin(adapter, room_id: str, metadata: dict) -> dict:
     }
 
 
-async def _room_context(adapter, room_id: str, policy: dict) -> dict:
+def _base_room_context(adapter, room_id: str, policy: dict) -> dict:
     room = {
         "id": str(room_id),
         "member_ids": [],
+        "membership_read": False,
         "is_requests": str(room_id) == str(getattr(adapter, "_requests_room_id", "") or ""),
     }
+    if str(room_id) in routing._protected_ids(policy):
+        room.update({"with_protected": True, "member_count": 2})
+    return room
+
+
+def _validated_membership(room: dict) -> dict | None:
+    """Return normalized room context only when membership is provable enough to route."""
+    members = routing._room_members(room)
+    raw_count = routing._room_value(room, "member_count", "joined_member_count", default=None)
+    try:
+        count = int(raw_count) if raw_count not in (None, "") else None
+    except (TypeError, ValueError):
+        return None
+    read = routing._room_value(room, "membership_read", default=None)
+    if read is None:
+        read = any(key in room for key in ("member_ids", "members", "joined_members"))
+    raw_members = routing._room_value(room, "member_ids", "members", "joined_members", default=None)
+    if any(key in room for key in ("member_ids", "members", "joined_members")) and raw_members is None:
+        return None
+    if read:
+        if room.get("chat_type") == "dm" and (count != 2 or len(members) != 2):
+            return None
+        if count is not None and count != len(members):
+            return None
+        return {
+            **room, "member_ids": members, "member_count": len(members), "membership_read": True,
+        }
+    if room.get("chat_type") == "dm":
+        return None
+    if count is not None and count > 2:
+        return {**room, "member_ids": [], "member_count": count}
+    return None
+
+
+async def _room_context(adapter, room_id: str, policy: dict) -> dict:
+    room = _base_room_context(adapter, room_id, policy)
     resolver = getattr(adapter, "_resolve_room_identity", None)
     if callable(resolver):
         identity = await resolver(str(room_id))
@@ -81,11 +119,9 @@ async def _room_context(adapter, room_id: str, policy: dict) -> dict:
         members = await member_resolver(str(room_id))
         if members is not None:
             room["member_ids"] = list(members)
-            if members:
+            room["membership_read"] = True
+            if room.get("member_count") is None:
                 room["member_count"] = len(room["member_ids"])
-    if str(room_id) in routing._protected_ids(policy):
-        room["with_protected"] = True
-        room["member_count"] = 2
     return room
 
 
@@ -194,9 +230,21 @@ async def _send_redirect(adapter, policy: dict, seat: str, origin: dict, room: d
     return result
 
 
+def _log_check_error(policy, seat, origin, room) -> bool:
+    if str(policy.get("mode", "off")).lower() != "log":
+        return False
+    try:
+        routing.record_log_decision(policy, seat, origin, room, "check_error")
+    except Exception as log_error:  # health: allow BLE001 -- an audit failure must not suppress the original message
+        logger.error("Could not write alert routing check log: %s", log_error, exc_info=True)
+    return True
+
+
 async def _fallback(adapter, policy: dict, seat: str, origin: dict, room: dict,
-                    original, error: Exception) -> SendResult:
+                    original, error: Exception) -> SendResult | None:
     logger.error("Alert routing check failed: %s", error, exc_info=True)
+    if _log_check_error(policy, seat, origin, room):
+        return None
     redirected = _generic_redirect(policy, seat, origin, room)
     return await _send_redirect(
         adapter, policy, seat, origin, room, original, redirected, rule="check_error",
@@ -221,8 +269,15 @@ async def route_adapter_message(adapter, room_id: str, content: dict, metadata=N
         origin = _origin(adapter, str(room_id), metadata)
         if origin["redirect"]:
             return None
-        room = await _room_context(adapter, str(room_id), policy)
+        room = _base_room_context(adapter, str(room_id), policy)
         action, rule = routing.evaluate_alert_route(policy, seat, origin, room, content)
+        if action == routing.SEND and rule == "no_notification":
+            room = await _room_context(adapter, str(room_id), policy)
+            validated = _validated_membership(room)
+            if validated is None:
+                raise RuntimeError("Matrix room membership was not readable")
+            room = validated
+            action, rule = routing.evaluate_alert_route(policy, seat, origin, room, content)
     except Exception as error:  # health: allow BLE001 -- any check error must fall back to pm, never lose the message
         return await _fallback(adapter, policy, seat, origin, room, content, error)
     if action == routing.SEND:
@@ -306,6 +361,40 @@ async def _post_standalone(
             return str(data.get("event_id") or "")
 
 
+async def _standalone_room_context(pconfig, room_id: str, *, session=None) -> dict:
+    """Read joined MXIDs for the standalone two-person-room decision."""
+    import aiohttp
+    from agent.secret_scope import get_secret
+    from gateway.platforms.base import gateway_trust_env
+
+    extra = getattr(pconfig, "extra", {}) or {}
+    homeserver = str(extra.get("homeserver") or get_secret("MATRIX_HOMESERVER", "") or "").rstrip("/")
+    token = str(getattr(pconfig, "token", None) or get_secret("MATRIX_ACCESS_TOKEN", "") or "")
+    if not homeserver or not token:
+        raise RuntimeError("standalone Matrix credentials are missing")
+    url = (f"{homeserver}/_matrix/client/v3/rooms/{quote(str(room_id), safe='')}"
+           "/joined_members")
+    headers = {"Authorization": f"Bearer {token}"}
+
+    async def fetch(active_session):
+        async with active_session.get(url, headers=headers, timeout=30) as response:
+            if response.status != 200:
+                raise RuntimeError(f"Matrix joined members returned HTTP {response.status}")
+            data = await response.json()
+            joined = data.get("joined") if isinstance(data, dict) else None
+            if not isinstance(joined, dict):
+                raise RuntimeError("Matrix joined members returned an invalid response")
+            members = [str(mxid) for mxid in joined]
+            return {"id": str(room_id), "member_ids": members, "member_count": len(members)}
+
+    if session is not None:
+        return await fetch(session)
+    async with aiohttp.ClientSession(
+        timeout=aiohttp.ClientTimeout(total=30), trust_env=gateway_trust_env(),
+    ) as owned_session:
+        return await fetch(owned_session)
+
+
 async def _send_standalone_redirect(pconfig, policy, seat, origin, room, redirected, *, post=None, rule="redirect"):
     if not policy.get("room") or not policy.get("deputy"):
         _preserve_undelivered(policy, seat, origin, room, redirected, "missing redirect destination", rule)
@@ -320,13 +409,15 @@ async def _send_standalone_redirect(pconfig, policy, seat, origin, room, redirec
 
 async def _fallback_standalone(pconfig, policy, seat, origin, room, original, error, *, post=None):
     logger.error("Standalone alert routing check failed: %s", error, exc_info=True)
+    if _log_check_error(policy, seat, origin, room):
+        return None
     redirected = _generic_redirect(policy, seat, origin, room)
     return await _send_standalone_redirect(
         pconfig, policy, seat, origin, room, redirected, post=post, rule="check_error",
     )
 
 
-async def route_standalone_payload(pconfig, room_id: str, payload: dict, post=None, metadata=None):
+async def route_standalone_payload(pconfig, room_id: str, payload: dict, post=None, metadata=None, room_context=None):
     """Route one standalone payload; return ``(event_id, error)`` or None for the normal lane."""
     payload.setdefault("m.mentions", {})
     if metadata and metadata.get("alert_route_checked"):
@@ -346,6 +437,24 @@ async def route_standalone_payload(pconfig, room_id: str, payload: dict, post=No
         if str(room_id) in routing._protected_ids(policy):
             room.update({"with_protected": True, "member_count": 2})
         action, rule = routing.evaluate_alert_route(policy, seat, origin, room, payload)
+        if action == routing.SEND and rule == "no_notification":
+            if room_context is None:
+                resolved = await _standalone_room_context(pconfig, str(room_id))
+            elif callable(room_context):
+                resolved = room_context()
+                if inspect.isawaitable(resolved):
+                    resolved = await resolved
+            else:
+                resolved = room_context
+            validated = _validated_membership(resolved) if isinstance(resolved, dict) else None
+            if validated is None:
+                raise RuntimeError("standalone room membership was not readable")
+            room = {**room, **validated}
+            room["id"] = str(room_id)
+            room["is_requests"] = bool(origin.get("requests_room"))
+            if str(room_id) in routing._protected_ids(policy):
+                room.update({"with_protected": True, "member_count": 2})
+            action, rule = routing.evaluate_alert_route(policy, seat, origin, room, payload)
     except Exception as error:  # health: allow BLE001 -- any check error must fall back to pm, never lose the message
         return await _fallback_standalone(pconfig, policy, seat, origin, room, payload, error, post=post)
     if action == routing.SEND:
