@@ -1584,6 +1584,9 @@ class SendResult:
     # SEND_ERROR_KINDS member (failures only) via :func:`classify_send_error`, so consumers
     # branch without substring-matching ``error``.
     error_kind: Optional[str] = None
+    delivered_message_ids: tuple = ()
+    delivery: Optional[str] = None
+    next_chunk_index: Optional[int] = None
 
 
 # Longest server ``retry_after`` ``_send_with_retry`` will sleep inline. Longer penalties return the
@@ -3621,11 +3624,8 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
 
     @staticmethod
     def _is_partial_delivery(result: SendResult) -> bool:
-        """True when a split payload was PARTLY delivered (``raw_response["partial_overflow"]``, the
-        contract Telegram's send/edit-overflow paths set and the stream consumer reads): the visible
-        head must never be sent again."""
-        raw = getattr(result, "raw_response", None)
-        return isinstance(raw, dict) and bool(raw.get("partial_overflow"))
+        from gateway.platforms._shared import send_result_is_unsafe_to_replay
+        return send_result_is_unsafe_to_replay(result)
 
     async def _resume_partial_send(
         self, chat_id: str, result: SendResult, *, reply_to: Optional[str], metadata: Any) -> Optional[SendResult]:

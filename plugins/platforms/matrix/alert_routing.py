@@ -148,9 +148,11 @@ def _preserve_undelivered(policy, seat, origin, room, content, error, rule):
 
 async def _retry_send(send_one, policy, seat, origin, room, content, *, rule: str):
     last_error = "matrix send failed"
+    last_result = None
     for _attempt in range(2):
         try:
             result = await send_one()
+            last_result = result
             if _result_ok(result):
                 return result, None
             last_error = _result_error(result)
@@ -158,7 +160,7 @@ async def _retry_send(send_one, policy, seat, origin, room, content, *, rule: st
             last_error = str(error)
             logger.warning("Matrix alert redirect attempt failed: %s", last_error, exc_info=True)
     _preserve_undelivered(policy, seat, origin, room, content, last_error, rule)
-    return None, f"alert redirect failed: {last_error}"
+    return last_result, f"alert redirect failed: {last_error}"
 
 
 def _generic_redirect(policy: dict, seat: str, origin: dict, room: dict) -> dict:
@@ -216,25 +218,53 @@ async def _send_redirect(adapter, policy: dict, seat: str, origin: dict, room: d
         _preserve_undelivered(policy, seat, origin, room, redirected, "missing redirect destination", rule)
         return SendResult(success=False, error="alert redirect failed: missing redirect destination")
 
+    redirect_state = {
+        "next_index": 0,
+        "delivered_ids": [],
+        "ambiguous": False,
+        "txn_prefix": f"hermes_alert_{int(time.time() * 1000)}_{os.urandom(4).hex()}",
+    }
+
     async def send_one():
-        return await adapter.send(
+        result = await adapter.send(
             policy["room"],
             redirected["body"],
             metadata={
                 "alert_redirect": True,
                 "alert_route_checked": True,
                 "alert_deputy": policy["deputy"],
+                "alert_txn_prefix": redirect_state["txn_prefix"],
+                "alert_resume_index": redirect_state["next_index"],
+                "alert_delivered_ids": list(redirect_state["delivered_ids"]),
+                "alert_ambiguous": redirect_state["ambiguous"],
                 "notify": True,
                 "job_id": origin.get("job_id", ""),
                 "job_name": origin.get("job_name", ""),
             },
         )
+        if isinstance(result, SendResult):
+            delivered = getattr(result, "delivered_message_ids", None)
+            if delivered is not None:
+                redirect_state["delivered_ids"] = [str(value) for value in delivered]
+            next_index = getattr(result, "next_chunk_index", None)
+            if next_index is not None:
+                redirect_state["next_index"] = int(next_index)
+            raw = getattr(result, "raw_response", None)
+            redirect_state["ambiguous"] = redirect_state["ambiguous"] or bool(
+                getattr(result, "delivery", None) == "uncertain"
+                or (isinstance(raw, dict) and raw.get("ambiguous"))
+            )
+        return result
 
     result, error = await _retry_send(
         send_one, policy, seat, origin, room, redirected, rule=rule,
     )
     if error:
-        return SendResult(success=False, error=error)
+        if isinstance(result, SendResult):
+            return result
+        return SendResult(
+            success=False, error=error, raw_response=result if isinstance(result, dict) else None,
+        )
     _remember_redirect(adapter, room, policy, seat, origin, result)
     return result
 

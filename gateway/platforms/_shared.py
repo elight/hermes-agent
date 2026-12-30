@@ -646,6 +646,38 @@ def delivered_message_ids(result: Any) -> list[str]:
     return [str(i) for i in ids or () if i is not None]
 
 
+def send_result_is_unsafe_to_replay(result: Any) -> bool:
+    """Whether landed or uncertain delivery forbids a whole-payload retry."""
+    if getattr(result, "delivery", None) in {PARTIAL, UNCERTAIN}:
+        return True
+    if not getattr(result, "success", False) and getattr(result, "delivered_message_ids", None):
+        return True
+    raw = getattr(result, "raw_response", None)
+    if not isinstance(raw, dict):
+        return False
+    return raw.get("delivery") in {PARTIAL, UNCERTAIN} or bool(raw.get("partial_overflow"))
+
+
+def send_result_delivery_fields(result: Any) -> dict:
+    """Copy delivery/receipt fields from an adapter result without its error text."""
+    fields = {}
+    for key in ("continuation_message_ids", "delivered_message_ids", "delivery", "next_chunk_index", "retryable"):
+        value = getattr(result, key, None)
+        if value not in (None, (), []):
+            fields[key] = value
+    raw = getattr(result, "raw_response", None)
+    if isinstance(raw, dict):
+        for key in (
+            "partial_overflow", "delivery", "delivered_message_ids", "message_ids",
+            "last_message_id", "continuation_message_ids", "next_chunk_index", "ambiguous",
+        ):
+            if key in raw:
+                fields[key] = raw[key]
+    if fields.get("delivery") in {PARTIAL, UNCERTAIN}:
+        fields.pop("retryable", None)
+    return fields
+
+
 # kind -> (applies-when predicate over (cfg, key), env encoder). "lower"/"json" bridge whenever the key
 # is present (YAML ``none`` still writes "none"); "str" skips null/blank, "csv" skips null and leaves
 # lists to the setter's comma join.

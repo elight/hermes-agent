@@ -548,6 +548,43 @@ def test_deliver_result_redirects_phone_target_before_standalone_send(tmp_path, 
 
 
 @pytest.mark.asyncio
+async def test_live_adapter_failure_dict_keeps_partial_receipts(monkeypatch):
+    from gateway.config import Platform
+    from gateway.outbound import send
+    from gateway.platforms.base import SendResult
+
+    partial = SendResult(
+        success=False,
+        error="matrix unavailable",
+        message_id="$event1",
+        delivered_message_ids=("$event1",),
+        delivery="partial",
+        next_chunk_index=1,
+        raw_response={
+            "delivery": "partial",
+            "delivered_message_ids": ["$event1"],
+            "partial_overflow": True,
+        },
+    )
+
+    class Adapter:
+        async def send(self, *args, **kwargs):
+            return partial
+
+    monkeypatch.setattr(send, "_live_adapter", lambda *args: (object(), Adapter()))
+    response = await send._send_via_adapter(
+        Platform.MATRIX, SimpleNamespace(enabled=True), ROOM, "body", media_files=[],
+    )
+
+    assert response["error"].startswith("Adapter send failed:")
+    assert response["delivery"] == "partial"
+    assert response["delivered_message_ids"] == ["$event1"]
+    assert response["next_chunk_index"] == 1
+    assert response["partial_overflow"] is True
+    assert "retryable" not in response
+
+
+@pytest.mark.asyncio
 async def test_outbound_matrix_send_carries_cron_routing_metadata(monkeypatch):
     from gateway.config import Platform
     from gateway.outbound import send, senders

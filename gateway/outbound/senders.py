@@ -261,7 +261,10 @@ async def _matrix_send_core(adapter, chat_id, message, media_files, metadata, ma
             chat_id, message, metadata=metadata, max_message_length=max_message_length,
         )
         if not last_result.success:
-            return _error(f"Matrix send failed: {last_result.error}")
+            response = _error(f"Matrix send failed: {last_result.error}")
+            from gateway.platforms._shared import send_result_delivery_fields
+            response.update(send_result_delivery_fields(last_result))
+            return response
     for media_path, is_voice in media_files:
         if not os.path.exists(media_path):
             return _error(f"Media file not found: {media_path}")
@@ -270,7 +273,12 @@ async def _matrix_send_core(adapter, chat_id, message, media_files, metadata, ma
         last_result = await getattr(adapter, method)(chat_id, media_path, metadata=metadata)
         if not last_result.success:
             return _error(f"Matrix media send failed: {last_result.error}")
-    return {"error": _NO_DELIVERABLE} if last_result is None else _success(
+    if last_result is None:
+        return {"error": _NO_DELIVERABLE}
+    response = _success(
         "matrix", chat_id, message_id=last_result.message_id,
         continuation_message_ids=getattr(last_result, "continuation_message_ids", ()),
     )
+    from gateway.platforms._shared import send_result_delivery_fields
+    response.update(send_result_delivery_fields(last_result))
+    return response

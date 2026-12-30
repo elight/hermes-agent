@@ -20,13 +20,16 @@ ROOM = "!room:llmbox.tail291e4.ts.net"
 
 
 class _FakeClient:
-    def __init__(self, *, fail=False):
+    def __init__(self, *, fail=False, fail_calls=()):
         self.fail = fail
+        self.fail_calls = set(fail_calls)
         self.calls = []
+        self.txn_ids = []
 
-    async def send_message_event(self, room_id, event_type, content):
+    async def send_message_event(self, room_id, event_type, content, txn_id=None):
         self.calls.append((str(room_id), event_type, deepcopy(content)))
-        if self.fail:
+        self.txn_ids.append(txn_id)
+        if self.fail or len(self.calls) in self.fail_calls:
             raise RuntimeError("matrix unavailable")
         return f"$event{len(self.calls)}"
 
@@ -314,6 +317,31 @@ async def test_redirect_failure_retries_once_and_preserves_payload(tmp_path, mon
     record = json.loads(undelivered.read_text(encoding="utf-8").splitlines()[-1])
     assert record["seat"] == "ops"
     assert PM in record["content"]["body"]
+
+
+@pytest.mark.asyncio
+async def test_adapter_redirect_resumes_only_undelivered_chunks(tmp_path, monkeypatch):
+    adapter, policy_path = _adapter(tmp_path, monkeypatch)
+    client = _FakeClient(fail_calls={2, 4})
+    adapter._client = client
+    adapter.max_message_length = 5
+    adapter._SPLIT_THRESHOLD = 4
+
+    result = await adapter.send(ROOM, f"hello {EVAN} " + "x" * 100)
+
+    assert len(client.calls) == 4
+    assert not result.success
+    assert result.delivered_message_ids == ("$event1", "$event3")
+    assert result.delivery == "partial"
+    assert result.next_chunk_index == 2
+    assert result.message_id == "$event3"
+    assert result.continuation_message_ids == ("$event1",)
+    assert result.raw_response["delivery"] == "partial"
+    assert client.txn_ids[0] != client.txn_ids[1]
+    assert client.txn_ids[1] == client.txn_ids[2]
+    assert client.txn_ids[3] != client.txn_ids[1]
+    assert client.txn_ids[0] not in client.txn_ids[2:]
+    assert policy_path.with_name("alert-undelivered.jsonl").exists()
 
 
 @pytest.mark.asyncio
@@ -693,10 +721,12 @@ async def test_standalone_redirect_chunks_have_distinct_stable_transaction_ids(t
     assert result["success"] is True
     assert len(urls) >= 4
     transactions = [url.rsplit("/", 1)[-1] for url in urls]
-    # The first attempt stops at its failed second chunk; the retry starts at chunk zero.
-    assert transactions[0] == transactions[2]
-    assert transactions[1] == transactions[3]
+    # The first attempt stops at its failed second chunk; the retry resumes
+    # at that same chunk with the same transaction id, never replaying chunk zero.
     assert transactions[0] != transactions[1]
+    assert transactions[1] == transactions[2]
+    assert transactions[2] != transactions[3]
+    assert transactions[0] not in transactions[2:]
     retry = transactions[2:]
     assert len(set(retry)) == len(retry)
 

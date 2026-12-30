@@ -527,9 +527,14 @@ async def _send_via_adapter(platform, pconfig, chat_id, chunk, *, thread_id=None
             return {"error": f"Plugin platform send failed: {_bounded_send_error(e)}"}
         if isinstance(result, dict):
             return result
-        if result.success:
-            return {"success": True, "message_id": result.message_id}
-        return {"error": f"Adapter send failed: {_bounded_send_error(result.error)}"}
+        response = (
+            {"success": True, "message_id": result.message_id}
+            if result.success
+            else {"error": f"Adapter send failed: {_bounded_send_error(result.error)}"}
+        )
+        from gateway.platforms._shared import send_result_delivery_fields
+        response.update(send_result_delivery_fields(result))
+        return response
     try:
         # Discover first: a fresh process (cron/CLI) has not registered plugin platforms yet.
         sender, _ = _plugin_standalone_sender(platform_name)

@@ -67,7 +67,7 @@ from agent.secret_scope import get_secret
 from gateway.platforms._shared import (
     apply_yaml_bridge as _apply_yaml_bridge, csv_set as _csv_set,
     extra_csv_set as _extra_csv_set, extra_or_secret as _extra_or_secret,
-    get_scoped_secret as _get_scoped_secret, send_error
+    get_scoped_secret as _get_scoped_secret, request_never_left, send_error
 )
 
 try:
@@ -369,6 +369,51 @@ def _edit_fallback_text(text: str, max_length: int, len_fn) -> str:
     if len_fn(text) <= max_length:
         return text
     return _hard_chunks(text, max_length, len_fn)[0]
+
+
+async def _send_matrix_event(client, room_id, event_type, content, txn_id=None):
+    """Send with a stable transaction id when the installed client supports it."""
+    supports_txn = True
+    if txn_id:
+        try:
+            parameters = inspect.signature(client.send_message_event).parameters.values()
+        except (TypeError, ValueError):
+            pass
+        else:
+            supports_txn = any(
+                parameter.name == "txn_id" or parameter.kind == inspect.Parameter.VAR_KEYWORD
+                for parameter in parameters
+            )
+    kwargs = {"txn_id": txn_id} if txn_id and supports_txn else {}
+    return await client.send_message_event(room_id, event_type, content, **kwargs)
+
+
+def _redirect_send_result(event_ids, *, success, error=None, next_index, ambiguous=False):
+    ids = tuple(dict.fromkeys(str(value) for value in event_ids if value is not None))
+    state = "delivered" if success else (
+        "partial" if ids else ("uncertain" if ambiguous else "none")
+    )
+    raw = {
+        "delivery": state,
+        "delivered_message_ids": list(ids),
+        "message_ids": list(ids),
+        "next_chunk_index": next_index,
+    }
+    if ambiguous:
+        raw["ambiguous"] = True
+    if not success and state in {"partial", "uncertain"}:
+        raw["partial_overflow"] = True
+    return SendResult(
+        success=success,
+        message_id=ids[-1] if ids else None,
+        error=error,
+        raw_response=raw,
+        retryable=not success and state == "none",
+        continuation_message_ids=ids[:-1] if ids else (),
+        delivered_message_ids=ids,
+        delivery=state,
+        next_chunk_index=next_index,
+    )
 
 
 def _redirect_chunks(content: str, max_length: int, deputy: str, len_fn, truncate) -> list[str]:
@@ -1454,54 +1499,111 @@ class MatrixAdapter(BasePlatformAdapter):
                 return routed
         route_metadata["alert_route_checked"] = True
         metadata = route_metadata
-        last_event_id = None
-        event_ids: list[str] = []
+        is_redirect = bool(route_metadata.get("alert_redirect"))
+        resume_index = max(0, int(route_metadata.get("alert_resume_index") or 0)) if is_redirect else 0
+        txn_prefix = str(route_metadata.get("alert_txn_prefix") or "") if is_redirect else ""
+        if is_redirect and not txn_prefix:
+            txn_prefix = f"hermes_alert_{int(time.time() * 1000)}_{os.urandom(4).hex()}"
+        event_ids = (
+            [str(value) for value in (route_metadata.get("alert_delivered_ids") or [])]
+            if is_redirect else []
+        )
+        last_event_id = event_ids[-1] if event_ids else None
+        ambiguous = bool(route_metadata.get("alert_ambiguous")) if is_redirect else False
+
         chunk_limit = max_message_length or self.max_message_length
-        deputy = str(route_metadata.get("alert_deputy") or "") if route_metadata.get("alert_redirect") else ""
+        deputy = str(route_metadata.get("alert_deputy") or "") if is_redirect else ""
         chunks = (
             _redirect_chunks(
                 formatted_content, chunk_limit, deputy, self.message_len_fn, self.truncate_message,
             )
-            if route_metadata.get("alert_redirect")
+            if is_redirect
             else self.truncate_message(formatted_content, chunk_limit, len_fn=self.message_len_fn)
         )
-        for chunk in chunks:
+        for index, chunk in enumerate(chunks):
+            if index < resume_index:
+                continue
             msg_content = self._build_text_message_content(chunk)
             await self._resolve_bare_mentions(chat_id, msg_content, chunk)
-            if route_metadata.get("alert_redirect"):
-                deputy = str(route_metadata.get("alert_deputy") or "")
-                if deputy:
-                    msg_content["m.mentions"] = {"user_ids": [deputy]}
+            if is_redirect and deputy:
+                msg_content["m.mentions"] = {"user_ids": [deputy]}
             self._apply_relation_metadata(msg_content, reply_to=reply_to, metadata=metadata)
-            try:
-                last_event_id = await self._send_room_message(chat_id, msg_content, metadata=metadata)
-                if last_event_id:
-                    event_ids.append(str(last_event_id))
-                logger.info("Matrix: sent event %s to %s", last_event_id, chat_id)
-            except AlertRoutingError as exc:
-                logger.error("Matrix: alert redirect failed for %s: %s", chat_id, exc)
-                return SendResult(success=False, error=str(exc))
-            except Exception as exc:
-                if not (self._encryption and getattr(self._client, "crypto", None)):
-                    logger.error("Matrix: failed to send to %s: %s", chat_id, exc)
-                    return SendResult(success=False, error=str(exc))
-                try:  # E2EE error: retry once after sharing keys
-                    await self._client.crypto.share_keys()
-                    last_event_id = await self._send_room_message(chat_id, msg_content, metadata=metadata)
-                    if last_event_id:
-                        event_ids.append(str(last_event_id))
-                    logger.info("Matrix: sent event %s to %s (after key share)", last_event_id, chat_id)
-                except Exception as retry_exc:
-                    logger.error("Matrix: failed to send to %s after retry: %s", chat_id, retry_exc)
-                    return SendResult(success=False, error=str(retry_exc))
+            txn_id = f"{txn_prefix}_{index}" if txn_prefix else None
+            sent = await self._send_chunk(
+                chat_id, msg_content, metadata=metadata, txn_id=txn_id,
+                is_redirect=is_redirect, event_ids=event_ids, ambiguous=ambiguous, index=index,
+            )
+            if isinstance(sent, SendResult):
+                return sent
+            last_event_id = sent
+        if is_redirect:
+            return _redirect_send_result(event_ids, success=True, next_index=len(chunks))
         return SendResult(
             success=True,
             message_id=last_event_id,
             continuation_message_ids=tuple(event_ids[:-1]),
         )
 
+    async def _send_chunk(
+        self, chat_id: str, msg_content: dict[str, Any], *, metadata: dict,
+        txn_id: Optional[str], is_redirect: bool, event_ids: list[str], ambiguous: bool, index: int,
+    ):
+        """Send one chunk, preserving redirect receipts and the E2EE key-share retry."""
+        try:
+            event_id = await self._send_room_message(
+                chat_id, msg_content, metadata=metadata, txn_id=txn_id,
+            )
+            if event_id:
+                event_ids.append(str(event_id))
+            elif is_redirect:
+                return _redirect_send_result(
+                    event_ids, success=False, error="Matrix redirect returned no event id",
+                    next_index=index, ambiguous=True,
+                )
+            logger.info("Matrix: sent event %s to %s", event_id, chat_id)
+            return event_id
+        except AlertRoutingError as exc:
+            logger.error("Matrix: alert redirect failed for %s: %s", chat_id, exc)
+            if is_redirect:
+                return _redirect_send_result(
+                    event_ids, success=False, error=str(exc), next_index=index, ambiguous=True,
+                )
+            return SendResult(success=False, error=str(exc))
+        except Exception as exc:
+            if not (self._encryption and getattr(self._client, "crypto", None)):
+                logger.error("Matrix: failed to send to %s: %s", chat_id, exc, exc_info=True)
+                if is_redirect:
+                    return _redirect_send_result(
+                        event_ids, success=False, error=str(exc), next_index=index,
+                        ambiguous=ambiguous or not request_never_left(exc),
+                    )
+                return SendResult(success=False, error=str(exc))
+            try:  # E2EE error: retry once after sharing keys
+                await self._client.crypto.share_keys()
+                event_id = await self._send_room_message(
+                    chat_id, msg_content, metadata=metadata, txn_id=txn_id,
+                )
+                if event_id:
+                    event_ids.append(str(event_id))
+                elif is_redirect:
+                    return _redirect_send_result(
+                        event_ids, success=False, error="Matrix redirect returned no event id",
+                        next_index=index, ambiguous=True,
+                    )
+                logger.info("Matrix: sent event %s to %s (after key share)", event_id, chat_id)
+                return event_id
+            except Exception as retry_exc:
+                logger.error("Matrix: failed to send to %s after retry: %s", chat_id, retry_exc, exc_info=True)
+                if is_redirect:
+                    return _redirect_send_result(
+                        event_ids, success=False, error=str(retry_exc), next_index=index,
+                        ambiguous=ambiguous or not request_never_left(retry_exc),
+                    )
+                return SendResult(success=False, error=str(retry_exc))
+
     async def _send_room_message(
         self, chat_id: str, msg_content: dict[str, Any], *, metadata: Optional[dict] = None,
+        txn_id: Optional[str] = None,
     ) -> str:
         """Send one m.room.message event (45s cap) and return its event ID as str."""
         msg_content.setdefault("m.mentions", {})
@@ -1511,7 +1613,11 @@ class MatrixAdapter(BasePlatformAdapter):
                 raise AlertRoutingError(routed.error or "alert redirect failed")
             return routed.message_id or ""
         event_id = await asyncio.wait_for(
-            self._client.send_message_event(RoomID(chat_id), EventType.ROOM_MESSAGE, msg_content), timeout=45)
+            _send_matrix_event(
+                self._client, RoomID(chat_id), EventType.ROOM_MESSAGE, msg_content, txn_id=txn_id,
+            ),
+            timeout=45,
+        )
         return str(event_id)
 
     async def create_handoff_thread(self, parent_chat_id: str, name: str) -> Optional[str]:
@@ -2144,6 +2250,7 @@ class MatrixAdapter(BasePlatformAdapter):
 
     async def _send_content_event(
         self, room_id: str, msg_content: dict[str, Any], *, metadata: Optional[dict] = None,
+        txn_id: Optional[str] = None,
     ) -> SendResult:
         """Send a prebuilt m.room.message payload, mapping exceptions to SendResult."""
         msg_content.setdefault("m.mentions", {})
@@ -2151,7 +2258,9 @@ class MatrixAdapter(BasePlatformAdapter):
         if routed is not None:
             return routed
         try:
-            event_id = await self._client.send_message_event(RoomID(room_id), EventType.ROOM_MESSAGE, msg_content)
+            event_id = await _send_matrix_event(
+                self._client, RoomID(room_id), EventType.ROOM_MESSAGE, msg_content, txn_id=txn_id,
+            )
             return SendResult(success=True, message_id=str(event_id))
         except Exception as exc:
             return SendResult(success=False, error=str(exc))
@@ -3790,6 +3899,7 @@ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_f
             # One prefix per logical redirect send. Retries reuse every chunk's id, while
             # separate chunks never share a transaction id.
             redirect_txn_prefix = f"hermes_alert_{int(time.time() * 1000)}_{os.urandom(4).hex()}"
+            redirect_state = {"next_index": 0}
 
             async def post_redirect(target, redirected):
                 from plugins.platforms.matrix.alert_routing import _post_standalone
@@ -3797,17 +3907,24 @@ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_f
                 event_id = ""
                 delivered_ids = []
                 for index, chunk in enumerate(_standalone_payloads(redirected["body"])):
+                    if index < redirect_state["next_index"]:
+                        continue
                     chunk["m.mentions"] = redirected["m.mentions"]
                     try:
                         event_id = await _post_standalone(
                             pconfig, target, chunk, txn_id=f"{redirect_txn_prefix}_{index}",
                         )
                     except Exception:  # health: allow BLE001 -- a failed request may have landed
+                        redirect_state["next_index"] = index
                         redirect_outcome.ambiguous()
                         raise
-                    redirect_outcome.landed(event_id or None)
-                    if event_id:
-                        delivered_ids.append(str(event_id))
+                    if not event_id:
+                        redirect_state["next_index"] = index
+                        redirect_outcome.ambiguous()
+                        raise RuntimeError("Matrix redirect returned no event id")
+                    redirect_state["next_index"] = index + 1
+                    redirect_outcome.landed(event_id)
+                    delivered_ids.append(str(event_id))
                 if len(delivered_ids) > 1:
                     return {"event_id": event_id, "delivered_message_ids": delivered_ids}
                 return event_id
