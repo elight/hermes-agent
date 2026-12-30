@@ -213,3 +213,183 @@ async def test_standalone_redirect_uses_pm_only(tmp_path, monkeypatch):
     assert sent[0][0] == ALERTS
     assert sent[0][1]["m.mentions"] == {"user_ids": [PM]}
     assert EVAN not in sent[0][1]["body"]
+
+
+def _install_fake_aiohttp(monkeypatch, urls, *, fail_calls=()):
+    import aiohttp
+
+    class Response:
+        def __init__(self, status, event_id):
+            self.status = status
+            self.event_id = event_id
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return None
+
+        async def json(self):
+            return {"event_id": self.event_id}
+
+        async def text(self):
+            return "fake failure"
+
+    state = {"calls": 0}
+
+    class Session:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return None
+
+        def put(self, url, **kwargs):
+            state["calls"] += 1
+            urls.append(url)
+            status = 500 if state["calls"] in fail_calls else 200
+            return Response(status, f"$event{state['calls']}")
+
+    monkeypatch.setattr(aiohttp, "ClientSession", Session)
+
+
+@pytest.mark.asyncio
+async def test_send_then_edit_updates_redirect_without_duplicate(tmp_path, monkeypatch):
+    adapter, _ = _adapter(tmp_path, monkeypatch)
+    sent = await adapter.send(ROOM, f"hello {EVAN}")
+    assert sent.success
+    first_id = sent.message_id
+    assert first_id is not None
+
+    edited = await adapter.edit_message(ROOM, first_id, f"updated {EVAN}")
+
+    assert edited.success
+    assert len(adapter._client.calls) == 2
+    room_id, _event_type, content = adapter._client.calls[-1]
+    assert room_id == ALERTS
+    assert content["m.relates_to"]["rel_type"] == "m.replace"
+    assert content["m.relates_to"]["event_id"] == first_id
+    assert content["m.mentions"] == {"user_ids": [PM]}
+    assert EVAN not in content["body"]
+    assert EVAN not in content["m.new_content"]["body"]
+
+
+@pytest.mark.asyncio
+async def test_split_adapter_send_preserves_all_ids_for_cron_receipt(tmp_path, monkeypatch):
+    from gateway import rich_sent_store
+    from gateway.inbound_reply_context import record_cron_delivery
+
+    adapter, _ = _adapter(tmp_path, monkeypatch, mode="off")
+    adapter.max_message_length = 5
+    adapter._SPLIT_THRESHOLD = 4
+    result = await adapter.send(ROOM, "abcdefghij")
+    assert result.success
+    ids = [f"$event{index}" for index in range(1, len(adapter._client.calls) + 1)]
+    assert len(ids) > 1
+
+    seen = []
+    monkeypatch.setattr(
+        rich_sent_store, "record_marker",
+        lambda chat, message_ids, key, value: seen.append((chat, list(message_ids), key, value)),
+    )
+    record_cron_delivery("matrix", ROOM, "Cronjob Response: report", result)
+
+    assert len(seen) == 1
+    assert set(filter(None, seen[0][1])) == set(ids)
+    assert set(result.continuation_message_ids) == set(ids[:-1])
+
+
+@pytest.mark.asyncio
+async def test_standalone_split_send_preserves_all_event_ids(tmp_path, monkeypatch):
+    from plugins.platforms.matrix import adapter as matrix_adapter
+
+    _adapter(tmp_path, monkeypatch, mode="off")
+    urls = []
+    _install_fake_aiohttp(monkeypatch, urls)
+    monkeypatch.setattr(matrix_adapter, "MATRIX_MAX_MESSAGE_LENGTH_CEILING", 5)
+    pconfig = PlatformConfig(
+        enabled=True, token="token",
+        extra={"homeserver": "https://matrix.example.org"},
+    )
+
+    result = await matrix_adapter._standalone_send(pconfig, ROOM, "abcdefghij")
+
+    assert result["success"] is True
+    assert len(urls) > 1
+    assert result["delivered_message_ids"] == [
+        f"$event{index}" for index in range(1, len(urls) + 1)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_standalone_partial_split_preserves_landed_ids(tmp_path, monkeypatch):
+    from plugins.platforms.matrix import adapter as matrix_adapter
+
+    _adapter(tmp_path, monkeypatch, mode="off")
+    urls = []
+    _install_fake_aiohttp(monkeypatch, urls, fail_calls={2})
+    monkeypatch.setattr(matrix_adapter, "MATRIX_MAX_MESSAGE_LENGTH_CEILING", 5)
+    pconfig = PlatformConfig(
+        enabled=True, token="token",
+        extra={"homeserver": "https://matrix.example.org"},
+    )
+
+    result = await matrix_adapter._standalone_send(pconfig, ROOM, "abcdefghij")
+
+    assert result.get("success") is not True
+    assert result["delivery"] == "partial"
+    assert result["delivered_message_ids"] == ["$event1"]
+
+
+@pytest.mark.asyncio
+async def test_standalone_redirect_chunks_have_distinct_stable_transaction_ids(tmp_path, monkeypatch):
+    from plugins.platforms.matrix import adapter as matrix_adapter
+
+    _adapter(tmp_path, monkeypatch)
+    urls = []
+    _install_fake_aiohttp(monkeypatch, urls, fail_calls={2})
+    monkeypatch.setattr(matrix_adapter, "MATRIX_MAX_MESSAGE_LENGTH_CEILING", 5)
+    pconfig = PlatformConfig(
+        enabled=True, token="token",
+        extra={"homeserver": "https://matrix.example.org"},
+    )
+
+    result = await matrix_adapter._standalone_send(
+        pconfig, ROOM, f"hello {EVAN} " + "x" * 100,
+    )
+
+    assert result["success"] is True
+    assert len(urls) >= 4
+    transactions = [url.rsplit("/", 1)[-1] for url in urls]
+    # The first attempt stops at its failed second chunk; the retry starts at chunk zero.
+    assert transactions[0] == transactions[2]
+    assert transactions[1] == transactions[3]
+    assert transactions[0] != transactions[1]
+    retry = transactions[2:]
+    assert len(set(retry)) == len(retry)
+
+
+@pytest.mark.asyncio
+async def test_standalone_redirect_uses_scoped_homeserver_fallback(tmp_path, monkeypatch):
+    import agent.secret_scope
+    from plugins.platforms.matrix import alert_routing as matrix_routing
+
+    urls = []
+    _install_fake_aiohttp(monkeypatch, urls)
+    monkeypatch.setattr(
+        agent.secret_scope, "get_secret",
+        lambda name, default="": (
+            "https://scoped.example.invalid" if name == "MATRIX_HOMESERVER" else default
+        ),
+    )
+    pconfig = PlatformConfig(enabled=True, token="token", extra={})
+
+    event_id = await matrix_routing._post_standalone(
+        pconfig, ALERTS, {"body": "hello", "m.mentions": {}},
+    )
+
+    assert event_id == "$event1"
+    assert urls[0].startswith("https://scoped.example.invalid/")

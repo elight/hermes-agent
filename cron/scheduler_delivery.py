@@ -1923,7 +1923,7 @@ def _deliver_result(
     delivery_errors = list(skipped)
     reached = 0  # targets that received the text (bot chat / room / local count when error-free)
     suppressed_targets = 0  # local: `job` is snapshotted into durable deferred records mid-loop
-    for target in route_cron_targets(job, targets, cleaned_delivery_content):
+    for target in (routed_targets := route_cron_targets(job, targets, cleaned_delivery_content)):
         # A failure notice for a platform that hides warning notifications is a suppressed
         # disposition, not a send; requested (non-failure) results are never gated.
         from gateway.warning_notifications import warning_notifications_enabled
@@ -1978,7 +1978,7 @@ def _deliver_result(
 
     # Filter-time drops apply to every target; report them once. A run whose every target was
     # suppressed sent nothing, so there is no drop to report.
-    if suppressed_targets == len(targets):
+    if suppressed_targets == len(routed_targets):
         job["_notification_all_targets_suppressed"] = True
     else:
         delivery_errors.extend(policy_drop_errors)

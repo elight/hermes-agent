@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import time
 from typing import Any
 from urllib.parse import quote
 
@@ -133,6 +135,36 @@ def _generic_redirect(policy: dict, seat: str, origin: dict, room: dict) -> dict
     }
 
 
+def _remember_redirect(adapter, room: dict, policy: dict, seat: str, origin: dict, result) -> None:
+    """Remember where a redirected event lives so a later stream edit can replace it."""
+    if result is None or not getattr(result, "success", False):
+        return
+    mapping = getattr(adapter, "_alert_redirect_events", None)
+    if mapping is None:
+        mapping = {}
+        adapter._alert_redirect_events = mapping
+    context = {
+        "room": str(policy["room"]),
+        "deputy": str(policy["deputy"]),
+        "policy": policy,
+        "seat": seat,
+        "origin": origin,
+        "source_room": room,
+    }
+    ids = [getattr(result, "message_id", None)]
+    ids.extend(getattr(result, "continuation_message_ids", ()) or ())
+    raw = getattr(result, "raw_response", None)
+    if isinstance(raw, dict):
+        ids.extend(raw.get("message_ids") or ())
+        ids.extend(raw.get("delivered_message_ids") or ())
+    for event_id in ids:
+        if event_id is not None:
+            mapping[(str(room.get("id") or ""), str(event_id))] = context
+    # Bounded best-effort edit context; normal sends never depend on this map.
+    while len(mapping) > 512:
+        mapping.pop(next(iter(mapping)))
+
+
 async def _send_redirect(adapter, policy: dict, seat: str, origin: dict, room: dict,
                          original, redirected: dict, *, rule: str = "redirect") -> SendResult:
     if not policy.get("room") or not policy.get("deputy"):
@@ -158,6 +190,7 @@ async def _send_redirect(adapter, policy: dict, seat: str, origin: dict, room: d
     )
     if error:
         return SendResult(success=False, error=error)
+    _remember_redirect(adapter, room, policy, seat, origin, result)
     return result
 
 
@@ -237,19 +270,23 @@ def _standalone_origin(pconfig, room_id: str, metadata=None) -> tuple[str, dict]
     }
 
 
-async def _post_standalone(pconfig, room_id: str, content: dict) -> str:
+async def _post_standalone(
+    pconfig, room_id: str, content: dict, *, txn_id: str | None = None,
+) -> str:
     """Small HTTP sender used only for a redirected standalone payload."""
     import aiohttp
-    from gateway.platforms._shared import get_scoped_secret
+    from agent.secret_scope import get_secret
     from gateway.platforms.base import gateway_trust_env
 
     extra = getattr(pconfig, "extra", {}) or {}
-    homeserver = str(extra.get("homeserver") or "").rstrip("/")
-    token = str(getattr(pconfig, "token", None) or get_scoped_secret("MATRIX_ACCESS_TOKEN", ""))
+    homeserver = str(extra.get("homeserver") or get_secret("MATRIX_HOMESERVER", "") or "").rstrip("/")
+    token = str(getattr(pconfig, "token", None) or get_secret("MATRIX_ACCESS_TOKEN", "") or "")
     if not homeserver or not token:
         raise RuntimeError("standalone Matrix credentials are missing")
+    if txn_id is None:
+        txn_id = f"hermes_alert_{int(time.time() * 1000)}_{os.urandom(4).hex()}"
     url = (f"{homeserver}/_matrix/client/v3/rooms/{quote(str(room_id), safe='')}"
-           f"/send/m.room.message/{quote('alert-redirect', safe='')}")
+           f"/send/m.room.message/{quote(txn_id, safe='')}")
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30), trust_env=gateway_trust_env()) as session:
         async with session.put(url, headers=headers, json=content) as response:

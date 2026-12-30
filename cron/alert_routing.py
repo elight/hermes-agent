@@ -110,4 +110,17 @@ def route_cron_targets(job: dict, targets: list[dict], content: str) -> list[dic
             "_alert_job": alert_job,
             "_resolved_from": "alert_redirect",
         })
-    return routed
+    deduped = []
+    seen_redirects = set()
+    for target in routed:
+        if target.get("_resolved_from") == "alert_redirect":
+            destination = (
+                str(target.get("platform") or "").lower(),
+                str(target.get("chat_id") or ""),
+                target.get("thread_id"),
+            )
+            if destination in seen_redirects:
+                continue
+            seen_redirects.add(destination)
+        deduped.append(target)
+    return deduped

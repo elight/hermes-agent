@@ -397,4 +397,27 @@ async def test_outbound_matrix_send_carries_cron_routing_metadata(monkeypatch):
     assert captured["metadata"]["job_id"] == "job-1"
     assert captured["metadata"]["alert_redirect"] is True
     assert captured["metadata"]["alert_deputy"] == PM
-    assert captured["max_message_length"] == 5
+    assert captured["max_message_length"] is None  # the adapter resolves its own configured limit
+
+
+def test_cron_redirect_fan_out_is_coalesced_by_alerts_destination(tmp_path, monkeypatch):
+    from cron import alert_routing as cron_routing
+    from gateway import alert_routing
+
+    path = tmp_path / "state" / "alert-routing.json"
+    _write_policy(path)
+    monkeypatch.setattr(alert_routing, "policy_file_path", lambda: path)
+    monkeypatch.setattr(cron_routing, "current_seat", lambda: "ops")
+    targets = [
+        {"platform": "push", "chat_id": "device", "thread_id": None},
+        {"platform": "homeassistant", "chat_id": "phone", "thread_id": None},
+    ]
+
+    routed = cron_routing.route_cron_targets(
+        {"id": "job-1", "name": "Disk watch"}, targets, "disk full",
+    )
+
+    assert len(routed) == 1
+    assert routed[0]["platform"] == "matrix"
+    assert routed[0]["chat_id"] == ALERTS
+    assert routed[0]["thread_id"] is None

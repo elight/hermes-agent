@@ -694,7 +694,7 @@ async def _send_to_platform(platform, pconfig, chat_id, message, thread_id=None,
     if platform_name == "matrix":
         return await _send_matrix_via_adapter(
             pconfig, chat_id, message, media_files=media_files, thread_id=thread_id,
-            routing_metadata=routing_metadata, max_message_length=max_len,
+            routing_metadata=routing_metadata, max_message_length=None,
         )
     policy = _standalone_send_policy(platform_name)
     if policy is not None and (policy.all_sends or (policy.mentions and mentions) or (media_files and policy.media)):

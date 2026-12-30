@@ -94,7 +94,7 @@ def test_real_client_shape_resolves_bare_mention():
     adapter = _matrix_adapter(client)
     text = "@evan — ready."
     content = adapter._build_text_message_content(text)
-    assert "m.mentions" not in content  # the builder only knows full MXIDs
+    assert content["m.mentions"] == {}  # the builder always carries an explicit empty mention field
     asyncio.run(adapter._resolve_bare_mentions("!room:example.org", content, text))
     assert len(calls) == 1  # the real API was actually attempted
     assert content["m.mentions"]["user_ids"] == ["@evan:example.org"]
