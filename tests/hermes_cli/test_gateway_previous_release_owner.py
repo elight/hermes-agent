@@ -233,7 +233,7 @@ def test_restart_of_a_unit_naming_a_numeric_uid_reaches_its_main_pid(service_acc
     monkeypatch.setattr(gw, "probe_gateway_loop_liveness", lambda pid: "alive")
     monkeypatch.setattr(gw, "_systemd_graceful_restart_action", lambda system, pid: signalled.append(pid) and None)
 
-    home_tests._cli("restart", "--system", "--yes")
+    home_tests._cli("restart", "--system")
 
     assert signalled == [5151]
     if resolves:
@@ -293,7 +293,7 @@ def test_a_numeric_user_line_publishes_the_launcher_by_uid(service_account, monk
     monkeypatch.setattr(gw, "_systemd_graceful_restart_action", lambda system, pid: signalled.append(pid) and None)
 
     if verb == "restart":
-        home_tests._cli("restart", "--system", "--yes")
+        home_tests._cli("restart", "--system")
         assert signalled == [5151]
     elif who == "uid-without-account":
         with pytest.raises(SystemExit):  # systemd could not start it either: refused before anything is written
@@ -345,7 +345,7 @@ def test_a_unit_account_whose_group_has_no_entry(service_account, monkeypatch, t
                 home_tests._cli("install", "--system", "--run-as-user", account)
             assert not unit.exists()
     else:
-        home_tests._cli(verb, "--system", *(("--yes",) if verb == "restart" else ()))
+        home_tests._cli(verb, "--system")
         assert unit.read_text() == before
 
     out = capsys.readouterr().out
@@ -390,5 +390,5 @@ def test_an_install_over_a_unit_it_would_leave_as_installed_fails(service_accoun
     assert refused.value.code == 1 and "left as installed" in out and "definition updated" not in out
     assert not {"enable", "daemon-reload"} & set(systemctl) and unit.read_bytes() == before
 
-    home_tests._cli("restart", "--system", "--yes")
+    home_tests._cli("restart", "--system")
     assert signalled == [5151] and unit.read_bytes() == before

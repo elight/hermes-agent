@@ -282,7 +282,7 @@ def _restart_live_service(service_account, monkeypatch, config_text: str, **env:
     budgets = []
     monkeypatch.setattr(gw, "_graceful_restart_via_sigusr1", lambda pid, budget, **k: budgets.append(budget) or True)
 
-    _cli("restart", "--system", "--yes")
+    _cli("restart", "--system")
 
     assert os.environ["HERMES_HOME"] == str(service_account.caller_home)
     return budgets
@@ -576,7 +576,7 @@ def test_restart_left_pending_names_the_services_cron_job_without_touching_the_c
     monkeypatch.setattr(update_cmd_drain_report, "restart_left_pending", lambda *a, **k: True)
     before = service_account.snapshot()
 
-    _cli("restart", "--system", "--yes")
+    _cli("restart", "--system")
 
     assert "cron job nightly" in capsys.readouterr().out
     assert service_account.snapshot() == before
@@ -606,7 +606,7 @@ def test_live_work_preflight_names_the_services_cron_job_without_touching_the_cr
     before = service_account.snapshot()
     if confirm:
         restarted = []
-        monkeypatch.setattr(gw, "systemd_restart", lambda system: restarted.append(system))
+        monkeypatch.setattr(gw, "systemd_restart", lambda system, **kwargs: restarted.append(system))
         _cli(verb, "--system", "--yes")
         assert restarted == [True]
     else:
