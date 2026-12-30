@@ -43,6 +43,11 @@ def _standard_headers() -> dict:
     return {"webhook-id": msg_id, "webhook-timestamp": ts, "webhook-signature": "v1," + base64.b64encode(digest).decode()}
 
 
+def _grafana_headers() -> dict:
+    ts = str(int(time.time()))
+    return {"X-Webhook-Signature-V2": _mac(ts.encode() + b":" + BODY), "X-Webhook-Timestamp": ts}
+
+
 # A captured V1 ``X-Webhook-Signature`` value re-presented under the other body-only header families.
 _RELABELLED_V1 = {
     "linear": lambda: {"Linear-Signature": _mac(BODY)},
@@ -94,10 +99,11 @@ async def test_unknown_signature_pin_fails_closed():
 
 # Each supported header family, correctly signed with the route secret, and the families each pin admits.
 _FAMILY_HEADERS = {
-    "v2": _v2_headers, "standard": _standard_headers, "linear": lambda: {"Linear-Signature": _mac(BODY)},
+    "v2": _v2_headers, "v2-colon": _grafana_headers, "standard": _standard_headers,
+    "linear": lambda: {"Linear-Signature": _mac(BODY)},
     "github": lambda: {"X-Hub-Signature-256": "sha256=" + _mac(BODY)}, "gitlab": lambda: {"X-Gitlab-Token": SECRET}}
-_PIN_ADMITS = {"generic": {"v2", "standard"}, "github": {"github"}, "gitlab": {"gitlab", "standard"},
-               "linear": {"linear"}}
+_PIN_ADMITS = {"generic": {"v2", "standard"}, "grafana": {"v2-colon"}, "github": {"github"},
+               "gitlab": {"gitlab", "standard"}, "linear": {"linear"}}
 
 
 @pytest.mark.parametrize("family", sorted(_FAMILY_HEADERS))

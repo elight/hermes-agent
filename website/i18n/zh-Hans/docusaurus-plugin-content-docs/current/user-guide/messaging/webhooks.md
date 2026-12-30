@@ -90,6 +90,8 @@ curl http://localhost:8644/health
 | `deliver_only` | 否 | 若为 `true`，完全跳过 agent——渲染后的 `prompt` 模板直接作为消息体投递。零 LLM token 消耗，亚秒级投递。参见[直接投递模式](#direct-delivery-mode)了解使用场景。要求 `deliver` 为真实目标（非 `log`）。 |
 | `cron_job` | 否 | 每次事件触发一个已有的 cron 任务（按 ID 或名称），而不是启动新的 webhook agent 会话。渲染后的 `prompt` 作为单次运行的临时上下文；以任务自身的 prompt、skills、模型和投递设置为准。与 `deliver_only` 互斥。参见[事件触发的 Cron 任务](#event-triggered-cron-jobs)。 |
 
+`grafana` 为仅手动配置的路由固定项，用于 Grafana 的时间戳冒号签名形式（`<timestamp>:<body>`）。请直接在路由配置或订阅 JSON 中设置；CLI 和仪表盘的签名选择器不提供该选项。`hermes webhook test` 仍会正确为已手动固定的路由签名。
+
 ### 完整示例
 
 ```yaml

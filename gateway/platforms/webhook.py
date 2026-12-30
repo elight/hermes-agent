@@ -67,6 +67,7 @@ _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "ip6-localhost", "
 # Per-route ``signature`` pin -> the header families it accepts. Body-only V1 is in none: always rejected.
 _SIGNATURE_SCHEMES: dict[str, frozenset[str]] = {
     "generic": frozenset({"v2", "standard"}),
+    "grafana": frozenset({"v2"}),
     "github": frozenset({"github"}),
     "gitlab": frozenset({"gitlab", "standard"}),
     "linear": frozenset({"linear"}),
@@ -82,6 +83,16 @@ def _header_delivery_id(headers) -> str:
     """The provider's delivery id (GitHub, Svix, Standard Webhooks, generic), else a fresh one."""
     return headers.get("X-GitHub-Delivery", headers.get("svix-id", headers.get(
         "webhook-id", headers.get("X-Request-ID", uuid.uuid4().hex))))
+
+
+def _grafana_delivery_id(headers, body: bytes) -> Optional[str]:
+    """Derive a stable id from Grafana's authenticated timestamp and raw body."""
+    timestamp = headers.get("X-Webhook-Timestamp", "")
+    signature = headers.get("X-Webhook-Signature-V2", "")
+    if not timestamp or not signature:
+        return None
+    signed_content = timestamp.encode() + b":" + body
+    return "grafana-" + hashlib.sha256(signed_content).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -679,12 +690,20 @@ class WebhookAdapter(BasePlatformAdapter):
     async def _handle_webhook(self, request: web.Request) -> web.Response:
         """POST /webhooks/{route_name} — receive and process a webhook event."""
         route_name, route_config, profile, error_response = self._resolve_route(request)
-        if error_response is None:
-            raw_body, error_response = await self._read_authenticated_body(request, route_name, route_config)
         if error_response is not None:
             return error_response
+        assert route_config is not None
+        raw_body, error_response = await self._read_authenticated_body(request, route_name, route_config)
+        if error_response is not None:
+            return error_response
+        assert raw_body is not None
         headers = request.headers
         delivery_id = _header_delivery_id(headers)
+        if route_config.get("signature") == "grafana":
+            # Grafana has no delivery-id header. Its validated V2 headers authenticate the
+            # timestamp and raw body, so use that stable fingerprint instead of a fresh UUID or
+            # an unsigned optional X-Request-ID (which could be static or changed on replay).
+            delivery_id = _grafana_delivery_id(headers, raw_body) or delivery_id
         # A parked profile is retried, before any delivery id is recorded. The check resolves
         # ``profile_routes`` against the very source admission builds for this delivery.
         from gateway.platforms.webhook_ingress import parked_profile_refusal
@@ -901,6 +920,11 @@ class WebhookAdapter(BasePlatformAdapter):
         if family is None:
             logger.debug("[webhook] Secret configured but no signature header found")
             return False
+        if scheme == "grafana" and present["v1"] and present["v2"]:
+            # A Grafana route is a single-scheme contract: never let the legacy header provide a
+            # downgrade path, even when a valid V2 signature and timestamp are also present.
+            logger.warning("[webhook] Route '%s' sent mixed V1 and V2 signatures; rejecting", route_name)
+            return False
         if family == "v1":
             # Body-only: rejecting it leaves no replayable migration exception after the in-memory
             # delivery cache expires.
@@ -908,7 +932,8 @@ class WebhookAdapter(BasePlatformAdapter):
                 self._v1_signature_warned.add(route_name)
                 logger.warning("[webhook] Route '%s' sent legacy body-only HMAC, which is rejected because it is "
                                "replayable. Add an 'X-Webhook-Timestamp' header and switch to "
-                               "'X-Webhook-Signature-V2' (HMAC-SHA256 of '<timestamp>.<body>').", route_name)
+                               "'X-Webhook-Signature-V2' (HMAC-SHA256 of '<timestamp>%s<body>').",
+                               route_name, ":" if scheme == "grafana" else ".")
             return False
         # V1, GitHub and Linear are the same body-only MAC under one secret, so an unpinned route
         # accepts a captured V1 MAC relabelled as either; a pin is what closes that (#84265).
@@ -926,7 +951,8 @@ class WebhookAdapter(BasePlatformAdapter):
         if family == "gitlab":
             return secrets_match(present["gitlab"], secret)
         # Generic V2: hex HMAC-SHA256 of "<timestamp>.<body>", X-Webhook-Timestamp required. Presence of
-        # the V2 header COMMITS to V2 — no fallback to V1 on a missing/bad timestamp.
+        # the V2 header COMMITS to V2 — no fallback to V1 on a missing/bad timestamp. Grafana's pinned
+        # route uses its documented colon separator instead; every other route keeps the period form.
         v2_timestamp = headers.get("X-Webhook-Timestamp", "")
         if not v2_timestamp:
             logger.warning("[webhook] Route '%s' sent X-Webhook-Signature-V2 with no X-Webhook-Timestamp — "
@@ -935,7 +961,8 @@ class WebhookAdapter(BasePlatformAdapter):
         if not _timestamp_fresh(
                 v2_timestamp, "[webhook] Route '%s' generic HMAC V2 timestamp outside replay window", route_name):
             return False
-        return secrets_match(present["v2"], _hex_hmac(secret, v2_timestamp.encode() + b"." + body))
+        delimiter = b":" if scheme == "grafana" else b"."
+        return secrets_match(present["v2"], _hex_hmac(secret, v2_timestamp.encode() + delimiter + body))
 
     # --- Prompt rendering ---
 

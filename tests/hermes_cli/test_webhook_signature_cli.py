@@ -83,6 +83,14 @@ def test_webhook_test_signs_so_the_pinned_route_accepts_it(monkeypatch, pin):
     assert _adapter_accepts(route, _send_test(monkeypatch, "hook"))
 
 
+def test_webhook_test_signs_a_manually_pinned_grafana_route(monkeypatch):
+    _mutate_subscriptions(lambda subs: subs.update(
+        hook={"secret": "s", "prompt": "", "deliver": "log", "signature": "grafana"}))
+    route = _load_subscriptions()["hook"]
+
+    assert _adapter_accepts(route, _send_test(monkeypatch, "hook"))
+
+
 def test_update_of_pre_pin_route_stays_unpinned(monkeypatch):
     """A route created before pins existed may be a GitHub/Linear sender: updating it must not pin it
     to generic and start rejecting that provider."""
