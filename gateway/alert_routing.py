@@ -100,21 +100,63 @@ def _mentions_have_protected(mentions: Mapping, protected: list[str]) -> bool:
     return False
 
 
+_MATRIX_TO_TARGET_RE = re.compile(r"matrix\.to/#/([^\s\)<\"']+)", re.IGNORECASE)
+
+
+def _full_mxid_pattern(protected_id: str) -> re.Pattern:
+    """Match one complete MXID, not a prefix of a different user's identity."""
+    return re.compile(
+        rf"(?<![\w/@]){re.escape(protected_id)}(?![\w-]|[.:/-][\w=-]|:\d)",
+        re.IGNORECASE,
+    )
+
+
+def _bare_handle_pattern(protected_id: str, *, with_at: bool = True) -> re.Pattern:
+    local = re.escape(_localpart(protected_id))
+    prefix = "@" if with_at else ""
+    # A dot, colon, slash, or hyphen followed by more identity text means this
+    # is another MXID/localpart, not the protected bare handle.
+    return re.compile(
+        rf"(?<![\w/@]){prefix}{local}(?![\w-]|[.:/-][\w=-])",
+        re.IGNORECASE,
+    )
+
+
+def _matrix_to_target_is_protected(raw_target: str, protected: list[str]) -> bool:
+    target = unquote(raw_target).split("?", 1)[0].rstrip(".,;!?")
+    if not target:
+        return False
+    candidate = target if target.startswith("@") else f"@{target}"
+    folded = candidate.casefold()
+    if folded in {value.casefold() for value in protected}:
+        return True
+    # A matrix.to link can use a bare localpart.  A link with a domain is a
+    # complete MXID and must never fall back to the localpart comparison.
+    return ":" not in candidate and folded in {
+        f"@{_localpart(value)}".casefold() for value in protected
+    }
+
+
+def _matrix_to_rewrite(match: re.Match, protected: list[str]) -> str:
+    if not _matrix_to_target_is_protected(match.group(1), protected):
+        return match.group(0)
+    prefix = match.group(0)[: match.start(1) - match.start(0)]
+    return f"{prefix}Evan"
+
+
 def _text_has_protected(text: str, protected: list[str]) -> bool:
     if not text or not protected:
         return False
-    variants = (text, unquote(text))
-    folded_protected = [value.casefold() for value in protected]
-    for value in variants:
-        folded = value.casefold()
-        if any(item in folded for item in folded_protected):
+    for value in (text, unquote(text)):
+        if any(_full_mxid_pattern(item).search(value) for item in protected):
             return True
-        for protected_id in protected:
-            local = re.escape(_localpart(protected_id))
-            if re.search(rf"(?<![\w/])@{local}(?![\w-])", value, flags=re.IGNORECASE):
-                return True
-            if re.search(rf"matrix\.to/#/@?{local}:", value, flags=re.IGNORECASE):
-                return True
+        if any(_bare_handle_pattern(item).search(value) for item in protected):
+            return True
+        if any(
+            _matrix_to_target_is_protected(match.group(1), protected)
+            for match in _MATRIX_TO_TARGET_RE.finditer(value)
+        ):
+            return True
     return False
 
 
@@ -196,8 +238,7 @@ def _evaluate(policy: Mapping, seat: str, origin, room, content) -> tuple[str, s
     # absent. An explicit empty field is the safe form and does not trigger it.
     if not has_mentions:
         for protected_id in protected:
-            local = re.escape(_localpart(protected_id))
-            if re.search(rf"(?<![\w]){local}(?![\w-])", body, flags=re.IGNORECASE):
+            if _bare_handle_pattern(protected_id, with_at=False).search(body):
                 return REDIRECT, "missing_mentions_bare_name"
     return SEND, "no_notification"
 
@@ -220,14 +261,14 @@ def route_rule(policy: Mapping, seat: str, origin, room, content) -> str:
 def _neutralize(text: str, protected: list[str]) -> str:
     result = text
     for protected_id in protected:
-        local = _localpart(protected_id)
-        # Replace a whole matrix.to pill before replacing the identifiers in it.
-        result = re.sub(
-            rf"\[[^\]]*\]\([^)]*matrix\.to/#/[^)]*(?:{re.escape(protected_id)}|{re.escape(local)})[^)]*\)",
-            "Evan", result, flags=re.IGNORECASE)
-        result = re.sub(re.escape(protected_id), "Evan", result, flags=re.IGNORECASE)
-        result = re.sub(rf"(?<![\w/])@?{re.escape(local)}(?![\w-])", "Evan", result, flags=re.IGNORECASE)
-        result = result.replace(quote(protected_id, safe=""), "Evan")
+        # Rewrite only links whose decoded target is this exact recipient.
+        result = _MATRIX_TO_TARGET_RE.sub(
+            lambda match: _matrix_to_rewrite(match, [protected_id]), result,
+        )
+        result = _full_mxid_pattern(protected_id).sub("Evan", result)
+        result = _bare_handle_pattern(protected_id).sub("Evan", result)
+        encoded = quote(protected_id, safe="")
+        result = re.sub(re.escape(encoded), "Evan", result, flags=re.IGNORECASE)
     return re.sub(r"(?<![\w/])@room(?![\w:.-])", "room", result, flags=re.IGNORECASE)
 
 

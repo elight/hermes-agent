@@ -200,6 +200,42 @@ def test_decision_table(seat, origin, room, content, expected, rule):
     assert route_rule(policy, seat, _origin() if origin is None else origin, _room() if room is None else room, content) == rule
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "@evan:other.example.org",
+        "@evan.foo:other.example.org",
+        "https://matrix.to/#/@evan:other.example.org",
+        "https://matrix.to/#/%40evan%3Aother.example.org",
+    ],
+)
+def test_other_matrix_users_are_not_protected_or_neutralized(text):
+    from gateway.alert_routing import build_redirect_content, route_rule
+
+    content = {"body": text, "formatted_body": text, "m.mentions": {}}
+    assert route_rule(_policy(), "ops", _origin(), _room(), content) == "no_notification"
+    redirected = build_redirect_content(_policy(), "ops", _origin(), _room(), content)
+    assert text in redirected["body"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        EVAN,
+        "@evan",
+        f"https://matrix.to/#/{EVAN}",
+        "https://matrix.to/#/%40evan%3Allmbox.tail291e4.ts.net",
+        "https://matrix.to/#/@evan",
+        "https://matrix.to/#/%40evan",
+    ],
+)
+def test_evan_recipient_forms_remain_protected(text):
+    from gateway.alert_routing import route_rule
+
+    content = {"body": text, "formatted_body": text, "m.mentions": {}}
+    assert route_rule(_policy(), "ops", _origin(), _room(), content) == "protected_mention"
+
+
 def test_mode_off_is_send_even_for_evan():
     assert _decide(_policy(mode="off"), content=EVAN) == "send"
 

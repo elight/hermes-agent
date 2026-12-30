@@ -99,6 +99,21 @@ async def test_unsolicited_evan_mention_is_redirected(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_adapter_preserves_another_users_mxid(tmp_path, monkeypatch):
+    other = "@evan:other.example.org"
+    adapter, _ = _adapter(
+        tmp_path, monkeypatch,
+        members=[OPS, "@alice:example.org", "@third:example.org"],
+    )
+
+    result = await adapter.send(ROOM, f"hello {other}")
+
+    assert result.success
+    assert [call[0] for call in adapter._client.calls] == [ROOM]
+    assert other in adapter._client.calls[0][2]["body"]
+
+
+@pytest.mark.asyncio
 async def test_pm_ops_dm_redirect_has_no_alerts_copy(tmp_path, monkeypatch):
     from plugins.platforms.matrix.alert_routing import route_adapter_message
 
