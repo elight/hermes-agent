@@ -11,11 +11,20 @@ logger = logging.getLogger(__name__)
 _REDIRECT_PLATFORMS = frozenset({"push", "homeassistant"})
 
 
+def _redact_job_name(value: str) -> str:
+    try:
+        from agent.redact import redact_sensitive_text
+        return redact_sensitive_text(value, force=True)
+    except Exception:  # health: allow BLE001 -- metadata redaction must fail closed
+        logger.warning("Could not redact cron alert job name", exc_info=True)
+        return "[REDACTED - redaction failed]"
+
+
 def cron_alert_metadata(job: dict, platform_name: str) -> dict:
     """Return explicit cron identity; never infer it from ambient session variables."""
     metadata = {
         "job_id": str(job.get("id") or ""),
-        "job_name": str(job.get("name") or ""),
+        "job_name": _redact_job_name(str(job.get("name") or "")),
         "cron": True,
         "delivery_platform": str(platform_name).lower(),
     }
