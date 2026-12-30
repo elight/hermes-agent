@@ -382,8 +382,11 @@ def remember_policy(policy: Mapping, path=None) -> None:
     target = Path(path) if path is not None else policy_file_path()
     key = _policy_key(target)
     previous = _POLICY_CACHE.get(key)
-    signature = previous[0] if previous else (0, 0, 0)
-    _POLICY_CACHE[key] = (signature, deepcopy(dict(policy)))
+    # Another thread may have refreshed a real file-backed entry since this
+    # call loaded its policy. Never overwrite that newer entry with a stale copy.
+    if previous and previous[0] not in (None, (0, 0, 0)):
+        return
+    _POLICY_CACHE[key] = ((0, 0, 0), deepcopy(dict(policy)))
 
 
 def last_good_policy(path=None) -> dict:
