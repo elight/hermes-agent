@@ -1551,7 +1551,8 @@ class MatrixAdapter(BasePlatformAdapter):
         """Send one chunk, preserving redirect receipts and the E2EE key-share retry."""
         try:
             event_id = await self._send_room_message(
-                chat_id, msg_content, metadata=metadata, txn_id=txn_id,
+                chat_id, msg_content, metadata=metadata,
+                **({"txn_id": txn_id} if txn_id is not None else {}),
             )
             if event_id:
                 event_ids.append(str(event_id))
@@ -1581,7 +1582,8 @@ class MatrixAdapter(BasePlatformAdapter):
             try:  # E2EE error: retry once after sharing keys
                 await self._client.crypto.share_keys()
                 event_id = await self._send_room_message(
-                    chat_id, msg_content, metadata=metadata, txn_id=txn_id,
+                    chat_id, msg_content, metadata=metadata,
+                    **({"txn_id": txn_id} if txn_id is not None else {}),
                 )
                 if event_id:
                     event_ids.append(str(event_id))
