@@ -241,17 +241,27 @@ async def route_adapter_message(adapter, room_id: str, content: dict, metadata=N
 
 
 def _standalone_origin(pconfig, room_id: str, metadata=None) -> tuple[str, dict]:
+    from cron.execution_identity import current_cron_execution
     from gateway.session_context import bound_session_env
     from hermes_constants import get_hermes_home, profile_name_for_home
 
     metadata = metadata or {}
     extra = getattr(pconfig, "extra", {}) or {}
+    execution = current_cron_execution()
     session_chat = bound_session_env("HERMES_SESSION_CHAT_ID")
     cron = _flag(bound_session_env("HERMES_CRON_SESSION")) or _flag(metadata.get("cron")) or _flag(extra.get("cron"))
     job_id = str(metadata.get("job_id") or metadata.get("cron_job_id") or extra.get("job_id") or "")
+    job_name = str(metadata.get("job_name") or extra.get("job_name") or "")
+    if execution is not None:
+        cron = True
+        job_id = job_id or execution.job_id
+        job_name = job_name or execution.job_name
     cron = cron or bool(job_id)
     actor = bound_session_env("HERMES_SESSION_ACTOR_ID") or bound_session_env("HERMES_SESSION_USER_ID")
-    seat = bound_session_env("HERMES_SESSION_PROFILE") or profile_name_for_home(get_hermes_home()) or "default"
+    if execution is not None:
+        seat = execution.profile
+    else:
+        seat = bound_session_env("HERMES_SESSION_PROFILE") or profile_name_for_home(get_hermes_home()) or "default"
     requests_id = str(metadata.get("requests_room_id") or extra.get("requests_room_id") or "")
     return seat, {
         "kind": "cron" if cron else ("agent_turn" if session_chat else "standalone"),
@@ -259,7 +269,7 @@ def _standalone_origin(pconfig, room_id: str, metadata=None) -> tuple[str, dict]
         "chat_id": session_chat,
         "cron": cron,
         "job_id": job_id,
-        "job_name": str(metadata.get("job_name") or extra.get("job_name") or ""),
+        "job_name": job_name,
         "delivery_platform": str(
             metadata.get("delivery_platform") or extra.get("delivery_platform") or "matrix"
         ).lower(),

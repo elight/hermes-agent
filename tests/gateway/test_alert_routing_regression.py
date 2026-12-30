@@ -53,6 +53,78 @@ def _pconfig():
     )
 
 
+def _bind_cron_profile(monkeypatch, seat):
+    """Bind the public cron identity while the legacy home fallback says default."""
+    from cron.execution_identity import CronExecution
+
+    execution = CronExecution(
+        job_id="job-bones", job_name="Bones job", execution_id="exec-bones",
+        source="builtin", scheduled_instant=None, started_at=None, profile=seat,
+    )
+    monkeypatch.setattr("cron.execution_identity.current_cron_execution", lambda: execution)
+    monkeypatch.setattr("hermes_constants.profile_name_for_home", lambda _path: "default")
+
+
+@pytest.mark.asyncio
+async def test_standalone_bones_cron_never_posts_original_body_to_alerts(tmp_path, monkeypatch):
+    from cron.alert_routing import cron_alert_metadata
+    from gateway import alert_routing
+    from plugins.platforms.matrix.alert_routing import route_standalone_payload
+
+    path = tmp_path / "state" / "alert-routing.json"
+    _write_policy(path)
+    monkeypatch.setattr(alert_routing, "policy_file_path", lambda: path)
+    _bind_cron_profile(monkeypatch, "bones")
+    sent = []
+
+    async def post(room_id, content):
+        sent.append((room_id, content))
+        return "$pm-event"
+
+    metadata = cron_alert_metadata({"id": "job-bones", "name": "Bones job"}, "matrix")
+    result = await route_standalone_payload(
+        _pconfig(), ROOM,
+        {"body": f"private bones body {EVAN}", "m.mentions": {"user_ids": [EVAN]}},
+        post=post, metadata=metadata,
+    )
+
+    assert result == ("$pm-event", None)
+    assert sent[0][0] == ALERTS
+    assert "private bones body" not in sent[0][1]["body"]
+    assert "bones Bones job needs attention" in sent[0][1]["body"]
+    assert sent[0][1]["m.mentions"] == {"user_ids": [PM]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seat", ["pm", "libby"])
+async def test_standalone_cron_execution_profile_keeps_exempt_seats_unchanged(
+    tmp_path, monkeypatch, seat,
+):
+    from cron.alert_routing import cron_alert_metadata
+    from gateway import alert_routing
+    from plugins.platforms.matrix.alert_routing import route_standalone_payload
+
+    path = tmp_path / "state" / "alert-routing.json"
+    _write_policy(path)
+    monkeypatch.setattr(alert_routing, "policy_file_path", lambda: path)
+    _bind_cron_profile(monkeypatch, seat)
+    sent = []
+
+    async def post(room_id, content):
+        sent.append((room_id, content))
+        return "$unexpected-redirect"
+
+    metadata = cron_alert_metadata({"id": "job-bones", "name": "Bones job"}, "matrix")
+    result = await route_standalone_payload(
+        _pconfig(), ROOM,
+        {"body": f"ordinary report {EVAN}", "m.mentions": {"user_ids": [EVAN]}},
+        post=post, metadata=metadata,
+    )
+
+    assert result is None
+    assert sent == []
+
+
 @pytest.mark.asyncio
 async def test_log_mode_sends_original_and_logs_only_redirect(tmp_path, monkeypatch):
     from gateway import alert_routing
