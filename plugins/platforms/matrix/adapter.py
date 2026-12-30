@@ -348,6 +348,64 @@ def _content_bytes(content: dict[str, Any]) -> int:
     return _utf8_len(json.dumps(content, ensure_ascii=False, separators=(",", ":")))
 
 
+def _hard_chunks(text: str, max_length: int, len_fn) -> list[str]:
+    """Bounded UTF-8/codepoint fallback when Markdown chunking cannot fit an affix."""
+    if max_length < 1:
+        return [""]
+    chunks: list[str] = []
+    current = ""
+    for char in text:
+        if current and len_fn(current + char) > max_length:
+            chunks.append(current)
+            current = char
+        else:
+            current += char
+    if current or not chunks:
+        chunks.append(current)
+    return chunks
+
+
+def _edit_fallback_text(text: str, max_length: int, len_fn) -> str:
+    if len_fn(text) <= max_length:
+        return text
+    return _hard_chunks(text, max_length, len_fn)[0]
+
+
+def _redirect_chunks(content: str, max_length: int, deputy: str, len_fn, truncate) -> list[str]:
+    """Split a redirect with its mandatory deputy prefix included in the budget."""
+    prefix = f"{deputy}\n" if deputy else ""
+    if not prefix:
+        return list(truncate(content, max_length, len_fn=len_fn)) or [""]
+    prefix_len = len_fn(prefix)
+    if prefix_len >= max_length:
+        # A cap smaller than the full MXID cannot also carry that prefix. Keep
+        # the emitted chunks bounded; structured mentions still name pm.
+        return _hard_chunks(content, max_length, len_fn)
+    body = content.removeprefix(prefix)
+    budget = max_length - prefix_len
+    if budget >= 64:
+        # Leave room for Markdown's indicator/fence overhead. If that chunking
+        # is well behaved, it avoids splitting the indicators in the fallback.
+        markdown_chunks = list(truncate(body, budget, len_fn=len_fn)) or [""]
+        candidates = [chunk if deputy in chunk else f"{prefix}{chunk}" for chunk in markdown_chunks]
+        if all(len_fn(candidate) <= max_length for candidate in candidates):
+            return candidates
+    chunks = list(truncate(body, max_length, len_fn=len_fn)) or [""]
+    result: list[str] = []
+    for chunk in chunks:
+        candidate = chunk if deputy in chunk else f"{prefix}{chunk}"
+        if len_fn(candidate) <= max_length:
+            result.append(candidate)
+            continue
+        body_chunk = chunk.removeprefix(prefix)
+        pieces = (
+            _hard_chunks(body_chunk, budget, len_fn)
+            if budget > 0 else _hard_chunks(candidate, max_length, len_fn)
+        )
+        result.extend(piece if deputy in piece else f"{prefix}{piece}" for piece in pieces)
+    return result
+
+
 def _resolve_max_message_length(config) -> int:
     """Resolve outbound chunk size from config, env, or plugin registry."""
     raw = _extra_or_secret(getattr(config, "extra", None), "max_message_length", "MATRIX_MAX_MESSAGE_LENGTH", None)
@@ -1398,12 +1456,16 @@ class MatrixAdapter(BasePlatformAdapter):
         metadata = route_metadata
         last_event_id = None
         event_ids: list[str] = []
-        for chunk in self.truncate_message(
-                formatted_content, max_message_length or self.max_message_length, len_fn=self.message_len_fn):
-            if route_metadata.get("alert_redirect"):
-                deputy = str(route_metadata.get("alert_deputy") or "")
-                if deputy and deputy not in chunk:
-                    chunk = f"{deputy}\n{chunk}"
+        chunk_limit = max_message_length or self.max_message_length
+        deputy = str(route_metadata.get("alert_deputy") or "") if route_metadata.get("alert_redirect") else ""
+        chunks = (
+            _redirect_chunks(
+                formatted_content, chunk_limit, deputy, self.message_len_fn, self.truncate_message,
+            )
+            if route_metadata.get("alert_redirect")
+            else self.truncate_message(formatted_content, chunk_limit, len_fn=self.message_len_fn)
+        )
+        for chunk in chunks:
             msg_content = self._build_text_message_content(chunk)
             await self._resolve_bare_mentions(chat_id, msg_content, chunk)
             if route_metadata.get("alert_redirect"):
@@ -1599,16 +1661,14 @@ class MatrixAdapter(BasePlatformAdapter):
                 redirect_context["origin"], redirect_context["source_room"], new_content,
                 force_redact=True,
             )
-        chunks = list(self.truncate_message(
-            redirected["body"], self.max_message_length, len_fn=self.message_len_fn,
-        )) or [""]
+        deputy = str(redirect_context["deputy"])
+        chunks = _redirect_chunks(
+            redirected["body"], self.max_message_length, deputy, self.message_len_fn, self.truncate_message,
+        ) or [""]
+        edit_body_limit = max(0, self.max_message_length - self.message_len_fn("* "))
         event_ids = [str(value) for value in redirect_context.get("event_ids", ()) if value is not None]
         if not event_ids:
             return SendResult(success=False, error="redirect edit context has no event ids")
-        deputy = str(redirect_context["deputy"])
-        for index, chunk in enumerate(chunks):
-            if deputy and deputy not in chunk:
-                chunks[index] = f"{deputy}\n{chunk}"
         metadata = {
             "alert_redirect": True,
             "alert_route_checked": True,
@@ -1622,7 +1682,7 @@ class MatrixAdapter(BasePlatformAdapter):
                 return content
             return {
                 "msgtype": "m.text",
-                "body": f"* {text}",
+                "body": f"* {_edit_fallback_text(text, edit_body_limit, self.message_len_fn)}",
                 "m.new_content": content,
                 "m.mentions": mentions,
                 "m.relates_to": {"rel_type": "m.replace", "event_id": target_id},
@@ -1658,7 +1718,7 @@ class MatrixAdapter(BasePlatformAdapter):
             else:
                 payload: dict[str, Any] = {
                     "msgtype": "m.text",
-                    "body": f"* {chunk}",
+                    "body": f"* {_edit_fallback_text(chunk, edit_body_limit, self.message_len_fn)}",
                     "m.new_content": chunk_content,
                     "m.mentions": chunk_content["m.mentions"],
                     "m.relates_to": {"rel_type": "m.replace", "event_id": target_id},

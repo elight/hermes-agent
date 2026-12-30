@@ -255,6 +255,44 @@ async def test_long_message_chunks_are_all_redirected(tmp_path, monkeypatch):
         assert EVAN not in content["body"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fill", ["x" * 1200, "界" * 400])
+async def test_redirect_send_chunks_reserve_deputy_prefix(tmp_path, monkeypatch, fill):
+    from plugins.platforms.matrix.adapter import _MAX_CONTENT_BYTES, _content_bytes
+
+    adapter, _ = _adapter(tmp_path, monkeypatch)
+    adapter.max_message_length = 500
+
+    result = await adapter.send(ROOM, fill + " " + EVAN)
+
+    assert result.success
+    assert len(adapter._client.calls) > 1
+    for _room, _event_type, content in adapter._client.calls:
+        assert adapter.message_len_fn(content["body"]) <= adapter.max_message_length
+        assert _content_bytes(content) <= _MAX_CONTENT_BYTES
+
+
+@pytest.mark.asyncio
+async def test_split_redirect_edit_chunks_reserve_deputy_prefix(tmp_path, monkeypatch):
+    from plugins.platforms.matrix.adapter import _MAX_CONTENT_BYTES, _content_bytes
+
+    adapter, _ = _adapter(tmp_path, monkeypatch)
+    adapter.max_message_length = 500
+    sent = await adapter.send(ROOM, "x" * 1200 + " " + EVAN)
+    assert sent.success and sent.message_id is not None
+    original_call_count = len(adapter._client.calls)
+
+    edited = await adapter.edit_message(ROOM, sent.message_id, "y" * 1200 + " " + EVAN)
+
+    assert edited.success
+    new_calls = adapter._client.calls[original_call_count:]
+    assert new_calls
+    for _room, _event_type, content in new_calls:
+        assert adapter.message_len_fn(content["m.new_content"]["body"]) <= adapter.max_message_length
+        assert adapter.message_len_fn(content["body"]) <= adapter.max_message_length
+        assert _content_bytes(content) <= _MAX_CONTENT_BYTES
+
+
 def test_standalone_payloads_always_have_mentions():
     from plugins.platforms.matrix.adapter import _standalone_payloads
 
