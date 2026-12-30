@@ -584,6 +584,15 @@ async def test_live_adapter_failure_dict_keeps_partial_receipts(monkeypatch):
     assert "retryable" not in response
 
 
+def test_delivery_fields_do_not_copy_retryable_without_state():
+    from gateway.platforms._shared import send_result_delivery_fields
+    from gateway.platforms.base import SendResult
+
+    result = SendResult(success=False, error="timeout", retryable=True)
+    fields = send_result_delivery_fields(result)
+    assert "retryable" not in fields
+
+
 @pytest.mark.asyncio
 async def test_outbound_matrix_send_carries_cron_routing_metadata(monkeypatch):
     from gateway.config import Platform

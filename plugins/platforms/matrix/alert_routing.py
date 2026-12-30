@@ -92,8 +92,6 @@ def _validated_membership(room: dict) -> dict | None:
     if any(key in room for key in ("member_ids", "members", "joined_members")) and raw_members is None:
         return None
     if read:
-        if room.get("chat_type") == "dm" and (count != 2 or len(members) != 2):
-            return None
         if count is not None and count != len(members):
             return None
         return {

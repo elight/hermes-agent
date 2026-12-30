@@ -432,13 +432,13 @@ def _redirect_chunks(content: str, max_length: int, deputy: str, len_fn, truncat
         # Leave room for Markdown's indicator/fence overhead. If that chunking
         # is well behaved, it avoids splitting the indicators in the fallback.
         markdown_chunks = list(truncate(body, budget, len_fn=len_fn)) or [""]
-        candidates = [chunk if deputy in chunk else f"{prefix}{chunk}" for chunk in markdown_chunks]
+        candidates = [chunk if chunk.startswith(prefix) else f"{prefix}{chunk}" for chunk in markdown_chunks]
         if all(len_fn(candidate) <= max_length for candidate in candidates):
             return candidates
     chunks = list(truncate(body, max_length, len_fn=len_fn)) or [""]
     result: list[str] = []
     for chunk in chunks:
-        candidate = chunk if deputy in chunk else f"{prefix}{chunk}"
+        candidate = chunk if chunk.startswith(prefix) else f"{prefix}{chunk}"
         if len_fn(candidate) <= max_length:
             result.append(candidate)
             continue
@@ -447,7 +447,7 @@ def _redirect_chunks(content: str, max_length: int, deputy: str, len_fn, truncat
             _hard_chunks(body_chunk, budget, len_fn)
             if budget > 0 else _hard_chunks(candidate, max_length, len_fn)
         )
-        result.extend(piece if deputy in piece else f"{prefix}{piece}" for piece in pieces)
+        result.extend(piece if piece.startswith(prefix) else f"{prefix}{piece}" for piece in pieces)
     return result
 
 
@@ -1571,12 +1571,13 @@ class MatrixAdapter(BasePlatformAdapter):
                 )
             return SendResult(success=False, error=str(exc))
         except Exception as exc:
+            attempt_ambiguous = ambiguous or not request_never_left(exc)
             if not (self._encryption and getattr(self._client, "crypto", None)):
                 logger.error("Matrix: failed to send to %s: %s", chat_id, exc, exc_info=True)
                 if is_redirect:
                     return _redirect_send_result(
                         event_ids, success=False, error=str(exc), next_index=index,
-                        ambiguous=ambiguous or not request_never_left(exc),
+                        ambiguous=attempt_ambiguous,
                     )
                 return SendResult(success=False, error=str(exc))
             try:  # E2EE error: retry once after sharing keys
@@ -1599,7 +1600,7 @@ class MatrixAdapter(BasePlatformAdapter):
                 if is_redirect:
                     return _redirect_send_result(
                         event_ids, success=False, error=str(retry_exc), next_index=index,
-                        ambiguous=ambiguous or not request_never_left(retry_exc),
+                        ambiguous=attempt_ambiguous or not request_never_left(retry_exc),
                     )
                 return SendResult(success=False, error=str(retry_exc))
 
@@ -1783,14 +1784,17 @@ class MatrixAdapter(BasePlatformAdapter):
             "alert_deputy": deputy,
         }
 
-        def plain_payload(text: str, target_id: str | None) -> dict[str, Any]:
-            mentions = {"user_ids": [deputy]} if deputy else {}
+        def plain_payload(
+            text: str, target_id: str | None, *, fallback_text: str | None = None,
+        ) -> dict[str, Any]:
+            mentions = {"user_ids": [deputy]} if deputy and text else {}
             content = {"msgtype": "m.text", "body": text, "m.mentions": mentions}
             if target_id is None:
                 return content
+            fallback = text if fallback_text is None else fallback_text
             return {
                 "msgtype": "m.text",
-                "body": f"* {_edit_fallback_text(text, edit_body_limit, self.message_len_fn)}",
+                "body": f"* {_edit_fallback_text(fallback, edit_body_limit, self.message_len_fn)}",
                 "m.new_content": content,
                 "m.mentions": mentions,
                 "m.relates_to": {"rel_type": "m.replace", "event_id": target_id},
@@ -1801,22 +1805,23 @@ class MatrixAdapter(BasePlatformAdapter):
         ) -> dict[str, Any]:
             if _content_bytes(payload) <= _MAX_CONTENT_BYTES:
                 return payload
-            payload = plain_payload(text, target_id)
+            payload = plain_payload(text, target_id, fallback_text="...")
             if _content_bytes(payload) > _MAX_CONTENT_BYTES:
                 # Two copies of text can each be JSON-escaped sixfold.
                 budget = max(0, (_MAX_CONTENT_BYTES - 4096) // 12)
                 fallback = text.encode("utf-8")[:budget].decode("utf-8", "ignore")
-                payload = plain_payload(fallback, target_id)
+                payload = plain_payload(fallback, target_id, fallback_text="...")
             if _content_bytes(payload) > _MAX_CONTENT_BYTES:
-                payload = plain_payload("", target_id)
+                payload = plain_payload("", target_id, fallback_text="...")
             return payload
 
         logical_ids: list[str] = []
+        last_nonempty_id: str | None = None
         for index in range(max(len(chunks), len(event_ids))):
             chunk = chunks[index] if index < len(chunks) else ""
             target_id = event_ids[index] if index < len(event_ids) else None
             chunk_content = self._build_text_message_content(chunk)
-            chunk_content["m.mentions"] = {"user_ids": [deputy]} if deputy else {}
+            chunk_content["m.mentions"] = {"user_ids": [deputy]} if deputy and chunk else {}
             if target_id is None:
                 payload = capped_payload(chunk_content, chunk, target_id)
                 result = await self._send_content_event(
@@ -1844,8 +1849,11 @@ class MatrixAdapter(BasePlatformAdapter):
             if logical_id is None:
                 return SendResult(success=False, error="redirect edit returned no event id")
             logical_ids.append(str(logical_id))
+            if chunk:
+                last_nonempty_id = str(logical_id)
         if not logical_ids:
             return SendResult(success=False, error="redirect edit produced no events")
+        primary_id = last_nonempty_id or logical_ids[-1]
         context = {**redirect_context, "event_ids": logical_ids}
         mapping = getattr(self, "_alert_redirect_events", None)
         if mapping is not None:
@@ -1854,8 +1862,8 @@ class MatrixAdapter(BasePlatformAdapter):
                 mapping[(source_room_id, event_id)] = context
         return SendResult(
             success=True,
-            message_id=logical_ids[-1],
-            continuation_message_ids=tuple(logical_ids[:-1]),
+            message_id=primary_id,
+            continuation_message_ids=tuple(value for value in logical_ids if value != primary_id),
         )
 
     async def send_image(

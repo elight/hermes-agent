@@ -106,7 +106,7 @@ _MATRIX_TO_TARGET_RE = re.compile(r"matrix\.to/#/([^\s\)<\"']+)", re.IGNORECASE)
 def _full_mxid_pattern(protected_id: str) -> re.Pattern:
     """Match one complete MXID, not a prefix of a different user's identity."""
     return re.compile(
-        rf"(?<![\w/@]){re.escape(protected_id)}(?![\w-]|[.:/-][\w=-]|:\d)",
+        rf"(?<![A-Za-z0-9/@]){re.escape(protected_id)}(?![A-Za-z0-9-]|[.:/-][A-Za-z0-9=-]|:\d)",
         re.IGNORECASE,
     )
 
@@ -117,13 +117,13 @@ def _bare_handle_pattern(protected_id: str, *, with_at: bool = True) -> re.Patte
     # A dot, colon, slash, or hyphen followed by more identity text means this
     # is another MXID/localpart, not the protected bare handle.
     return re.compile(
-        rf"(?<![\w/@]){prefix}{local}(?![\w-]|[.:/-][\w=-])",
+        rf"(?<![A-Za-z0-9/@]){prefix}{local}(?![A-Za-z0-9-]|_[A-Za-z0-9_=/-]|[.:/-][A-Za-z0-9_=/-])",
         re.IGNORECASE,
     )
 
 
 def _matrix_to_target_is_protected(raw_target: str, protected: list[str]) -> bool:
-    target = unquote(raw_target).split("?", 1)[0].rstrip(".,;!?")
+    target = unquote(raw_target).split("?", 1)[0].rstrip(".,;!?").rstrip(">")
     if not target:
         return False
     candidate = target if target.startswith("@") else f"@{target}"

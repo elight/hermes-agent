@@ -146,6 +146,22 @@ async def test_two_person_room_with_evan_redirects_without_a_mention(tmp_path, m
 
 
 @pytest.mark.asyncio
+async def test_group_dm_with_three_members_keeps_original(tmp_path, monkeypatch):
+    adapter, _ = _adapter(
+        tmp_path, monkeypatch,
+        members=[OPS, EVAN, "@third:example.org"],
+    )
+    adapter._resolve_room_identity = AsyncMock(return_value=SimpleNamespace(
+        chat_type="dm", joined_member_count=3,
+    ))
+
+    result = await adapter.send(ROOM, "ordinary group report")
+
+    assert result.success
+    assert [call[0] for call in adapter._client.calls] == [ROOM]
+
+
+@pytest.mark.asyncio
 async def test_libby_is_not_redirected(tmp_path, monkeypatch):
     adapter, _ = _adapter(tmp_path, monkeypatch, seat="libby")
     result = await adapter.send(ROOM, f"hello {EVAN}")
@@ -296,6 +312,19 @@ async def test_split_redirect_edit_chunks_reserve_deputy_prefix(tmp_path, monkey
         assert _content_bytes(content) <= _MAX_CONTENT_BYTES
 
 
+@pytest.mark.asyncio
+async def test_redirect_header_stays_first_when_pm_is_in_body(tmp_path, monkeypatch):
+    adapter, _ = _adapter(tmp_path, monkeypatch)
+    adapter.max_message_length = 500
+
+    result = await adapter.send(ROOM, "x" * 1200 + " " + PM + " " + EVAN)
+
+    assert result.success
+    assert len(adapter._client.calls) > 1
+    for _room, _event_type, content in adapter._client.calls:
+        assert content["body"].splitlines()[0] == PM
+
+
 def test_standalone_payloads_always_have_mentions():
     from plugins.platforms.matrix.adapter import _standalone_payloads
 
@@ -342,6 +371,32 @@ async def test_adapter_redirect_resumes_only_undelivered_chunks(tmp_path, monkey
     assert client.txn_ids[3] != client.txn_ids[1]
     assert client.txn_ids[0] not in client.txn_ids[2:]
     assert policy_path.with_name("alert-undelivered.jsonl").exists()
+
+
+@pytest.mark.asyncio
+async def test_encrypted_redirect_timeout_is_uncertain_not_retryable(tmp_path, monkeypatch):
+    from gateway.platforms.base import SendResult
+
+    adapter, _ = _adapter(tmp_path, monkeypatch, mode="off")
+
+    class ConnectError(Exception):
+        pass
+
+    adapter._encryption = True
+    adapter._client = SimpleNamespace(crypto=SimpleNamespace(share_keys=AsyncMock()))
+    adapter._send_room_message = AsyncMock(
+        side_effect=[RuntimeError("timeout after request"), ConnectError("connect failed")],
+    )
+
+    result = await adapter._send_chunk(
+        ROOM, {"body": "x"}, metadata={}, txn_id="txn", is_redirect=True,
+        event_ids=[], ambiguous=False, index=0,
+    )
+
+    assert isinstance(result, SendResult)
+    assert not result.success
+    assert result.delivery == "uncertain"
+    assert result.retryable is False
 
 
 @pytest.mark.asyncio
@@ -539,6 +594,32 @@ async def test_split_redirect_edit_shrinks_logical_message(tmp_path, monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_split_redirect_shrink_clears_surplus_mentions_and_primary(tmp_path, monkeypatch):
+    adapter, _ = _adapter(tmp_path, monkeypatch)
+    adapter.max_message_length = 50
+    adapter._SPLIT_THRESHOLD = 40
+    sent = await adapter.send(ROOM, "x" * 120 + " " + EVAN)
+    assert sent.success and sent.message_id is not None
+    original_ids = [*sent.continuation_message_ids, sent.message_id]
+    original_call_count = len(adapter._client.calls)
+
+    edited = await adapter.edit_message(ROOM, sent.message_id, "y " + EVAN)
+
+    assert edited.success
+    new_calls = adapter._client.calls[original_call_count:]
+    empty_calls = [call[2] for call in new_calls if not call[2]["m.new_content"]["body"]]
+    assert empty_calls
+    assert all(content["m.mentions"] == {} for content in empty_calls)
+    nonempty_targets = [
+        call[2]["m.relates_to"]["event_id"] for call in new_calls
+        if call[2]["m.new_content"]["body"]
+    ]
+    assert nonempty_targets
+    assert edited.message_id == nonempty_targets[-1]
+    assert edited.message_id != original_ids[-1]
+
+
+@pytest.mark.asyncio
 async def test_split_redirect_edits_fit_event_budget(tmp_path, monkeypatch):
     from plugins.platforms.matrix.adapter import _MAX_CONTENT_BYTES
 
@@ -558,6 +639,32 @@ async def test_split_redirect_edits_fit_event_budget(tmp_path, monkeypatch):
         for call in new_calls
     ]
     assert max(sizes) <= _MAX_CONTENT_BYTES, sizes
+
+
+@pytest.mark.asyncio
+async def test_split_redirect_event_cap_preserves_new_content_with_short_fallback(tmp_path, monkeypatch):
+    from plugins.platforms.matrix import adapter as matrix_adapter
+
+    adapter, _ = _adapter(tmp_path, monkeypatch)
+    adapter.max_message_length = 400
+    marker = "QUOTE_MARKER"
+    text = "x" * 100 + marker + "y" * 250
+    monkeypatch.setattr(matrix_adapter, "_MAX_CONTENT_BYTES", 700)
+    monkeypatch.setattr(
+        "gateway.alert_routing.build_redirect_content",
+        lambda *args, **kwargs: {"body": text, "m.mentions": {"user_ids": [PM]}},
+    )
+    context = {
+        "policy": _policy(), "seat": "ops", "origin": {}, "source_room": {"id": ROOM},
+        "room": ALERTS, "deputy": PM, "event_ids": ["$old"],
+    }
+
+    result = await adapter._edit_split_redirect(context, {"body": "ignored", "m.mentions": {}})
+
+    assert result.success
+    payloads = [call[2] for call in adapter._client.calls]
+    assert any(marker in payload["m.new_content"]["body"] for payload in payloads)
+    assert all(matrix_adapter._content_bytes(payload) <= 700 for payload in payloads)
 
 
 @pytest.mark.asyncio

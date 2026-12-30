@@ -661,7 +661,7 @@ def send_result_is_unsafe_to_replay(result: Any) -> bool:
 def send_result_delivery_fields(result: Any) -> dict:
     """Copy delivery/receipt fields from an adapter result without its error text."""
     fields = {}
-    for key in ("continuation_message_ids", "delivered_message_ids", "delivery", "next_chunk_index", "retryable"):
+    for key in ("continuation_message_ids", "delivered_message_ids", "delivery", "next_chunk_index"):
         value = getattr(result, key, None)
         if value not in (None, (), []):
             fields[key] = value
@@ -673,8 +673,6 @@ def send_result_delivery_fields(result: Any) -> dict:
         ):
             if key in raw:
                 fields[key] = raw[key]
-    if fields.get("delivery") in {PARTIAL, UNCERTAIN}:
-        fields.pop("retryable", None)
     return fields
 
 

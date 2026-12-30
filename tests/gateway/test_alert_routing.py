@@ -205,6 +205,7 @@ def test_decision_table(seat, origin, room, content, expected, rule):
     [
         "@evan:other.example.org",
         "@evan.foo:other.example.org",
+        "@evan_foo",
         "https://matrix.to/#/@evan:other.example.org",
         "https://matrix.to/#/%40evan%3Aother.example.org",
     ],
@@ -223,8 +224,11 @@ def test_other_matrix_users_are_not_protected_or_neutralized(text):
     [
         EVAN,
         "@evan",
+        "_@evan_",
         f"https://matrix.to/#/{EVAN}",
+        f"_{EVAN}_",
         "https://matrix.to/#/%40evan%3Allmbox.tail291e4.ts.net",
+        "<https://matrix.to/#/%40evan%3Allmbox.tail291e4.ts.net>",
         "https://matrix.to/#/@evan",
         "https://matrix.to/#/%40evan",
     ],
