@@ -78,12 +78,12 @@ def kanban_turn(monkeypatch):
 
 @pytest.fixture
 def protected_gate_on(monkeypatch):
-    import tools.file_tools_write_guards as guards
+    import tools.builtin.files.guards as guards
     monkeypatch.setattr(guards, "_protected_instruction_config", lambda: (True, []))
 
 
 def _write_protected(tmp_path, name="AGENTS.md"):
-    from tools.file_tools import write_file_tool
+    from tools.builtin.files.tool import write_file_tool
     target = tmp_path / name
     started = time.monotonic()
     res = json.loads(write_file_tool(str(target), "# injected instructions"))
