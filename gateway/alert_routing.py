@@ -114,10 +114,10 @@ def _full_mxid_pattern(protected_id: str) -> re.Pattern:
 def _bare_handle_pattern(protected_id: str, *, with_at: bool = True) -> re.Pattern:
     local = re.escape(_localpart(protected_id))
     prefix = "@" if with_at else ""
-    # A dot, colon, slash, or hyphen followed by more identity text means this
-    # is another MXID/localpart, not the protected bare handle.
+    # A dot, colon, slash, hyphen, or equals sign followed by more identity
+    # text means this is another MXID/localpart, not the protected bare handle.
     return re.compile(
-        rf"(?<![A-Za-z0-9/@]){prefix}{local}(?![A-Za-z0-9-]|_[A-Za-z0-9_=/-]|_[.:](?=[A-Za-z0-9_=./:-])|[.:/-][A-Za-z0-9_=./:-])",
+        rf"(?<![A-Za-z0-9/@]){prefix}{local}(?![A-Za-z0-9=-]|_[A-Za-z0-9_=/-]|_[.:](?=[A-Za-z0-9_=./:-])|[.:/-][A-Za-z0-9_=./:-])",
         re.IGNORECASE,
     )
 

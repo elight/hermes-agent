@@ -222,6 +222,22 @@ def test_other_matrix_users_are_not_protected_or_neutralized(text):
     assert text in redirected["body"]
 
 
+def test_equals_in_other_localpart_is_not_evan_or_neutralized():
+    from gateway.alert_routing import build_redirect_content, evaluate_alert_route
+
+    other = "@evan=foo:other.example.org"
+    content = {
+        "body": "hello @evan=foo",
+        "formatted_body": "hello @evan=foo",
+        "m.mentions": {"user_ids": [other]},
+    }
+    assert evaluate_alert_route(
+        _policy(), "ops", _origin(), _room(), content
+    ) == ("send", "no_notification")
+    redirected = build_redirect_content(_policy(), "ops", _origin(), _room(), content)
+    assert "hello @evan=foo" in redirected["body"]
+
+
 @pytest.mark.parametrize(
     "text",
     [
