@@ -117,7 +117,7 @@ def _bare_handle_pattern(protected_id: str, *, with_at: bool = True) -> re.Patte
     # A dot, colon, slash, or hyphen followed by more identity text means this
     # is another MXID/localpart, not the protected bare handle.
     return re.compile(
-        rf"(?<![A-Za-z0-9/@]){prefix}{local}(?![A-Za-z0-9-]|_[A-Za-z0-9_=/-]|[.:/-][A-Za-z0-9_=/-])",
+        rf"(?<![A-Za-z0-9/@]){prefix}{local}(?![A-Za-z0-9-]|_[A-Za-z0-9_=./:-]|[.:/-][A-Za-z0-9_=./:-])",
         re.IGNORECASE,
     )
 
@@ -138,10 +138,13 @@ def _matrix_to_target_is_protected(raw_target: str, protected: list[str]) -> boo
 
 
 def _matrix_to_rewrite(match: re.Match, protected: list[str]) -> str:
-    if not _matrix_to_target_is_protected(match.group(1), protected):
+    raw_target = match.group(1)
+    if not _matrix_to_target_is_protected(raw_target, protected):
         return match.group(0)
     prefix = match.group(0)[: match.start(1) - match.start(0)]
-    return f"{prefix}Evan"
+    trimmed = raw_target.rstrip(".,;!?").rstrip(">")
+    suffix = raw_target[len(trimmed):]
+    return f"{prefix}Evan{suffix}"
 
 
 def _text_has_protected(text: str, protected: list[str]) -> bool:

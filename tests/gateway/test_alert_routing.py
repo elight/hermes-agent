@@ -206,8 +206,10 @@ def test_decision_table(seat, origin, room, content, expected, rule):
         "@evan:other.example.org",
         "@evan.foo:other.example.org",
         "@evan_foo",
+        "@evan_:other.example.org",
         "https://matrix.to/#/@evan:other.example.org",
         "https://matrix.to/#/%40evan%3Aother.example.org",
+        "<https://matrix.to/#/%40evan%3Aother.example.org>",
     ],
 )
 def test_other_matrix_users_are_not_protected_or_neutralized(text):
@@ -238,6 +240,15 @@ def test_evan_recipient_forms_remain_protected(text):
 
     content = {"body": text, "formatted_body": text, "m.mentions": {}}
     assert route_rule(_policy(), "ops", _origin(), _room(), content) == "protected_mention"
+
+
+def test_angle_bracket_redirect_preserves_closing_delimiter():
+    from gateway.alert_routing import build_redirect_content
+
+    text = "<https://matrix.to/#/%40evan%3Allmbox.tail291e4.ts.net>"
+    content = {"body": text, "formatted_body": text, "m.mentions": {}}
+    redirected = build_redirect_content(_policy(), "ops", _origin(), _room(), content)
+    assert "<https://matrix.to/#/Evan>" in redirected["body"]
 
 
 def test_mode_off_is_send_even_for_evan():
