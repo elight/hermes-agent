@@ -11,7 +11,9 @@ from gateway.config import PlatformConfig
 
 EVAN = "@evan:llmbox.tail291e4.ts.net"
 PM = "@pm:llmbox.tail291e4.ts.net"
+OPS = "@ops:llmbox.tail291e4.ts.net"
 ALERTS = "!gTeWa5ICS1u39v72f3JVEcrPzRHzkYyubBm4lu3eN9o"
+PM_OPS_DM = "!RfSTxcbE5FApUOBGjfEpIvoH-LC5kGw96eVymgmFuvY"
 ROOM = "!room:llmbox.tail291e4.ts.net"
 
 
@@ -284,6 +286,17 @@ def test_direct_matrix_target_is_treated_as_two_person_room():
     assert decide_alert_route(policy, "ops", origin, room, "ordinary report") == "redirect"
 
 
+def test_pm_ops_dm_shape_is_not_an_evan_two_person_room():
+    from gateway.alert_routing import decide_alert_route
+
+    room = {
+        "id": PM_OPS_DM, "chat_type": "dm", "is_direct": True,
+        "member_ids": [PM, OPS], "member_count": 2,
+    }
+    origin = {"kind": "agent_turn", "actor_id": OPS, "chat_id": PM_OPS_DM}
+    assert decide_alert_route(_policy(), "ops", origin, room, "ordinary report") == "send"
+
+
 def test_cron_phone_target_is_replaced_by_alerts_target(tmp_path, monkeypatch):
     from cron import alert_routing as cron_routing
     from gateway import alert_routing
@@ -308,6 +321,32 @@ def test_cron_phone_target_is_replaced_by_alerts_target(tmp_path, monkeypatch):
     metadata = cron_routing.cron_alert_metadata(redirected["_alert_job"], "matrix")
     assert metadata["alert_redirect"] is True
     assert metadata["alert_route_checked"] is True
+
+
+def test_cron_pm_ops_dm_redirect_dedupes_without_alerts_copy(tmp_path, monkeypatch):
+    from cron import alert_routing as cron_routing
+    from gateway import alert_routing
+
+    path = tmp_path / "state" / "alert-routing.json"
+    policy = _policy()
+    policy["room"] = PM_OPS_DM
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(policy), encoding="utf-8")
+    monkeypatch.setattr(alert_routing, "policy_file_path", lambda: path)
+    monkeypatch.setattr(cron_routing, "current_seat", lambda: "ops")
+    targets = [
+        {"platform": "push", "chat_id": "device-a", "thread_id": None},
+        {"platform": "homeassistant", "chat_id": "device-b", "thread_id": None},
+    ]
+
+    routed = cron_routing.route_cron_targets(
+        {"id": "job-1", "name": "Disk watch"}, targets, "ordinary report",
+    )
+
+    assert len(routed) == 1
+    assert routed[0]["platform"] == "matrix"
+    assert routed[0]["chat_id"] == PM_OPS_DM
+    assert all(target["chat_id"] != ALERTS for target in routed)
 
 
 def test_cron_allowed_job_phone_target_stays_unchanged(tmp_path, monkeypatch):

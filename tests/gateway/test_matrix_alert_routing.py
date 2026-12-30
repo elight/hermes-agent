@@ -15,6 +15,7 @@ EVAN = "@evan:llmbox.tail291e4.ts.net"
 PM = "@pm:llmbox.tail291e4.ts.net"
 OPS = "@ops:llmbox.tail291e4.ts.net"
 ALERTS = "!gTeWa5ICS1u39v72f3JVEcrPzRHzkYyubBm4lu3eN9o"
+PM_OPS_DM = "!RfSTxcbE5FApUOBGjfEpIvoH-LC5kGw96eVymgmFuvY"
 ROOM = "!room:llmbox.tail291e4.ts.net"
 
 
@@ -43,13 +44,15 @@ def _policy(mode="on"):
     }
 
 
-def _adapter(tmp_path, monkeypatch, *, mode="on", seat="ops", members=None, fail=False):
+def _adapter(tmp_path, monkeypatch, *, mode="on", seat="ops", members=None, fail=False, room=ALERTS):
     from gateway import alert_routing
     from plugins.platforms.matrix.adapter import MatrixAdapter
 
     policy_path = tmp_path / "state" / "alert-routing.json"
     policy_path.parent.mkdir(parents=True, exist_ok=True)
-    policy_path.write_text(json.dumps(_policy(mode)), encoding="utf-8")
+    policy = _policy(mode)
+    policy["room"] = room
+    policy_path.write_text(json.dumps(policy), encoding="utf-8")
     monkeypatch.setattr(alert_routing, "policy_file_path", lambda: policy_path)
     adapter = MatrixAdapter(PlatformConfig(
         enabled=True,
@@ -93,6 +96,27 @@ async def test_unsolicited_evan_mention_is_redirected(tmp_path, monkeypatch):
     assert EVAN not in content["body"]
     assert content["m.mentions"] == {"user_ids": [PM]}
     assert content["body"].endswith("Redirected from ops, " + ROOM)
+
+
+@pytest.mark.asyncio
+async def test_pm_ops_dm_redirect_has_no_alerts_copy(tmp_path, monkeypatch):
+    from plugins.platforms.matrix.alert_routing import route_adapter_message
+
+    adapter, _ = _adapter(tmp_path, monkeypatch, room=PM_OPS_DM)
+    result = await adapter.send(ROOM, f"hello {EVAN}")
+
+    assert result.success
+    assert [call[0] for call in adapter._client.calls] == [PM_OPS_DM]
+    assert all(call[0] != ALERTS for call in adapter._client.calls)
+    content = adapter._client.calls[0][2]
+    assert content["m.mentions"] == {"user_ids": [PM]}
+
+    routed = await route_adapter_message(
+        adapter, PM_OPS_DM, content,
+        metadata={"alert_redirect": True, "alert_route_checked": True},
+    )
+    assert routed is None
+    assert len(adapter._client.calls) == 1
 
 
 @pytest.mark.asyncio
