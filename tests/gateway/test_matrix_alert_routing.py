@@ -464,6 +464,29 @@ async def test_standalone_partial_split_preserves_landed_ids(tmp_path, monkeypat
 
 
 @pytest.mark.asyncio
+async def test_standalone_redirect_failure_preserves_landed_chunk_ids(tmp_path, monkeypatch):
+    from plugins.platforms.matrix import adapter as matrix_adapter
+
+    _adapter(tmp_path, monkeypatch)
+    urls = []
+    _install_fake_aiohttp(monkeypatch, urls, fail_calls={2, 4})
+    monkeypatch.setattr(matrix_adapter, "MATRIX_MAX_MESSAGE_LENGTH_CEILING", 5)
+    pconfig = PlatformConfig(
+        enabled=True, token="token",
+        extra={"homeserver": "https://matrix.example.org"},
+    )
+
+    result = await matrix_adapter._standalone_send(
+        pconfig, ROOM, f"hello {EVAN} " + "x" * 100,
+    )
+
+    assert len(urls) == 4
+    assert not result.get("success", False)
+    assert result.get("delivery") == "partial"
+    assert result.get("delivered_message_ids") == ["$event1", "$event3"]
+
+
+@pytest.mark.asyncio
 async def test_standalone_redirect_chunks_have_distinct_stable_transaction_ids(tmp_path, monkeypatch):
     from plugins.platforms.matrix import adapter as matrix_adapter
 

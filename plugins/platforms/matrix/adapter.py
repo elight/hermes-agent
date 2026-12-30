@@ -3575,6 +3575,15 @@ class MatrixAdapter(BasePlatformAdapter):
 async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_files=None, force_document=False,
                            routing_metadata=None):
     """standalone_sender_fn: out-of-process delivery via the Client-Server API (cron without gateway)."""
+    from gateway.platforms._shared import DeliveryOutcome
+
+    redirect_outcome = DeliveryOutcome()
+
+    def redirect_failure(error):
+        if redirect_outcome.has_landed or redirect_outcome.is_ambiguous:
+            return redirect_outcome.failure(error)
+        return error
+
     extra = getattr(pconfig, "extra", {}) or {}
     try:
         import aiohttp
@@ -3615,9 +3624,14 @@ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_f
                 delivered_ids = []
                 for index, chunk in enumerate(_standalone_payloads(redirected["body"])):
                     chunk["m.mentions"] = redirected["m.mentions"]
-                    event_id = await _post_standalone(
-                        pconfig, target, chunk, txn_id=f"{redirect_txn_prefix}_{index}",
-                    )
+                    try:
+                        event_id = await _post_standalone(
+                            pconfig, target, chunk, txn_id=f"{redirect_txn_prefix}_{index}",
+                        )
+                    except Exception:  # health: allow BLE001 -- a failed request may have landed
+                        redirect_outcome.ambiguous()
+                        raise
+                    redirect_outcome.landed(event_id or None)
                     if event_id:
                         delivered_ids.append(str(event_id))
                 if len(delivered_ids) > 1:
@@ -3639,6 +3653,7 @@ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_f
                 else:
                     primary_id = event_id
                     ids = [str(event_id)] if event_id else []
+                ids = list(dict.fromkeys([*redirect_outcome.message_ids, *ids]))
                 result = {
                     "success": True, "platform": "matrix", "chat_id": chat_id,
                     "message_id": primary_id,
@@ -3654,7 +3669,7 @@ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_f
             if routed is not None:
                 event_id, error = routed
                 if error:
-                    return send_error(error)
+                    return redirect_failure(send_error(error))
                 result, _ids = result_from_event(event_id)
                 return result
             delivered_ids = []
@@ -3687,7 +3702,7 @@ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_f
                 result = {**result, "delivered_message_ids": delivered_ids}
             return result
     except Exception as e:
-        return send_error(f"Matrix send failed: {e}")
+        return redirect_failure(send_error(f"Matrix send failed: {e}"))
 
 
 def _standalone_mentions(message: str) -> dict[str, Any]:
