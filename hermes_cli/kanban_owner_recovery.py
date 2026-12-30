@@ -220,6 +220,59 @@ def reclaim_error(conn, task_id, claim_lock) -> str:
     return f"stale_lock={claim_lock}" + (f" [{note}]" if note else "")
 
 
+def receipt_proves_interrupted_admission(conn, task_id) -> bool:
+    """True when the owner's own ledger proves this run's admission settled ``interrupted``.
+
+    The proof is the same receipt lookup :func:`owner_attempt_note` uses: the owner's
+    admission row, in the state DB the receipt points at. The card cannot forge or quote
+    it, which is what makes it the structural signal the booking paths use to call a
+    drain-window death infrastructure (t_517e3b60). Error prose is never consulted:
+    a worker's quoted output is the worker's own words (t_de9e74d4 census), and the
+    dispatch exit-code table states the same rule for codes.
+    """
+    receipt = _owner_receipt(conn, task_id)
+    if receipt is None:
+        return False
+    admission = _admission_row(receipt)
+    return admission is not None and admission[0] == "terminal" and (admission[1] or "") == "interrupted"
+
+
+def reclaims_as_infrastructure(conn, task_id) -> bool:
+    """Booking rule for the reclaim paths: the receipt exonerates only when nothing died.
+
+    A kernel-recorded ``worker_lost`` on the current run (the same run the receipt joins)
+    outranks an interrupted-admission receipt: a lost managed worker is a real death and
+    keeps its breaker charge even behind the receipt — without this precedence a card
+    crash-looping workers behind gateway receipts would earn infinite respawn budget
+    (t_517e3b60 round-3 finding; pinned by the ``dead-pid-lost`` param of
+    test_an_elapsed_claim_never_stays_running_after_one_tick). The receipt-only shape —
+    a settled interrupted admission with no lost worker — stays exonerated: that is
+    exactly the gateway-restart mark of t_f686a76e.
+    """
+    if _latest_run_event(conn, task_id, "worker_lost"):
+        return False
+    return receipt_proves_interrupted_admission(conn, task_id)
+
+
+def record_reclaim_failure(conn, task_id, error, *, failure_limit=None, infrastructure=False,
+                           event_payload_extra=None) -> bool:
+    """Book a stale-claim reclaim through the dispatcher's breaker recorder (facade's call site).
+
+    ``infrastructure`` is the caller's structural proof (``reclaims_as_infrastructure``
+    read inside the reclaim txn: the recorder runs after the reclaim CLOSED the run the receipt
+    joins on). Uncounted when set (t_f686a76e: a gateway-restart mark is not the card's fault;
+    the guard's reclaimed-row text branch spaces the retry); counted like any other reclaim
+    otherwise.
+    """
+    from hermes_cli import kanban_db_dispatch as kbd
+    return kbd._record_task_failure(
+        conn, task_id, error, outcome="reclaimed", failure_limit=failure_limit,
+        release_claim=False, end_run=False,
+        infrastructure=infrastructure,
+        event_payload_extra=event_payload_extra,
+    )
+
+
 def apply_attempt_note(conn, task_id, pid, dead) -> None:
     """Fold the owner's own record of how the attempt ended into ONE dead worker's booking.
 
@@ -244,6 +297,17 @@ def apply_attempt_note(conn, task_id, pid, dead) -> None:
             # Keep the worker's last output that _classify_dead_worker appended.
             dead.error_text = (f"pid {pid} exited cleanly after its managed worker was lost."
                                + dead.error_text.removeprefix(_PROTOCOL_VIOLATION_ERROR))
+    elif receipt_proves_interrupted_admission(conn, task_id):
+        # The OWNER'S ledger records this attempt's admission as settled interrupted:
+        # the gateway restart ended it (t_f686a76e's in-flight death), whatever code
+        # the worker rode out on (130 is the common one; a run that never bound a
+        # pid has none). Booked as infrastructure — uncounted, breaker untouched,
+        # guard spaces the retry on the metadata flag — on the owner's receipt
+        # alone, never on the note's prose: without this proof the same words are
+        # an ordinary charged crash (t_de9e74d4 census). The receipt event and its
+        # ledger row are the owner's writes; a card cannot forge either.
+        dead.infrastructure = True
+        dead.event_payload["infrastructure"] = True
     # Before the worker's own output: the stored error is capped, and the output may be long.
     from hermes_cli.kanban_db_dispatch import WORKER_OUTPUT_SEP
     head, sep, output = dead.error_text.partition(WORKER_OUTPUT_SEP)
