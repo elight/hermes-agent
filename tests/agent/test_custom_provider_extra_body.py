@@ -71,3 +71,29 @@ def test_named_custom_provider_extra_body_matches_provider_key():
     )
 
     assert agent.request_overrides == {"extra_body": {"enable_thinking": False}}
+
+
+def test_warm_extra_body_is_scoped_to_requested_route():
+    base_url = "https://shared.example.test/v1"
+    entries = [
+        {
+            "provider_key": "gpud-cachyos", "base_url": base_url,
+            "model": "cachyos:warm", "extra_body": {"service_tier": "flex"},
+        },
+        {
+            "provider_key": "plain", "base_url": base_url,
+            "model": "plain", "extra_body": {"service_tier": "priority"},
+        },
+    ]
+    ordinary = SimpleNamespace(
+        provider="custom", model="plain", base_url=base_url, request_overrides={},
+    )
+    _merge_custom_provider_extra_body(ordinary, entries)
+    assert ordinary.request_overrides["extra_body"] == {"service_tier": "priority"}
+
+    warm = SimpleNamespace(
+        provider="custom:gpud-cachyos", model="resolved-warm", base_url=base_url,
+        warm_identifier="cachyos:warm", request_overrides={},
+    )
+    _merge_custom_provider_extra_body(warm, entries)
+    assert warm.request_overrides["extra_body"] == {"service_tier": "flex"}

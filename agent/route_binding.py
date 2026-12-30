@@ -106,6 +106,8 @@ def bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model: st
         _fallback_api_mode_resolved, _rebind_fallback_credential_pool,
         _reresolve_fallback_reasoning_config, _rescope_fallback_extra_body, _update_fallback_context_compressor,
     )
+    requested_model = model
+    old_warm_identifier = getattr(agent, "warm_identifier", None)
     # raw_codex=True: the main agent needs direct responses.stream() access for Codex providers.
     route = resolve_route_entry_client(entry, provider, model)
     client, model, api_mode_explicit, api_mode = route.client, route.model, route.api_mode_explicit, route.api_mode
@@ -131,6 +133,11 @@ def bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model: st
     # resolved instead of the previous model's stale value (#22387).
     agent._config_context_length = None
     agent.model, agent.provider, agent.requested_provider = model, provider, provider
+    agent.warm_identifier = (
+        requested_model.strip().lower()
+        if isinstance(requested_model, str) and requested_model.strip().lower().endswith(":warm")
+        else None
+    )
     agent.base_url, agent.api_mode = base_url, api_mode
     # reasoning_content echo opt-in travels with the active provider; restore_primary_runtime reverts it.
     agent._reasoning_echo_flag = bool(entry.get("reasoning_echo", False))
@@ -156,7 +163,9 @@ def bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model: st
     agent._ensure_lmstudio_runtime_loaded()  # LM Studio: preload before probing context length
     _update_fallback_context_compressor(agent)
     _reresolve_fallback_reasoning_config(agent)
-    _rescope_fallback_extra_body(agent, old_model, old_provider, old_base_url)
+    _rescope_fallback_extra_body(
+        agent, old_model, old_provider, old_base_url, old_warm_identifier=old_warm_identifier
+    )
     if commit_pool_choice and choice is not None:
         choice.commit()
     return old_model, old_provider

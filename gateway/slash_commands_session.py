@@ -857,7 +857,10 @@ class GatewaySessionCommandsMixin:
         # Platform + stable gateway session key bind this agent (for external context engines) to
         # the original conversation, not a default "cli" host.
         platform_key = _platform_config_key(source.platform) if source.platform else None
-        model, runtime_kwargs = self._resolve_session_agent_runtime(source=source, session_key=session_key)
+        from gateway.run_turn_prepare import _resolve_session_agent_runtime_offloop
+        model, runtime_kwargs = await _resolve_session_agent_runtime_offloop(
+            self, source=source, session_key=session_key,
+        )
         if str(runtime_kwargs.get("api_mode") or "").lower() == "codex_app_server":
             # Context lives in the server-side thread of the LIVE cached agent; a temporary agent
             # has none (and finally-eviction would destroy the real context).
@@ -925,9 +928,11 @@ class GatewaySessionCommandsMixin:
         _checkpoint_required = _is_truthy(
             ((_load_cfg() or {}).get("compression") or {}).get("checkpoint_required"),
             default=False)
-        tmp_agent = AIAgent(**runtime_kwargs, model=model, max_iterations=4, quiet_mode=True,
-                            skip_memory=not _checkpoint_required, enabled_toolsets=["memory"],
-                            session_id=session_id, persistence=getattr(self, "persistence", None))
+        tmp_agent = await asyncio.to_thread(
+            AIAgent, **runtime_kwargs, model=model, max_iterations=4, quiet_mode=True,
+            skip_memory=not _checkpoint_required, enabled_toolsets=["memory"],
+            session_id=session_id, persistence=getattr(self, "persistence", None),
+        )
         _seed_hygiene_system_prompt(tmp_agent, session_row)
         # Real platform during construction (context engines bind correctly); the stamp afterwards
         # only marks this agent as no real surface. Since #104414 Platform is not a restore-identity

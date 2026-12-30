@@ -54,6 +54,29 @@ def _config_model_target() -> tuple[str, str]:
     return (cfg_model.strip() if isinstance(cfg_model, str) else ""), ""
 
 
+def _record_agent_model_baseline(session: dict, agent, raw_target: tuple[str, str]) -> None:
+    """Remember both the configured target and the route the built agent actually uses.
+
+    A warm model's concrete id can change while its config text stays fixed.  The
+    resolved baseline belongs with the agent attach/rebuild, not with a later
+    turn, so a new chat does not invent a switch and a rebuild cannot leave a
+    stale route looking current.  Ordinary models keep the existing raw-target
+    behavior and do not need a second baseline.
+    """
+    session["config_model_seen"] = raw_target
+    if raw_target[0].strip().lower().endswith(":warm"):
+        session["config_model_resolved_seen"] = (
+            str(getattr(agent, "model", "") or ""),
+            str(
+                getattr(agent, "requested_provider", "")
+                or getattr(agent, "provider", "")
+                or ""
+            ),
+        )
+    else:
+        session.pop("config_model_resolved_seen", None)
+
+
 def _resolve_startup_runtime() -> tuple[str, str | None]:
     model = _resolve_model()
     if explicit_provider := os.environ.get("HERMES_TUI_PROVIDER", "").strip():
@@ -678,6 +701,7 @@ def _make_agent(
     agent = AIAgent(
         model=model, max_iterations=_cfg_max_turns(cfg), provider=runtime.get("provider"),
         requested_provider=runtime.get("requested_provider"),
+        warm_identifier=runtime.get("warm_identifier"),
         base_url=runtime.get("base_url"), api_key=runtime.get("api_key"), api_mode=runtime.get("api_mode"),
         acp_command=runtime.get("command"), acp_args=runtime.get("args"),
         credential_pool=runtime.get("credential_pool"), quiet_mode=True,

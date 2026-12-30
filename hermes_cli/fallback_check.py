@@ -147,11 +147,25 @@ def check_entry_static(entry: dict[str, Any]) -> EntryCheck:
     from hermes_cli.fallback_config import fallback_entry_runtime_kwargs
     from hermes_cli.runtime_provider import resolve_runtime_provider
     from hermes_cli.runtime_readiness import missing_credentials_suffix, runtime_has_credentials
+    from hermes_cli.warm_resolution import WarmUnavailableError, _warm_box, resolve_warm_route
 
     # Lowercased as the swap's callers pass it, so ``provider: MoA`` is ``moa`` everywhere below.
     result = EntryCheck(provider=str(entry.get("provider") or "").strip().lower(), model=str(entry.get("model") or ""))
     try:
-        runtime = resolve_runtime_provider(**fallback_entry_runtime_kwargs(entry))
+        kwargs = fallback_entry_runtime_kwargs(entry)
+        if _warm_box(result.model) is not None:
+            # Static readiness must describe this entry's own warm box, never a different box selected
+            # by the global fallback chain.
+            kwargs["warm_route_resolver"] = resolve_warm_route
+        runtime = resolve_runtime_provider(**kwargs)
+    except WarmUnavailableError as exc:
+        result.configured = True
+        result.auth_ready = False
+        result.inference_ready = False
+        result.error_class, result.error = "warm_unavailable", _redacted(exc)
+        if entry.get("base_url"):
+            result.base_url = _redacted(entry.get("base_url"))
+        return result
     except AuthError as exc:
         # An unknown provider is a config error; every other AuthError is a credential problem,
         # which is also what makes the real resolution-time walker skip the entry.
@@ -178,7 +192,10 @@ def check_entry_static(entry: dict[str, Any]) -> EntryCheck:
 
 def check_entry_live(entry: dict[str, Any], result: EntryCheck) -> EntryCheck:
     """Send one minimal completion for ``entry`` (already statically ready) and record the verdict."""
-    from agent.auxiliary_client import _build_call_kwargs, _create_with_progress_once, _elapsed_ms, _provider_requires_stream
+    from agent.auxiliary_client import (
+        _build_call_kwargs, _create_with_progress_once, _elapsed_ms, _provider_requires_stream,
+        _warm_identifier_from_model,
+    )
     from hermes_cli.fallback_config import resolve_entry_api_key
     from hermes_cli.timeouts import get_provider_request_timeout
     from agent.error_classifier import classify_api_error
@@ -197,8 +214,13 @@ def check_entry_live(entry: dict[str, Any], result: EntryCheck) -> EntryCheck:
         secrets += _secret_values(getattr(client, "api_key", None))
         base_url = str(getattr(client, "base_url", "") or "")
         timeout = get_provider_request_timeout(provider, model) or _LIVE_TIMEOUT_S
+        warm_identifier = (
+            _warm_identifier_from_model(entry.get("model"))
+            or _warm_identifier_from_model(result.model)
+        )
         kwargs = _build_call_kwargs(provider, model, list(_LIVE_PROMPT),
-                                    max_tokens=_LIVE_MAX_TOKENS, timeout=timeout, base_url=base_url)
+                                    max_tokens=_LIVE_MAX_TOKENS, timeout=timeout, base_url=base_url,
+                                    warm_identifier=warm_identifier)
         started = time.monotonic()  # provider latency, not SDK import / client construction
         raw = _create_with_progress_once(client, kwargs, None, provider=provider,
                                          force_stream=_provider_requires_stream(provider, base_url))

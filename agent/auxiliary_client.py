@@ -3565,6 +3565,7 @@ def _prepare_same_provider_retry(
     max_tokens: Optional[int], tools: Optional[list], effective_timeout: float,
     effective_extra_body: dict, reasoning_config: Optional[dict], async_mode: bool,
     extra_headers: Optional[dict[str, str]] = None, repairs: tuple = (),
+    warm_identifier: Optional[str] = None,
 ) -> tuple[Any, dict[str, Any]]:
     """Rebuild (client, request kwargs) for a same-provider retry after credential recovery. ``repairs``: the
     parameter rungs' strips the failed request already carried, re-applied so a stripped field stays stripped."""
@@ -3589,6 +3590,7 @@ def _prepare_same_provider_retry(
         temperature=temperature, max_tokens=max_tokens, tools=tools, timeout=effective_timeout,
         extra_body=effective_extra_body, reasoning_config=reasoning_config,
         base_url=retry_base or resolved_base_url, task=task,
+        warm_identifier=warm_identifier,
     )
     # Preserve per-request attribution headers (a profile's ``request_headers``) across the rebuilt-client
     # retry: dropping them would let a recovery retry silently lose capability gating (#60293).
@@ -3731,16 +3733,21 @@ def _auth_refresh_provider_for_route(
 
 
 def _fallback_chain_entry(task: Optional[str], fb_label: str) -> Optional[dict[str, Any]]:
-    """Resolve the ``fallback_chain`` entry a ``fallback_chain[<i>](<provider>)`` label points at,
-    or None when the label is not a configured-chain candidate or the index no longer resolves."""
+    """Resolve the configured entry behind a fallback_chain/fallback_providers label."""
     if not task or not fb_label:
         return None
-    m = re.match(r"fallback_chain\[(\d+)\]", fb_label)
-    if not m:
+    match = re.match(r"(fallback_chain|fallback_providers)\[(\d+)\]", fb_label)
+    if not match:
         return None
     try:
-        chain = _get_auxiliary_task_config(task).get("fallback_chain")
-        entry = chain[int(m.group(1))] if isinstance(chain, list) else None
+        if match.group(1) == "fallback_chain":
+            chain = _get_auxiliary_task_config(task).get("fallback_chain")
+        else:
+            from hermes_cli.config import load_config_readonly
+            from hermes_cli.fallback_config import get_fallback_chain
+
+            chain = get_fallback_chain(load_config_readonly())
+        entry = chain[int(match.group(2))] if isinstance(chain, list) else None
     except Exception:
         return None
     return entry if isinstance(entry, dict) else None
@@ -3772,15 +3779,22 @@ def _fallback_provider_from_label(label: str) -> str:
     return match.group(1).strip() if match else str(label or "").strip()
 
 
+def _warm_identifier_from_model(value: Any) -> Optional[str]:
+    normalized = str(value or "").strip().lower()
+    return normalized if normalized.endswith(":warm") else None
+
+
 class _FallbackDestination(NamedTuple):
     provider: str
     base_url: str
     api_mode: Optional[str]
     model: Optional[str]
+    warm_identifier: Optional[str] = None
 
 
 def _complete_fallback_destination(
-    provider: str, base_url: str, api_mode: Optional[str], model: Optional[str]
+    provider: str, base_url: str, api_mode: Optional[str], model: Optional[str],
+    warm_identifier: Optional[str] = None,
 ) -> _FallbackDestination:
     if not api_mode:
         if _endpoint_speaks_anthropic_messages(base_url):
@@ -3792,7 +3806,7 @@ def _complete_fallback_destination(
                     requested=provider, explicit_base_url=base_url or None, target_model=model or ""
                 )
                 api_mode = str(runtime.get("api_mode") or "").strip() or None
-    return _FallbackDestination(provider, base_url, api_mode, model)
+    return _FallbackDestination(provider, base_url, api_mode, model, warm_identifier)
 
 
 def _fallback_destination_from_entry(
@@ -3802,7 +3816,11 @@ def _fallback_destination_from_entry(
     base_url = str(entry.get("base_url") or getattr(fb_client, "base_url", "") or "").strip()
     api_mode = str(entry.get("api_mode") or entry.get("transport") or "").strip() or None
     model = fb_model or str(entry.get("model") or "").strip() or None
-    return _complete_fallback_destination(provider, base_url, api_mode, model)
+    warm_identifier = (
+        _warm_identifier_from_model(entry.get("warm_identifier"))
+        or _warm_identifier_from_model(entry.get("model"))
+    )
+    return _complete_fallback_destination(provider, base_url, api_mode, model, warm_identifier)
 
 
 def _fallback_destination(
@@ -3817,6 +3835,7 @@ def _fallback_destination(
         return _fallback_destination_from_entry(entry, fb_client, fb_model)
     return _complete_fallback_destination(
         _fallback_provider_from_label(fb_label), str(getattr(fb_client, "base_url", "") or ""), None, fb_model,
+        warm_identifier=_warm_identifier_from_model(fb_model),
     )
 
 
@@ -3852,14 +3871,16 @@ def _fallback_request_kwargs(
     fb_kwargs = _build_call_kwargs(
         destination.provider, destination.model, fallback_messages,
         temperature=temperature, max_tokens=fallback_max_tokens, tools=fallback_tools, timeout=effective_timeout,
-        extra_body=fallback_extra_body, reasoning_config=reasoning_config, base_url=destination.base_url, task=task)
+        extra_body=fallback_extra_body, reasoning_config=reasoning_config, base_url=destination.base_url, task=task,
+        warm_identifier=destination.warm_identifier,
+    )
     return fb_kwargs
 
 
 def _plan_fallback_candidate(
     fb_client: Any, fb_model: Optional[str], fb_label: str, *, task: Optional[str],
     effective_timeout: float, apply_fast_lane: bool, **request,
-) -> tuple[_FallbackDestination, dict[str, Any], Callable[[str, Any, Optional[str]], dict[str, Any]]]:
+) -> tuple[_FallbackDestination, dict[str, Any], Callable[[str, Any, Optional[str]], tuple[_FallbackDestination, dict[str, Any]]]]:
     """Resolve the destination + first-attempt kwargs for a fallback candidate.
 
     Returns ``(destination, kwargs, rebuild)`` where ``rebuild(provider, client, model)`` produces
@@ -3885,7 +3906,7 @@ def _plan_fallback_candidate(
     def _rebuild(provider: str, client: Any, model: Optional[str]) -> tuple[_FallbackDestination, dict[str, Any]]:
         retry_destination = _FallbackDestination(
             provider, destination.base_url or str(getattr(client, "base_url", "") or ""),
-            destination.api_mode, model or destination.model,
+            destination.api_mode, model or destination.model, destination.warm_identifier,
         )
         return retry_destination, _fallback_request_kwargs(retry_destination, **common)
 
@@ -4268,16 +4289,34 @@ def _fallback_entry_api_key(entry: dict[str, Any]) -> Optional[str]:
     return resolve_entry_api_key(entry)
 
 
+def _fallback_default_model(provider: str) -> Optional[str]:
+    """Return a named custom or registered aux default, never the main chat model."""
+    from hermes_cli.runtime_provider import _get_named_custom_provider
+
+    named = _get_named_custom_provider(provider, resolve_credentials=False)
+    if named and str(named.get("model") or "").strip():
+        return str(named["model"]).strip()
+    return _get_aux_model_for_provider(provider) or None
+
+
 def _resolve_fallback_entry(entry: dict[str, Any]) -> tuple[Optional[Any], Optional[str]]:
     """Resolve one fallback entry through the central provider router."""
     provider = str(entry.get("provider") or "").strip()
     model = str(entry.get("model") or "").strip() or None
-    if not provider or not model:
+    if not provider:
         return None, None
+    if not model:
+        model = _fallback_default_model(provider)
+        if not model:
+            return None, None
+    warm_route_kwargs = (
+        {"fallback_entries": []} if str(model or "").strip().endswith(":warm") else {}
+    )
     client, resolved_model = resolve_provider_client(
         provider, model=model, explicit_base_url=str(entry.get("base_url") or "").strip() or None,
         explicit_api_key=_fallback_entry_api_key(entry),
         api_mode=str(entry.get("api_mode") or entry.get("transport") or "").strip() or None,
+        **warm_route_kwargs,
     )
     if client is not None:
         with contextlib.suppress(Exception):
@@ -4336,7 +4375,7 @@ def _try_main_fallback_chain(
                 continue
             logger.info("Auxiliary %s: %s on %s — main fallback chain to %s (%s)",
                         task or "call", reason, failed_provider or "auto", label, resolved_model or fb_model)
-            return fb_client, resolved_model or fb_model, fb_provider
+            return fb_client, resolved_model or fb_model, label
         tried.append(label)
     if tried:
         logger.debug("Auxiliary %s: main fallback chain exhausted (tried: %s)", task or "call", ", ".join(tried))
@@ -4529,6 +4568,20 @@ def _classification_provider(client: Any, fallback: str, main_runtime: Optional[
 # client (auth, base URL, headers, API format) from (provider, model). Never read auth env vars ad-hoc.
 
 
+def _preserve_fallback_destination_on_async_conversion(func):
+    """Keep the selected fallback route attached to every async client wrapper."""
+    @functools.wraps(func)
+    def wrapped(sync_client, model, is_vision: bool = False):
+        async_client, async_model = func(sync_client, model, is_vision=is_vision)
+        with contextlib.suppress(AttributeError, TypeError):
+            destination = getattr(sync_client, "_hermes_fallback_destination", None)
+            if destination is not None and async_client is not sync_client:
+                async_client._hermes_fallback_destination = destination
+        return async_client, async_model
+    return wrapped
+
+
+@_preserve_fallback_destination_on_async_conversion
 def _to_async_client(sync_client, model: str, is_vision: bool = False):
     """Sync client → async counterpart, preserving Codex routing (``is_vision`` keeps the endpoint's vision headers)."""
     from openai import AsyncOpenAI
@@ -5244,6 +5297,7 @@ def resolve_provider_client(
     explicit_base_url: str | None = None, explicit_api_key: Optional[str | Callable[[], str]] = None,
     api_mode: str | None = None, main_runtime: Optional[dict[str, Any]] = None, is_vision: bool = False,
     task: Optional[str] = None, pool_choice: Optional[Any] = None,
+    fallback_entries: Optional[list[dict[str, Any]]] = None,
 ) -> tuple[Optional[Any], Optional[str]]:
     """Central router: return a configured client (auth, base URL, API format) for a provider + optional model.
     The client always exposes ``.chat.completions.create()``; Codex/Responses providers get an adapter.
@@ -5261,6 +5315,7 @@ def resolve_provider_client(
         base_url=explicit_base_url,
         api_key=explicit_api_key,
         api_mode=api_mode,
+        fallback_entries=fallback_entries,
     )
     _validate_proxy_env_urls()
     # Keep the pre-alias name so a custom_providers entry named like a built-in alias
@@ -5517,7 +5572,7 @@ _ZAI_OPENAI_VISION_URLS = ("https://open.bigmodel.cn/api/paas/v4", "https://api.
 def resolve_vision_provider_client(
     provider: Optional[str] = None, model: Optional[str] = None, *, base_url: Optional[str] = None,
     api_key: Optional[str] = None, async_mode: bool = False,
-    main_runtime: Optional[dict[str, Any]] = None,
+    main_runtime: Optional[dict[str, Any]] = None, resolved_route: Optional[tuple] = None,
 ) -> tuple[Optional[str], Optional[Any], Optional[str]]:
     """Resolve the client actually used for vision tasks.
 
@@ -5525,9 +5580,11 @@ def resolve_vision_provider_client(
     experimental backends; auto mode only tries backends known to work.
     """
     runtime = _normalize_main_runtime(main_runtime)
-    requested, resolved_model, resolved_base_url, resolved_api_key, resolved_api_mode = _resolve_task_provider_model(
-        "vision", provider, model, base_url, api_key
-    )
+    if resolved_route is None:
+        resolved_route = _resolve_task_provider_model(
+            "vision", provider, model, base_url, api_key
+        )
+    requested, resolved_model, resolved_base_url, resolved_api_key, resolved_api_mode = resolved_route
     # The raw name keeps a llama.cpp alias distinguishable from bare ``custom`` for the last resolve.
     raw_requested, requested = requested, _normalize_vision_provider(requested)
     if resolved_base_url:
@@ -5583,6 +5640,12 @@ def auxiliary_max_tokens_param(value: int, *, model: Optional[str] = None) -> di
 _client_cache: dict[tuple, tuple] = {}
 _client_cache_lock = threading.Lock()
 _CLIENT_CACHE_MAX_SIZE = 64  # safety belt — evict oldest when exceeded
+
+# Worker-thread request planning inherits the caller's loop through this context var.
+# That keeps loop-bound async cache entries valid without moving the actual requests.
+_AUX_PLAN_OWNER_LOOP: contextvars.ContextVar[Optional[Any]] = contextvars.ContextVar(
+    "auxiliary_plan_owner_loop", default=None
+)
 
 
 class _CallableCacheDiscriminator:
@@ -5654,7 +5717,10 @@ def _borrowed_main_credential_key(provider: str, base_url: Optional[str], api_ke
 
 
 def _current_event_loop() -> Any:
-    """``asyncio.get_event_loop()`` or None when no loop can be obtained (async cache-key binding)."""
+    """Return the caller's loop, including one inherited by worker-thread planning."""
+    owner_loop = _AUX_PLAN_OWNER_LOOP.get()
+    if owner_loop is not None:
+        return owner_loop
     try:
         import asyncio as _aio
         return _aio.get_event_loop()
@@ -5999,7 +6065,7 @@ def _named_custom_provider_present(name: str) -> bool:
 
 def _resolve_task_provider_model(
     task: str | None = None, provider: str | None = None, model: str | None = None, base_url: Optional[str] = None,
-    api_key: Optional[str] = None,
+    api_key: Optional[str] = None, route_info: Optional[dict[str, Any]] = None,
 ) -> tuple[str, Optional[str], Optional[str], Optional[str], Optional[str]]:
     """Determine (provider, model, base_url, api_key, api_mode) for a call.
 
@@ -6008,6 +6074,7 @@ def _resolve_task_provider_model(
     shaping still applies. api_mode is "chat_completions", "codex_responses", or None (auto).
     """
     cfg_provider = cfg_model = cfg_base_url = cfg_api_key = resolved_api_mode = None
+    task_config: dict[str, Any] = {}
     if task:
         task_config = _get_auxiliary_task_config(task)
         cfg_provider = str(task_config.get("provider", "")).strip() or None
@@ -6057,7 +6124,11 @@ def _resolve_task_provider_model(
         base_url = cfg_base_url
         if not api_key:
             api_key = cfg_api_key
-    from hermes_cli.warm_resolution import resolve_warm_aux_route
+    from hermes_cli.warm_resolution import resolve_warm_aux_route, warm_aux_fallback_entries
+
+    fallback_entries = warm_aux_fallback_entries(
+        resolved_model, task_config, default_model_resolver=_fallback_default_model
+    )
 
     provider, resolved_model, base_url, api_key, resolved_api_mode = resolve_warm_aux_route(
         provider=provider,
@@ -6065,6 +6136,8 @@ def _resolve_task_provider_model(
         base_url=base_url,
         api_key=api_key,
         api_mode=resolved_api_mode,
+        fallback_entries=fallback_entries,
+        route_info=route_info,
     )
     if base_url:
         kept = provider if _preserve_provider_with_base_url(provider) else "custom"
@@ -6205,6 +6278,7 @@ def _effective_aux_timeout(task: str, timeout: Optional[float]) -> float:
 
 def _with_custom_endpoint_extra_body(
     extra_body: Optional[dict], provider: str, model: Optional[str], base_url: Optional[str],
+    warm_identifier: Optional[str] = None,
 ) -> Optional[dict]:
     """Layer the destination custom provider's ``extra_body`` UNDER the task/caller body.
 
@@ -6222,6 +6296,7 @@ def _with_custom_endpoint_extra_body(
         inherited = _custom_provider_extra_body_for_agent(
             provider=provider or "", model=model or "", base_url=str(base_url),
             custom_providers=get_compatible_custom_providers(load_config_readonly()),
+            warm_identifier=warm_identifier,
         )
     except Exception:
         logger.debug("custom provider extra_body lookup failed for aux request", exc_info=True)
@@ -6548,7 +6623,7 @@ def _build_call_kwargs(
     max_tokens: Optional[int] = None, tools: Optional[list] = None, timeout: float = 30.0,
     extra_body: Optional[dict] = None, reasoning_config: Optional[dict] = None,
     base_url: Optional[str] = None, task: Optional[str] = None,
-    no_progress_timeout: Optional[float] = None,
+    no_progress_timeout: Optional[float] = None, warm_identifier: Optional[str] = None,
 ) -> dict:
     """Build kwargs for .chat.completions.create() with model/provider adjustments.
     ``no_progress_timeout`` is a Codex-Responses-only extra (consumed by
@@ -6558,7 +6633,9 @@ def _build_call_kwargs(
     if no_progress_timeout is not None:
         kwargs["no_progress_timeout"] = no_progress_timeout
     effective_base = base_url or (_current_custom_base_url() if provider == "custom" else "")
-    extra_body = _with_custom_endpoint_extra_body(extra_body, provider, model, effective_base)
+    extra_body = _with_custom_endpoint_extra_body(
+        extra_body, provider, model, effective_base, warm_identifier=warm_identifier
+    )
     # Per-model fixed/omitted temperature, then Opus 4.7+ sampling bans: it rejects any
     # non-default temperature/top_p/top_k, so drop silently rather than 400 when the aux model flips.
     fixed_temperature = _fixed_temperature_for_model(model, effective_base, provider)
@@ -7234,16 +7311,20 @@ def _resolve_call_client(
     api_key: Optional[str], resolved_provider: str, resolved_model: Optional[str],
     resolved_base_url: Optional[str], resolved_api_key: Optional[str],
     resolved_api_mode: Optional[str], main_runtime: Optional[dict[str, Any]], async_mode: bool,
+    resolved_route: Optional[tuple] = None,
 ) -> _ResolvedAuxRoute:
     """Resolve the client for one aux call: vision chain, or cached text client with the
     explicit-provider fallback_chain / auto-chain rescue; RuntimeError when nothing is configured."""
     effective_provider = resolved_provider
     if task == "vision":
-        effective_provider, client, final_model = resolve_vision_provider_client(
+        vision_kwargs = dict(
             provider=resolved_provider if resolved_provider != "auto" else provider,
             model=resolved_model or model, base_url=resolved_base_url or base_url,
             api_key=resolved_api_key or api_key, async_mode=async_mode, main_runtime=main_runtime,
         )
+        if resolved_route is not None:
+            vision_kwargs["resolved_route"] = resolved_route
+        effective_provider, client, final_model = resolve_vision_provider_client(**vision_kwargs)
         if client is None and resolved_provider != "auto" and not resolved_base_url:
             logger.warning("Vision provider %s unavailable, falling back to auto vision backends",
                            resolved_provider)
@@ -7302,6 +7383,7 @@ class _PreparedAuxRequest(NamedTuple):
     effective_timeout: float
     effective_extra_body: dict[str, Any]
     base_info: str
+    warm_identifier: Optional[str] = None
 
 
 def _prepare_aux_request(
@@ -7311,12 +7393,17 @@ def _prepare_aux_request(
     timeout: Optional[float], extra_body: Optional[dict], reasoning_config: Optional[dict],
     extra_headers: Optional[dict[str, str]], api_mode: Optional[str],
     route_info: Optional[dict[str, str]], async_mode: bool,
+    resolved_route: Optional[tuple] = None, warm_identifier: Optional[str] = None,
 ) -> _PreparedAuxRequest:
     """Shared head of call_llm/async_call_llm: resolve route + client, publish it, build request kwargs.
     Sync-only: compression fast lane, per-request ``extra_headers``, and ``base_info`` falling
     back to the resolved base_url when the client exposes none."""
-    resolved_provider, resolved_model, resolved_base_url, resolved_api_key, resolved_api_mode = _resolve_task_provider_model(
-        task, provider, model, base_url, api_key)
+    selected_route_info = {}
+    if resolved_route is None:
+        resolved_route = _resolve_task_provider_model(
+            task, provider, model, base_url, api_key, route_info=selected_route_info)
+        warm_identifier = selected_route_info.get("warm_identifier")
+    resolved_provider, resolved_model, resolved_base_url, resolved_api_key, resolved_api_mode = resolved_route
     if api_mode:
         resolved_api_mode = api_mode
     effective_extra_body = _get_task_extra_body(task)
@@ -7326,6 +7413,7 @@ def _prepare_aux_request(
         resolved_provider=resolved_provider, resolved_model=resolved_model,
         resolved_base_url=resolved_base_url, resolved_api_key=resolved_api_key,
         resolved_api_mode=resolved_api_mode, main_runtime=main_runtime, async_mode=async_mode,
+        resolved_route=resolved_route,
     )
     effective_timeout = _effective_aux_timeout(task, timeout)
     # Codex-Responses-only: real SDK clients reject an unrecognized ``no_progress_timeout``
@@ -7335,10 +7423,30 @@ def _prepare_aux_request(
         if isinstance(client, (CodexAuxiliaryClient, AsyncCodexAuxiliaryClient)) else None
     )
     request_provider = effective_provider or resolved_provider
+    # A fallback display label is useful for relay and lane bookkeeping, but it is
+    # not the provider identity used to select entry-level request settings.
+    # Prefer the destination attached by _resolve_fallback_entry; reconstruct it
+    # from a configured fallback label only when no attachment survived a rebuild.
+    destination = getattr(client, "_hermes_fallback_destination", None)
+    request_label = str(request_provider or "")
+    if not isinstance(destination, _FallbackDestination) and (
+        request_label.startswith("fallback_chain[")
+        or request_label.startswith("fallback_providers[")
+        or request_label.startswith("main-agent(")
+    ):
+        destination = _fallback_destination(task, client, final_model, request_label)
+    kwargs_provider = request_provider
+    kwargs_base_url = str(getattr(client, "base_url", "") or "") or resolved_base_url
+    if isinstance(destination, _FallbackDestination):
+        kwargs_provider = destination.provider
+        kwargs_base_url = destination.base_url or kwargs_base_url
+        # The selected destination is authoritative, including an explicit
+        # ordinary (non-warm) fallback that must clear the primary's alias.
+        warm_identifier = destination.warm_identifier
     if not async_mode:
         compression_config = _get_auxiliary_task_config(task) if task == "compression" else {}  # authoritative: no aux route
         _, effective_extra_body = _compression_fast_lane_controls(
-            task, actual_provider=request_provider, actual_model=final_model,
+            task, actual_provider=kwargs_provider, actual_model=final_model,
             requested_provider=provider, requested_model=model, route_config=compression_config,
             leak_guard_config=compression_config, max_tokens=max_tokens,
             extra_body=effective_extra_body,
@@ -7356,20 +7464,20 @@ def _prepare_aux_request(
     # Client's actual base_url so endpoint-specific temperature overrides work on
     # auto-detected routes (api.moonshot.ai vs api.kimi.com/coding).
     kwargs = _build_call_kwargs(
-        request_provider, final_model, messages, temperature=temperature, max_tokens=max_tokens,
+        kwargs_provider, final_model, messages, temperature=temperature, max_tokens=max_tokens,
         tools=tools, timeout=effective_timeout, extra_body=effective_extra_body,
-        reasoning_config=reasoning_config, base_url=base_info or resolved_base_url, task=task,
-        no_progress_timeout=no_progress_timeout)
+        reasoning_config=reasoning_config, base_url=kwargs_base_url, task=task,
+        no_progress_timeout=no_progress_timeout, warm_identifier=warm_identifier)
     if extra_headers:
         kwargs["extra_headers"] = dict(extra_headers)
     # Convert image blocks for Anthropic-compatible endpoints (e.g. MiniMax)
     client_base = str(getattr(client, "base_url", "") or "")
-    if _is_anthropic_compat_endpoint(request_provider, client_base):
+    if _is_anthropic_compat_endpoint(kwargs_provider, client_base):
         kwargs["messages"] = _convert_openai_images_to_anthropic(kwargs["messages"])
     return _PreparedAuxRequest(
         client, final_model, kwargs, resolved_provider, request_provider, resolved_model,
         resolved_base_url, resolved_api_key, resolved_api_mode, effective_timeout,
-        effective_extra_body, base_info)
+        effective_extra_body, base_info, warm_identifier)
 
 
 def _outcome(call: Callable[..., Any], *args: Any, **kwargs: Any) -> tuple[Any, Optional[Exception]]:
@@ -7856,15 +7964,35 @@ def _drive_ladder(ladder, perform: Callable[[_LadderStep], Any]) -> Any:
         resume, value = (ladder.send, value) if exc is None else (ladder.throw, exc)
 
 
-async def _drive_ladder_async(ladder, perform: Callable[[_LadderStep], Any]) -> Any:
-    """Async twin of :func:`_drive_ladder` (``perform`` is awaited)."""
+def _advance_ladder_sync(method, value):
+    """Advance a ladder generator without letting StopIteration cross a Future."""
+    try:
+        return False, method(value)
+    except StopIteration as stop:
+        return True, stop.value
+
+
+async def _run_aux_worker(fn, *args, **kwargs):
+    """Run blocking auxiliary work off-loop with the caller's loop as cache owner."""
     import asyncio
+
+    owner_loop = asyncio.get_running_loop()
+    token = _AUX_PLAN_OWNER_LOOP.set(owner_loop)
+    try:
+        return await asyncio.to_thread(fn, *args, **kwargs)
+    finally:
+        _AUX_PLAN_OWNER_LOOP.reset(token)
+
+
+async def _drive_ladder_async(ladder, perform: Callable[[_LadderStep], Any]) -> Any:
+    """Async twin of :func:`_drive_ladder`; generator work stays off the event loop."""
+    import asyncio
+
     resume, value = ladder.send, None
     while True:
-        try:
-            step = resume(value)
-        except StopIteration as stop:
-            return stop.value
+        finished, step = await _run_aux_worker(_advance_ladder_sync, resume, value)
+        if finished:
+            return step
         value, exc = await _aoutcome(asyncio.sleep(step.args[0]) if step.kind == "wait" else perform(step))
         resume, value = (ladder.send, value) if exc is None else (ladder.throw, exc)
 
@@ -7950,7 +8078,8 @@ def _plan_aux_call(
     messages: list, temperature: Optional[float], max_tokens: Optional[int], tools: Optional[list],
     timeout: Optional[float], extra_body: Optional[dict], reasoning_config: Optional[dict],
     extra_headers: Optional[dict[str, str]], api_mode: Optional[str],
-    route_info: Optional[dict[str, str]],
+    route_info: Optional[dict[str, str]], resolved_route: Optional[tuple] = None,
+    warm_identifier: Optional[str] = None,
 ) -> tuple[_PreparedAuxRequest, dict[str, Any], dict[str, Any]]:
     """Shared head of both call impls: prepare the request and bundle the kwargs the recovery
     drivers pass to ``_retry_same_provider_*`` / ``_call_fallback_candidate_*``. One immutable
@@ -7963,18 +8092,20 @@ def _plan_aux_call(
         max_tokens=max_tokens, tools=tools, timeout=timeout, extra_body=extra_body,
         reasoning_config=reasoning_config, extra_headers=extra_headers,
         api_mode=api_mode, route_info=route_info, async_mode=async_mode,
+        resolved_route=resolved_route, warm_identifier=warm_identifier,
     )
     candidate_kwargs = dict(
         task=task, messages=messages, temperature=temperature, max_tokens=max_tokens,
         tools=tools, effective_timeout=req.effective_timeout,
         effective_extra_body=req.effective_extra_body, reasoning_config=reasoning_config,
     )
-    _lock_gate(req.resolved_provider, model=req.final_model, base_url=req.resolved_base_url,
+    _lock_gate(_fallback_provider_from_label(req.resolved_provider), model=req.final_model, base_url=req.resolved_base_url,
                component=f"auxiliary:{task or 'llm'}")  # scope item 3: refuse before building
     retry_kwargs = dict(candidate_kwargs, resolved_base_url=req.resolved_base_url,
                         resolved_api_key=req.resolved_api_key,
                         resolved_api_mode=req.resolved_api_mode, main_runtime=main_runtime,
-                        final_model=req.final_model, extra_headers=extra_headers)
+                        final_model=req.final_model, extra_headers=extra_headers,
+                        warm_identifier=getattr(req, "warm_identifier", warm_identifier))
     return req, retry_kwargs, candidate_kwargs
 
 
@@ -8008,12 +8139,12 @@ def _ladder_step_call(
         return "call", step.args, dict(provider=req.resolved_provider, api_mode=req.resolved_api_mode)
     if step.kind == "retry_same_provider":
         retry_provider, retry_model, repairs = step.args
-        _lock_gate(retry_provider, model=retry_model or req.final_model, base_url=req.resolved_base_url,
+        _lock_gate(_fallback_provider_from_label(retry_provider), model=retry_model or req.final_model, base_url=req.resolved_base_url,
                    component="auxiliary:ladder")
         return "retry", (), dict(retry_kwargs, resolved_provider=retry_provider, resolved_model=retry_model,
                                  repairs=repairs)
     fb_client, fb_model, fb_label = step.args
-    _lock_gate(fb_label, model=fb_model or req.final_model, component="auxiliary:ladder",
+    _lock_gate(_fallback_provider_from_label(fb_label), model=fb_model or req.final_model, component="auxiliary:ladder",
                base_url=str(getattr(fb_client, "base_url", "") or ""))
     return "fallback", (fb_client, fb_model, fb_label), candidate_kwargs
 
@@ -8219,12 +8350,25 @@ async def _async_call_llm_impl(
 ) -> Any:
     """Centralized asynchronous LLM call; see call_llm() for full documentation.
     No per-request header / api_mode override on the async entry point."""
-    req, retry_kwargs, candidate_kwargs = _plan_aux_call(
+    import asyncio
+    # Resolve provider/model and any warm-box HTTP off the event loop. Planning also
+    # runs in a worker because fallback walks can perform the same blocking lookup.
+    selected_route_info = {}
+    resolved_route = await asyncio.to_thread(
+        _resolve_task_provider_model, task, provider, model, base_url, api_key,
+        route_info=selected_route_info,
+    )
+    # Worker planning and ladder advancement use the same owner-loop context so the
+    # loop-bound async client cache remains valid without moving requests off-loop.
+    req, retry_kwargs, candidate_kwargs = await _run_aux_worker(
+        _plan_aux_call,
         task, async_mode=True, provider=provider, model=model, base_url=base_url,
         api_key=api_key, main_runtime=main_runtime, messages=messages,
         temperature=temperature, max_tokens=max_tokens, tools=tools, timeout=timeout,
         extra_body=extra_body, reasoning_config=reasoning_config,
         extra_headers=None, api_mode=None, route_info=route_info,
+        resolved_route=resolved_route,
+        warm_identifier=selected_route_info.get("warm_identifier"),
     )
     client, kwargs, request_provider = req.client, req.kwargs, req.request_provider
     _force_stream_async = _provider_requires_stream(request_provider, req.base_info or req.resolved_base_url)

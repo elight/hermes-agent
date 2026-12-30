@@ -391,6 +391,7 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
         agent = self.session_manager._make_agent(
             session_id=state.session_id, cwd=state.cwd, model=new_model,
             requested_provider=target_provider, **endpoint,
+            warm_identifier=result.new_model,
             enabled_toolsets=getattr(state.agent, "enabled_toolsets", None),
             disabled_toolsets=getattr(state.agent, "disabled_toolsets", None),
         )

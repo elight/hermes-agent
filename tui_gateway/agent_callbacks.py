@@ -588,6 +588,8 @@ def _rebuild_session_agent(sid: str, session: dict, **kwargs):
             if inherited := set(getattr(old_agent, "_process_owner_task_ids", ())):
                 agent._process_owner_task_ids = {*inherited, *getattr(agent, "_process_owner_task_ids", ())}
             session.update(agent=agent, config_model_seen=config_model_seen)
+            from tui_gateway.agent_factory import _record_agent_model_baseline
+            _record_agent_model_baseline(session, agent, config_model_seen)
             owned = opened or bool(getattr(old_agent, "_owns_session_db", False))
             if owned and _transfer_db_to_agent(agent, session_db):
                 if old_agent is not None:

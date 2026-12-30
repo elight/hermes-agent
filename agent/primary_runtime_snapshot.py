@@ -8,9 +8,37 @@ removed mid-session can't hand the session another account's key.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Optional
 
 from agent.custom_entry_pool import SNAPSHOT_OWNER_KEY, runtime_entry_owner
+
+
+def _normalize_warm_identifier(value: Any) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    normalized = value.strip().lower()
+    return normalized if normalized.endswith(":warm") else None
+
+
+def _set_route_identity(agent, model: Any, provider: Any, requested_provider: Any = None,
+                        warm_identifier: Any = None) -> None:
+    """Set the active model/provider and retain the requested warm alias, if any."""
+    agent.model = model
+    agent.provider = provider or ""
+    agent.requested_provider = (
+        requested_provider.strip().lower()
+        if isinstance(requested_provider, str) and requested_provider.strip()
+        else agent.provider
+    )
+    agent.warm_identifier = _normalize_warm_identifier(warm_identifier or model)
+
+
+def _restore_route_identity(agent, rt: dict[str, Any]) -> None:
+    """Restore route identity without changing legacy snapshot semantics."""
+    agent.model = rt["model"]
+    agent.provider = rt["provider"]
+    agent.requested_provider = rt.get("requested_provider", agent.provider)
+    agent.warm_identifier = _normalize_warm_identifier(rt.get("warm_identifier") or rt["model"])
 
 
 def _snapshot_primary_runtime(agent):
@@ -21,6 +49,7 @@ def _snapshot_primary_runtime(agent):
         "model": agent.model,
         "provider": agent.provider,
         "requested_provider": agent.requested_provider,
+        "warm_identifier": getattr(agent, "warm_identifier", None),
         SNAPSHOT_OWNER_KEY: runtime_entry_owner(agent.provider, agent.requested_provider, agent.base_url),
         "base_url": agent.base_url,
         "api_mode": agent.api_mode,
@@ -53,6 +82,7 @@ def _build_primary_runtime_snapshot(agent, api_mode) -> dict[str, Any]:
         "model": agent.model,
         "provider": agent.provider,
         "requested_provider": agent.requested_provider,
+        "warm_identifier": getattr(agent, "warm_identifier", None),
         SNAPSHOT_OWNER_KEY: runtime_entry_owner(agent.provider, agent.requested_provider, agent.base_url),
         "base_url": agent.base_url,
         "api_mode": agent.api_mode,

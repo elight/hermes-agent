@@ -96,6 +96,7 @@ def _install_real_warm_resolver(monkeypatch, entries, *, down=()):
                 base_url=kwargs.get("explicit_base_url"),
                 api_key=kwargs.get("explicit_api_key"),
                 api_mode=kwargs.get("api_mode"),
+                fallback_entries=kwargs.get("fallback_entries"),
                 runtime_resolver=runtime_resolver,
             )
         )
@@ -143,7 +144,7 @@ def _make_agent(entries, base_url):
     return agent
 
 
-def test_warm_main_fallback_list_uses_each_entrys_own_box(monkeypatch):
+def test_warm_main_fallback_list_stays_literal_for_lazy_own_box_resolution(monkeypatch):
     _install_real_warm_resolver(monkeypatch, _ENTRIES, down={"cachyos"})
 
     from hermes_cli.warm_resolution import resolve_warm_agent_init
@@ -153,9 +154,12 @@ def test_warm_main_fallback_list_uses_each_entrys_own_box(monkeypatch):
         "fallback_model": _ENTRIES,
     })
 
-    assert [entry["model"] for entry in resolved["fallback_model"]] == ["paid-A", "llm-A"]
-    assert resolved["fallback_model"][0] == _ENTRIES[1]
-    assert resolved["fallback_model"][1]["requested_provider"] == "custom:gpud"
+    assert [entry["model"] for entry in resolved["fallback_model"]] == [
+        "cachyos:warm", "paid-A", "llmbox:warm",
+    ]
+    assert resolved["fallback_model"][0] == _ENTRIES[0]
+    assert resolved["fallback_model"][1] == _ENTRIES[1]
+    assert resolved["fallback_model"][2] == _ENTRIES[2]
 
 
 def test_ordinary_main_skips_down_warm_entry_and_uses_paid_next(monkeypatch):
@@ -198,3 +202,47 @@ def test_live_check_down_warm_entry_is_not_ready(monkeypatch):
 
     assert result.inference_ready is False
     assert calls == []
+
+
+def test_init_fallback_skips_down_warm_entry_before_ordinary(monkeypatch):
+    _install_real_warm_resolver(monkeypatch, _ENTRIES, down={"cachyos"})
+    import agent.auxiliary_client as aux
+    from agent import agent_init
+
+    real_resolve = aux.resolve_provider_client
+
+    def resolve(provider, model=None, **kwargs):
+        if model == "ordinary-primary":
+            return None, None
+        return real_resolve(provider, model, **kwargs)
+
+    monkeypatch.setattr(aux, "resolve_provider_client", resolve)
+    monkeypatch.setattr(agent_init, "_client_kwargs_from_routed", lambda *_args: {})
+    monkeypatch.setattr(agent_init, "recompute_init_fallback_api_mode", lambda *_args: None)
+    agent = SimpleNamespace(
+        provider="deepseek", model="ordinary-primary", requested_provider="deepseek",
+    )
+
+    result = agent_init._routed_client_kwargs(
+        agent, [_ENTRIES[0], _ENTRIES[1]], None,
+    )
+
+    assert result == {}
+    assert agent.model == "paid-A"
+    assert agent.provider == "custom:paid"
+
+
+def test_aux_fallback_chain_skips_down_warm_entry_before_ordinary(monkeypatch):
+    _install_real_warm_resolver(monkeypatch, _ENTRIES, down={"cachyos"})
+    import agent.auxiliary_client as aux
+
+    monkeypatch.setattr(
+        aux, "_get_auxiliary_task_config",
+        lambda _task: {"fallback_chain": [_ENTRIES[0], _ENTRIES[1]]},
+    )
+
+    _client, model, _label = aux._try_configured_fallback_chain(
+        "compression", "custom:gozer",
+    )
+
+    assert model == "paid-A"

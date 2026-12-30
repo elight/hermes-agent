@@ -43,7 +43,7 @@ def _current_runtime(cli) -> dict:
 def _route_signature(model, runtime: dict) -> tuple:
     """Hashable identity of (model, routing) used to detect when the agent must be rebuilt."""
     return (
-        model, runtime.get("provider"), runtime.get("requested_provider"), runtime.get("base_url"),
+        model, runtime.get("provider"), runtime.get("requested_provider"), runtime.get("warm_identifier"), runtime.get("base_url"),
         runtime.get("api_mode"), runtime.get("command"), tuple(runtime.get("args") or ()))
 
 
@@ -690,6 +690,7 @@ class CLIAgentSetupMixin:
                 model=effective_model, api_key=runtime.get("api_key"),
                 base_url=runtime.get("base_url"), provider=runtime.get("provider"),
                 requested_provider=runtime.get("requested_provider"),
+                warm_identifier=runtime.get("warm_identifier"),
                 api_mode=runtime.get("api_mode"), acp_command=runtime.get("command"),
                 acp_args=runtime.get("args"), credential_pool=runtime.get("credential_pool"),
                 max_iterations=self.max_turns,

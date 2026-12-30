@@ -2295,7 +2295,7 @@ def _runtime_agent_kwargs(runtime: dict) -> dict:
         "api_key": runtime.get("api_key"),
         "base_url": runtime.get("base_url"),
         "provider": runtime.get("provider"),
-        "requested_provider": runtime.get("requested_provider"),
+        "requested_provider": runtime.get("requested_provider"), "warm_identifier": runtime.get("warm_identifier"),
         "api_mode": runtime.get("api_mode"),
         "command": runtime.get("command"),
         "args": list(runtime.get("args") or []),
