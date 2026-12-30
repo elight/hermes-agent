@@ -73,6 +73,7 @@ def route_cron_targets(job: dict, targets: list[dict], content: str) -> list[dic
     try:
         policy = routing.load_policy()
         policy_loaded = True
+        routing.remember_policy(policy)
         if str(policy.get("mode", "off")).lower() == "off":
             return targets
         seat = current_seat()

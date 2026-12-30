@@ -377,6 +377,15 @@ def load_policy(path=None) -> dict:
     return deepcopy(policy)
 
 
+def remember_policy(policy: Mapping, path=None) -> None:
+    """Remember a successful load in memory for the next fail-closed setup fallback."""
+    target = Path(path) if path is not None else policy_file_path()
+    key = _policy_key(target)
+    previous = _POLICY_CACHE.get(key)
+    signature = previous[0] if previous else (0, 0, 0)
+    _POLICY_CACHE[key] = (signature, deepcopy(dict(policy)))
+
+
 def last_good_policy(path=None) -> dict:
     """Return the last validated policy for a path, or the safe off policy."""
     target = Path(path) if path is not None else policy_file_path()

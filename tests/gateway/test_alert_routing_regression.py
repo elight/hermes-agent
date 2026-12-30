@@ -335,6 +335,36 @@ def test_cron_setup_errors_use_redacted_pm_fallback(tmp_path, monkeypatch, failu
     assert "needs attention" in redirected["_alert_job"]["_alert_content"]
 
 
+def test_cron_policy_load_error_reuses_last_successful_policy(tmp_path, monkeypatch):
+    from cron import alert_routing as cron_routing
+    from gateway import alert_routing
+
+    path = tmp_path / "state" / "alert-routing.json"
+    monkeypatch.setattr(alert_routing, "policy_file_path", lambda: path)
+    policy = _policy()
+    monkeypatch.setattr(alert_routing, "load_policy", lambda: policy)
+    monkeypatch.setattr(cron_routing, "current_seat", lambda: "ops")
+    job = {"id": "job-1", "name": "Disk watch"}
+    # A non-redirect target still completes a successful policy load and must
+    # leave a last-good in-memory copy for the next call.
+    assert cron_routing.route_cron_targets(
+        job, [{"platform": "slack", "chat_id": "chat", "thread_id": None}], "private body",
+    )[0]["platform"] == "slack"
+
+    def broken_load():
+        raise RuntimeError("policy read failed")
+
+    monkeypatch.setattr(alert_routing, "load_policy", broken_load)
+    routed = cron_routing.route_cron_targets(
+        job, [{"platform": "push", "chat_id": "device", "thread_id": None}], "private body",
+    )
+
+    assert len(routed) == 1
+    assert routed[0]["chat_id"] == ALERTS
+    assert routed[0]["_alert_job"]["_alert_content"].startswith(PM)
+    assert "private body" not in routed[0]["_alert_job"]["_alert_content"]
+
+
 def test_cron_phone_target_is_replaced_by_alerts_target(tmp_path, monkeypatch):
     from cron import alert_routing as cron_routing
     from gateway import alert_routing
