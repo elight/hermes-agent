@@ -2,6 +2,7 @@
 
 import hashlib
 import hmac
+import logging
 import time
 from unittest.mock import MagicMock
 
@@ -107,6 +108,21 @@ def test_grafana_pin_rejects_legacy_v1():
     adapter = _adapter()
 
     assert _validate(adapter, {"X-Webhook-Signature": _mac(BODY)}) is False
+
+
+@pytest.mark.parametrize(("scheme", "signed_form"), [
+    ("grafana", "<timestamp>:<body>"),
+    ("generic", "<timestamp>.<body>"),
+])
+def test_legacy_v1_warning_matches_the_route_signature_form(scheme, signed_form, caplog):
+    adapter = _adapter(scheme)
+
+    with caplog.at_level(logging.WARNING, logger="gateway.platforms.webhook"):
+        assert _validate(adapter, {"X-Webhook-Signature": _mac(BODY)}) is False
+
+    warning = next(record.getMessage() for record in caplog.records
+                   if "legacy body-only HMAC" in record.getMessage())
+    assert signed_form in warning
 
 
 @pytest.mark.parametrize("include_timestamp", [False, True])

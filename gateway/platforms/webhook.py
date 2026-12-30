@@ -914,7 +914,8 @@ class WebhookAdapter(BasePlatformAdapter):
                 self._v1_signature_warned.add(route_name)
                 logger.warning("[webhook] Route '%s' sent legacy body-only HMAC, which is rejected because it is "
                                "replayable. Add an 'X-Webhook-Timestamp' header and switch to "
-                               "'X-Webhook-Signature-V2' (HMAC-SHA256 of '<timestamp>.<body>').", route_name)
+                               "'X-Webhook-Signature-V2' (HMAC-SHA256 of '<timestamp>%s<body>').",
+                               route_name, ":" if scheme == "grafana" else ".")
             return False
         # V1, GitHub and Linear are the same body-only MAC under one secret, so an unpinned route
         # accepts a captured V1 MAC relabelled as either; a pin is what closes that (#84265).
