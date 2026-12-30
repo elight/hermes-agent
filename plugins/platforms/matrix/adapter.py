@@ -1614,6 +1614,35 @@ class MatrixAdapter(BasePlatformAdapter):
             "alert_route_checked": True,
             "alert_deputy": deputy,
         }
+
+        def plain_payload(text: str, target_id: str | None) -> dict[str, Any]:
+            mentions = {"user_ids": [deputy]} if deputy else {}
+            content = {"msgtype": "m.text", "body": text, "m.mentions": mentions}
+            if target_id is None:
+                return content
+            return {
+                "msgtype": "m.text",
+                "body": f"* {text}",
+                "m.new_content": content,
+                "m.mentions": mentions,
+                "m.relates_to": {"rel_type": "m.replace", "event_id": target_id},
+            }
+
+        def capped_payload(
+            payload: dict[str, Any], text: str, target_id: str | None,
+        ) -> dict[str, Any]:
+            if _content_bytes(payload) <= _MAX_CONTENT_BYTES:
+                return payload
+            payload = plain_payload(text, target_id)
+            if _content_bytes(payload) > _MAX_CONTENT_BYTES:
+                # Two copies of text can each be JSON-escaped sixfold.
+                budget = max(0, (_MAX_CONTENT_BYTES - 4096) // 12)
+                fallback = text.encode("utf-8")[:budget].decode("utf-8", "ignore")
+                payload = plain_payload(fallback, target_id)
+            if _content_bytes(payload) > _MAX_CONTENT_BYTES:
+                payload = plain_payload("", target_id)
+            return payload
+
         logical_ids: list[str] = []
         for index in range(max(len(chunks), len(event_ids))):
             chunk = chunks[index] if index < len(chunks) else ""
@@ -1621,8 +1650,9 @@ class MatrixAdapter(BasePlatformAdapter):
             chunk_content = self._build_text_message_content(chunk)
             chunk_content["m.mentions"] = {"user_ids": [deputy]} if deputy else {}
             if target_id is None:
+                payload = capped_payload(chunk_content, chunk, target_id)
                 result = await self._send_content_event(
-                    redirect_context["room"], chunk_content, metadata=metadata,
+                    redirect_context["room"], payload, metadata=metadata,
                 )
                 logical_id = result.message_id
             else:
@@ -1636,6 +1666,7 @@ class MatrixAdapter(BasePlatformAdapter):
                 if "formatted_body" in chunk_content:
                     payload["format"] = "org.matrix.custom.html"
                     payload["formatted_body"] = f"* {chunk_content['formatted_body']}"
+                payload = capped_payload(payload, chunk, target_id)
                 result = await self._send_content_event(
                     redirect_context["room"], payload, metadata=metadata,
                 )

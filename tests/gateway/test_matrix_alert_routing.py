@@ -434,6 +434,28 @@ async def test_split_redirect_edit_shrinks_logical_message(tmp_path, monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_split_redirect_edits_fit_event_budget(tmp_path, monkeypatch):
+    from plugins.platforms.matrix.adapter import _MAX_CONTENT_BYTES
+
+    adapter, _ = _adapter(tmp_path, monkeypatch)
+    line = "The **quick** brown fox jumps over the *lazy* dog, and `code` too.\n"
+    sent = await adapter.send(ROOM, line * 600 + " " + EVAN)
+    assert sent.success and sent.message_id is not None
+    original_call_count = len(adapter._client.calls)
+
+    edited = await adapter.edit_message(ROOM, sent.message_id, line * 800 + " " + EVAN)
+
+    assert edited.success
+    new_calls = adapter._client.calls[original_call_count:]
+    assert new_calls
+    sizes = [
+        len(json.dumps(call[2], ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        for call in new_calls
+    ]
+    assert max(sizes) <= _MAX_CONTENT_BYTES, sizes
+
+
+@pytest.mark.asyncio
 async def test_split_adapter_send_preserves_all_ids_for_cron_receipt(tmp_path, monkeypatch):
     from gateway import rich_sent_store
     from gateway.inbound_reply_context import record_cron_delivery
