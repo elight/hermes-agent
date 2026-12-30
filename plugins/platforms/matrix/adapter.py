@@ -2015,8 +2015,11 @@ class MatrixAdapter(BasePlatformAdapter):
         except Exception as exc:
             logger.error("Matrix: upload failed: %s", exc)
             return SendResult(success=False, error=str(exc))
+        caption_content = self._build_text_message_content(caption or filename)
         msg_content: dict[str, Any] = {
-            "msgtype": msgtype, "body": caption or filename, "info": {"mimetype": content_type, "size": len(data)}}
+            "msgtype": msgtype, "body": caption or filename, "info": {"mimetype": content_type, "size": len(data)},
+            "m.mentions": caption_content["m.mentions"],
+        }
         if encrypted_file is not None:
             msg_content["file"] = {**encrypted_file.serialize(), "url": str(mxc_url)}
         else:

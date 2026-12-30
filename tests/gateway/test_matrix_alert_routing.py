@@ -183,6 +183,26 @@ async def test_edit_and_caption_redirect_as_text(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_media_caption_mentions_match_text_content(tmp_path, monkeypatch):
+    adapter, _ = _adapter(tmp_path, monkeypatch, mode="off")
+    adapter._client.upload_media = AsyncMock(return_value="mxc://example.org/media")
+
+    result = await adapter._upload_and_send(
+        ROOM, b"data", "file.txt", "text/plain", "m.image", caption=f"caption {PM}",
+    )
+
+    assert result.success
+    assert adapter._client.calls[-1][2]["m.mentions"] == {"user_ids": [PM]}
+
+    result = await adapter._upload_and_send(
+        ROOM, b"data", "file.txt", "text/plain", "m.image", caption="plain caption",
+    )
+
+    assert result.success
+    assert adapter._client.calls[-1][2]["m.mentions"] == {}
+
+
+@pytest.mark.asyncio
 async def test_long_message_chunks_are_all_redirected(tmp_path, monkeypatch):
     adapter, _ = _adapter(tmp_path, monkeypatch)
     adapter.max_message_length = 500
