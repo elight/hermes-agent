@@ -343,16 +343,24 @@ def warm_aux_fallback_entries(
     *,
     default_model_resolver: Optional[Callable] = None,
 ) -> Optional[list[dict[str, Any]]]:
-    """Collect auxiliary chains, optionally filling only registered provider defaults."""
+    """Collect auxiliary chains, optionally filling only registered provider defaults.
+
+    An explicitly empty chain disables fallback instead of inheriting the global chain.
+    """
     if _warm_box(model) is None:
         return None
-    from hermes_cli.config import load_config_readonly
-    from hermes_cli.fallback_config import get_fallback_chain
 
-    entries = [
-        *(task_config.get("fallback_chain") or []),
-        *get_fallback_chain(load_config_readonly()),
-    ]
+    explicit_empty_chain = task_config.get("fallback_chain") == []
+    if explicit_empty_chain:
+        entries = []
+    else:
+        from hermes_cli.config import load_config_readonly
+        from hermes_cli.fallback_config import get_fallback_chain
+
+        entries = [
+            *(task_config.get("fallback_chain") or []),
+            *get_fallback_chain(load_config_readonly()),
+        ]
     if default_model_resolver is not None:
         normalized = []
         for entry in entries:
@@ -364,6 +372,8 @@ def warm_aux_fallback_entries(
                     entry = {**entry, "model": default}
             normalized.append(entry)
         entries = normalized
+    if explicit_empty_chain:
+        return entries
     return entries or None
 
 

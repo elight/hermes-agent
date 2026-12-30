@@ -535,6 +535,74 @@ def test_aux_down_primary_uses_task_chain_before_global_chain(monkeypatch):
     assert (provider, model) == ("custom:gpud", "ordinary-fallback")
 
 
+def test_aux_down_primary_explicit_empty_chain_does_not_inherit_global(monkeypatch):
+    from agent.auxiliary_client import _resolve_task_provider_model
+    from hermes_cli import warm_resolution as warm
+
+    def down(identifier, **kwargs):
+        raise warm.WarmUnavailableError(f"{identifier} is down")
+
+    monkeypatch.setattr(warm, "resolve_warm_route", down)
+    monkeypatch.setattr(warm, "resolve_warm_route_with_fallback", down)
+    monkeypatch.setattr(
+        "agent.auxiliary_client._get_auxiliary_task_config",
+        lambda task: {
+            "provider": "gozer",
+            "model": "gozer:warm",
+            "fallback_chain": [],
+        },
+    )
+    monkeypatch.setattr(
+        "hermes_cli.config.load_config_readonly",
+        lambda: {
+            "fallback_providers": [{"provider": "openrouter", "model": "paid-model"}]
+        },
+    )
+    global_reads = []
+
+    def global_chain(config):
+        global_reads.append(config)
+        return config["fallback_providers"]
+
+    monkeypatch.setattr("hermes_cli.fallback_config.get_fallback_chain", global_chain)
+
+    with pytest.raises(warm.WarmUnavailableError):
+        _resolve_task_provider_model(task="compression")
+
+    assert global_reads == []
+
+
+def test_aux_down_primary_absent_chain_inherits_global(monkeypatch):
+    from agent.auxiliary_client import _resolve_task_provider_model
+    from hermes_cli import warm_resolution as warm
+
+    def down(identifier, **kwargs):
+        raise warm.WarmUnavailableError(f"{identifier} is down")
+
+    monkeypatch.setattr(warm, "resolve_warm_route", down)
+    monkeypatch.setattr(warm, "resolve_warm_route_with_fallback", down)
+    monkeypatch.setattr(
+        "agent.auxiliary_client._get_auxiliary_task_config",
+        lambda task: {"provider": "gozer", "model": "gozer:warm"},
+    )
+    monkeypatch.setattr(
+        "hermes_cli.config.load_config_readonly",
+        lambda: {
+            "fallback_providers": [{"provider": "openrouter", "model": "paid-model"}]
+        },
+    )
+    monkeypatch.setattr(
+        "hermes_cli.fallback_config.get_fallback_chain",
+        lambda config: config["fallback_providers"],
+    )
+
+    provider, model, _base_url, _api_key, _api_mode = _resolve_task_provider_model(
+        task="compression"
+    )
+
+    assert (provider, model) == ("openrouter", "paid-model")
+
+
 def test_aux_down_primary_uses_task_warm_chain_without_global_chain(monkeypatch):
     from agent.auxiliary_client import _resolve_task_provider_model
     from hermes_cli import warm_resolution as warm
