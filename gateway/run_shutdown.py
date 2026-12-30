@@ -1104,6 +1104,9 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             # requested outcome of that command and is never suppressed.
             async def _send_active(adapter=adapter, chat_id=chat_id, platform_str=platform_str,
                                    metadata=metadata, dedup_key=dedup_key):
+                from gateway.system_notices import system_notice_metadata
+                if dedup_key != restart_key:  # the chat that asked for the restart still gets its answer
+                    metadata = system_notice_metadata(metadata, adapter)
                 if await self._send_shutdown_notice(
                     adapter, chat_id, msg, "active chat", platform_str, metadata=metadata
                 ):
