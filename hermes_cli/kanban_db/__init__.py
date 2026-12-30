@@ -54,6 +54,7 @@ from hermes_cli.kanban_db.live_claims import (  # facade surface: callers use kb
 from hermes_cli.kanban_db.deletions import (  # facade surface: callers use kb.delete_task etc.
     _delete_task_relations, _record_task_deletion, delete_archived_task, delete_task, list_task_deletions,
 )
+from hermes_cli.kanban_db_project_link import board_project_link
 from hermes_cli.worker_exit_codes import (  # facade surface: callers import these from this package
     KANBAN_OWNER_WIRE_LOSS_EXIT_CODE, KANBAN_RATE_LIMIT_EXIT_CODE, KANBAN_TERMINAL_PROVIDER_EXIT_CODE,
 )
@@ -1010,8 +1011,8 @@ def create_task(
     dependency edges; an explicit ``session_id`` still wins.
     ``project_source_task_id``: cross-profile fallback when ``project_id`` is not
     in the active profile's projects.db — see
-    ``hermes_cli.kanban_db_project_link.resolve_project_link``.
-    ``workspace_kind=None`` (omitted) inherits a project-scoped board's project;
+    ``hermes_cli.kanban_db_project_link.resolve_project_link``;
+    ``workspace_kind=None`` inherits a project-scoped board's project, resolved in its owning agent;
     an explicit ``"scratch"`` or ``project_id=""`` is a request for no project.
     A supplied or inherited project that cannot resolve raises ``ValueError``.
     """
@@ -1033,11 +1034,9 @@ def create_task(
     # (deterministic worktree + branch) without each surface repeating it.
     # An explicit ``scratch`` (or ``project_id=""``) is a request for no project:
     # it must not be upgraded to a worktree in the board's repo (#106342).
+    board_project_id, project_owner = board_project_link(_board_meta_for, board)
     if project_id is None and workspace_kind != "scratch":
-        try:
-            project_id = (_board_meta_for(board).get("project_id") or "").strip() or None
-        except Exception:
-            pass
+        project_id = board_project_id
     if workspace_kind is None:
         workspace_kind = "scratch"
     if workspace_kind not in VALID_WORKSPACE_KINDS:
@@ -1053,6 +1052,7 @@ def create_task(
     project_id, project_obj, project_repo, workspace_kind = resolve_project_link(
         conn, project_id, project_source_task_id, workspace_kind, workspace_path,
         board=board or get_current_board(),
+        owner=project_owner if project_id and project_id == board_project_id else None,
     )
     parents = tuple(p for p in parents if p)
     feature = resolve_feature(conn, parents, feature)  # inherit or reject ambiguity

@@ -1056,6 +1056,198 @@ t_42bcc3a6).
 - `59f19d1fd1`, `4b149ca705`: `conflict fixed` (`tests/hermes_cli/test_kanban_feature_tag.py`; the documentation-relocation path).
 - Documentation-only resolutions: normalized `apps/docs/content/en/user-guide/messaging/matrix.md` and `apps/docs/content/en/user-guide/skills/optional/software-development/software-development-smoke-test-authoring.md`; regenerated the four review pages under `apps/docs/content/en/user-guide/skills/optional/review/` and removed their stale `website/docs` copies. `test_content_syntax.py`, `test_generate_llms_txt.py`, and `test_skill_docs_contract.py` pass.
 
+### Step 6/9 - cut `74d09a3aa4` ledger note
+
+Candidate rule: a row is touched when any file it changed intersects the file diff from merge-base `8bef4ccb93df232365fd221e3782d2657e8dcfff` to cut `74d09a3aa45fa5155a4ad28a7d4fecd614fdb91a`. `conflict fixed` means at least one of those files was in the live conflict census; the other touched rows are `applies clean`.
+
+- `c3f9278dad`: `applies clean`.
+- `2b9457e4a7`: `conflict fixed` (conflict files: hermes_cli/kanban_db_project_link.py; proof: tests/hermes_cli/test_kanban_project_link.py).
+- `1dc810e10b`: `applies clean`.
+- `7726c69c96`: `applies clean`.
+- `d703f8fc76`: `applies clean`.
+- `8b630b1b3c`: `applies clean`.
+- `0e17f8328c`: `applies clean`.
+- `6b2e59fe66`: `applies clean`.
+- `c42b0634df`: `applies clean`.
+- `ea3ca574ef`: `conflict fixed` (conflict files: hermes_cli/kanban_db/__init__.py; proof: tests/hermes_cli/test_kanban_db.py, tests/hermes_cli/test_kanban_project_link.py).
+- `2633652fc9`: `applies clean`.
+- `74240f4ff0`: `applies clean`.
+- `442e544f01`: `applies clean`.
+- `6c4e86b62b`: `conflict fixed` (conflict files: hermes_constants.py; proof: tests/hermes_cli/test_profiles_root_home_guard.py).
+- `69d4dcd58a`: `conflict fixed` (conflict files: hermes_constants.py; proof: tests/hermes_cli/test_profiles_root_home_guard.py).
+- `3d3f476531`: `applies clean`.
+- `9407d85fbf`: `conflict fixed` (conflict files: hermes_cli/kanban_db/__init__.py; proof: tests/hermes_cli/test_kanban_db.py, tests/hermes_cli/test_kanban_project_link.py).
+- `1ed9a433a1`: `conflict fixed` (conflict files: hermes_cli/kanban_db/__init__.py; proof: tests/hermes_cli/test_kanban_db.py, tests/hermes_cli/test_kanban_project_link.py).
+- `8263012d9c`: `applies clean`.
+- `d64d803aee`: `conflict fixed` (conflict files: tui_gateway/ws.py; proof: tests/tui_gateway/test_tui_gateway_ws.py, tests/tui_gateway/test_ws_concurrent_reads.py, tests/tui_gateway/test_ws_control_lane.py).
+- `5d8ab33571`: `applies clean`.
+- `1732380054`: `conflict fixed` (conflict files: hermes_cli/kanban_db/__init__.py; proof: tests/hermes_cli/test_kanban_db.py, tests/hermes_cli/test_kanban_project_link.py).
+- `199d221218`: `applies clean`.
+- `c74a74a84e`: `conflict fixed` (conflict files: hermes_cli/kanban_db/__init__.py; proof: tests/hermes_cli/test_kanban_db.py, tests/hermes_cli/test_kanban_project_link.py).
+- `153219194e`: `conflict fixed` (conflict files: hermes_cli/kanban_db/__init__.py; proof: tests/hermes_cli/test_kanban_db.py, tests/hermes_cli/test_kanban_project_link.py).
+- `57d75e8b3c`: `applies clean`.
+- `ff5602d4f5`: `conflict fixed` (conflict files: hermes_cli/backup.py,hermes_cli/backup_staging.py; proof: tests/hermes_cli/test_backup.py, tests/hermes_cli/test_backup_preflight.py, tests/hermes_cli/test_backup_proxy_token.py, tests/hermes_cli/test_backup_staging_dir.py, tests/hermes_cli/test_backup_staging_recovery.py).
+- `4b07ff7bf3`: `conflict fixed` (conflict files: hermes_cli/kanban_db/__init__.py; proof: tests/hermes_cli/test_kanban_db.py, tests/hermes_cli/test_kanban_project_link.py).
+- `659108b3cd`: `applies clean`.
+- `f6a0735770`: `applies clean`.
+- `d5f56abf05`: `applies clean`.
+- `f859e1e0b1`: `applies clean`.
+- `4dd932ae36`: `applies clean`.
+- `95c16a6f57`: `applies clean`.
+- `19712d4a2c`: `applies clean`.
+- `2a0f890016`: `applies clean`.
+- `e7c9c68668`: `conflict fixed` (conflict files: hermes_cli/backup.py; proof: tests/hermes_cli/test_backup.py, tests/hermes_cli/test_backup_preflight.py, tests/hermes_cli/test_backup_proxy_token.py).
+- `188b919c10`: `conflict fixed` (conflict files: hermes_cli/kanban_db/__init__.py; proof: tests/hermes_cli/test_kanban_db.py, tests/hermes_cli/test_kanban_project_link.py).
+- `66e8ff808f`: `conflict fixed` (conflict files: hermes_cli/gateway.py; proof: tests/hermes_cli/test_gateway_service.py, tests/hermes_cli/test_gateway_lifecycle_guards.py).
+- `89646a8e3e`: `applies clean`.
+- `a9f6cca422`: `applies clean`.
+- `59f19d1fd1`: `conflict fixed` (conflict files: hermes_cli/kanban_db/__init__.py; proof: tests/hermes_cli/test_kanban_db.py, tests/hermes_cli/test_kanban_project_link.py).
+- `4b149ca705`: `conflict fixed` (conflict files: hermes_cli/kanban_db/__init__.py; proof: tests/hermes_cli/test_kanban_db.py, tests/hermes_cli/test_kanban_project_link.py).
+- `b9af4d6aa8`: `applies clean`.
+- `490ec98180`: `conflict fixed` (conflict files: tests/hermes_cli/serve_handler_ledger.json; proof: tests/hermes_cli/test_serve_handler_ledger.py).
+- `8c0180b567`: `applies clean`.
+- `8f05d5d7e9`: `applies clean`.
+- `969439ab6d`: `applies clean`.
+- `481e5c7bf0`: `applies clean`.
+- `5d73b16f27`: `applies clean`.
+- `06bf3c03ce`: `applies clean`.
+- `1d0d4a95bf5`: `conflict fixed` (conflict files: hermes_cli/kanban_db/__init__.py; proof: tests/hermes_cli/test_kanban_db.py, tests/hermes_cli/test_kanban_project_link.py).
+- `8b5db7523da`: `applies clean`.
+- `97af1c05b0e`: `applies clean`.
+- `bb81289fc12`: `applies clean`.
+- `dad61432ad`: `applies clean`.
+- `d5e0706400`: `applies clean`.
+- `d9f3dbc6d9`: `conflict fixed` (conflict files: gateway/session_local_recovery.py; proof: tests/gateway/test_session_local_route.py, tests/gateway/test_local_reset_lineage_one_conversation.py, tests/gateway/test_bot_chat_delivery_after_local_reset.py).
+- `fe1ee60a7c`: `applies clean`.
+- `b002e44414`: `applies clean`.
+- `93b7072f5a`: `applies clean`.
+- `9330ce1818`: `applies clean`.
+- `27f3c40bf5`: `conflict fixed` (conflict files: tui_gateway/ws.py; proof: tests/tui_gateway/test_tui_gateway_ws.py, tests/tui_gateway/test_ws_concurrent_reads.py, tests/tui_gateway/test_ws_control_lane.py).
+- `cd80518655`: `conflict fixed` (conflict files: gateway/session.py,gateway/session_local_recovery.py; proof: tests/gateway/test_session.py, tests/gateway/test_session_merge_review_regressions.py, tests/gateway/test_session_store_lock_off_io.py, tests/gateway/test_session_local_route.py, tests/gateway/test_local_reset_lineage_one_conversation.py, tests/gateway/test_bot_chat_delivery_after_local_reset.py).
+- `4dfc7be3ff`: `applies clean`.
+- `f8200937e9`: `conflict fixed` (conflict files: gateway/session_local_recovery.py; proof: tests/gateway/test_session_local_route.py, tests/gateway/test_local_reset_lineage_one_conversation.py, tests/gateway/test_bot_chat_delivery_after_local_reset.py).
+- `95a8c80b35`: `applies clean`.
+- `0fe70c9d87`: `applies clean`.
+- `8890abb5b3`: `conflict fixed` (conflict files: gateway/session.py,gateway/session_local_recovery.py; proof: tests/gateway/test_session.py, tests/gateway/test_session_merge_review_regressions.py, tests/gateway/test_session_store_lock_off_io.py, tests/gateway/test_session_local_route.py, tests/gateway/test_local_reset_lineage_one_conversation.py, tests/gateway/test_bot_chat_delivery_after_local_reset.py).
+- `08e08e97b3`: `applies clean`.
+- `52250b9378`: `applies clean`.
+- `1756d8fa00`: `applies clean`.
+- `8afd281a91`: `applies clean`.
+- `e74a326fad`: `applies clean`.
+- `8a4025e0f9`: `applies clean`.
+- `75a20a4518`: `applies clean`.
+- `8fc7326e65`: `applies clean`.
+- `96958e50a0`: `applies clean`.
+- `202737d5a6`: `applies clean`.
+- `53e2d21512`: `applies clean`.
+- `ca483b3f08`: `conflict fixed` (conflict files: gateway/session_local_recovery.py; proof: tests/gateway/test_session_local_route.py, tests/gateway/test_local_reset_lineage_one_conversation.py, tests/gateway/test_bot_chat_delivery_after_local_reset.py).
+- `5f1b5f24ff`: `applies clean`.
+- `bb3445f6af`: `applies clean`.
+- `18a67f6b34`: `applies clean`.
+- `cd6750a8b5`: `applies clean`.
+- `bb5716a636`: `conflict fixed` (conflict files: hermes_constants.py; proof: tests/hermes_cli/test_profiles_root_home_guard.py).
+- `908f3dd7c0`: `conflict fixed` (conflict files: uv.lock; proof: uv lock --check, affected Python test families).
+- `eecf5c1f9a`: `applies clean`.
+- `7b0da9b5ab`: `applies clean`.
+- `7a00b79bd8`: `applies clean`.
+- `d0fee5837d`: `applies clean`.
+- `b08c8fb4d4`: `conflict fixed` (conflict files: tui_gateway/ws.py; proof: tests/tui_gateway/test_tui_gateway_ws.py, tests/tui_gateway/test_ws_concurrent_reads.py, tests/tui_gateway/test_ws_control_lane.py).
+- `c8c80b9b607`: `applies clean`.
+- `3ffd4d3e4a`: `applies clean`.
+- `6eeda80e38`: `applies clean`.
+- `092b8dfaf0`: `applies clean`.
+- `54482def4a`: `applies clean`.
+- `5328eb498a`: `conflict fixed` (conflict files: tui_gateway/ws.py; proof: tests/tui_gateway/test_tui_gateway_ws.py, tests/tui_gateway/test_ws_concurrent_reads.py, tests/tui_gateway/test_ws_control_lane.py).
+- `800f57e3ef`: `applies clean`.
+- `da09d1af0d`: `applies clean`.
+- `76de2ae85e`: `applies clean`.
+- `358d4d7fdd`: `conflict fixed` (conflict files: tui_gateway/ws.py; proof: tests/tui_gateway/test_tui_gateway_ws.py, tests/tui_gateway/test_ws_concurrent_reads.py, tests/tui_gateway/test_ws_control_lane.py).
+- `e05bd4fe00`: `applies clean`.
+- `1236be88ff`: `applies clean`.
+- `bf02114536`: `conflict fixed` (conflict files: tui_gateway/ws.py; proof: tests/tui_gateway/test_tui_gateway_ws.py, tests/tui_gateway/test_ws_concurrent_reads.py, tests/tui_gateway/test_ws_control_lane.py).
+- `b77f4f5964`: `conflict fixed` (conflict files: tui_gateway/ws.py; proof: tests/tui_gateway/test_tui_gateway_ws.py, tests/tui_gateway/test_ws_concurrent_reads.py, tests/tui_gateway/test_ws_control_lane.py).
+- `86127ae5f8`: `conflict fixed` (conflict files: gateway/relay/ws_transport.py,tui_gateway/ws.py; proof: tests/gateway/relay/test_ws_transport.py, tests/gateway/relay/test_ws_transport_hardening.py, tests/tui_gateway/test_tui_gateway_ws.py, tests/tui_gateway/test_ws_concurrent_reads.py, tests/tui_gateway/test_ws_control_lane.py).
+- `0ddf6693e4`: `applies clean`.
+- `0dd126d37b`: `applies clean`.
+- `a1e8442c0a`: `applies clean`.
+- `323d6c5636`: `applies clean`.
+- `467e214cf6`: `applies clean`.
+- `31c058eceb`: `applies clean`.
+- `6ce1acd19c`: `conflict fixed` (conflict files: tui_gateway/ws.py; proof: tests/tui_gateway/test_tui_gateway_ws.py, tests/tui_gateway/test_ws_concurrent_reads.py, tests/tui_gateway/test_ws_control_lane.py).
+- `326e923c42`: `conflict fixed` (conflict files: tui_gateway/ws.py; proof: tests/tui_gateway/test_tui_gateway_ws.py, tests/tui_gateway/test_ws_concurrent_reads.py, tests/tui_gateway/test_ws_control_lane.py).
+- `4bbdb6778e`: `applies clean`.
+- `68aa43e96a1`: `applies clean`.
+- `d5dab0e006e`: `applies clean`.
+- `06bbe11ffd`: `applies clean`.
+- `09bf7508a9`: `applies clean`.
+- `6a50031c73`: `applies clean`.
+- `557bc2127d`: `applies clean`.
+- `9ddbecf398`: `conflict fixed` (conflict files: tests/hermes_cli/serve_handler_ledger.json; proof: tests/hermes_cli/test_serve_handler_ledger.py).
+- `658de7a788`: `applies clean`.
+- `511385ea4f`: `applies clean`.
+- `38796ed0e1`: `applies clean`.
+- `4931b24aaf`: `applies clean`.
+- `c46e84cb82`: `applies clean`.
+- `cbb7dc6b1f`: `conflict fixed` (conflict files: tests/tui_gateway/test_detached_loop_keepalive.py; proof: tests/tui_gateway/test_detached_loop_keepalive.py).
+- `ea25c013f0`: `applies clean`.
+- `678e570cac`: `applies clean`.
+- `3c474540ae`: `applies clean`.
+- `9bfa01a46d`: `applies clean`.
+- `754532820c`: `applies clean`.
+- `7a3db2f57a`: `applies clean`.
+- `bf8aa3bcf3`: `applies clean`.
+- `1516de65fb`: `applies clean`.
+- `06d4fd164b`: `conflict fixed` (conflict files: cron/lifecycle_guard.py; proof: tests/cron/test_lifecycle_guard_reader_process.py, tests/cron/test_lifecycle_guard_data_argv.py, tests/cron/test_lifecycle_guard_heredoc_walk.py).
+- `8988f098f1`: `applies clean`.
+- `49aa687451`: `conflict fixed` (conflict files: tests/fixtures/resolution_allowlist.json; proof: tests/test_managed_runtime_resolution.py).
+- `6831a1f90e`: `applies clean`.
+- `abb6c36a0b`: `applies clean`.
+- `ce5ce01274`: `applies clean`.
+- `cb887d6a05`: `applies clean`.
+- `0d2c6f493f`: `applies clean`.
+- `c3452ca89f`: `applies clean`.
+- `19ed547005`: `applies clean`.
+- `f7909c8f0c`: `applies clean`.
+- `a9820e3042`: `applies clean`.
+- `06dc3ead02`: `applies clean`.
+- `31bf6e0990`: `applies clean`.
+- `19d6b3853f`: `applies clean`.
+- `04365606c3`: `applies clean`.
+- `b8916caec9`: `conflict fixed` (conflict files: cron/lifecycle_guard.py; proof: tests/cron/test_lifecycle_guard_reader_process.py, tests/cron/test_lifecycle_guard_data_argv.py, tests/cron/test_lifecycle_guard_heredoc_walk.py).
+- `b3b8a46105`: `conflict fixed` (conflict files: cron/lifecycle_guard.py; proof: tests/cron/test_lifecycle_guard_reader_process.py, tests/cron/test_lifecycle_guard_data_argv.py, tests/cron/test_lifecycle_guard_heredoc_walk.py).
+- `5fa53a724a`: `conflict fixed` (conflict files: cron/lifecycle_guard.py; proof: tests/cron/test_lifecycle_guard_reader_process.py, tests/cron/test_lifecycle_guard_data_argv.py, tests/cron/test_lifecycle_guard_heredoc_walk.py).
+- `b7059a1ef5`: `applies clean`.
+- `ddf384f7a32`: `conflict fixed` (conflict files: cron/lifecycle_guard.py; proof: tests/cron/test_lifecycle_guard_reader_process.py, tests/cron/test_lifecycle_guard_data_argv.py, tests/cron/test_lifecycle_guard_heredoc_walk.py).
+- `de38ded1719`: `applies clean`.
+- `68d53d3065`: `applies clean`.
+- `6fce83349b`: `applies clean`.
+- `3aa10304a4`: `applies clean`.
+- `42390c3cb5`: `applies clean`.
+- `b1fb34291c`: `applies clean`.
+- `4b54d43164`: `applies clean`.
+- `02c076afb4`: `conflict fixed` (conflict files: uv.lock; proof: uv lock --check, affected Python test families).
+- `8a2df9f9f0`: `conflict fixed` (conflict files: uv.lock; proof: uv lock --check, affected Python test families).
+- `affdd47d94`: `applies clean`.
+- `4a244fa3800`: `applies clean`.
+- `daf75af0e1`: `applies clean`.
+- `7c1ebf2753`: `applies clean`.
+- `21a20eb297`: `applies clean`.
+- `c873ee5219`: `applies clean`.
+- `9c9ac5cf85`: `applies clean`.
+- `aebb27d6d8`: `applies clean`.
+- `0981c150e6`: `applies clean`.
+- `67fc219f52`: `applies clean`.
+- `4d3d3da228`: `conflict fixed` (conflict files: tests/fixtures/resolution_allowlist.json; proof: tests/test_managed_runtime_resolution.py).
+- `3fdd7b6c09`: `conflict fixed` (conflict files: tests/fixtures/resolution_allowlist.json; proof: tests/test_managed_runtime_resolution.py).
+- `96153bc1ea`: `conflict fixed` (conflict files: tests/fixtures/resolution_allowlist.json; proof: tests/test_managed_runtime_resolution.py).
+- `6091aa0e5b`: `applies clean`.
+- `cfd8960543`: `applies clean`.
+- `aced339453`: `conflict fixed` (conflict files: .github/actions/desktop-build-cache/action.yml, .github/workflows/README.md, ... (+28 more; see ledger-candidates.tsv); proof: tests/ci/test_desktop_release_tag_admission.py, tests/ci/test_windows_update_crash_oracles.py, scripts/check).
+
+- `upstream has it`: none in this cut; no ledger rows deleted.
+- `2b9457e4a7` implementation comparison: the fork strict resolver and inherited-project recovery stay; upstream owner-aware `board_project_link`/`lookup_project` behavior is ported into the extracted resolver. It is not an upstream duplicate.
+- `.github/**` conflicts and clean re-adds are KEEP-DELETED under the fork Actions rule; they are included in the conflict-fixed census above with `scripts/check` as the divergence-guard proof.
+
 ## How drop candidates were determined
 
 Three checks, measured 2026-12-17 against the live tips named above:

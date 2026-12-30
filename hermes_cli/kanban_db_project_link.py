@@ -19,7 +19,7 @@ import logging
 import os
 import sqlite3
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 _log = logging.getLogger(__name__)
 
@@ -85,9 +85,46 @@ def project_from_source_task(
                         primary_path=project_repo), project_repo
 
 
+def board_project_link(read_meta: Callable[[Optional[str]], dict], board: Optional[str]) -> tuple[Optional[str], Optional[str]]:
+    """``(project_id, owning agent)`` a board scopes new tasks to; ``(None, None)`` when unscoped or
+    its metadata is unreadable. The owner is None on boards made before it was recorded."""
+    with contextlib.suppress(OSError, ValueError):
+        meta = read_meta(board)
+        project_id = (meta.get("project_id") or "").strip() or None
+        return project_id, (project_id and (meta.get("project_profile") or "").strip()) or None
+    return None, None
+
+
+class MissingProjectOwner(ValueError):
+    """A board's recorded owner agent no longer holds its project (agent deleted, or the project
+    archived or removed there). Refusing beats a task silently filed without the project."""
+
+    def __init__(self, owner: str, project_id: str):
+        super().__init__(
+            f"this board's project {project_id!r} belongs to agent {owner!r}, which no longer has it; "
+            "re-point the board's project in its settings")
+
+
+def lookup_project(_pdb: Any, project_id: str, owner: Optional[str]) -> Any:
+    """The Project for *project_id*: in the owning agent's store when the board recorded one (a
+    task added while any agent is active keeps the board's project; :class:`MissingProjectOwner`
+    when that agent no longer has it), else the requesting agent's."""
+    if owner:
+        project = _pdb.get_profile_project(owner, project_id)
+        if project is None:
+            raise MissingProjectOwner(owner, project_id)
+        return project
+    try:
+        with _pdb.connect_closing() as conn:
+            return _pdb.get_project(conn, project_id)
+    except (sqlite3.Error, OSError):
+        return None
+
+
 def resolve_project_link(
     conn: sqlite3.Connection, project_id: Optional[str], project_source_task_id: Optional[str],
     workspace_kind: str, workspace_path: Optional[str], board: str = "?",
+    owner: Optional[str] = None,
 ) -> tuple[Optional[str], Any, Optional[str], str]:
     """``(project_id, project_obj, project_repo, workspace_kind)`` for ``create_task``.
 
@@ -98,7 +135,8 @@ def resolve_project_link(
     is set when the worktree path must still be derived from the new task id.
     Inherited projects recover through :func:`project_from_source_task`, so a
     ``dir`` parent hands a same-dir child its shared directory without ever
-    anchoring a worktree.
+    anchoring a worktree. When a board recorded an owning agent, lookup is
+    restricted to that agent and :class:`MissingProjectOwner` fails closed.
     """
     project_id = (str(project_id).strip() or None) if project_id is not None else None
     if not project_id:
@@ -106,13 +144,16 @@ def resolve_project_link(
     from hermes_cli import projects_db as _pdb
 
     project_repo: Optional[str] = None
-    try:
-        with _pdb.connect_closing() as _pconn:
-            project_obj = _pdb.get_project(_pconn, project_id)
-    except (sqlite3.Error, OSError) as exc:
-        _log.debug("projects.db lookup for %r failed: %s", project_id, exc)
-        project_obj = None
-    if project_obj is None and project_source_task_id:
+    if owner:
+        project_obj = lookup_project(_pdb, project_id, owner)
+    else:
+        try:
+            with _pdb.connect_closing() as _pconn:
+                project_obj = _pdb.get_project(_pconn, project_id)
+        except (sqlite3.Error, OSError) as exc:
+            _log.debug("projects.db lookup for %r failed: %s", project_id, exc)
+            project_obj = None
+    if project_obj is None and project_source_task_id and not owner:
         from hermes_cli.kanban_db import get_task
 
         project_obj, project_repo = project_from_source_task(

@@ -463,7 +463,7 @@ export function useSessionTileDelegate({
       branchSession: async storedSessionId => {
         await branchStoredSession(storedSessionId)
       },
-      branchSessionAtMessage: async (storedSessionId, runtimeId, messageId) => {
+      branchSessionAtMessage: async (storedSessionId, runtimeId, messageId, historyRowId) => {
         const state = sessionStateByRuntimeIdRef.current.get(runtimeId)
 
         // The tile can disappear between render and click. Without its live
@@ -476,6 +476,7 @@ export function useSessionTileDelegate({
         return await branchLoadedSession({
           busy: state.busy,
           cwd: state.cwd,
+          historyRowId,
           messageId,
           messages: state.messages,
           owner: sessionTileOwnerRoute(storedSessionId),

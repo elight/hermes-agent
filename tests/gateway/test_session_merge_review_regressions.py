@@ -115,7 +115,7 @@ def _run_local_reset(tmp_path: Path, monkeypatch, heal: bool):
             "heal": seen["heal"],
             "publish_lock_held": seen["publish_lock_held"],
             "route_after": store._entries[key].session_id,
-            "child_session_id": child.session_id,
+            "child_session_id": child.session_id if child is not None else None,
         }
     finally:
         store.close_all_db_handles()
@@ -127,6 +127,7 @@ def test_local_reset_heal_wins_and_publish_holds_the_lock(tmp_path, monkeypatch)
 
     assert healed["heal"] == "landed"
     assert healed["route_after"] == "sid-healed"
+    assert healed["child_session_id"] is None
     assert healed["publish_lock_held"] == []
     assert control["route_after"] == control["child_session_id"]
     assert control["publish_lock_held"] == [True]

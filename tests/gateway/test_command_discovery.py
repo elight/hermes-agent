@@ -81,6 +81,7 @@ def test_ordinary_daemon_discovery_matches_legacy_extensions(tmp_path):
     user.mkdir()
     (home / 'config.yaml').write_text(json.dumps({
         'gateway': {'multiplex_profiles': False},
+        'dashboard': {'sessions': 'legacy'},
         'model': {'provider': 'custom', 'default': 'discovery-fixture',
                   'base_url': 'http://127.0.0.1:1/v1'},
         'auxiliary': {'title_generation': {'enabled': False}},
