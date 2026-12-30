@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import socket
 import urllib.request
 from collections.abc import Callable
 
@@ -49,6 +50,14 @@ _BAD_GATEWAY = b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n"
 def _no_env_proxy(monkeypatch):
     for k in ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY"):
         monkeypatch.delenv(k, raising=False)
+    real_getaddrinfo = socket.getaddrinfo
+
+    def resolve_loopback(host, port, *args, **kwargs):
+        if isinstance(host, str) and host.lower() == "localhost.":
+            host = "127.0.0.1"
+        return real_getaddrinfo(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve_loopback)
 
 
 @pytest.mark.asyncio

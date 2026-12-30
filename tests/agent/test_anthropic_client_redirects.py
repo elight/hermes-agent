@@ -5,6 +5,7 @@ A 307/308 re-sends the method, the body (the conversation) and the headers, and 
 """
 import gc
 import json
+import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
@@ -13,7 +14,6 @@ from unittest.mock import patch
 import pytest
 
 anthropic = pytest.importorskip("anthropic")
-
 import httpx
 from anthropic import _base_client
 
@@ -22,6 +22,18 @@ from agent.error_classifier import classify_api_error
 from agent.errors import RedirectRefusedError
 from agent.prompt_cache_lifecycle.warmer import PromptCacheWarmer, _Run
 from run_agent import AIAgent
+
+
+@pytest.fixture(autouse=True)
+def _loopback_dns(monkeypatch):
+    real_getaddrinfo = socket.getaddrinfo
+
+    def resolve_loopback(host, port, *args, **kwargs):
+        if isinstance(host, str) and host.lower() == "localhost.":
+            host = "127.0.0.1"
+        return real_getaddrinfo(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve_loopback)
 
 _OK = json.dumps({
     "id": "msg_1", "type": "message", "role": "assistant", "model": "m",
