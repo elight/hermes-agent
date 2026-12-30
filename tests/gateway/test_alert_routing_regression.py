@@ -365,14 +365,15 @@ def test_cron_policy_load_error_reuses_last_successful_policy(tmp_path, monkeypa
     assert "private body" not in routed[0]["_alert_job"]["_alert_content"]
 
 
-def test_remember_policy_never_overwrites_newer_file_cache(tmp_path, monkeypatch):
+@pytest.mark.parametrize("signature", [(123, 456, 789), (0, 0, 0)])
+def test_remember_policy_never_overwrites_newer_file_cache(tmp_path, monkeypatch, signature):
     from cron import alert_routing as cron_routing
     from gateway import alert_routing
 
     path = tmp_path / "state" / "alert-routing.json"
     monkeypatch.setattr(alert_routing, "policy_file_path", lambda: path)
     off_policy = _policy(mode="off")
-    alert_routing._POLICY_CACHE[alert_routing._policy_key(path)] = ((123, 456, 789), off_policy)
+    alert_routing._POLICY_CACHE[alert_routing._policy_key(path)] = (signature, off_policy)
     monkeypatch.setattr(alert_routing, "load_policy", lambda: _policy(mode="on"))
     monkeypatch.setattr(cron_routing, "current_seat", lambda: "ops")
 

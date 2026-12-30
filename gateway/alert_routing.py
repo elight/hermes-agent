@@ -382,9 +382,9 @@ def remember_policy(policy: Mapping, path=None) -> None:
     target = Path(path) if path is not None else policy_file_path()
     key = _policy_key(target)
     previous = _POLICY_CACHE.get(key)
-    # Another thread may have refreshed a real file-backed entry since this
-    # call loaded its policy. Never overwrite that newer entry with a stale copy.
-    if previous and previous[0] not in (None, (0, 0, 0)):
+    # The real loader refreshes its own cache. This fallback only fills an
+    # absent entry and must never overwrite a policy cached by another thread.
+    if previous:
         return
     _POLICY_CACHE[key] = ((0, 0, 0), deepcopy(dict(policy)))
 
