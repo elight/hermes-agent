@@ -78,7 +78,7 @@ def kanban_turn(monkeypatch):
 
 @pytest.fixture
 def protected_gate_on(monkeypatch):
-    import tools.builtin.files.guards as guards
+    from tools.builtin.files import guards
     monkeypatch.setattr(guards, "_protected_instruction_config", lambda: (True, []))
 
 
