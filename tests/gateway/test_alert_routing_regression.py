@@ -297,6 +297,44 @@ def test_pm_ops_dm_shape_is_not_an_evan_two_person_room():
     assert decide_alert_route(_policy(), "ops", origin, room, "ordinary report") == "send"
 
 
+@pytest.mark.parametrize("failure", ["seat", "policy"])
+def test_cron_setup_errors_use_redacted_pm_fallback(tmp_path, monkeypatch, failure):
+    from cron import alert_routing as cron_routing
+    from gateway import alert_routing
+
+    path = tmp_path / "state" / "alert-routing.json"
+    _write_policy(path)
+    monkeypatch.setattr(alert_routing, "policy_file_path", lambda: path)
+    def broken(*args):
+        raise RuntimeError(f"{failure} setup failed")
+
+    if failure == "seat":
+        # The policy was loaded successfully; a seat failure must retain it even
+        # when the loader was replaced by a test double with no cache behind it.
+        monkeypatch.setattr(alert_routing, "load_policy", lambda: _policy())
+        monkeypatch.setattr(cron_routing, "current_seat", broken)
+    else:
+        # Seed the real loader's last-good cache before injecting a policy error.
+        assert alert_routing.load_policy(path)["mode"] == "on"
+        monkeypatch.setattr(cron_routing, "current_seat", lambda: "ops")
+        monkeypatch.setattr(alert_routing, "load_policy", broken)
+
+    target = {"platform": "push", "chat_id": "device", "thread_id": None}
+    routed = cron_routing.route_cron_targets(
+        {"id": "job-1", "name": "Disk watch"}, [target], "private body",
+    )
+
+    assert len(routed) == 1
+    redirected = routed[0]
+    assert redirected["platform"] == "matrix"
+    assert redirected["chat_id"] == ALERTS
+    assert redirected["_alert_job"]["_alert_redirect"] is True
+    assert redirected["_alert_job"]["_alert_media"] == []
+    assert redirected["_alert_job"]["_alert_content"].startswith(PM)
+    assert "private body" not in redirected["_alert_job"]["_alert_content"]
+    assert "needs attention" in redirected["_alert_job"]["_alert_content"]
+
+
 def test_cron_phone_target_is_replaced_by_alerts_target(tmp_path, monkeypatch):
     from cron import alert_routing as cron_routing
     from gateway import alert_routing

@@ -66,10 +66,25 @@ def route_cron_targets(job: dict, targets: list[dict], content: str) -> list[dic
     """Replace phone/Home Assistant targets with ALERTS only when the policy requires it."""
     if job.get("_alert_redirect"):
         return targets
-    policy = routing.load_policy()
-    if str(policy.get("mode", "off")).lower() == "off":
-        return targets
-    seat = current_seat()
+    policy = routing._off_policy()
+    seat = "unknown"
+    setup_error = None
+    policy_loaded = False
+    try:
+        policy = routing.load_policy()
+        policy_loaded = True
+        if str(policy.get("mode", "off")).lower() == "off":
+            return targets
+        seat = current_seat()
+    except Exception as error:  # health: allow BLE001 -- setup failure uses the pm fallback
+        setup_error = error
+        logger.error("Cron alert routing setup failed: %s", error, exc_info=True)
+        if not policy_loaded:
+            try:
+                policy = routing.last_good_policy()
+            except Exception:  # health: allow BLE001 -- no cached destination is safer than losing the alert
+                policy = routing._off_policy()
+        seat = "unknown"
     routed = []
     for target in targets:
         platform = str(target.get("platform") or "").lower()
@@ -79,11 +94,14 @@ def route_cron_targets(job: dict, targets: list[dict], content: str) -> list[dic
         origin = cron_alert_metadata(job, platform)
         room = {"id": str(target.get("chat_id") or ""), "member_ids": []}
         payload = {"body": content, "m.mentions": {}}
-        try:
-            action, rule = routing.evaluate_alert_route(policy, seat, origin, room, payload)
-        except Exception as error:  # health: allow BLE001 -- a check error must redirect to pm, never lose the payload
+        if setup_error is not None:
             action, rule = routing.REDIRECT, "check_error"
-            logger.error("Cron alert routing check failed: %s", error, exc_info=True)
+        else:
+            try:
+                action, rule = routing.evaluate_alert_route(policy, seat, origin, room, payload)
+            except Exception as error:  # health: allow BLE001 -- a check error must redirect to pm, never lose the payload
+                action, rule = routing.REDIRECT, "check_error"
+                logger.error("Cron alert routing check failed: %s", error, exc_info=True)
         if action == routing.SEND:
             routed.append(target)
             continue
@@ -92,7 +110,9 @@ def route_cron_targets(job: dict, targets: list[dict], content: str) -> list[dic
             routed.append(target)
             continue
         try:
-            redirected = routing.build_redirect_content(policy, seat, origin, room, payload)
+            redirected = routing.build_redirect_content(
+                policy, seat, origin, room, payload, force_redact=setup_error is not None,
+            )
         except Exception as error:  # health: allow BLE001 -- formatting failure uses a body-free redirect
             logger.error("Cron alert redirect formatting failed: %s", error, exc_info=True)
             redirected = routing.build_redirect_content(

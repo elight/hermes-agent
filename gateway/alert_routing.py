@@ -374,6 +374,13 @@ def load_policy(path=None) -> dict:
     return deepcopy(policy)
 
 
+def last_good_policy(path=None) -> dict:
+    """Return the last validated policy for a path, or the safe off policy."""
+    target = Path(path) if path is not None else policy_file_path()
+    cached = _POLICY_CACHE.get(_policy_key(target))
+    return deepcopy(cached[1]) if cached else _off_policy()
+
+
 def _append_jsonl(path: Path, record: Mapping) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     line = json.dumps(dict(record), ensure_ascii=False, sort_keys=True) + "\n"
