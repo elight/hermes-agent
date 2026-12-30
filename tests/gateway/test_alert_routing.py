@@ -206,6 +206,14 @@ def test_decision_table(seat, origin, room, content, expected, rule):
         "@evan:other.example.org",
         "@evan.foo:other.example.org",
         "@evan_foo",
+        "@evan_",
+        "@evan=",
+        "@evan=foo",
+        "@evan=:other.example.org",
+        "@evan=foo:other.example.org",
+        "@evan.:other.example.org",
+        "@evan::other.example.org",
+        "@evan+foo",
         "@evan_:other.example.org",
         "_@evan_.foo",
         "https://matrix.to/#/@evan:other.example.org",
@@ -258,6 +266,15 @@ def test_evan_recipient_forms_remain_protected(text):
 
     content = {"body": text, "formatted_body": text, "m.mentions": {}}
     assert route_rule(_policy(), "ops", _origin(), _room(), content) == "protected_mention"
+
+
+def test_redirect_neutralization_preserves_emphasis_delimiters():
+    from gateway.alert_routing import build_redirect_content
+
+    for text, expected in (("_@evan_", "_Evan_"), ("_@evan_.", "_Evan_.")):
+        content = {"body": text, "formatted_body": text, "m.mentions": {}}
+        redirected = build_redirect_content(_policy(), "ops", _origin(), _room(), content)
+        assert expected in redirected["body"]
 
 
 def test_angle_bracket_redirect_preserves_closing_delimiter():

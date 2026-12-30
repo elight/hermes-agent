@@ -114,12 +114,17 @@ def _full_mxid_pattern(protected_id: str) -> re.Pattern:
 def _bare_handle_pattern(protected_id: str, *, with_at: bool = True) -> re.Pattern:
     local = re.escape(_localpart(protected_id))
     prefix = "@" if with_at else ""
-    # A dot, colon, slash, hyphen, or equals sign followed by more identity
-    # text means this is another MXID/localpart, not the protected bare handle.
-    return re.compile(
-        rf"(?<![A-Za-z0-9/@]){prefix}{local}(?![A-Za-z0-9=-]|_[A-Za-z0-9_=/-]|_[.:](?=[A-Za-z0-9_=./:-])|[.:/-][A-Za-z0-9_=./:-])",
-        re.IGNORECASE,
-    )
+    # A dot or colon is punctuation only when it is not followed by identity
+    # text. Any other localpart character makes this a longer handle, never
+    # the protected bare handle.
+    boundary = r"(?![A-Za-z0-9=_+/-]|[.:][A-Za-z0-9_=./:+-])"
+    ordinary = rf"(?<![A-Za-z0-9/@]){prefix}{local}{boundary}"
+    if not with_at:
+        return re.compile(ordinary, re.IGNORECASE)
+    # Markdown underscores around a handle are formatting, not a longer
+    # localpart. Do not treat a word-char + underscore prefix as emphasis.
+    emphasized = rf"(?<=_)(?<![A-Za-z0-9]_){prefix}{local}(?=(?:_){boundary})"
+    return re.compile(rf"(?:{ordinary}|{emphasized})", re.IGNORECASE)
 
 
 def _matrix_to_target_is_protected(raw_target: str, protected: list[str]) -> bool:

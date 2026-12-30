@@ -34,6 +34,15 @@ class _FakeClient:
         return f"$event{len(self.calls)}"
 
 
+class _FakeClientWithMembers(_FakeClient):
+    def __init__(self, members):
+        super().__init__()
+        self.members = members
+
+    async def get_joined_members(self, room_id):
+        return {mxid: None for mxid in self.members}
+
+
 def _policy(mode="on"):
     return {
         "version": 1,
@@ -114,6 +123,54 @@ async def test_adapter_preserves_another_users_mxid(tmp_path, monkeypatch):
     assert result.success
     assert [call[0] for call in adapter._client.calls] == [ROOM]
     assert other in adapter._client.calls[0][2]["body"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", [
+    "@evan=",
+    "@evan=foo",
+    "@evan=:other.example.org",
+    "@evan=foo:other.example.org",
+    "@evan.:other.example.org",
+    "@evan::other.example.org",
+])
+async def test_adapter_does_not_add_evan_for_other_localpart_shapes(
+    tmp_path, monkeypatch, text,
+):
+    adapter, _ = _adapter(
+        tmp_path, monkeypatch, mode="off",
+        members=[OPS, EVAN, "@other:example.org"],
+    )
+    adapter._client = _FakeClientWithMembers([OPS, EVAN, "@other:example.org"])
+
+    result = await adapter.send(ROOM, text)
+
+    assert result.success
+    assert [call[0] for call in adapter._client.calls] == [ROOM]
+    content = adapter._client.calls[0][2]
+    assert EVAN not in content["m.mentions"].get("user_ids", [])
+    assert EVAN not in content["body"]
+    assert EVAN not in content.get("formatted_body", "")
+    assert text in content["body"]
+
+
+@pytest.mark.asyncio
+async def test_adapter_trailing_underscore_is_not_evan_or_redirected(tmp_path, monkeypatch):
+    other = "@evan_:other.example.org"
+    adapter, _ = _adapter(
+        tmp_path, monkeypatch, mode="on", members=[OPS, EVAN, other],
+    )
+    adapter._client = _FakeClientWithMembers([OPS, EVAN, other])
+
+    result = await adapter.send(ROOM, "hello @evan_")
+
+    assert result.success
+    assert [call[0] for call in adapter._client.calls] == [ROOM]
+    content = adapter._client.calls[0][2]
+    assert EVAN not in content["m.mentions"].get("user_ids", [])
+    assert other in content["m.mentions"]["user_ids"]
+    assert "@evan_" in content["body"]
+    assert "Evan_" not in content["body"]
 
 
 @pytest.mark.asyncio

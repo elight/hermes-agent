@@ -478,11 +478,13 @@ _STARTUP_GRACE_SECONDS = 5  # ignore messages older than this many seconds befor
 _OUTBOUND_MENTION_RE = re.compile(r"(?<![\w/])(@[0-9A-Za-z._=/-]+:[0-9A-Za-z.-]+(?::\d+)?)")
 
 # Bare handles (``@evan``) carry no domain, so they can only be resolved against the target
-# room's members. The lookbehind keeps e-mails and the inside of markdown link URLs out of
-# range. The lookahead rejects a full MXID (``:domain`` — already handled) but allows a
-# sentence-final or clause-leading colon (``@evan: done``), and never lets the capture end
-# on punctuation (``thanks @evan.`` resolves ``evan``, not ``evan.``).
-_BARE_OUTBOUND_MENTION_RE = re.compile(r"(?<![\w/:#])@([0-9A-Za-z._=-]+?)(?![\w/-]|[:.][\w.-])")
+# room's members. Capture the whole possible localpart: a longer handle must never fall back
+# to a shorter member. A dot or colon followed by identity text is a full MXID/continuation;
+# a sentence-final dot or clause-leading colon stays outside the handle.
+_BARE_OUTBOUND_MENTION_RE = re.compile(
+    r"(?<![\w/:#])@([0-9A-Za-z._=/+-]*[0-9A-Za-z_=/+-]+)"
+    r"(?![0-9A-Za-z_=/+-]|[.:][0-9A-Za-z_=/+.:-])"
+)
 _BARE_MENTION_MEMBERS_TTL_SECONDS = 300.0
 
 # Non-conversational status family: gateway lifecycle bumps ("💾 Self-improvement review: …",
