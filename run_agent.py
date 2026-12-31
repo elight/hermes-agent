@@ -979,6 +979,8 @@ class AIAgent(
             _quietly(self._memory_manager.release_soft)
         from agent.prepared_compaction import release_for_agent
         _quietly(release_for_agent, self)
+        from agent.conversation_compression.session_engine import shut_down_owned_context_engine
+        _quietly(shut_down_owned_context_engine, self)
 
     def close(self) -> None:
         """Release every resource this agent holds (idempotent); each phase is guarded so one failure never
@@ -1010,6 +1012,8 @@ class AIAgent(
                                                  getattr(self, "_cached_system_prompt_static", None)))
         _quietly(self._trim_process_memory)
         from agent.conversation_compression import close_context_engine_session_db
+        from agent.conversation_compression.session_engine import shut_down_owned_context_engine
+        _quietly(shut_down_owned_context_engine, self)
         _quietly(close_context_engine_session_db, self)
         _quietly(self._finalize_owned_session_row)
 

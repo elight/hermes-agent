@@ -95,6 +95,7 @@ from gateway.platforms.base import (
 )
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 from gateway.platforms.helpers import ThreadParticipationTracker, hash_for_log
+from gateway.system_notices import is_system_notice
 from plugins.platforms.matrix.media_download import MatrixMediaTooLarge, download_mxc_capped, read_body_capped
 from plugins.platforms.matrix.adapter_html import _latex_to_tokens, _pre_sanitize_matrix_markdown, _sanitize_matrix_html
 from plugins.platforms.matrix.session_proxy import matrix_redaction_proxy
@@ -103,6 +104,7 @@ from plugins.platforms.matrix import ask_ledger as _ask_ledger, drop_marker as _
 from plugins.platforms.matrix.alert_routing import (
     AlertRoutingError, route_adapter_message, route_standalone_payload,
 )
+from plugins.platforms.matrix import notice_routing as _notice_routing
 
 logger = logging.getLogger(__name__)
 
@@ -917,6 +919,11 @@ class MatrixAdapter(BasePlatformAdapter):
         # Echo-loop guard roster (t_01ff1d9a): peer agents whose alphanumeric-free 1:1 DM
         # text is loop residue, not a turn. Empty roster = guard off (opt-in).
         self._agent_echo_roster: frozenset[str] = _echo_guard.parse_agent_roster(config, self._user_id)
+        # Peer agents (``bot_users``): heard only when they @mention this account directly.
+        self._peer_bots: frozenset[str] = _notice_routing.parse_peer_bots(config, self._agent_echo_roster)
+        # Write-only room for runtime notices; empty = they stay in the conversation, as before.
+        self._notice_room: str = str(
+            _extra_or_secret(config.extra, "notice_room", "MATRIX_NOTICE_ROOM", "") or "").strip()
         self._requests_deaf: bool = self._extra_truthy(
             config, "requests_room_deafness", "MATRIX_REQUESTS_ROOM_DEAFNESS", "true")
         self._free_rooms: set[str] = _extra_csv_set(config, "free_response_rooms", "MATRIX_FREE_RESPONSE_ROOMS")
@@ -1483,11 +1490,20 @@ class MatrixAdapter(BasePlatformAdapter):
             return False
         return _metadata_marks_dropped_status_family(metadata) or _looks_like_nonconversational_status(content)
 
+    @property
+    def routes_system_notices(self) -> bool:
+        """See ``gateway/system_notices.py``."""
+        return bool(self._notice_room)
+
     async def send(
         self, chat_id: str, content: str, reply_to: Optional[str] = None,
         metadata: Optional[dict[str, Any]] = None, max_message_length: Optional[int] = None) -> SendResult:
         if not content:
             return SendResult(success=True)
+        if self._notice_room and (
+                is_system_notice(metadata) or self._drops_non_conversational_send(content, metadata)):
+            await _notice_routing.post_notice(self, chat_id, content)
+            return SendResult(success=True)  # no message_id: nothing in the conversation to edit or delete
         if self._drops_non_conversational_send(content, metadata):
             logger.info("Matrix: suppressed non-conversational status send to %s: %s (%d chars)",
                         chat_id, hash_for_log(content), len(content))
@@ -2481,6 +2497,8 @@ class MatrixAdapter(BasePlatformAdapter):
         if any(pattern.search(sender or "") for pattern in self._ignored_user_patterns):
             logger.debug("Matrix: ignoring sender %s in %s due to configured ignore pattern", sender, room_id)
             return
+        if self._notice_room and room_id == self._notice_room:
+            return  # write-only: not even a mention is heard here
         if not await self._is_allowed_matrix_room_event(room_id):
             logger.info("Matrix: ignoring message from unauthorized room %s", room_id)
             return
@@ -2506,6 +2524,10 @@ class MatrixAdapter(BasePlatformAdapter):
         # m.notice is the conventional bot-response msgtype; ignoring it prevents bot-to-bot loops.
         if msgtype == "m.notice" and not self._process_notices:
             return
+        if reason := _notice_routing.peer_drop_reason(self, sender, source_content):
+            logger.info("Matrix: ignoring message %s from agent %s in %s — %s", event_id, sender, room_id, reason)
+            return
+        source_content = _notice_routing.drop_unowned_room_mention(self, sender, source_content)
         if msgtype in ("m.image", "m.audio", "m.video", "m.file"):
             await self._handle_media_message(room_id, sender, event_id, event_ts, source_content, relates_to, msgtype)
         elif msgtype in ("m.text", "m.notice"):
@@ -3230,6 +3252,8 @@ class MatrixAdapter(BasePlatformAdapter):
         triggers = self._reaction_triggers()
         if triggers is None or not reacts_to or not key:
             return
+        if _notice_routing.is_peer_bot(self, sender) or (self._notice_room and room_id == self._notice_room):
+            return  # a reaction names nobody, so an agent's never starts a turn
         if key in _MATRIX_REACTION_LIFECYCLE_EMOJIS:
             return
         if triggers and key not in triggers:
@@ -4105,6 +4129,7 @@ def interactive_setup() -> None:
 _YAML_BRIDGE = (  # (yaml key, env var, kind) for apply_yaml_bridge
     ("require_mention", "MATRIX_REQUIRE_MENTION", "lower"), ("process_notices", "MATRIX_PROCESS_NOTICES", "lower"),
     ("room_mention_wake", "MATRIX_ROOM_MENTION_WAKE", "lower"),
+    ("notice_room", "MATRIX_NOTICE_ROOM", "str"),
     ("deliver_non_conversational", "MATRIX_DELIVER_NON_CONVERSATIONAL", "lower"),
     ("session_scope", "MATRIX_SESSION_SCOPE", "lower"), ("auto_thread", "MATRIX_AUTO_THREAD", "lower"),
     ("dm_mention_threads", "MATRIX_DM_MENTION_THREADS", "lower"),

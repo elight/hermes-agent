@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import inspect
 import logging
 import math
@@ -70,6 +71,35 @@ def close_context_engine_session_db(agent):
     plugin_db, agent._context_engine_session_db = getattr(agent, "_context_engine_session_db", None), None
     if plugin_db is not None:
         plugin_db.close()
+
+
+def shut_down_owned_context_engine(agent):
+    """Shut down the plugin engine cloned for this one discarded agent; other agents keep their own.
+
+    Dropping the reference is not enough: an engine with queued background work stays reachable from
+    its scheduler, and its database handles stay open for the life of the process. ``shutdown()`` may
+    wait for a running compaction, so it runs on its own thread. The ``SessionDB`` opened for the
+    engine closes after it. Returns the thread, or ``None`` when the agent owns no such engine."""
+    engine = getattr(agent, "context_compressor", None)
+    shutdown = getattr(engine, "shutdown", None)
+    if getattr(engine, "_hermes_agent_clone", False) is not True or not callable(shutdown):
+        return None
+    engine._hermes_agent_clone = False  # release_clients() and close() may both run
+    plugin_db, agent._context_engine_session_db = getattr(agent, "_context_engine_session_db", None), None
+
+    def run():
+        try:
+            shutdown()
+        except Exception:
+            logger.warning("Context engine shutdown failed for a discarded agent", exc_info=True)
+        finally:
+            if plugin_db is not None:
+                plugin_db.close()
+
+    thread = threading.Thread(target=contextvars.copy_context().run, args=(run,),
+                              name="context-engine-shutdown", daemon=True)
+    thread.start()
+    return thread
 
 
 def _adopt_live_compression_child(

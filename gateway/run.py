@@ -744,8 +744,10 @@ async def _send_or_update_status_coro(adapter, chat_id, status_key, content, met
 
     See #30045.
     """
+    from gateway.system_notices import routes_system_notices, system_notice_metadata
+    metadata = system_notice_metadata(metadata, adapter)
     sender = getattr(adapter, "send_or_update_status", None)
-    if callable(sender):
+    if callable(sender) and not routes_system_notices(adapter):
         return await sender(chat_id, status_key, content, metadata=metadata)
     return await adapter.send(chat_id, content, metadata=metadata)
 

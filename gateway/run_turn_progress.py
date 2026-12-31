@@ -1206,8 +1206,11 @@ class GatewayTurnProgressMixin:
             return
         # Lifecycle diagnostics (including provider fallback notices) are UI affordances for a
         # human caller. Sending them to a known bot peer can create a new inbound turn and a loop.
+        # An adapter that diverts notices puts them where no peer reads them, so they still go out.
         from gateway.bot_peer_notices import automatic_notices_allowed
-        if not automatic_notices_allowed(ctx.source):
+        from gateway.system_notices import routes_system_notices
+        diverted = routes_system_notices(ctx._status_adapter)
+        if not diverted and not automatic_notices_allowed(ctx.source):
             logger.debug("status_callback suppressed for bot-authored message: %s", event_type)
             return
         prepared = _prepare_gateway_status_message(ctx.source.platform, event_type, message, status_chat_type(ctx.source))
@@ -1238,7 +1241,7 @@ class GatewayTurnProgressMixin:
                 if ctx._cleanup_progress:
                     fut.add_done_callback(self._track_future_cleanup_id)
         render_notification(present, platform=ctx.source.platform, user_config=ctx.user_config,
-                            diagnostic=is_warning_status(event_type, message))
+                            diagnostic=not diverted and is_warning_status(event_type, message))
 
     # ── visible-silence floor (one-shot "still working" backstop) ───────────────────────────
 
@@ -1282,6 +1285,7 @@ class GatewayTurnProgressMixin:
         the clock but cannot re-arm: one signal per turn, ever.
         """
         from gateway.run import _float_env, _interim_metadata, _non_conversational_metadata
+        from gateway.system_notices import system_notice_metadata
         try:
             threshold = float(disp.resolve_display_setting(
                 disp.user_config, disp.platform_key, "visible_silence_notice_seconds", 300))
@@ -1332,8 +1336,8 @@ class GatewayTurnProgressMixin:
         try:
             result = await adapter.send(
                 turn_ctx.source.chat_id, text,
-                metadata=_interim_metadata(_non_conversational_metadata(
-                    turn_ctx._status_thread_metadata, platform=turn_ctx.source.platform)),
+                metadata=_interim_metadata(system_notice_metadata(_non_conversational_metadata(
+                    turn_ctx._status_thread_metadata, platform=turn_ctx.source.platform), adapter)),
             )
             if getattr(result, "success", False) and getattr(result, "message_id", None) and turn_ctx._cleanup_progress:
                 turn_ctx._cleanup_msg_ids.append(str(result.message_id))
