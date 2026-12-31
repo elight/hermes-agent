@@ -133,6 +133,7 @@ async def test_adapter_preserves_another_users_mxid(tmp_path, monkeypatch):
     "@evan=foo:other.example.org",
     "@evan.:other.example.org",
     "@evan::other.example.org",
+    "@evanさん",
 ])
 async def test_adapter_does_not_add_evan_for_other_localpart_shapes(
     tmp_path, monkeypatch, text,

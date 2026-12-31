@@ -214,6 +214,7 @@ def test_decision_table(seat, origin, room, content, expected, rule):
         "@evan.:other.example.org",
         "@evan::other.example.org",
         "@evan+foo",
+        "@evanさん",
         "@evan_:other.example.org",
         "_@evan_.foo",
         "https://matrix.to/#/@evan:other.example.org",

@@ -117,13 +117,13 @@ def _bare_handle_pattern(protected_id: str, *, with_at: bool = True) -> re.Patte
     # A dot or colon is punctuation only when it is not followed by identity
     # text. Any other localpart character makes this a longer handle, never
     # the protected bare handle.
-    boundary = r"(?![A-Za-z0-9=_+/-]|[.:][A-Za-z0-9_=./:+-])"
-    ordinary = rf"(?<![A-Za-z0-9/@]){prefix}{local}{boundary}"
+    boundary = r"(?![\w=/+-]|[.:][\w=/+.:-])"
+    ordinary = rf"(?<![\w/@]){prefix}{local}{boundary}"
     if not with_at:
         return re.compile(ordinary, re.IGNORECASE)
     # Markdown underscores around a handle are formatting, not a longer
     # localpart. Do not treat a word-char + underscore prefix as emphasis.
-    emphasized = rf"(?<=_)(?<![A-Za-z0-9]_){prefix}{local}(?=(?:_){boundary})"
+    emphasized = rf"(?<=_)(?<![\w]_){prefix}{local}(?=(?:_){boundary})"
     return re.compile(rf"(?:{ordinary}|{emphasized})", re.IGNORECASE)
 
 

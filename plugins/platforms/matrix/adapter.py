@@ -483,7 +483,7 @@ _OUTBOUND_MENTION_RE = re.compile(r"(?<![\w/])(@[0-9A-Za-z._=/-]+:[0-9A-Za-z.-]+
 # a sentence-final dot or clause-leading colon stays outside the handle.
 _BARE_OUTBOUND_MENTION_RE = re.compile(
     r"(?<![\w/:#])@([0-9A-Za-z._=/+-]*[0-9A-Za-z_=/+-]+)"
-    r"(?![0-9A-Za-z_=/+-]|[.:][0-9A-Za-z_=/+.:-])"
+    r"(?![\w=/+-]|[.:][\w=/+.:-])"
 )
 _BARE_MENTION_MEMBERS_TTL_SECONDS = 300.0
 
