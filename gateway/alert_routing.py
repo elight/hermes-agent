@@ -105,10 +105,10 @@ _MATRIX_TO_TARGET_RE = re.compile(r"matrix\.to/#/([^\s\)<\"']+)", re.IGNORECASE)
 
 def _full_mxid_pattern(protected_id: str) -> re.Pattern:
     """Match one complete MXID, not a prefix of a different user's identity."""
-    return re.compile(
-        rf"(?<![A-Za-z0-9/@]){re.escape(protected_id)}(?![A-Za-z0-9-]|[.:/-][A-Za-z0-9=-]|:\d)",
-        re.IGNORECASE,
-    )
+    boundary = r"(?![\w=+-]|[.:/-][\w=+:-]|:\d)"
+    ordinary = rf"(?<![A-Za-z0-9/@]){re.escape(protected_id)}{boundary}"
+    emphasized = rf"(?<=_)(?<![A-Za-z0-9]_){re.escape(protected_id)}(?=(?:_){boundary})"
+    return re.compile(rf"(?:{ordinary}|{emphasized})", re.IGNORECASE)
 
 
 def _bare_handle_pattern(protected_id: str, *, with_at: bool = True) -> re.Pattern:

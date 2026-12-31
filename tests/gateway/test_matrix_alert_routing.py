@@ -156,6 +156,27 @@ async def test_adapter_does_not_add_evan_for_other_localpart_shapes(
 
 
 @pytest.mark.asyncio
+async def test_adapter_preserves_unicode_full_mxid_suffix_without_evan_pill(
+    tmp_path, monkeypatch,
+):
+    adapter, _ = _adapter(
+        tmp_path, monkeypatch, mode="off",
+        members=[OPS, EVAN, "@other:example.org"],
+    )
+    adapter._client = _FakeClientWithMembers([OPS, EVAN, "@other:example.org"])
+    text = f"{EVAN}さん"
+
+    result = await adapter.send(ROOM, text)
+
+    assert result.success
+    assert [call[0] for call in adapter._client.calls] == [ROOM]
+    content = adapter._client.calls[0][2]
+    assert EVAN not in content["m.mentions"].get("user_ids", [])
+    assert content["body"] == text
+    assert f"matrix.to/#/{EVAN}" not in content.get("formatted_body", "")
+
+
+@pytest.mark.asyncio
 async def test_adapter_trailing_underscore_is_not_evan_or_redirected(tmp_path, monkeypatch):
     other = "@evan_:other.example.org"
     adapter, _ = _adapter(

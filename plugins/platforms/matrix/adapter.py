@@ -475,7 +475,10 @@ from hermes_constants import get_hermes_dir as _get_hermes_dir, get_hermes_home,
 
 _STARTUP_GRACE_SECONDS = 5  # ignore messages older than this many seconds before startup
 
-_OUTBOUND_MENTION_RE = re.compile(r"(?<![\w/])(@[0-9A-Za-z._=/-]+:[0-9A-Za-z.-]+(?::\d+)?)")
+_OUTBOUND_MENTION_RE = re.compile(
+    r"(?<![\w/])(@[0-9A-Za-z._=/-]+:[0-9A-Za-z.-]+(?::\d+)?)"
+    r"(?![\w=+-]|[.:/-][\w=+:-]|:\d)"
+)
 
 # Bare handles (``@evan``) carry no domain, so they can only be resolved against the target
 # room's members. Capture the whole possible localpart: a longer handle must never fall back
