@@ -375,6 +375,11 @@ def _edit_fallback_text(text: str, max_length: int, len_fn) -> str:
 
 async def _send_matrix_event(client, room_id, event_type, content, txn_id=None):
     """Send with a stable transaction id when the installed client supports it."""
+    event_bytes = _content_bytes(content)
+    if event_bytes > _MAX_CONTENT_BYTES:
+        raise ValueError(
+            f"Matrix event content is {event_bytes} bytes; content byte cap is {_MAX_CONTENT_BYTES}"
+        )
     supports_txn = True
     if txn_id:
         try:
@@ -459,8 +464,8 @@ def _event_bounded_chunks(
     """Split only chunks whose serialized event payload exceeds *event_cap*.
 
     The normal text split remains unchanged. When JSON escaping makes a candidate too
-    large, hard-split its body using the same payload measurement and restore any
-    mandatory deputy prefix on every piece.
+    large, split its body using the same payload measurement and restore any mandatory
+    deputy prefix on every piece.
     """
     bounded: list[str] = []
     for chunk in chunks:
@@ -4124,15 +4129,15 @@ def _standalone_mentions(message: str) -> dict[str, Any]:
 
 
 def _standalone_payloads(message: str) -> list[dict[str, Any]]:
-    """One m.room.message content per chunk. The caller chunks on characters, and a chunk of
-    non-Latin text can still exceed the homeserver's byte cap, so re-chunk on UTF-8 bytes."""
+    """Build bounded m.room.message contents for each standalone chunk."""
     _md = None
     with suppress(ImportError):
         import markdown as _md
-    payloads = []
-    for chunk in BasePlatformAdapter.truncate_message(message, MATRIX_MAX_MESSAGE_LENGTH_CEILING, _utf8_len):
-        mentions = _standalone_mentions(chunk)
-        payload = {"msgtype": "m.text", "body": chunk, "m.mentions": mentions}
+
+    def payload_for(chunk: str) -> dict[str, Any]:
+        payload = {
+            "msgtype": "m.text", "body": chunk, "m.mentions": _standalone_mentions(chunk),
+        }
         if _md is not None:
             tokenized, tex_store = _latex_to_tokens(chunk)
             html = _md.markdown(tokenized, extensions=["fenced_code", "tables"])
@@ -4141,8 +4146,15 @@ def _standalone_payloads(message: str) -> list[dict[str, Any]]:
             formatted = {"format": "org.matrix.custom.html", "formatted_body": html}
             if _content_bytes({**payload, **formatted}) <= _MAX_CONTENT_BYTES:
                 payload.update(formatted)
-        payloads.append(payload)
-    return payloads
+        return payload
+
+    chunks = BasePlatformAdapter.truncate_message(
+        message, MATRIX_MAX_MESSAGE_LENGTH_CEILING, _utf8_len,
+    )
+    chunks = _event_bounded_chunks(
+        chunks, lambda chunk: _content_bytes(payload_for(chunk)), _MAX_CONTENT_BYTES,
+    )
+    return [payload_for(chunk) for chunk in chunks]
 
 
 def interactive_setup() -> None:

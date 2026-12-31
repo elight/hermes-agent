@@ -72,6 +72,26 @@ async def test_sends_and_budget_sized_edits_fit_one_event():
 
 
 @pytest.mark.asyncio
+async def test_transport_refuses_event_over_content_cap():
+    from plugins.platforms.matrix.adapter import _send_matrix_event
+
+    class Client:
+        def __init__(self):
+            self.calls = []
+
+        async def send_message_event(self, room_id, event_type, content, **kwargs):
+            self.calls.append(content)
+            return "$event"
+
+    client = Client()
+    with pytest.raises(ValueError, match="content byte cap"):
+        await _send_matrix_event(
+            client, "!room:example.org", "m.room.message", {"body": "\x01" * 15000},
+        )
+    assert client.calls == []
+
+
+@pytest.mark.asyncio
 async def test_standalone_sender_events_fit_one_event(monkeypatch):
     from plugins.platforms.matrix.adapter import DEFAULT_MAX_MESSAGE_LENGTH, _standalone_send
 

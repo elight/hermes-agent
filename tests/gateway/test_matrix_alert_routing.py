@@ -1087,6 +1087,29 @@ async def test_standalone_redirect_chunks_have_distinct_stable_transaction_ids(t
 
 
 @pytest.mark.asyncio
+async def test_standalone_redirect_chunks_fit_serialized_event_cap(tmp_path, monkeypatch):
+    from plugins.platforms.matrix import adapter as matrix_adapter
+    from plugins.platforms.matrix.adapter import _MAX_CONTENT_BYTES, _content_bytes
+
+    _adapter(tmp_path, monkeypatch)
+    urls = []
+    payloads = []
+    _install_fake_aiohttp(monkeypatch, urls, payloads=payloads)
+    pconfig = PlatformConfig(
+        enabled=True, token="token",
+        extra={"homeserver": "https://matrix.example.org"},
+    )
+
+    result = await matrix_adapter._standalone_send(
+        pconfig, ROOM, "\x01" * 15000 + " " + EVAN,
+    )
+
+    assert result.get("success") is True
+    assert len(payloads) > 1
+    assert all(_content_bytes(payload) <= _MAX_CONTENT_BYTES for payload in payloads)
+
+
+@pytest.mark.asyncio
 async def test_standalone_redirect_uses_scoped_homeserver_fallback(tmp_path, monkeypatch):
     import agent.secret_scope
     from plugins.platforms.matrix import alert_routing as matrix_routing
