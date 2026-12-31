@@ -4211,7 +4211,9 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                     logical_platform=event.source.platform, chat_id=event.source.chat_id, metadata=_thread_metadata)
             if content is None:
                 return _thread_metadata
-            await self.send(chat_id=event.source.chat_id, content=content, metadata=_thread_metadata)
+            from gateway.system_notices import system_notice_metadata
+            await self.send(chat_id=event.source.chat_id, content=content,
+                            metadata=system_notice_metadata(_thread_metadata, self))
         except Exception as notify_err:
             logger.error(
                 "[%s] Failed to send error notification to user: %s", self.name, notify_err, exc_info=True)
@@ -4411,6 +4413,8 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                     record_delivery=_record_delivery)
             await self._release_turn_marker(event)
             processing_ok = delivery_succeeded if delivery_attempted else not bool(response)
+            if getattr(event, "_turn_failure_diverted", False) is True:  # its text went to the notice room
+                processing_ok = event._turn_failure_diverted = False
             # Clean up the per-turn streaming-TTS flag.
             self._streaming_tts_completed_turns.discard(self._streaming_tts_turn_key(
                 session_key, getattr(interrupt_event, "_hermes_run_generation", None),

@@ -225,3 +225,80 @@ def test_platform_notice_reaches_the_room_but_never_a_bot(notice_room, from_bot,
     source = SimpleNamespace(platform=Platform.MATRIX, chat_id=ROOM, user_id=PEER, is_bot=from_bot)
     asyncio.run(Mixin._deliver_platform_notice(runner, source, "no home channel"))
     assert [room for room, _ in _sent(adapter)] == expected
+
+
+# ── failed turns ────────────────────────────────────────────────────────────
+
+FAILED = {"failed": True, "final_response": "", "error": "boom", "api_calls": 1, "messages": [], "history_offset": 0}
+SILENT = {"final_response": "[SILENT]", "completed": True, "api_calls": 1, "messages": [], "history_offset": 0}
+EMPTY = {"final_response": "(empty)", "model": "m", "api_calls": 2, "messages": [], "history_offset": 0}
+ANSWER = {"final_response": "The disk is full.", "completed": True, "api_calls": 1, "messages": [], "history_offset": 0}
+
+
+def _run_turn(monkeypatch, tmp_path, outcome, *, notice_room=NOTICES, is_bot=False):
+    """One whole Matrix turn, from inbound event to reaction, around a stubbed agent run."""
+    from gateway.platforms.base import MessageEvent
+    from gateway.session import SessionSource
+    from tests.gateway.test_duplicate_user_message import _bootstrap
+
+    runner = _bootstrap(monkeypatch, tmp_path)
+    adapter = _adapter(notice_room=notice_room)
+    runner.adapters = {Platform.MATRIX: adapter}
+    runner._deliver_platform_notice = AsyncMock()  # the first-contact "no home channel" hint
+    runner._run_agent = AsyncMock(**({"side_effect": outcome} if isinstance(outcome, Exception)
+                                     else {"return_value": dict(outcome)}))
+    adapter.set_message_handler(runner._handle_message)
+    adapter._send_reaction = AsyncMock(return_value="$r")
+    adapter.send_typing = adapter.stop_typing = AsyncMock()
+    event = MessageEvent(text="why is it slow?", message_id="$q", source=SessionSource(
+        platform=Platform.MATRIX, chat_id=ROOM, chat_type="dm", user_id=PEER if is_bot else HUMAN, is_bot=is_bot))
+    asyncio.run(adapter._process_message_background(event, "agent:main:matrix:dm:room1"))
+    assert runner._run_agent.await_count == 1
+    return [room for room, _ in _sent(adapter)], [c.args[2] for c in adapter._send_reaction.await_args_list][-1]
+
+
+@pytest.mark.parametrize("outcome", [FAILED, SILENT, EMPTY, RuntimeError("boom")],
+                         ids=["failed", "silence marker", "empty", "exception"])
+def test_failed_turn_goes_to_the_notice_room_and_marks_the_message(monkeypatch, tmp_path, outcome):
+    assert _run_turn(monkeypatch, tmp_path, outcome) == ([NOTICES], "❌")
+
+
+@pytest.mark.parametrize("outcome", [FAILED, RuntimeError("boom")], ids=["failed", "exception"])
+def test_failed_turn_stays_put_without_a_notice_room(monkeypatch, tmp_path, outcome):
+    assert _run_turn(monkeypatch, tmp_path, outcome, notice_room="")[0] == [ROOM]
+
+
+@pytest.mark.parametrize("outcome", [FAILED, RuntimeError("boom")], ids=["failed", "exception"])
+def test_failure_on_a_peers_message_is_visible_but_not_to_the_peer(monkeypatch, tmp_path, outcome):
+    assert _run_turn(monkeypatch, tmp_path, outcome, is_bot=True)[0] == [NOTICES]
+
+
+def test_an_answer_still_goes_to_the_conversation(monkeypatch, tmp_path):
+    assert _run_turn(monkeypatch, tmp_path, ANSWER) == ([ROOM], "✅")
+
+
+def test_adapter_level_failure_is_routed():
+    adapter = _adapter(notice_room=NOTICES)
+    from gateway.platforms.base import MessageEvent
+    from gateway.session import SessionSource
+    event = MessageEvent(text="x", message_id="$q", source=SessionSource(
+        platform=Platform.MATRIX, chat_id=ROOM, chat_type="dm", user_id=HUMAN))
+    asyncio.run(adapter._notify_turn_error(event, RuntimeError("boom")))
+    assert [room for room, _ in _sent(adapter)] == [NOTICES]
+
+
+def test_failed_turn_before_a_queued_follow_up_is_routed():
+    from gateway.run_turn import GatewayTurnMixin
+    adapter = _adapter(notice_room=NOTICES)
+    runner = MagicMock()
+    runner._delivery_adapter_for = lambda _s: adapter
+    runner._is_intentional_silence = lambda *_a: False
+    runner._run_agent_stream_confirmed_final_delivery = lambda *_a, **_k: False
+    runner._record_room_silence_decision = runner._deliver_queued_first_response = AsyncMock()
+    runner._pop_post_delivery_callback = lambda *_a: None
+    ctx = MagicMock(mute_notification_reply=False, stream_consumer_holder=[None])
+    ctx.source = SimpleNamespace(platform=Platform.MATRIX, chat_id=ROOM)
+    result = {"failed": True, "final_response": "⚠️ Something went wrong"}
+    asyncio.run(GatewayTurnMixin._run_agent_deliver_first_response(runner, ctx, adapter, result, result, None))
+    assert [room for room, _ in _sent(adapter)] == [NOTICES]
+    assert result["failure_diverted"] is True  # the completion path must not send it again
