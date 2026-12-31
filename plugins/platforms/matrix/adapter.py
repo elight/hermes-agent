@@ -479,16 +479,17 @@ _STARTUP_GRACE_SECONDS = 5  # ignore messages older than this many seconds befor
 
 _OUTBOUND_MENTION_RE = re.compile(
     r"(?<![\w/])(@[0-9A-Za-z._=/-]+:[0-9A-Za-z.-]+(?::\d+)?)"
-    r"(?![\w=+-]|[.:/-][\w=+:-]|:\d)"
+    r"(?![\w=+-]|[.:/-][\w=+:-]|:\d|%)"
 )
 
 # Bare handles (``@evan``) carry no domain, so they can only be resolved against the target
 # room's members. Capture the whole possible localpart: a longer handle must never fall back
 # to a shorter member. A dot or colon followed by identity text is a full MXID/continuation;
-# a sentence-final dot or clause-leading colon stays outside the handle.
+# a sentence-final dot or clause-leading colon stays outside the handle. A percent sign is
+# also a continuation, so an encoded suffix cannot resolve as the shorter bare handle.
 _BARE_OUTBOUND_MENTION_RE = re.compile(
     r"(?<![\w/:#])@([0-9A-Za-z._=/+-]*[0-9A-Za-z_=/+-]+)"
-    r"(?![\w=/+-]|[.:][\w=/+.:-])"
+    r"(?![\w=/+%-]|[.:][\w=/+.:-])"
 )
 _BARE_MENTION_MEMBERS_TTL_SECONDS = 300.0
 

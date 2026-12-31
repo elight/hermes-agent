@@ -117,9 +117,19 @@ def _emphasis_alternatives(body: str, boundary: str) -> str:
 
 def _full_mxid_pattern(protected_id: str) -> re.Pattern:
     """Match one complete MXID, not a prefix of a different user's identity."""
-    boundary = r"(?![\w=+-]|[.:/-][\w=+:-]|:\d)"
-    ordinary = rf"(?<![A-Za-z0-9/@]){re.escape(protected_id)}{boundary}"
-    emphasized = _emphasis_alternatives(re.escape(protected_id), boundary)
+    # Include the usual raw and percent-encoded spellings as complete
+    # alternatives. A percent sign after a match is a continuation, never a
+    # boundary: otherwise an encoded suffix can make another user look like
+    # the protected recipient.
+    boundary = r"(?![\w=+-]|[.:/-][\w=+:-]|:\d|%)"
+    encoded_forms = dict.fromkeys((
+        protected_id,
+        quote(protected_id, safe=""),
+        quote(protected_id, safe="@"),
+    ))
+    recipient = "(?:" + "|".join(re.escape(form) for form in encoded_forms) + ")"
+    ordinary = rf"(?<![A-Za-z0-9/@]){recipient}{boundary}"
+    emphasized = _emphasis_alternatives(recipient, boundary)
     return re.compile(rf"(?:{ordinary}|{emphasized})", re.IGNORECASE)
 
 
@@ -128,8 +138,9 @@ def _bare_handle_pattern(protected_id: str, *, with_at: bool = True) -> re.Patte
     prefix = "@" if with_at else ""
     # A dot or colon is punctuation only when it is not followed by identity
     # text. Any other localpart character makes this a longer handle, never
-    # the protected bare handle.
-    boundary = r"(?![\w=/+-]|[.:][\w=/+.:-])"
+    # the protected bare handle. Percent-encoded identity text is also a
+    # continuation, not a reason to match the raw ``@evan`` prefix.
+    boundary = r"(?![\w=/+%-]|[.:][\w=/+.:-])"
     ordinary = rf"(?<![\w/@]){prefix}{local}{boundary}"
     if not with_at:
         return re.compile(ordinary, re.IGNORECASE)
@@ -167,17 +178,19 @@ def _matrix_to_rewrite(match: re.Match, protected: list[str]) -> str:
 def _text_has_protected(text: str, protected: list[str]) -> bool:
     if not text or not protected:
         return False
-    for value in (text, unquote(text)):
-        if any(_full_mxid_pattern(item).search(value) for item in protected):
+    # Match complete recipients in the original text. The full-MXID pattern
+    # includes common percent-encoded spellings; decoding the whole message
+    # would invent a new token boundary after an encoded punctuation suffix.
+    for item in protected:
+        if _full_mxid_pattern(item).search(text) or _bare_handle_pattern(item).search(text):
             return True
-        if any(_bare_handle_pattern(item).search(value) for item in protected):
-            return True
-        if any(
-            _matrix_to_target_is_protected(match.group(1), protected)
-            for match in _MATRIX_TO_TARGET_RE.finditer(value)
-        ):
-            return True
-    return False
+    # A matrix.to target is decoded and compared as one complete recipient;
+    # this is also what recognizes encoded Evan links without decoding other
+    # users' identities into Evan.
+    return any(
+        _matrix_to_target_is_protected(match.group(1), protected)
+        for match in _MATRIX_TO_TARGET_RE.finditer(text)
+    )
 
 
 def _has_room_mention(body: str, formatted: str, mentions: Mapping) -> bool:
