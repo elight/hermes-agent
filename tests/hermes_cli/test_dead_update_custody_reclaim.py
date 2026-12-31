@@ -139,8 +139,8 @@ def test_held_custody_past_the_completion_ceiling_expires(tmp_path, dead_owner, 
         holder.wait(timeout=10)
 
 
-def test_no_holder_means_dead_marker_is_still_held_until_the_lock_clears(tmp_path, dead_owner,
-                                                                         capsys):
+def test_no_holder_means_dead_marker_is_reclaimed_silently_as_before(tmp_path, dead_owner,
+                                                                     capsys):
     """Regression pin for the pre-existing conservative rule: with the lock file present but
     nobody holding it, the marker is reclaimed silently as before (no orphan proof needed)."""
     root = _checkout(tmp_path)

@@ -167,27 +167,34 @@ def test_repeated_tree_poll_builds_once(tmp_path, monkeypatch):
         assert "s1" in _tree_session_ids(first)
 
 
-def test_tree_picks_up_a_new_session_next_poll(tmp_path, monkeypatch):
+def test_tree_new_session_lands_one_leg_behind(tmp_path, monkeypatch):
+    """t_0c72253a: the tree rides the bounded-staleness cache now (the t_e93030ef
+    sidebar shape). The create committed a tombstone and the deltas gate moved, but the
+    noticing poll serves the previous tree marked ``degraded:"stale"`` — the rebuild
+    lands on ONE background leg, and the poll after the leg carries the new session.
+    (Was: a synchronous rebuild on this poll — the multi-second p95 tail this card
+    removes. The bust path — an in-process mutation — still rebuilds synchronously, so
+    a write THIS process served stays visible on the very next poll.)"""
     home = tmp_path / "launch"
     home.mkdir(parents=True)
     repo = tmp_path / "repo"
     repo.mkdir()
     _seed_session(home, "s1", repo)
+    monkeypatch.setattr(slc, "_spawn_refresh", lambda fn: fn())  # deterministic leg
 
     with _serving_launch_profile(home, monkeypatch) as builds:
         _settle_store(home)  # the entry must be stored under a SETTLED signature
         _call("projects.tree", {"session_limit": 50})
 
         _seed_session(home, "s2", repo)
-        # 8915 v3: the create committed a tombstone, and the deltas gate — not
-        # state.db's racy stat — decides the rebuild. The new session is visible on
-        # the NEXT poll even while the state.db write is still inside the racy mtime
-        # window (the 8919 "bounded stale until the crossing" era is over: membership
-        # never waits for the backstop; under SWR the moved gate is a PROVEN settled
-        # mismatch, so the synchronous rebuild happens at ANY age).
-        fresh = _call("projects.tree", {"session_limit": 50})
-        assert len(builds) == 2
-        assert {"s1", "s2"} <= _tree_session_ids(fresh)
+        noticing = _call("projects.tree", {"session_limit": 50})
+        assert noticing.get("degraded") == "stale"
+        assert "s2" not in _tree_session_ids(noticing)
+
+        settled = _call("projects.tree", {"session_limit": 50})
+        assert {"s1", "s2"} <= _tree_session_ids(settled)
+        assert "degraded" not in settled
+        assert len(builds) == 2  # the noticing poll served stale; ONE leg rebuilt
 
 
 def test_tree_ttl_crossing_under_drift_serves_stale_then_refreshes(tmp_path, monkeypatch):

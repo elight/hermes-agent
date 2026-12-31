@@ -299,6 +299,17 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
     session_key = get_current_session_key()
     notify_cb = _approval._gateway_notify_cb(session_key)
 
+    # No human can answer here: fail closed NOW, whatever approvals.<context>_mode says — this
+    # injection guard is never auto-approved. A registered callback is not someone attached:
+    # every kanban worker is finite AND has the TurnRunner's per-turn notifier, and this branch
+    # used to park the card for the full approvals.timeout on it (t_9f1b9c35, gpud t_c5d8db63:
+    # 4 h on a protected AGENTS.md write). The CLI branch below carried this rule first; the
+    # gateway branch obeys it too. An api_server turn with a registered bridge is the one
+    # no-human-predicate shape that CAN answer (POST /v1/runs/{id}/approval) — keep waiting there.
+    from tools.approval_context import no_human_answer_reason
+    if no_human_answer_reason(has_notify=notify_cb is not None):
+        return blocked.format(why=_NO_HUMAN)
+
     if notify_cb is not None:
         approval_data = {
             "command": display,
@@ -321,13 +332,10 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
         except Exception:
             callback = None
         if callback is None:
-            # No human channel (script, cron, background thread): fail closed —
+            # No human channel (script, background thread): fail closed —
             # auto-approving here would recreate the persistence vector.
-            return blocked.format(why=_NO_HUMAN)
-        # -q (every kanban worker), cron and unattended platforms can have a callback registered that nobody
-        # answers: fail closed now, and never auto-approve, whatever approvals.<context>_mode says.
-        from tools.approval_context import _no_user_can_answer
-        if _no_user_can_answer():
+            # -q (every kanban worker), cron and unattended platforms are already refused above,
+            # even with a callback registered that nobody answers.
             return blocked.format(why=_NO_HUMAN)
         # Same observer payload as the gateway branch (#131876), fired like the
         # dangerous-command CLI prompt in tools/approval.py.

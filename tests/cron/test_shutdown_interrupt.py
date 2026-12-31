@@ -563,14 +563,13 @@ class TestRunOneJobHonoursInterruptedFlag:
         # isn't permanently silenced.
         assert sched._inflight_key(job["id"]) not in sched._interrupted_job_ids
 
-    def test_interrupted_job_delivers_failure_summary_not_raw_response(self):
-        """The status-write guard alone isn't enough: delivery happens
-        BEFORE mark_job_run in run_one_job's own flow, so a job that kept
-        running post-kill and produced a plausible-looking final_response
-        must not have that response sent to the user just because the
-        eventual status write gets suppressed. Interrupted jobs must route
-        through the same failure-summary delivery path a real failure
-        would."""
+    def test_interrupted_run_delivers_nothing_and_books_cancelled(self):
+        """(Was: route the interruption through failure-summary delivery; retitled by
+        t_3bfb7f6a.) The status-write guard alone isn't enough: delivery happens BEFORE the
+        status write, so a job that kept running post-kill and produced a plausible-looking
+        final_response must never have it sent as success. And because the kill is a gateway
+        stop, nothing is delivered at all — no raw response, no failure summary, no incident —
+        the run books cancelled with the honest interrupted text."""
         import cron.scheduler as sched
 
         job = dict(self._make_job(), deliver="telegram")
@@ -591,19 +590,19 @@ class TestRunOneJobHonoursInterruptedFlag:
              ) as mock_summarize, \
              patch("cron.scheduler._is_cron_silence_response", return_value=False), \
              patch("cron.delivery_queue.enqueue", return_value={"status": "pending"}) as mock_deliver, \
-             patch("cron.scheduler.mark_job_run"):
+             patch("cron.scheduler.mark_job_run"), \
+             patch("cron.scheduler.finish_execution") as mock_finish:
             result = sched.run_one_job(job)
 
         assert result is True
-        mock_summarize.assert_called_once()
-        # The summarizer's error argument must mention the interruption,
-        # not be silently None / the agent's own (possibly absent) error.
-        assert "interrupt" in mock_summarize.call_args.args[1].lower()
-        mock_deliver.assert_called_once()
-        assert mock_deliver.call_args.kwargs["for_failure"] is True
-        delivered_content = mock_deliver.call_args.args[2]
-        assert delivered_content == "This run was interrupted."
-        assert "plausible final response" not in delivered_content
+        # Nothing leaves the process — neither the truncated plausible response nor a failure
+        # summary: the gateway stopped this run, it did not fail.
+        mock_deliver.assert_not_called()
+        mock_summarize.assert_not_called()
+        mock_finish.assert_called_once()
+        assert mock_finish.call_args.kwargs.get("cancelled") is True
+        assert "interrupted by gateway shutdown" in str(
+            mock_finish.call_args.kwargs["error"]).lower()
 
 
     def test_exception_path_also_honours_interrupted_flag(self):

@@ -152,7 +152,10 @@ async def run_task(connection, params):
                     run_id=task.current_run_id)
     from gateway.session_runtime_workers import tracked_write
     await tracked_write(authority, admit_claim)
-    await connection.resume(ref, {})
+    # The dispatcher reads only the receipt + session_id from the resume reply; the banner
+    # inventory (tools, skills, MCP) is display data no machine reader reads, so skip its
+    # recompute here — on dispatcher waves it parked the dispatch RPC for seconds.
+    await connection.resume(ref, {'omit_inventory': True})
     # Finite like the `chat -q` worker it replaced: nobody can answer an approval or clarify in a
     # card (approvals.single_query_mode applies). Never unattended: that is `-z`'s auto-approval.
     # A retry of an attempt admitted before cards were finite resubmits its committed payload,

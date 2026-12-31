@@ -122,10 +122,12 @@ class TestSystemdCgroupIsolation:
             if value == "--property"
         ]
         assert "MemoryAccounting=yes" in properties
-        # systemd rejects OOMPolicy= on transient --scope units across the versions
-        # users run (239/245/249, #102486); emitting it fails the probe and every
-        # cron worker dispatch. MemoryMax + MemoryAccounting carry the isolation.
-        assert not any(p.startswith("OOMPolicy=") for p in properties), properties
+        # OOMPolicy=continue contains a child OOM kill to the victim instead of
+        # DefaultOOMPolicy=stop tearing down the whole scope and killing the live
+        # worker as collateral (t_3d265682). Hosts whose systemd rejects it on
+        # transient scopes (<253, #102486) drop it via the probe's sticky note;
+        # the argv is built with the default (accepting) state, so it is present.
+        assert "OOMPolicy=continue" in properties, properties
         memory_max = next(
             value for value in properties if value.startswith("MemoryMax=")
         )
@@ -495,7 +497,13 @@ class TestSystemdCgroupIsolation:
     ):
         """Recovered detached sessions whose wrapper PID is gone/recycled must
         still stop their persisted systemd scope before the already_exited
-        return, while retaining the PID-reuse guard (no PID tree kill)."""
+        return, while retaining the PID-reuse guard (no PID tree kill).
+
+        CONTRACT INVERSION (t_52020f03, greptile #534): the blanket stop now
+        requires authorization, and an unreadable membership read is no longer
+        treated as empty — so the scope's confirmed-empty state (nothing left to
+        hurt, the unit already collected) is pinned on the read seam instead of
+        inherited from the environment's cgroup luck."""
         session = _make_session(sid="proc_recovered_scope", command="daemonize")
         session.detached = True
         session.pid_scope = "host"
@@ -508,6 +516,8 @@ class TestSystemdCgroupIsolation:
         terminated = []
         monkeypatch.setattr(registry, "_host_pid_is_ours", lambda pid, start: False)
         monkeypatch.setattr(registry, "_terminate_host_pid", lambda pid, start: terminated.append((pid, start)))
+        monkeypatch.setattr("tools.process_registry_cgroup._read_scope_members",
+                            lambda unit: ([], True))  # confirmed empty: authorized
         monkeypatch.setattr("tools.process_registry._stop_systemd_unit", lambda unit: stopped.append(unit) or True)
 
         with patch.object(registry, "_write_checkpoint"):
@@ -544,11 +554,13 @@ class TestSystemdCgroupIsolation:
         assert first is True
         assert second is True
         assert len(probe_calls) == 1, "probe must run only once (cached)"
-        # The probe must not carry OOMPolicy= either: that is the argv systemd
-        # rejected on scope units and cached as "unavailable" (#102486).
+        # The probe shares the spawn argv, so it carries OOMPolicy=continue too:
+        # the rejection note watches the probe's stderr for that property on
+        # systemd <253 hosts (#102486), so the probe must exercise what the spawn
+        # emits. Built with the default (accepting) state, it is present.
         probe_argv = probe_calls[0][0]
-        assert not any(
-            value.startswith("OOMPolicy=") for value in probe_argv if isinstance(value, str)
+        assert any(
+            value.startswith("OOMPolicy=continue") for value in probe_argv if isinstance(value, str)
         ), probe_argv
 
     @pytest.mark.platforms("linux")

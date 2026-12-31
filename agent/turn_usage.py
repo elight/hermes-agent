@@ -15,6 +15,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
+from agent.conversation_compression import should_valve_rearm_at_usage
 from agent.image_token_cost import calibrate_from_usage
 from agent.usage_anchor import capture_usage_anchor, set_usage_anchor
 from agent.usage_pricing import estimate_usage_cost, normalize_usage, with_served_service_tier
@@ -140,6 +141,20 @@ def with_write_tier(usage: Any, tier: str | None) -> Any:
     return replace(usage, cache_write_by_ttl=(("1h", usage.cache_write_tokens),))
 
 
+def _persist_probed_context_length(agent: Any, compressor: Any) -> None:
+    """Persist only provider-confirmed context lengths, not probe tiers."""
+    if not getattr(compressor, "_context_probed", False):
+        return
+    ctx = compressor.context_length
+    if getattr(compressor, "_context_probe_persistable", False):
+        from agent.model_metadata import save_provider_context_length
+
+        save_provider_context_length(agent.model, agent.base_url, ctx, agent.provider)
+        agent._safe_print(f"{agent.log_prefix}💾 Cached context length: {ctx:,} tokens for {agent.model}")
+    compressor._context_probed = False
+    compressor._context_probe_persistable = False
+
+
 def record_response_usage(
     agent: Any, response: Any, *, messages: list[dict[str, Any]], api_call_count: int,
     api_duration: float, compression_attempts: int, max_compression_attempts: int,
@@ -230,6 +245,19 @@ def record_response_usage(
         # Confirmed recovery also clears the loop's stale insufficient-progress verdict
         # (``_preflight_compression_blocked``), else a later pressure spike grows unchecked.
         rearmed = True
+    elif should_valve_rearm_at_usage(
+        agent, compression_attempts=compression_attempts,
+        max_compression_attempts=max_compression_attempts,
+        prompt_tokens=usage_dict["prompt_tokens"], threshold_tokens=_compression_threshold,
+    ):
+        logger.warning(
+            "Compression budget re-armed by anti-deadlock valve: prompt=%s >= "
+            "threshold=%s (attempts were %s/%s) — automatic compaction re-opened",
+            f"{usage_dict['prompt_tokens']:,}", f"{_compression_threshold:,}",
+            compression_attempts, max_compression_attempts,
+        )
+        compression_attempts = 0
+        rearmed = True
 
     # Stash canonical usage for on_turn_complete(); keep the latest call's.
     agent._last_turn_usage = dict(usage_dict)
@@ -238,15 +266,7 @@ def record_response_usage(
     agent._last_prompt_size_tokens = int(context_prompt_tokens or aggregator_usage.prompt_tokens or 0)
 
     # Persist only provider-confirmed context lengths, not probe tiers.
-    if getattr(compressor, "_context_probed", False):
-        ctx = compressor.context_length
-        if getattr(compressor, "_context_probe_persistable", False):
-            from agent.model_metadata import save_provider_context_length
-
-            save_provider_context_length(agent.model, agent.base_url, ctx, agent.provider)
-            agent._safe_print(f"{agent.log_prefix}💾 Cached context length: {ctx:,} tokens for {agent.model}")
-        compressor._context_probed = False
-        compressor._context_probe_persistable = False
+    _persist_probed_context_length(agent, compressor)
 
     from agent.prompt_cache_lifecycle import session_totals_lock
 

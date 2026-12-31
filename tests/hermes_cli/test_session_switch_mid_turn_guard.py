@@ -36,23 +36,26 @@ class _Agent:
 def cli(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     owner = GatewayOwner(tmp_path, monkeypatch)
-    obj = object.__new__(HermesCLI)
-    obj._session_db, obj.model, obj.max_turns = owner.client(), "m", 5
-    obj.reasoning_config, obj._pending_title, obj._resumed, obj._pending_resume_sessions = {}, None, False, None
-    obj.session_id = obj.parent_id = obj._session_db.open_session(obj)
-    obj._gateway_session_open = True
-    obj.agent = _Agent(obj.parent_id)
-    obj.conversation_history = [{"role": "user", "content": "hi"}]
-    for name in ("_restore_session_cwd", "_restore_session_yolo",
-                 "_restore_session_model", "_display_resumed_history"):
-        setattr(obj, name, lambda *a, **k: None)
-    seed_messages(owner.persistence, obj.parent_id, {"role": "user", "content": "hi"})
-    seed_session(owner.persistence, "other", "cli", model="m")
-    seed_messages(owner.persistence, "other", {"role": "user", "content": "x"})
-    obj.printed = []
-    monkeypatch.setattr(cli_commands_mixin, "_cp", lambda *lines: obj.printed.extend(lines))
-    yield obj
-    owner.close()
+    try:
+        obj = object.__new__(HermesCLI)
+        obj._session_db, obj.model, obj.max_turns = owner.client(), "m", 5
+        obj.reasoning_config, obj._pending_title, obj._resumed, obj._pending_resume_sessions = {}, None, False, None
+        obj.session_id = obj.parent_id = obj._session_db.open_session(obj)
+        obj._gateway_session_open = True
+        obj.agent = _Agent(obj.parent_id)
+        obj.conversation_history = [{"role": "user", "content": "hi"}]
+        for name in ("_restore_session_cwd", "_restore_session_yolo",
+                     "_restore_session_model", "_display_resumed_history"):
+            setattr(obj, name, lambda *a, **k: None)
+        seed_messages(owner.persistence, obj.parent_id, {"role": "user", "content": "hi"})
+        seed_session(owner.persistence, "other", "cli", model="m")
+        seed_messages(owner.persistence, "other", {"role": "user", "content": "x"})
+        obj.printed = []
+        monkeypatch.setattr(cli_commands_mixin, "_cp", lambda *lines: obj.printed.extend(lines))
+        yield obj
+    finally:
+        # Teardown must reclaim the loop even when the test fails (t_dd537189).
+        owner.close()
 
 
 @pytest.mark.parametrize("command", ["/branch explore", "/resume other", "/sessions other"])

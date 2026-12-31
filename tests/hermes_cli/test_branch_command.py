@@ -52,8 +52,11 @@ def _mock_cli(store):
 @pytest.fixture
 def owner(tmp_path, monkeypatch):
     owner = GatewayOwner(tmp_path, monkeypatch)
-    yield owner
-    owner.close()
+    try:
+        yield owner
+    finally:
+        # Teardown must reclaim the loop even when the test fails (t_dd537189).
+        owner.close()
 
 
 @pytest.fixture

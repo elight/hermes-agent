@@ -1,12 +1,13 @@
 """SQLite-backed Kanban board shared across profiles (the cross-profile coordination primitive).
 
 Lives under the shared Hermes root: ``default`` board DB at ``<root>/kanban.db`` (pre-boards
-back-compat), other boards at ``<root>/kanban/boards/<slug>/``; a worker on one board never sees
-another. Board resolution: ``board=`` arg > ``HERMES_KANBAN_BOARD`` > ``HERMES_KANBAN_DB`` (pins the
-file path) > ``<root>/kanban/current`` > ``default`` — but only for unfenced callers; the dispatcher
-injects these into workers, and dispatched workers (``HERMES_KANBAN_TASK``), delegated children and
-board-enumerating machine flows (gateway notifier/watcher/dispatcher, ``pin_first_board_resolution``)
-always resolve through the pin, so workers physically cannot see other boards.
+back-compat), other boards at ``<root>/kanban/boards/<slug>/``. Board resolution: ``board=`` arg >
+``HERMES_KANBAN_BOARD`` > ``HERMES_KANBAN_DB`` (pins the file path) > ``<root>/kanban/current`` >
+``default``; fenced executions (``HERMES_KANBAN_TASK``, delegated children, machine flows in
+``pin_first_board_resolution``) always resolve through the pin. Pins are board *scoping*, not
+isolation (``env -u`` strips them): cross-board ENFORCEMENT is the CLI gate
+``hermes_cli.kanban._cross_board_ruling`` (ruling ``t_5e200bf8``) — a fenced execution may COMMENT
+cross-board via audited ``add_comment``; every other foreign write is refused there.
 Concurrency: WAL + ``BEGIN IMMEDIATE`` + compare-and-swap on ``tasks.status``/``claim_lock`` —
 SQLite serializes writers so one claimer wins, losers see zero rows (no retries, no distributed
 locks). Schema: tasks, task_links, task_comments, task_events, task_runs, attachments, notify subs.
@@ -101,7 +102,12 @@ def _assert_not_delegated_child_mutation(path: str | Path | None = None) -> None
     user and board-metadata mutator fails closed before touching durable state.
     *path* is the board DB / metadata root being mutated; ``None`` means the
     lineage's own board (``kanban_home()``).
+
+    Sole exemption: ``sanctioned_cross_board_comment`` (ruling t_5e200bf8), a
+    scope the CLI gate opens only around ``--board <other> comment``.
     """
+    if in_sanctioned_cross_board_comment():
+        return
     from agent.delegation_context import kanban_path_is_fenced
 
     if kanban_path_is_fenced(kanban_home() if path is None else path):
@@ -366,11 +372,6 @@ def boards_root() -> Path:
     return kanban_home() / "kanban" / "boards"
 
 
-def current_board_path() -> Path:
-    """``<root>/kanban/current`` — one-line slug written by ``boards switch``; absent = ``default``."""
-    return kanban_home() / "kanban" / "current"
-
-
 def get_current_board() -> str:
     """Active slug: context override -> ``HERMES_KANBAN_BOARD`` -> ``<root>/kanban/current``
     (only while that board exists) -> ``DEFAULT_BOARD``. A malformed/stale slug
@@ -414,24 +415,6 @@ def get_current_board() -> str:
     return DEFAULT_BOARD
 
 
-def set_current_board(slug: str) -> Path:
-    """Persist ``slug`` as the active board; returns the file written. Does NOT
-    check the board exists — callers do (so ``boards switch <typo>`` errors)."""
-    _assert_not_delegated_child_mutation()
-    normed = _require_slug(slug)
-    path = current_board_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(normed + "\n", encoding="utf-8")
-    return path
-
-
-def clear_current_board() -> None:
-    """Remove ``<root>/kanban/current`` so the active board reverts to ``default``."""
-    _assert_not_delegated_child_mutation()
-    with contextlib.suppress(FileNotFoundError):
-        current_board_path().unlink()
-
-
 def board_dir(board: Optional[str] = None) -> Path:
     """``<root>/kanban/boards/<slug>/``. For ``default`` this holds metadata
     only (board.json, workspaces/, logs/) — its DB stays at ``<root>/kanban.db``
@@ -446,8 +429,6 @@ def board_exists(board: Optional[str] = None) -> bool:
     if slug == DEFAULT_BOARD:
         return True
     return _dir_holds_board(board_dir(slug))
-
-
 
 
 def _explicit_board_slug(board: Optional[str]) -> Optional[str]:
@@ -476,11 +457,14 @@ def _explicit_board_intent_pinned() -> bool:
     True for machine flows wrapped in :func:`pin_first_board_resolution` and
     for every execution the dispatcher fences: its own workers (they carry
     ``HERMES_KANBAN_TASK``) and delegated children / descendants (the
-    ``HERMES_DELEGATED_CHILD_CONTEXT`` marker). The pins ARE the "workers
-    physically cannot see other boards" isolation (5ec6baa), and
-    ``agent.delegation_context.kanban_path_is_fenced`` checks the pinned path /
-    fenced root — an explicit board that resolved elsewhere would also escape
-    that fence."""
+    ``HERMES_DELEGATED_CHILD_CONTEXT`` marker). The pins are board *scoping*,
+    not authorization (``env -u`` strips them): cross-board ENFORCEMENT is the
+    CLI gate :func:`hermes_cli.kanban._cross_board_ruling` (ruling t_5e200bf8)
+    — fenced mutations re-resolve onto their own board here. Sole exception:
+    inside :func:`sanctioned_cross_board_comment` (the gate's comment-only
+    scope) the explicit target resolves to the board it names."""
+    if in_sanctioned_cross_board_comment():
+        return False
     if _PIN_FIRST_BOARD_RESOLUTION.get():
         return True
     from agent.delegation_context import explicit_board_intent_is_pinned
@@ -3939,4 +3923,19 @@ from hermes_cli.kanban_db.links import (
     link_tasks,
     parent_ids,
     unlink_tasks,
+)
+
+# Cross-board ruling scope + current-board-pointer trio (file-line ratchet,
+# t_896ec2f8): definitions live in ``kanban_db.cross_board`` and
+# ``kanban_db.board_pointer``; this facade keeps the ``kb.*`` attribute paths
+# canonical for callers, patched tests, and late-bound ``_kb`` references.
+from hermes_cli.kanban_db.board_pointer import (
+    clear_current_board,
+    current_board_path,
+    set_current_board,
+)
+from hermes_cli.kanban_db.cross_board import (
+    board_db_path_unpinned,
+    in_sanctioned_cross_board_comment,
+    sanctioned_cross_board_comment,
 )

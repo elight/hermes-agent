@@ -385,12 +385,34 @@ def test_dispatcher_grants_only_the_assigned_worker_scope(tmp_path, monkeypatch)
         "from tools.kanban_tools import _handle_complete, heartbeat_current_worker_from_env\n"
         "beat=heartbeat_current_worker_from_env()\n"
         f"result=json.loads(_handle_complete({{'summary':'assigned worker'}}));result['beat']=beat\n"
-        f"open({str(output)!r}, 'w').write(json.dumps(result))\n"
+        # Atomic publish: a partial file must be unobservable to the parent.
+        # The 2026-12-01 flake (KeyError 'ok' / an "emptied" result file) was
+        # this script's bare open('w') truncating the path and dying mid-write
+        # under an external kill; the parent then parsed half a document.
+        # tmp+os.replace means the parent sees either the complete result or no
+        # file at all — never a torn one.
+        f"part={str(output)!r}+'.part'\n"
+        f"open(part, 'w').write(json.dumps(result));os.replace(part, {str(output)!r})\n"
     )
     worker.chmod(0o700)
     # Observe the real spawn grant without launching an owner or inference.
     monkeypatch.setattr("hermes_cli.kanban_db_dispatch._worker_argv",
                         lambda *_args: [sys.executable, str(worker)])
+    # Hermeticity as a tested property: capture the child env so any future
+    # drift in board/path resolution that pointed the fixture worker at a REAL
+    # board (instead of this tmp pin) fails here, loudly, instead of quietly
+    # racing real state on a shared box.
+    from hermes_cli import kanban_db_dispatch as _kbd
+    from agent.delegation_context import DELEGATED_CHILD_ENV_MARKER
+    captured_env: dict = {}
+    _real_popen = _kbd.subprocess.Popen
+
+    class _EnvSpy(_real_popen):
+        def __init__(self, cmd, **kw):
+            captured_env.update(kw.get("env") or {})
+            super().__init__(cmd, **kw)
+
+    monkeypatch.setattr(_kbd.subprocess, "Popen", _EnvSpy)
     # Building a new worker under an existing task must replace, not inherit, its scope.
     monkeypatch.setenv("HERMES_KANBAN_TASK", "prior-task")
     # A dispatcher launched from an agent's shell carries the descendant fence itself; the worker it
@@ -398,8 +420,26 @@ def test_dispatcher_grants_only_the_assigned_worker_scope(tmp_path, monkeypatch)
     monkeypatch.setenv("HERMES_DELEGATED_CHILD_CONTEXT", str(tmp_path))
     pid = _default_spawn(task, str(tmp_path), board="default")
     assert pid is not None
+    # The grant is scoped exactly as asserted below (board db + home inside
+    # tmp_path, fence marker dropped).
+    assert captured_env.get("HERMES_KANBAN_DB") == str(db), captured_env.get("HERMES_KANBAN_DB")
+    assert captured_env.get("HOME") == str(tmp_path)
+    assert captured_env.get("HERMES_KANBAN_TASK") == tid
+    assert DELEGATED_CHILD_ENV_MARKER not in captured_env
     _, status = os.waitpid(pid, 0)  # windows-footgun: ok — Linux-only real dispatcher spawn
-    assert os.waitstatus_to_exitcode(status) == 0
+    exitcode = os.waitstatus_to_exitcode(status)
+    if exitcode != 0 or not output.exists():
+        # A SIGKILLed worker (box OOM or an external killer) leaves NO result
+        # file under the atomic write — name that, with the dispatcher's own
+        # worker log, instead of a bare exit-code or a confusing KeyError.
+        logs = [p for p in sorted(tmp_path.rglob("*.log")) if "kanban" in str(p.parent)]
+        tail = logs[-1].read_text(errors="replace")[-2000:] if logs else "<no worker log under tmp_path>"
+        raise AssertionError(
+            f"fixture worker exit {exitcode}, result file written: {output.exists()} — "
+            f"a signal-death here means an outside process killed the worker, "
+            f"not a dispatcher-scope bug. Worker log tail:\n{tail}"
+        )
+    assert exitcode == 0
     result = json.loads(output.read_text())
     assert result.get("ok") and result["beat"] is True, result
     assert kb.get_task(conn, tid).status == "done"

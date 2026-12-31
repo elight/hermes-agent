@@ -184,8 +184,17 @@ def install(log_dir: Any = None) -> bool:
                 directory = Path(log_dir)
                 directory.mkdir(parents=True, exist_ok=True)
             else:
+                # The DAEMON's home, never the request's (t_02f8ad06): the context-local
+                # get_hermes_home() answers with the FIRST-EMITTING profile's home when the
+                # gateway's first record lands inside a scoped worker RPC — which latched the
+                # daemon stream into profiles/<whoever>/logs on every production boot, while
+                # Alloy's per-daemon tail (llmbox PR #396) reads the unit-level home.
+                # get_process_hermes_home() follows the unit's HERMES_HOME and ignores the
+                # override, keeping the file where the docstring above says it lives.
+                from hermes_constants import get_process_hermes_home
+
                 directory = hermes_logging.mkdir_under_hermes_home(
-                    hermes_logging.get_hermes_home() / "logs")
+                    get_process_hermes_home() / "logs")
             # One dedicated file per daemon, named by identity (ADR-293 + ruling
             # 2026-12-14): one rotation budget per writer, and never profile-routed —
             # record-home routing would rewrite this handler into a router once the

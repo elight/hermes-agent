@@ -72,6 +72,43 @@ test('a legacy (non-canonical) dial strips canonical-only identity keys the serv
   }
 })
 
+test('a legacy dial keeps the caller\'s session.create idempotency_key across a re-sent create and strips request_id', async () => {
+  // t_d9e40a18: the legacy serve contract strips the canonical `request_id` (unknown key =>
+  // 4000) and the create previously carried NO create identity, so a timed-out retry minted
+  // a duplicate draft. The caller's stable intent now rides as `idempotency_key` verbatim.
+  const wsPackage = 'ws'
+  const { WebSocketServer } = await import(wsPackage)
+  const server = new WebSocketServer({ host: '127.0.0.1', port: 0 })
+  await new Promise<void>(resolve => server.once('listening', resolve))
+  const sent: any[] = []
+  server.on('connection', (socket: any) => {
+    socket.send(JSON.stringify({ jsonrpc: '2.0', method: 'event', params: { type: 'gateway.ready', payload: {} } }))
+    socket.on('message', (bytes: Buffer) => {
+      const frame = JSON.parse(bytes.toString())
+      sent.push(frame)
+      socket.send(JSON.stringify({ jsonrpc: '2.0', id: frame.id, result: { session_id: 'draft', stored_session_id: 'stored' } }))
+    })
+  })
+  const client = new HermesGateway()
+  const createParams = { cols: 96, source: 'desktop', cwd: '/x', fast: false, request_id: 'intent-1', idempotency_key: 'intent-1' }
+
+  try {
+    const address = server.address() as { port: number }
+    await client.connect(`ws://127.0.0.1:${address.port}/api/ws?ticket=legacy`)
+    await expect(client.request('session.create', createParams)).resolves.toMatchObject({ session_id: 'draft' })
+    expect(sent.at(-1).params).toEqual({ cols: 96, source: 'desktop', cwd: '/x', fast: false, idempotency_key: 'intent-1' })
+    expect(sent.at(-1).params).not.toHaveProperty('request_id')
+    // The response was lost (timeout) and the same logical create is sent again: same key.
+    await client.request('session.create', createParams)
+    expect(sent.at(-1).params.idempotency_key).toBe('intent-1')
+  } finally {
+    client.close()
+
+    for (const socket of server.clients) { socket.terminate() }
+    await new Promise<void>(resolve => server.close(() => resolve()))
+  }
+})
+
 test('a legacy dial branches from a message with the serve contract\'s count, never the canonical row boundary', async () => {
   // N20: the legacy `session.branch` contract is closed (extra="forbid"); `through_message_id`
   // answered 4000 "out of sync", which is not a missing method, so "Branch from here" failed.

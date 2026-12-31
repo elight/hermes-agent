@@ -399,8 +399,10 @@ def _commit_model_switch(
         HermesCLI._persist_model_switch_to_session(cli, result)
 
 
-def _show_model_picker(cli, ctx, force_refresh: bool) -> None:
-    """``/model`` with no args: open the picker, or print usage when nothing is authed."""
+def _show_model_picker(cli, ctx, force_refresh: bool, force: bool = False) -> None:
+    """``/model`` with no args: open the picker, or print usage when nothing is authed.
+    ``force`` (the ``/force`` recovery command) asks the builder for fail-open listing, so a dead
+    provider probe or auth store still yields the configured/curated set, never the usage lines."""
     from cli import _cprint
     from hermes_cli.inventory import build_models_payload
     from hermes_cli.providers import get_label
@@ -418,6 +420,10 @@ def _show_model_picker(cli, ctx, force_refresh: bool) -> None:
             # Visibility only, not a faster probe: this call live-probes the current custom
             # endpoint, which historically enjoyed the full 5s discovery budget (#103843).
             fast_custom_probe=False,
+            # /force recovery: never blank the picker — fall back to the configured/curated set
+            # when inventory probing raises or lists nothing (t_79075937). /model keeps its
+            # usage-lines fallback on the exact same call.
+            fail_open=force,
         )["providers"]
     except Exception:
         providers = []
@@ -981,7 +987,13 @@ class CLIModelSwitchMixin:
             self, self._confirm_and_apply_model_switch_result,
             result, persist_global, _picker_custom_provs, *extra)
 
-    def _handle_model_switch(self, cmd_original: str):
+    def _handle_force_switch(self, cmd_original: str):
+        """Handle /force — the recovery twin of /model. Identical switch path; the picker it
+        opens lists the configured/curated models even when provider inventory probing fails
+        (a dead custom endpoint must never leave you typing the model id by hand, t_79075937)."""
+        return self._handle_model_switch(cmd_original, force=True)
+
+    def _handle_model_switch(self, cmd_original: str, *, force: bool = False):
         """Handle /model command — switch model.
 
         Supports:
@@ -996,6 +1008,9 @@ class CLIModelSwitchMixin:
           /model reset                        — back to config.yaml's model (keeps history)
 
         Switches are session-scoped unless ``model.persist_switch_by_default`` or ``--global``.
+        ``force`` marks the ``/force`` recovery invocation: the typed path is identical (same
+        single-owner parser, same switch machinery); only the no-arg picker differs, listing the
+        configured/curated set even when inventory probing fails.
         """
         from cli import _cprint
         from hermes_cli.model_switch import parse_model_switch_args, resolve_persist_behavior
@@ -1045,7 +1060,7 @@ class CLIModelSwitchMixin:
         custom_provs = ctx.custom_providers if ctx is not None else None
 
         if not request.target and not request.explicit_provider:
-            return _show_model_picker(self, ctx, request.force_refresh)
+            return _show_model_picker(self, ctx, request.force_refresh, force=force)
 
         result = _switch_model_from(
             self, target, is_global=persist_global, explicit_provider=explicit_provider,

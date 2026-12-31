@@ -106,6 +106,20 @@ def acp_cell(name, gateway):
     return "slash.exec" if gateway != "refused" else "slash.exec: refused"
 
 
+def _spliced_run_helper(text: str, block: str) -> str:
+    """A command block whose ``run:`` is a bare identifier shares a module-level helper
+    (``/model`` and ``/force`` run one ``runModelCommand``). The verdict classifiers scan block
+    text, so append the helper's source to the block — otherwise a shared helper reads as
+    ``local`` because the route's RPC/canonical markers live outside the block."""
+    run = re.search(r"^    run: (\w+),?$", block, re.MULTILINE)
+    if not run:
+        return block
+    ident = run.group(1)
+    helper = (re.search(rf"^const {ident} = .*?^\}};?$", text, re.MULTILINE | re.DOTALL)
+              or re.search(rf"^(?:export )?function {ident}\b\(.*?^\}}$", text, re.MULTILINE | re.DOTALL))
+    return f"{block}\n{helper.group(0)}" if helper else block
+
+
 def _ink_commands():
     """``{name_or_alias: (canonical_ink_name, block_text)}`` from the static Ink tables."""
     table = {}
@@ -118,6 +132,7 @@ def _ink_commands():
                 continue
             aliases = re.search(r"^    aliases: \[([^\]]*)\]", block, re.MULTILINE)
             names = [match.group(1)] + (re.findall(r"'([\w-]+)'", aliases.group(1)) if aliases else [])
+            block = _spliced_run_helper(text, block)
             for name in names:
                 table.setdefault(name, (match.group(1), block))
     return table

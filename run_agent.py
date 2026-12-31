@@ -285,6 +285,9 @@ class AIAgent(
         if session_db is None and persistence is not None and not persistence.read_only:
             # A writer's storage interface handle passed alone is the agent's store as well.
             init_kwargs["session_db"] = persistence
+        from hermes_cli.warm_resolution import resolve_warm_agent_init
+
+        init_kwargs = resolve_warm_agent_init(init_kwargs)
         if tool_delay is not None:
             warnings.warn("tool_delay is deprecated and ignored; sequential tool calls "
                           "no longer sleep between executions.", DeprecationWarning, stacklevel=2)
@@ -976,6 +979,8 @@ class AIAgent(
             _quietly(self._memory_manager.release_soft)
         from agent.prepared_compaction import release_for_agent
         _quietly(release_for_agent, self)
+        from agent.conversation_compression.session_engine import shut_down_owned_context_engine
+        _quietly(shut_down_owned_context_engine, self)
 
     def close(self) -> None:
         """Release every resource this agent holds (idempotent); each phase is guarded so one failure never
@@ -1007,6 +1012,8 @@ class AIAgent(
                                                  getattr(self, "_cached_system_prompt_static", None)))
         _quietly(self._trim_process_memory)
         from agent.conversation_compression import close_context_engine_session_db
+        from agent.conversation_compression.session_engine import shut_down_owned_context_engine
+        _quietly(shut_down_owned_context_engine, self)
         _quietly(close_context_engine_session_db, self)
         _quietly(self._finalize_owned_session_row)
 

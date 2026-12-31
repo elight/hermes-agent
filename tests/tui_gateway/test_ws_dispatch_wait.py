@@ -25,7 +25,11 @@ import perf_telemetry
 from tui_gateway import server
 from tui_gateway import ws as ws_mod
 
-GATEWAY_ARGV = ["hermes", "gateway", "run"]
+# Identity source: the kernel's cgroup placement of the process (t_e6042319
+# decision A, completed by t_3fe745ab — the argv subcommand tail was a leaky
+# proxy); measured LIVE from /proc/<MainPID>/cgroup of the gateway unit.
+_GATEWAY_CGROUP = ("0::/user.slice/user-1000.slice/user@1000.service/app.slice/"
+                   "hermes-gateway.service")
 _FIXTURE_PROC = "gateway"
 
 
@@ -51,9 +55,11 @@ class Socket:
 
 
 @pytest.fixture
-def metrics(monkeypatch):
+def metrics(monkeypatch, tmp_path):
     """Fresh registry per test, writer thread suppressed; proc="gateway" identity."""
-    monkeypatch.setattr(perf_metrics.sys, "argv", list(GATEWAY_ARGV))
+    cgroup = tmp_path / "cgroup.txt"
+    cgroup.write_text(_GATEWAY_CGROUP + "\n", encoding="utf-8")
+    monkeypatch.setattr(perf_metrics, "_CGROUP_PATH", str(cgroup))
     perf_metrics.reset()
     monkeypatch.setattr(perf_metrics, "_writer_started", True)
     yield perf_metrics

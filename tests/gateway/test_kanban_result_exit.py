@@ -8,6 +8,9 @@ import pytest
 from gateway import session_kanban
 from hermes_cli import kanban_db as kb
 from hermes_cli.kanban_db_connect import connect_closing
+# The exit-code vocabulary lives in the leaf module (``kanban_db`` is frozen and does not
+# re-export it; see hermes_cli/worker_exit_codes.py).
+from hermes_cli.worker_exit_codes import KANBAN_COMPRESSION_EXHAUSTED_EXIT_CODE as EXHAUSTED
 
 
 def _bound_claim(tmp_path, monkeypatch):
@@ -41,6 +44,13 @@ def _bound_claim(tmp_path, monkeypatch):
           for reason in ("rate_limit", "upstream_rate_limit", "billing", "overloaded", "server_error", "timeout")],
         *[({"failed": True, "failure_reason": reason}, kb.KANBAN_TERMINAL_PROVIDER_EXIT_CODE)
           for reason in ("auth", "auth_permanent", "model_not_found", "ssl_cert_verification", "upstream_blocked")],
+        # The session is at its context cap with nothing left to compress (#98722 typed bit):
+        # the dispatcher parks the card with a hand-off instead of burning a retry (t_f93d5df2).
+        ({"failed": True, "partial": True, "completed": False, "compression_exhausted": True,
+          "failure_reason": "context_overflow"}, EXHAUSTED),
+        # A provider wall outranks it: a rate-limited turn is still worth re-running.
+        ({"failed": True, "compression_exhausted": True, "failure_reason": "rate_limit"},
+         kb.KANBAN_RATE_LIMIT_EXIT_CODE),
     ],
 )
 def test_managed_result_persists_exact_worker_exit(tmp_path, monkeypatch, result, expected):

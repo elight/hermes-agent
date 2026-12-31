@@ -25,6 +25,7 @@ const MUTATING_COMMANDS = [
   'clear',
   'compress',
   'fast',
+  'force',
   'model',
   'new',
   'personality',

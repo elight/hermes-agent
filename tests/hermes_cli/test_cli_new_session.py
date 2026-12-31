@@ -125,8 +125,11 @@ def _make_cli(env_overrides=None, config_overrides=None, **kwargs):
 @pytest.fixture
 def owner(tmp_path, monkeypatch):
     owner = GatewayOwner(tmp_path, monkeypatch)
-    yield owner
-    owner.close()
+    try:
+        yield owner
+    finally:
+        # Teardown must reclaim the loop even when the test fails (t_dd537189).
+        owner.close()
 
 
 def _prepare_cli_with_active_session(owner):

@@ -207,21 +207,32 @@ def physical_workers(authority):
             yield worker, holder
 
 
-def stop_authority_work(authority):
+def stop_authority_work(authority, reason=None):
+    """Stop every unit of runtime the authority owns. ``reason``, when given, is stamped on
+    the cron cancellations and managed turns so a torn-down run reports the gateway's stop
+    cause instead of the misleading "fire ownership was lost" default (t_3bfb7f6a):
+    ownership was never lost, the gateway is stopping."""
     from gateway.run_runtime import stop_authority_turns
     from agent.interrupt_compat import request_hard_interrupt
-    stop_authority_turns(authority, in_process=True)
+    stop_authority_turns(authority, in_process=True, reason=reason)
     for _, holder in [*physical_workers(authority), *side_agents(authority)]:
         if holder and holder[0] is not None:
             request_hard_interrupt(holder[0], 'Profile runtime is stopping')
     for cancel in getattr(authority, '_cron_cancellations', {}).values():
-        cancel.set()
+        if reason is None:
+            cancel.set()
+            continue
+        try:
+            cancel.set(reason)
+        except TypeError:
+            # A plain threading.Event source: the stop is the contract, the cause best-effort.
+            cancel.set()
 
 
-async def join_authority_work(authority, timeout):
+async def join_authority_work(authority, timeout, reason=None):
     deadline = asyncio.get_running_loop().time() + timeout
     while True:
-        stop_authority_work(authority)
+        stop_authority_work(authority, reason=reason)
         if (not list(physical_workers(authority)) and not list(executing_sessions(authority))
                 and not mutation_tasks(authority) and not side_agents(authority)):
             return

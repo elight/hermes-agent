@@ -139,6 +139,13 @@ def _stamped_project_tree(db, params, **kwargs):
     return tree, active_id
 
 
+# Wall budget the bounded-staleness cache would hand a tree scan (t_0c72253a). The tree
+# has no cheap partial answer, so ``_build`` ignores the deadline and the no-prior-
+# material leg always builds whole; the value only matters to the cache API. Held at the
+# sidebar's default so one knob tunes the polled surfaces together if a budget ever bites.
+_PROJECTS_TREE_BUDGET_S = 2.0
+
+
 @_projects_handler("projects.tree")
 def _(rid, params: dict) -> dict:
     """Project -> repo -> lane overview with counts + a few preview sessions per project, plus the
@@ -174,7 +181,11 @@ def _(rid, params: dict) -> dict:
     signature = _signature()
     opened = {"store": False}
 
-    def _build() -> dict:
+    def _build(deadline=None) -> dict:
+        # ``deadline`` (t_0c72253a bounded-staleness fold) is accepted and IGNORED: the
+        # tree has no cheap partial answer, so the no-prior-material leg always builds
+        # whole. The bounded cache's value here is the stale serve on a proven-change
+        # miss, not a budgeted scan.
         # The rebuild reads through the pooled browse reader (8909's seam): a fresh
         # read-only open per rebuild cost 0.23-0.30 s against the pooled 0.07-0.08 s
         # measured on the fleet's worst profile, and rebuilds are now background legs.
@@ -208,8 +219,16 @@ def _(rid, params: dict) -> dict:
         return {"projects": tree["projects"], "active_id": active_id,
                 "scoped_session_ids": tree["scoped_session_ids"]}
 
-    payload = session_list_cache.PROJECTS_TREE.get_or_compute(
-        key, signature, _build, cacheable=lambda _payload: opened["store"],
+    # Bounded-staleness fold (t_0c72253a, the t_e93030ef sidebar shape): a proven-change
+    # miss — the deltas gate moved, an out-of-process membership write — serves the
+    # previous tree marked degraded:"stale" and lands the rebuild on ONE background leg,
+    # instead of recomputing on the request thread. That synchronous leg is the p95 tail
+    # this card removes (measured 2.3-4.2 s under serve GIL contention). The bust path (an
+    # in-process mutation pops the entry, no prior material) still rebuilds synchronously,
+    # so a write THIS process served stays visible on the very next poll.
+    payload = session_list_cache.PROJECTS_TREE.get_or_compute_bounded(
+        key, signature, _build, budget_s=_PROJECTS_TREE_BUDGET_S,
+        cacheable=lambda _payload: opened["store"] and not _payload.get("degraded"),
         signature_fn=_signature)
     return _ok(rid, payload)
 

@@ -266,7 +266,14 @@ class TestCompressionBudgetRefund:
     def test_unverified_or_pressured_compaction_stays_capped(
         self, agent, provider_prompt_tokens
     ):
-        """Missing usage or real usage at threshold cannot recycle the cap."""
+        """Missing usage cannot recycle the cap. Real usage AT the threshold recycles it
+        ONLY through the anti-deadlock valve (fleet incident 2026-11-29: a dead summary
+        route plus the old absolute cap killed ten workers; sustained provider-confirmed
+        pressure must throttle, never ban, compaction). One valve opening hands back the
+        FULL per-turn budget — the same re-arm a completed compaction performs — and the
+        600s cooldown allows one opening per window; a ~20s test lives inside a single
+        window, so the ceiling is the initial budget plus one full hand-back (2×cap).
+        A run exceeding 2×cap here would mean the cooldown window failed to hold."""
         result, compress_calls = _run_marathon_turn(
             agent,
             n_tool_iterations=8,
@@ -274,7 +281,14 @@ class TestCompressionBudgetRefund:
         )
 
         assert result["completed"] is True
-        assert len(compress_calls) <= agent.max_compression_attempts, (
-            "without provider-confirmed headroom the per-turn cap must hold; "
-            f"got {len(compress_calls)} compactions"
-        )
+        if provider_prompt_tokens is None:
+            assert len(compress_calls) <= agent.max_compression_attempts, (
+                "without provider-confirmed headroom the per-turn cap must hold; "
+                f"got {len(compress_calls)} compactions"
+            )
+        else:
+            assert len(compress_calls) <= 2 * agent.max_compression_attempts, (
+                "the valve opens at most once per cooldown window and one opening "
+                "hands back the full per-turn budget (2×cap ceiling); "
+                f"got {len(compress_calls)} compactions"
+            )

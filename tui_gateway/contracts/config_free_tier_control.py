@@ -511,6 +511,24 @@ class ProviderLimit(Result):
     models: dict[str, str] | None = None
 
 
+class ModelBreakerEntry(Result):
+    """``hermes_cli/inventory.py::_apply_breakers`` — one model the cross-turn stale-call
+    circuit breaker has opened for (``agent/model_breaker.py``): sessions aborted their
+    calls after consecutive stale kills. The row stays selectable; clients render their
+    own wording (e.g. a "rate limited" suffix) from ``backoff_until`` and may hide such
+    models behind a user setting. State, never a pre-rendered string."""
+
+    opened_at: str
+    backoff_until: str
+
+
+class ModelBreaker(Result):
+    """``hermes_cli/inventory.py::_apply_breakers`` — the row's models that are benched
+    right now, keyed by model id (the ``models``-scope shape of :class:`ProviderLimit`)."""
+
+    models: dict[str, ModelBreakerEntry]
+
+
 class ProviderUsageWindow(Result):
     """One subscription usage window (``agent/account_usage.py::AccountUsageWindow``): e.g. the 5-hour
     session or the weekly cap, with how much of it is spent and when it rolls over (ISO).
@@ -587,6 +605,8 @@ class ModelOptionProvider(OpenModel):
     # Usage-window plans only: the gateway's per-plan word per model (free / low / medium / top_tier).
     usage_levels: dict[str, str] | None = None
     limit: ProviderLimit | None = None
+    # Models the stale-call circuit breaker has benched (agent/model_breaker.py shadow).
+    breaker: ModelBreaker | None = None
     usage: ProviderUsage | None = None
 
 

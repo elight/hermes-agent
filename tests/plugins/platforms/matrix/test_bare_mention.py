@@ -12,7 +12,7 @@ class _Client:
     """Duck-type the REAL mautrix API: ``await get_joined_members(room_id)`` -> ``dict[UserID, Member]``.
 
     The old stub's fictional ``joined_members()`` -> ``.members`` surface kept CI green while
-    the hasattr-gated resolver shipped inert against mautrix 0.21.2 (t_5c67e78f).
+    the hasattr-gated resolver shipped inert against mautrix 0.21.1 (t_5c67e78f).
     """
 
     def __init__(self, members, mxid="@bot:example.org", fail=False):

@@ -138,8 +138,11 @@ def test_delivered_run_keeps_its_terminal_status_when_claim_sample_misses_after_
     assert record["failure_streak"] == (0 if success else 1)
 
 
-def test_transport_cancel_during_delivery_stays_fail_closed(temp_home, monkeypatch):
-    """An explicit transport cancel during delivery is not a sampled miss → still interrupted."""
+def test_transport_cancel_during_delivery_books_cancelled(temp_home, monkeypatch):
+    """An explicit transport cancel during delivery is not a sampled miss: the run settles
+    itself, and the gateway stop it carries books CANCELLED with the honest interrupted text
+    on the ledger row — never a paging failure (t_3bfb7f6a)."""
+    from cron import executions
     from cron.jobs import get_job
 
     sched, job, hb, delivered = _drive(
@@ -162,8 +165,11 @@ def test_transport_cancel_during_delivery_stays_fail_closed(temp_home, monkeypat
     assert delivered == ["the report"], "the notice had already left the process"
     assert hb.missed == 0, "the sampled claim never missed — only the transport event fired"
     record = get_job(job["id"])
-    assert record["last_status"] == "error"
-    assert record["last_error"] == sched._OWNERSHIP_LOST_INTERRUPTED
+    assert record["last_status"] == "cancelled", record["last_status"]
+    assert int(record.get("failure_streak") or 0) == 0, "a gateway stop is not the job's failure"
+    row = executions.latest_execution(job["id"])
+    assert row["status"] == "cancelled"
+    assert row["error"] == sched._OWNERSHIP_LOST_INTERRUPTED, "the honest cause rides the ledger"
 
 
 class _HeartbeatThreadMisses:

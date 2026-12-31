@@ -22,6 +22,7 @@ from agent.turn_failure_copy import FAILED_TURN_DISPLAY_KIND, FAILED_TURN_NOTICE
 from contextlib import nullcontext, suppress
 from contextvars import copy_context
 from gateway.bot_peer_notices import automatic_notices_allowed
+from gateway.system_notices import divert_failed_turn, system_notice_metadata
 from gateway.config import Platform
 from gateway.platforms.base import BasePlatformAdapter, ProcessingOutcome, describe_proxy_error, safe_proxy_url_for_log
 from gateway.platforms.event import MessageEvent
@@ -213,13 +214,20 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             await self._record_room_silence_decision(
                 session_key, agent_result, _intentional_silence,
                 display_kind=prepared.persist_user_display_kind, reply_expected=event.reply_expected)
+            # A failed turn's text is the runtime's, not the model's: it belongs with the other notices.
+            if agent_result.get("failure_diverted") or (
+                    (agent_result.get("failed") or agent_failed_early or agent_result.get("runtime_reply"))
+                    and not _intentional_silence and not agent_result.get("already_sent")
+                    and await divert_failed_turn(self, source, response, event)):
+                response = _footer_line = ""
             return await self._deliver_turn_response_then_limit_offer(
                 event, source, session_entry, session_key, run_generation,
                 agent_result, agent_messages, response, _footer_line, _intentional_silence,
             )
 
         except Exception as e:
-            return await self._hmwa_agent_error_reply(e, event, source, session_entry, session_key, prepared)
+            reply = await self._hmwa_agent_error_reply(e, event, source, session_entry, session_key, prepared)
+            return None if await divert_failed_turn(self, source, reply, event) else reply
         finally:
             # Restore session context variables to their pre-handler state
             self._clear_session_env(_session_env_tokens)
@@ -1302,7 +1310,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                     "gateway.progress.stuck_warning",
                     minutes=int(worker.agent_warning // 60) or 1,
                     remaining=int((worker.agent_timeout - worker.agent_warning) // 60) or 1),
-                metadata=_interim_metadata(_status_thread_metadata), logical_platform=source.platform,
+                metadata=system_notice_metadata(_interim_metadata(_status_thread_metadata), _warn_adapter),
+                logical_platform=source.platform,
             )
         except Exception as _warn_err:
             logger.debug("Inactivity warning send error: %s", _warn_err)
@@ -1538,6 +1547,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         )
         # Same silence predicate as the normal path, else this branch leaks the literal marker.
         _silent = False
+        _runtime_reply = bool(_delivery_result.get("failed"))
         if self._is_intentional_silence(_delivery_result, first_response):
             _silent = self._silence_allowed_for_source(
                 turn_ctx.source, turn_ctx.persist_user_display_kind, turn_ctx.reply_expected, _delivery_result)
@@ -1554,11 +1564,17 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 )
                 first_response = _unexpected_silence_reply()
                 _already_streamed = False
+                _runtime_reply = True
         await self._record_room_silence_decision(
             session_key, _delivery_result, _silent,
             display_kind=turn_ctx.persist_user_display_kind, reply_expected=turn_ctx.reply_expected)
         # Failed turns deliver their text but never their attachments (completed-turn parity).
         _deliver_media = not _delivery_result.get("failed")
+        if (_runtime_reply and not _already_streamed
+                and await divert_failed_turn(self, turn_ctx.source, first_response)):
+            first_response = ""
+            if isinstance(result, dict):  # an early return hands this result to the completion path
+                result["failure_diverted"] = True
         if first_response:
             logger.info(
                 "Queued follow-up for session %s: final text delivery confirmed; delivering explicit media before continuing."
@@ -1933,6 +1949,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         Interval: agent.gateway_notify_interval / HERMES_AGENT_NOTIFY_INTERVAL (default 180s; 0 or
         long_running_notifications=off disables)."""
         from gateway.run import _float_env, _interim_metadata, _non_conversational_metadata
+        from gateway.system_notices import system_notice_metadata
         _notify_start = time.time()
         _NOTIFY_INTERVAL = _float_env("HERMES_AGENT_NOTIFY_INTERVAL", 180)
         _long_running_mode = disp._display_surface_mode("long_running_notifications", default=True, allow_generic=True)
@@ -1989,7 +2006,9 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                         break
                     _notify_res = await _notify_adapter.send(
                         source.chat_id, _heartbeat_text,
-                        metadata=_interim_metadata(_non_conversational_metadata(_status_thread_metadata, platform=source.platform)),
+                        metadata=_interim_metadata(system_notice_metadata(
+                            _non_conversational_metadata(_status_thread_metadata, platform=source.platform),
+                            _notify_adapter)),
                     )
                     if getattr(_notify_res, "success", False) and getattr(_notify_res, "message_id", None):
                         _heartbeat_msg_id = str(_notify_res.message_id)

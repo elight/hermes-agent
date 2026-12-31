@@ -159,13 +159,30 @@ full suite on every new `nmm` commit") is live rather than intended.
 
 ## CI: two lanes, one commit each
 
-Woodpecker on llmbox has no webhook (ADR-222) — a poller watches every branch
-head and asks the server to build, so builds arrive as `manual` events. That is
-also why a build means "the branch head when the build started", and why
+> **RETIRED 2026-12-15 (t_7c616cfd).** Evan ruled 2026-12-14 that this repo
+> leaves per-PR CI: `.woodpecker/gate.yaml` and `.woodpecker/nmm-suite.yaml`
+> are deleted (divergence ledger: `house-deleted` — re-adding them without a
+> new ruling fails the guard), and llmbox's poller dropped the repo from its
+> watch list (elight/llmbox PR #402). Also dark with them: the drift leg —
+> `scripts/check_upstream_divergence.py --ci`, the ONLY runner of the
+> `house-deleted` pins, lived exclusively in the deleted gate step and
+> `scripts/check` has zero drift coverage, so nothing enforces those pins until
+> the drift leg is re-homed into `scripts/check` (carded t_8234ba65).
+> Everything in this section is the
+> historical design. Consequences that stay live: `check-ci` reads
+> commit statuses and finds none, so it reports `ci_ok_or_pending` forever —
+> silently, never a false card. The catchers for `nmm` regressions are now
+> the daily changed-tests digest on direwolf and the weekly full suite on
+> gozer (Evan's ruling of 2026-12-14); review + targeted checks gate merges,
+> per [`docs/ops/deploy-runbook.md`](ops/deploy-runbook.md).
+
+Woodpecker on llmbox has no webhook (ADR-222) — a poller watched every branch
+head and asked the server to build, so builds arrived as `manual` events. That
+was also why a build meant "the branch head when the build started", and why
 `check-ci` reads the verdict back from GitHub's commit-status API rather than
 trusting a timestamp.
 
-| File | Runs on | Label | Content |
+| File | Ran on | Label | Content |
 |---|---|---|---|
 | `.woodpecker/gate.yaml` | every branch and PR **except** `nmm` | `fast` | `scripts/check --base <merge-base>` (~165 s) |
 | `.woodpecker/nmm-suite.yaml` | commits on `nmm` only | `slow` | `scripts/check`, then `scripts/run_tests.sh` — the full suite |
