@@ -352,9 +352,12 @@ class TestSweepOrphanedSessions:
         assert get_session(db, "stale-cron")["end_reason"] == "startup_orphan_reap"
         assert get_session(db, "live-turn")["ended_at"] is None
         assert get_session(db, "recent-orphan")["ended_at"] is None
-        assert get_session(db, "runtime-owned-ui")["ended_at"] is None
-        assert get_session(db, "keyed")["ended_at"] is None
-        assert get_session(db, "unkeyed-gateway")["ended_at"] is None
+        # ADR-284 leak 3: the runtime-owned rows idle past stale_open_close_days close as
+        # stale_open_close (resumable). A heartbeat proves a live backend, not a live session:
+        # the always-on serve that spares these rows today is what grew 111 MB of open rows.
+        assert first["stale_closed"] == 3
+        for sid in ("runtime-owned-ui", "keyed", "unkeyed-gateway"):
+            assert get_session(db, sid)["end_reason"] == "stale_open_close"
 
         second = maintain(
             store,
@@ -569,8 +572,9 @@ class TestSweepOrphanedSessions:
     ):
         """#54189 end-to-end: leaky producers (cron/kanban/subagent) never set
         ``ended_at``; pass 1 closes them (reported via ``closed``), pass 2:
-        after a further retention window: deletes them, and a messaging row
-        is never touched by either pass."""
+        after a further retention window: deletes them. A messaging row is no
+        longer immortal (ADR-284 leak 3): pass 1 closes it as ``stale_open_close``
+        and it ages through the same window as the reaped rows."""
         stale = time.time() - 200 * 86400
         for sid, source in (
             ("cron-0", "cron"),
@@ -585,23 +589,24 @@ class TestSweepOrphanedSessions:
             store, retention_days=90, min_interval_hours=0, vacuum=False
         )
         assert first["closed"] == 3
+        assert first["stale_closed"] == 1
         assert first["pruned"] == 0
         for sid in ("cron-0", "kanban-1", "subagent-2"):
             assert get_session(db, sid)["end_reason"] == "startup_orphan_reap"
-        assert get_session(db, "telegram-3")["ended_at"] is None
+        assert get_session(db, "telegram-3")["end_reason"] == "stale_open_close"
 
         # Simulate the next maintenance pass after another retention window.
         db._write_sql(
             "UPDATE sessions SET ended_at = ended_at - 91 * 86400 "
-            "WHERE end_reason = 'startup_orphan_reap'"
+            "WHERE end_reason IN ('startup_orphan_reap', 'stale_open_close')"
         )
         second = maintain(
             store, retention_days=90, min_interval_hours=0, vacuum=False
         )
         assert second["closed"] == 0
-        assert second["pruned"] == 3
-        remaining = [r["id"] for r in db._read_all("SELECT id FROM sessions")]
-        assert remaining == ["telegram-3"]
+        assert second["stale_closed"] == 0
+        assert second["pruned"] == 4
+        assert [r["id"] for r in db._read_all("SELECT id FROM sessions")] == []
 
     def test_auto_prune_closes_and_later_deletes_recovered_placeholders(self, store, db, maintain):
         """#114730: ``sessions recover`` synthesizes ``source='recovered'`` placeholder

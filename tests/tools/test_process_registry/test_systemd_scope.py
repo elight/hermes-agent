@@ -497,7 +497,13 @@ class TestSystemdCgroupIsolation:
     ):
         """Recovered detached sessions whose wrapper PID is gone/recycled must
         still stop their persisted systemd scope before the already_exited
-        return, while retaining the PID-reuse guard (no PID tree kill)."""
+        return, while retaining the PID-reuse guard (no PID tree kill).
+
+        CONTRACT INVERSION (t_52020f03, greptile #534): the blanket stop now
+        requires authorization, and an unreadable membership read is no longer
+        treated as empty — so the scope's confirmed-empty state (nothing left to
+        hurt, the unit already collected) is pinned on the read seam instead of
+        inherited from the environment's cgroup luck."""
         session = _make_session(sid="proc_recovered_scope", command="daemonize")
         session.detached = True
         session.pid_scope = "host"
@@ -510,6 +516,8 @@ class TestSystemdCgroupIsolation:
         terminated = []
         monkeypatch.setattr(registry, "_host_pid_is_ours", lambda pid, start: False)
         monkeypatch.setattr(registry, "_terminate_host_pid", lambda pid, start: terminated.append((pid, start)))
+        monkeypatch.setattr("tools.process_registry_cgroup._read_scope_members",
+                            lambda unit: ([], True))  # confirmed empty: authorized
         monkeypatch.setattr("tools.process_registry._stop_systemd_unit", lambda unit: stopped.append(unit) or True)
 
         with patch.object(registry, "_write_checkpoint"):

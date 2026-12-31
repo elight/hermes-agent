@@ -32,23 +32,38 @@ hermes_sync() {
 
 # hermes_bootstrap_python REPO: print the interpreter that can run pm before
 # any dependency is importable. It only emits the environment; it installs nothing.
+# When every rung misses, the failure names every path it searched, in order;
+# "run setup-hermes.sh" alone sent two workers digging for an hour.
 hermes_bootstrap_python() {
-    local repo="$1" store candidate
+    local repo="$1" store candidate searched="" previous="" home_store
+    home_store="${HERMES_HOME:-$HOME/.hermes}"
+    home_store="${home_store%/}"
     for candidate in "$repo/.venv/bin/python" "$repo/.venv/Scripts/python.exe" \
                      "$repo/venv/bin/python" "$repo/venv/Scripts/python.exe"; do
+        searched+="$candidate"$'\n'
         [ -x "$candidate" ] && { printf '%s\n' "$candidate"; return 0; }
     done
     # A Hermes worker's shell exports HERMES_HOME=<root>/profiles/<name>, and no tool store is
     # published into a profile home: the downloaded interpreters live beside the account's ROOT
     # home. The last candidate reads the store an unset HERMES_HOME resolves to, so a hook run
     # from such a shell does not die on its own bootstrap ("no bootstrap Python found").
-    for store in "${HERMES_RUNTIME_DIR:-}" "$repo/../tools" "${HERMES_HOME:-$HOME/.hermes}/tools" \
+    # A store equal to the one searched just before is searched once, so an unset
+    # or default HERMES_HOME never probes $HOME/.hermes/tools twice.
+    for store in "${HERMES_RUNTIME_DIR:-}" "$repo/../tools" "${home_store}/tools" \
                  "${HOME:+$HOME/.hermes/tools}"; do
         [ -n "$store" ] || continue
+        [ "$store" != "$previous" ] || continue
+        previous="$store"
         for candidate in "$store"/python-*/bin/python3 "$store"/python-*/python.exe \
                          "$store"/python-*/bin/python "$store"/python-*/bin/python.exe; do
+            searched+="$candidate"$'\n'
             [ -x "$candidate" ] && { printf '%s\n' "$candidate"; return 0; }
         done
+    done
+    printf '%s\n' "no bootstrap Python found; run setup-hermes.sh" >&2
+    printf '%s\n' "searched, in order:" >&2
+    printf '%s' "$searched" | while IFS= read -r candidate; do
+        printf '  %s\n' "$candidate" >&2
     done
     return 1
 }
@@ -57,10 +72,9 @@ hermes_bootstrap_python() {
 # as a script for a shell of DIALECT (`sh` or `fish`).
 hermes_compose_env() {
     local repo="$1" dialect="$2" python script
-    python="$(hermes_bootstrap_python "$repo")" || {
-        echo "no bootstrap Python found; run setup-hermes.sh" >&2
-        return 1
-    }
+    python="$(hermes_bootstrap_python "$repo")" || return 1
+    # The resolver reports a miss (and every path it searched) itself; echoing
+    # a second copy here made the failure look like two different problems.
     script="$(PYTHONHOME= PYTHONPATH="$repo" "$python" -m pm.environments --format "$dialect")" &&
         [ -n "$script" ] || {
         echo "could not read pm env (run ./setup-hermes.sh first)" >&2

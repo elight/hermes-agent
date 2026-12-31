@@ -1,3 +1,6 @@
+> [!IMPORTANT]
+> Write this in plain English a newcomer can follow: the first sentence says what this is and why it matters; explain every project-specific name in a short clause; spell out abbreviations; keep numbers and paths exact.
+
 ## What does this PR do?
 
 <!-- Describe the change clearly. What problem does it solve? Why is this approach the right one? -->

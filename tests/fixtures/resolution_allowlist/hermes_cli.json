@@ -103,7 +103,7 @@
     "kind": "bare_which"
   },
   {
-    "path": "hermes_cli/kanban_db_dispatch/__init__.py",
+    "path": "hermes_cli/kanban_db_dispatch/hermes_argv.py",
     "symbol": "_resolve_hermes_argv",
     "kind": "bare_which"
   },

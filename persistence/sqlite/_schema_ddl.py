@@ -71,7 +71,9 @@ def _ephemeral_child_sql(alias: str = "s") -> str:
 # executescript(SCHEMA_SQL) + _reconcile_columns() every writable open already runs (additive,
 # idempotent). The bump only records that the declared shape changed; a new table or column needs no bump.
 # v33: data-only — re-tag delegate subagent rows that lost ``_delegate_from`` (see _run_data_migrations).
-SCHEMA_VERSION = 33
+# v34: ADR-284 — adds ``session_admissions.settled_at`` and ``worker_receipts.created_at`` (the ages the
+# reclaim passes need) plus a data backfill: pre-upgrade terminal rows age from the upgrade, never earlier.
+SCHEMA_VERSION = 34
 
 # FTS storage-layout version, tracked INDEPENDENTLY of SCHEMA_VERSION in the
 # state_meta key ``fts_storage_version``. The main schema version advances
@@ -266,6 +268,7 @@ CREATE TABLE IF NOT EXISTS session_admissions (
     intent TEXT NOT NULL CHECK (intent IN ('queue','steer','redirect')),
     status TEXT NOT NULL CHECK (status IN ('queued','started','unknown','terminal')),
     outcome TEXT,
+    settled_at REAL,
     owner_epoch INTEGER,
     generation INTEGER,
     UNIQUE (principal_id, target_session_id, request_id),
@@ -300,6 +303,9 @@ CREATE TABLE IF NOT EXISTS worker_receipts (
     sequence INTEGER NOT NULL CHECK (sequence > 0),
     payload_digest TEXT NOT NULL,
     result_json TEXT NOT NULL,
+    -- Wall-clock of the write; 0 only for rows the pre-v34 upgrade backfilled. Age-based retention
+    -- (sessions.receipts_retention_days) is impossible without it (ADR-284 leak 2: 542,419 rows).
+    created_at REAL NOT NULL DEFAULT 0,
     PRIMARY KEY (execution_id, sequence)
 );
 
@@ -457,6 +463,12 @@ CREATE INDEX IF NOT EXISTS idx_async_delegations_delivery
 # otherwise dies on the bare FK with no hint. It prints the RAISE text verbatim and buckets errors by phrase,
 # so the text must stay free of the words it reads as storage damage, lock contention or disk trouble.
 DEFERRED_INDEX_SQL = """
+-- The admission-result reclaim (ADR-284) selects terminal admissions by age once a day; without this
+-- partial index it scans every admission of every live session. Deferred because it keys the
+-- reconciler-added ``settled_at`` (executescript would fail on a pre-v34 DB). Partial: queued/started
+-- rows are never reclaim candidates and pay nothing.
+CREATE INDEX IF NOT EXISTS session_admissions_terminal_settled
+    ON session_admissions(settled_at) WHERE status = 'terminal';
 DROP TRIGGER IF EXISTS sessions_runtime_ledger_delete_guard;
 CREATE TRIGGER IF NOT EXISTS sessions_runtime_ledger_delete_guard
 BEFORE DELETE ON sessions

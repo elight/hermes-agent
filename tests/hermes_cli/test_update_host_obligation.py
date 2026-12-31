@@ -93,6 +93,77 @@ def test_legacy_per_home_marker_is_still_read_and_cleared(two_profiles, no_live_
     assert fleet._pending_fleet_restart_needed() is False
 
 
+def test_breadcrumb_only_host_counts_and_bounds_its_restart_passes(two_profiles, no_live_fleet, monkeypatch):
+    """A degraded host (state dir unwritable → the arm falls back to the per-home breadcrumb)
+    must not hold an unbounded restart budget: the pass counter mirrors into the breadcrumb,
+    a same-SHA re-arm carries it (the 2026-11-20 loop class is exactly the budget re-filling
+    itself on every catch-up), and a new pull is a new debt with a fresh budget."""
+    _enter(monkeypatch, two_profiles["coder"])
+    # The fallback seam arm_host_obligation itself uses: the real unwritable dir answers False.
+    monkeypatch.setattr(host_obligation, "write_host_obligation", lambda **kw: False)
+    marker = fleet._fleet_restart_pending_marker_path()
+    _arm("coder")
+    assert host_obligation.read_host_obligation() is None  # degraded: no host record at all
+
+    assert host_obligation.breadcrumb_restart_passes(marker) == 0
+    assert fleet._fleet_restart_catchup_blocked() is False
+    assert fleet._record_fleet_restart_pass() == 1
+    assert fleet._record_fleet_restart_pass() == 2
+    assert host_obligation.breadcrumb_restart_passes(marker) == 2
+    assert fleet._fleet_restart_catchup_blocked() is True
+
+    # The commit point (update_cmd._complete_source_update) and verification re-arm the SAME
+    # SHA on every later run: the breadcrumb is rewritten, the budget must survive.
+    fleet._write_fleet_restart_pending_marker(expected_sha=SHA)
+    assert host_obligation.breadcrumb_restart_passes(marker) == 2
+    assert fleet._fleet_restart_catchup_blocked() is True
+
+    # A new pull retargets the debt: a new budget, exactly like the host record's re-arm rule.
+    fleet._write_fleet_restart_pending_marker(expected_sha="b" * 40)
+    assert host_obligation.breadcrumb_restart_passes(marker) == 0
+    assert fleet._fleet_restart_catchup_blocked() is False
+
+
+def test_counting_a_pass_on_the_breadcrumb_keeps_every_other_term(two_profiles, no_live_fleet, monkeypatch):
+    """The pass line rides ALONGSIDE the obligation's terms: the marker reader still resolves
+    the owed inventory (``_marker_only_restart_obsolete`` discharges on it), and an armed
+    breadcrumb carries no ``restart_passes`` line until a pass is actually counted."""
+    _enter(monkeypatch, two_profiles["coder"])
+    monkeypatch.setattr(host_obligation, "write_host_obligation", lambda **kw: False)
+    _arm("coder")
+    marker = fleet._fleet_restart_pending_marker_path()
+    assert "restart_passes" not in marker.read_text(encoding="utf-8")
+
+    assert fleet._record_fleet_restart_pass() == 1
+    fields = fleet._obligation_fields()
+    assert fields is not None
+    assert fields["restart_passes"] == "1"
+    assert fields["expected_sha"] == SHA
+    assert json.loads(fields["inventory"])["runtimes"] == [{"kind": "gateway", "profile": "coder"}]
+
+
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: 1)() == 0, reason="root ignores directory permissions")
+def test_unwritable_state_dir_degrades_to_the_breadcrumb_for_real(two_profiles, no_live_fleet, monkeypatch, tmp_path):
+    """The other degraded tests fake the seam (``write_host_obligation`` refusing); this is the
+    real cause: ``HERMES_GATEWAY_LOCK_DIR`` itself cannot be written into (read-only mount, a
+    container UID that does not own ``$HOME``). The arm must really degrade — the obligation
+    exists only as the per-home breadcrumb, and there it is counted and bounded exactly as the
+    seam tests promise (one unwritable lock dir is enough; the record path stays None)."""
+    _enter(monkeypatch, two_profiles["coder"])
+    state = tmp_path / "gateway-locks"
+    state.mkdir()
+    state.chmod(0o500)  # r-x: creating anything inside is EACCES for a non-root UID
+    try:
+        assert fleet._write_fleet_restart_pending_marker(
+            expected_sha=SHA, runtimes=[{"kind": "gateway", "profile": "coder"}]) is True
+        assert host_obligation.read_host_obligation() is None
+        assert fleet._record_fleet_restart_pass() == 1
+        assert fleet._record_fleet_restart_pass() == 2
+        assert fleet._fleet_restart_catchup_blocked() is True
+    finally:
+        state.chmod(0o700)
+
+
 def _listing(units: list[str]):
     result = SimpleNamespace(returncode=0, stdout="\n".join(f"{u} loaded active running x" for u in units))
     return [("user", ["systemctl", "--user"], result)]

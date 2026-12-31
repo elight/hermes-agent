@@ -12,6 +12,7 @@ import hashlib
 import json
 import math
 import sqlite3
+import time
 from contextlib import contextmanager
 from typing import Any, Callable, Iterator, Mapping, NoReturn
 
@@ -197,7 +198,7 @@ def apply(store: Any, operation: str, payload: Any, handler: Handler, *, epoch: 
             result = handler(step, decoded)
         changed = operation not in READ_ONLY and (step.wrote or (staged.scope, authority) != before) or operation == "execution.finish"
         state.failpoints.hit(WRITE_FAILPOINT)
-        authority["receipts"][(worker["execution_id"], sequence)] = {"digest": digest, "result": json.loads(json.dumps(result, ensure_ascii=True, allow_nan=False))}
+        authority["receipts"][(worker["execution_id"], sequence)] = {"digest": digest, "result": json.loads(json.dumps(result, ensure_ascii=True, allow_nan=False)), "created_at": time.time()}
         worker["last_sequence"] = sequence
         worker["status"] = "terminal" if operation == "execution.finish" else "running"
         if changed:

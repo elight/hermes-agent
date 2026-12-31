@@ -59,11 +59,13 @@ def _write_gateway_update_exit_code(ok: bool) -> None:
 
 
 def _fleet_restart_pending_marker_path() -> Path:
-    """LEGACY per-``HERMES_HOME`` breadcrumb. Read-compat only — nothing writes it any more.
+    """LEGACY per-``HERMES_HOME`` breadcrumb, also the fallback store every arm degrades to.
 
     One host runs one multiplexing gateway, so the pull→restart obligation is host-scoped
     (``hermes_cli/update_host_obligation.py``). An obligation armed by the old per-profile code
-    is still read and cleared here so an in-flight update is discharged after the upgrade.
+    is still read and cleared here so an in-flight update is discharged after the upgrade. An
+    arm whose host state dir cannot be written lands here too — and so does its restart-pass
+    counter, or the catch-up bound would be inert on exactly that host (``arm_host_obligation``).
     """
     from hermes_cli.update_cmd import get_hermes_home
     return get_hermes_home() / _FLEET_RESTART_PENDING_NAME
@@ -122,7 +124,7 @@ def _obligation_fields() -> dict[str, str] | None:
 
     ``None`` means nothing armed OR a malformed record; both must leave the obligation standing.
     """
-    from hermes_cli.update_host_obligation import host_obligation_present, obligation_fields
+    from hermes_cli.update_host_obligation import host_obligation_present, obligation_fields, read_marker_fields
     fields = obligation_fields()
     if fields is not None:
         return fields
@@ -130,17 +132,7 @@ def _obligation_fields() -> dict[str, str] | None:
         # The record exists but its terms are unknown (corrupt, or a NEWER CLI's version). An
         # unrelated legacy marker's inventory cannot discharge terms nobody can read: fail closed.
         return None
-    try:
-        text = _fleet_restart_pending_marker_path().read_text(encoding="utf-8-sig")
-    except (OSError, UnicodeError):
-        return None
-    legacy: dict[str, str] = {}
-    for line in text.splitlines():
-        key, sep, value = line.partition("=")
-        if not sep or key in legacy:
-            return None
-        legacy[key] = value
-    return legacy
+    return read_marker_fields(_fleet_restart_pending_marker_path())
 
 
 def _current_checkout_sha() -> str | None:
@@ -461,28 +453,37 @@ def _restart_passes_of(record: dict) -> int:
 
 
 def _record_fleet_restart_pass() -> int:
-    """Count this fleet-restart pass in the armed host obligation; the count recorded (0 without one).
+    """Count this fleet-restart pass against the armed obligation; the count recorded (0 without one).
 
-    Never raises (record/amend are read-tolerant and merge under the record mutex). A pass with no
-    armed record is uncounted: nothing is bound because nothing is owed.
+    Never raises (record/amend are read-tolerant and merge under the record mutex; the breadcrumb
+    rewrite is stdlib-only and fail-soft). A pass with no armed obligation is uncounted: nothing
+    is bound because nothing is owed. On a DEGRADED host — the host state dir was unwritable and
+    the arm fell back to the per-home breadcrumb — there is no record to amend, so the count
+    mirrors into that breadcrumb: the budget must survive the loop class it exists to stop
+    (2026-11-20) exactly where the record cannot exist (read-only mount, container UID).
     """
     from hermes_cli import update_host_obligation
     record = update_host_obligation.read_host_obligation()
-    if record is None:
-        return 0
-    passes = _restart_passes_of(record) + 1
-    update_host_obligation.amend_host_obligation(restart_passes=passes)
-    return passes
+    if record is not None:
+        passes = _restart_passes_of(record) + 1
+        update_host_obligation.amend_host_obligation(restart_passes=passes)
+        return passes
+    return update_host_obligation.bump_breadcrumb_restart_passes(_fleet_restart_pending_marker_path())
 
 
 def _fleet_restart_catchup_blocked() -> bool:
     """True when the catch-up tail must NOT restart the fleet again: the armed obligation already
     spent its pass budget and the fleet is STILL off the checkout code (that is precisely the
-    condition a further restart cannot cure). No record — no bound: a normal update's own restart
-    phase and the per-home breadcrumb fallback keep their existing behavior."""
+    condition a further restart cannot cure). Nothing armed — no bound: a normal update's own
+    restart phase rides free. The budget lives on the host record, or, when that record could not
+    be armed at all, on the per-home breadcrumb the fallback wrote (same two-pass budget; see
+    ``_record_fleet_restart_pass``)."""
     from hermes_cli import update_host_obligation
     record = update_host_obligation.read_host_obligation()
-    return record is not None and _restart_passes_of(record) >= FLEET_RESTART_MAX_PASSES
+    if record is not None:
+        return _restart_passes_of(record) >= FLEET_RESTART_MAX_PASSES
+    return update_host_obligation.breadcrumb_restart_passes(
+        _fleet_restart_pending_marker_path()) >= FLEET_RESTART_MAX_PASSES
 
 
 def _announce_fleet_restart_suppressed() -> None:

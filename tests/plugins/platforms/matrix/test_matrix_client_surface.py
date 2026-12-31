@@ -1,7 +1,7 @@
 """The Matrix plugin's client-API usage is verified against REAL mautrix (t_5c67e78f).
 
 The bare-mention resolver shipped calling ``client.joined_members()`` — an API that does not
-exist in mautrix 0.21.2 (the fleet's pin). The ``hasattr`` gate made the dead call skip
+exist in mautrix 0.21.1 (the fleet's pin). The ``hasattr`` gate made the dead call skip
 silently and CI stayed green because the test stubs mirrored the same fictional surface.
 This file pins two properties against the installed ``mautrix.client.Client``:
 
@@ -68,7 +68,7 @@ def test_client_methods_the_plugin_calls_exist_on_real_mautrix():
     """Direct ``client.method(` calls in the Matrix plugin must exist on the installed Client.
 
     On the pre-fix tree this scans up ``self._client.joined_members``/``client.joined_members``
-    — not present on mautrix 0.21.2 — which is the RED proof that the shipped resolver was a
+    — not present on mautrix 0.21.1 — which is the RED proof that the shipped resolver was a
     broken client surface, not merely a behavioural gap.
     """
     Client = _real_client_class()

@@ -1235,9 +1235,14 @@ def _run_approval_gate(
         return _approved()
 
     approval_callback, is_cli, is_gateway, is_ask = _presence(approval_callback)
-    if not is_cli and not is_gateway and not is_ask:
+    if approval_context.no_human_answer_reason(has_notify=_gateway_notify_cb(session_key) is not None) \
+            or (not is_cli and not is_gateway and not is_ask):
         log_args = (autoapprove_log_prefix, pattern_key, description)
         # Every unattended context resolves instantly — never a pending approval nobody can answer.
+        # The no-human test above runs BEFORE the presence flags: the TurnRunner registers a
+        # notifier for every turn, so callback presence is not someone attached — a kanban
+        # worker is finite AND gateway-present (t_9f1b9c35: this parked cards for the full
+        # approvals.timeout whenever _presence's clearing was bypassed or drifted).
         deny_messages = {
             "single_query": single_query_deny_message, "cron": cron_deny_message,
             "unattended": unattended_deny_message,
@@ -1427,9 +1432,16 @@ def check_all_command_guards(command: str, env_type: str,
         return _allowlisted(command)
 
     approval_callback, is_cli, is_gateway, is_ask = _presence(approval_callback)
+    session_key=get_current_session_key()
     # Outside CLI/gateway/ask flows we never block on approvals: each
     # unattended context applies its configured deny/approve mode, else allow.
-    if not is_cli and not is_gateway and not is_ask:
+    # A no-human session takes the same route BEFORE the presence flags matter: the
+    # TurnRunner registers a notifier for every turn, so a registered callback — and
+    # the presence trio it sets — is not someone attached (t_9f1b9c35: kanban turns
+    # are finite AND gateway-present; the api_server approval bridge is the one
+    # registered-notifier shape a human can actually answer through).
+    if approval_context.no_human_answer_reason(has_notify=_gateway_notify_cb(session_key) is not None) \
+            or (not is_cli and not is_gateway and not is_ask):
         if unread:
             return _scan_incomplete_block(_NO_REVIEWER_PRESENT)
         for ctx in _unattended_contexts():
@@ -1438,7 +1450,6 @@ def check_all_command_guards(command: str, env_type: str,
                 return result
         return _approved()
 
-    session_key = get_current_session_key()
     findings = _command_findings(command)
     scopes = {key: _approval_scope(session_key, key) for key, _ in findings}
     pending = _pending_findings(findings, lambda key: scopes[key] is not None)

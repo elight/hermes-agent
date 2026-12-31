@@ -1702,8 +1702,9 @@ class UpdateLock:
     checkout). With ``checkout_first`` (the default, when ``install_root`` is given) ``acquire``
     takes that lock before the marker. ``checkout_first=False`` claims the marker alone — a
     launch that may run under a live update's claim (venv_sync) and takes the checkout lock later,
-    only for its own mutation. Either way a dead marker over a checkout lock held by another
-    process tree is refused as ``held`` and kept, never reclaimed (R6).
+    only for its own mutation. Either way this claim path refuses as ``held`` and keeps a dead
+    marker over a lock another process tree holds (R6). Reclaiming such a marker is the reader's
+    alone: ``_reclaim_dead`` — proven-orphan holders, or past ``UPDATE_CUSTODY_HELD_MAX_SECONDS``.
     """
 
     def __init__(self, *, path: Path | None = None, install_root: Path | str | None = None,

@@ -165,6 +165,9 @@ async def run_preagent_setup(runner, event, source, quick_key: str, run_generati
             record_unexecuted_failure(t("gateway.busy.setup_timeout"))
         from gateway.bot_peer_notices import automatic_notices_allowed
         timed_out = isinstance(ended, PreagentSetupTimeout) and automatic_notices_allowed(source)
+        from gateway.system_notices import divert_failed_turn
+        if timed_out and await divert_failed_turn(runner, source, t("gateway.busy.setup_timeout"), event):
+            return None, None
         return None, (t("gateway.busy.setup_timeout") if timed_out else None)
     return (source, session_entry, session_key, prepared, env_tokens, hook_ctx, channel), None
 
