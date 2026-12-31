@@ -265,7 +265,6 @@ from hermes_cli.subcommands.gateway import build_gateway_parser
 from hermes_cli.subcommands.profile import build_profile_parser
 from hermes_cli.subcommands.model import build_model_parser
 from hermes_cli.subcommands.setup import build_setup_parser
-
 from hermes_cli.subcommands.whatsapp import build_whatsapp_parser, build_whatsapp_cloud_parser
 from hermes_cli.subcommands.slack import build_slack_parser
 from hermes_cli.subcommands.login import build_login_parser
@@ -315,6 +314,7 @@ from hermes_cli.subcommands.codex_runtime import build_codex_runtime_parser
 from hermes_cli.subcommands.egress import build_egress_parser
 from hermes_cli.subcommands.migrate import build_migrate_parser
 from hermes_cli.subcommands.checkpoints import build_checkpoints_parser
+from hermes_cli.subcommands.rollback import build_rollback_parser
 from hermes_cli.subcommands.bundles import build_bundles_parser
 from hermes_cli.subcommands.curator import build_curator_parser
 from hermes_cli.subcommands.pets import build_pets_parser
@@ -2540,7 +2540,7 @@ _BUILTIN_SUBCOMMANDS = frozenset(
         "gui", "desktop", "kanban", "login", "logout", "logs", "lsp", "mcp", "memory", "migrate", "moa",
         "journey", "memory-graph", "learning",
         "model", "monitoring", "pairing", "pause", "peer", "pets", "plugins", "portal", "profile",
-        "project", "proxy", "prompt-size", "resume", "send", "sessions", "setup",
+        "project", "proxy", "prompt-size", "resume", "rollback", "send", "sessions", "setup",
         "skin", "skills", "slack", "status", "tools", "uninstall", "update",
         "usage", "vault",
         "webhook", "whatsapp", "whatsapp-cloud", "worktree", "chat", "secrets", "security",
@@ -3078,7 +3078,7 @@ def _build_cli_parser():
     # in hermes_cli/subcommands/. ``egress`` is the OUTBOUND iron-proxy firewall; ``hermes proxy``
     # (the gateway group) is the INBOUND one.
     for _register in (build_moa_parser, build_fallback_parser, build_providers_parser,
-                      build_worktree_parser, build_browser_parser, build_secrets_parser,
+                      build_worktree_parser, build_rollback_parser, build_browser_parser, build_secrets_parser,
                       build_egress_parser, build_migrate_parser, build_codex_runtime_parser):
         _register(subparsers)
     build_gateway_parser(
