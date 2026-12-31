@@ -500,6 +500,46 @@ async def test_redirect_send_chunks_reserve_deputy_prefix(tmp_path, monkeypatch,
 
 
 @pytest.mark.asyncio
+async def test_redirect_send_chunks_fit_serialized_event_cap(tmp_path, monkeypatch):
+    from plugins.platforms.matrix.adapter import _MAX_CONTENT_BYTES, _content_bytes
+
+    adapter, _ = _adapter(tmp_path, monkeypatch)
+    result = await adapter.send(ROOM, "\x01" * 15000 + " " + EVAN)
+
+    assert result.success
+    assert len(adapter._client.calls) > 1
+    for _room, _event_type, content in adapter._client.calls:
+        assert adapter.message_len_fn(content["body"]) <= adapter.max_message_length
+        assert _content_bytes(content) <= _MAX_CONTENT_BYTES
+
+
+@pytest.mark.asyncio
+async def test_split_redirect_edit_chunks_fit_event_cap_without_truncation(tmp_path, monkeypatch):
+    from plugins.platforms.matrix.adapter import _MAX_CONTENT_BYTES, _content_bytes
+
+    adapter, _ = _adapter(tmp_path, monkeypatch)
+    text = "\x01" * 15000 + " " + EVAN
+    sent = await adapter.send(ROOM, text)
+    assert sent.success and sent.message_id is not None
+    original_call_count = len(adapter._client.calls)
+
+    edited = await adapter.edit_message(ROOM, sent.message_id, text)
+
+    assert edited.success
+    new_calls = adapter._client.calls[original_call_count:]
+    assert new_calls
+    for _room, _event_type, content in new_calls:
+        assert _content_bytes(content) <= _MAX_CONTENT_BYTES
+        assert adapter.message_len_fn(content["body"]) <= adapter.max_message_length
+        new_body = content.get("m.new_content", content)["body"]
+        assert adapter.message_len_fn(new_body) <= adapter.max_message_length
+    assert sum(
+        content.get("m.new_content", content)["body"].count("\x01")
+        for _room, _event_type, content in new_calls
+    ) == 15000
+
+
+@pytest.mark.asyncio
 async def test_split_redirect_edit_chunks_reserve_deputy_prefix(tmp_path, monkeypatch):
     from plugins.platforms.matrix.adapter import _MAX_CONTENT_BYTES, _content_bytes
 

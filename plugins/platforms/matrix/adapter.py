@@ -418,7 +418,7 @@ def _redirect_send_result(event_ids, *, success, error=None, next_index, ambiguo
     )
 
 
-def _redirect_chunks(content: str, max_length: int, deputy: str, len_fn, truncate) -> list[str]:
+def _redirect_text_chunks(content: str, max_length: int, deputy: str, len_fn, truncate) -> list[str]:
     """Split a redirect with its mandatory deputy prefix included in the budget."""
     prefix = f"{deputy}\n" if deputy else ""
     if not prefix:
@@ -451,6 +451,64 @@ def _redirect_chunks(content: str, max_length: int, deputy: str, len_fn, truncat
         )
         result.extend(piece if piece.startswith(prefix) else f"{prefix}{piece}" for piece in pieces)
     return result
+
+
+def _event_bounded_chunks(
+    chunks: list[str], event_size_fn, event_cap: int, *, prefix: str = "",
+) -> list[str]:
+    """Split only chunks whose serialized event payload exceeds *event_cap*.
+
+    The normal text split remains unchanged. When JSON escaping makes a candidate too
+    large, hard-split its body using the same payload measurement and restore any
+    mandatory deputy prefix on every piece.
+    """
+    bounded: list[str] = []
+    for chunk in chunks:
+        if event_size_fn(chunk) <= event_cap:
+            bounded.append(chunk)
+            continue
+        chunk_prefix = prefix if prefix and chunk.startswith(prefix) else ""
+        body = chunk[len(chunk_prefix):] if chunk_prefix else chunk
+        if not body:
+            if event_size_fn(chunk_prefix) > event_cap:
+                raise ValueError("Matrix event metadata exceeds the content byte cap")
+            bounded.append(chunk_prefix)
+            continue
+        remaining = body
+        pieces: list[str] = []
+        while remaining:
+            if event_size_fn(f"{chunk_prefix}{remaining}") <= event_cap:
+                pieces.append(f"{chunk_prefix}{remaining}")
+                break
+            # Payload size is monotonic for ordinary text and JSON escaping. Find
+            # the largest fitting codepoint prefix instead of rebuilding the payload
+            # for every character in an escape-heavy message.
+            low, high = 0, len(remaining)
+            while low < high:
+                midpoint = (low + high + 1) // 2
+                candidate = f"{chunk_prefix}{remaining[:midpoint]}"
+                if event_size_fn(candidate) <= event_cap:
+                    low = midpoint
+                else:
+                    high = midpoint - 1
+            if low == 0:
+                raise ValueError("Matrix event metadata exceeds the content byte cap")
+            pieces.append(f"{chunk_prefix}{remaining[:low]}")
+            remaining = remaining[low:]
+        bounded.extend(pieces)
+    return bounded
+
+
+def _redirect_chunks(
+    content: str, max_length: int, deputy: str, len_fn, truncate,
+    *, event_size_fn=None, event_cap: int = _MAX_CONTENT_BYTES,
+) -> list[str]:
+    """Split a redirect by text length and, when needed, serialized event size."""
+    chunks = _redirect_text_chunks(content, max_length, deputy, len_fn, truncate)
+    if event_size_fn is None:
+        return chunks
+    prefix = f"{deputy}\n" if deputy else ""
+    return _event_bounded_chunks(chunks, event_size_fn, event_cap, prefix=prefix)
 
 
 def _resolve_max_message_length(config) -> int:
@@ -1542,9 +1600,18 @@ class MatrixAdapter(BasePlatformAdapter):
 
         chunk_limit = max_message_length or self.max_message_length
         deputy = str(route_metadata.get("alert_deputy") or "") if is_redirect else ""
+
+        def redirect_event_size(text: str) -> int:
+            payload = self._build_text_message_content(text)
+            if deputy and text:
+                payload["m.mentions"] = {"user_ids": [deputy]}
+            self._apply_relation_metadata(payload, reply_to=reply_to, metadata=metadata)
+            return _content_bytes(payload)
+
         chunks = (
             _redirect_chunks(
                 formatted_content, chunk_limit, deputy, self.message_len_fn, self.truncate_message,
+                event_size_fn=redirect_event_size,
             )
             if is_redirect
             else self.truncate_message(formatted_content, chunk_limit, len_fn=self.message_len_fn)
@@ -1800,9 +1867,6 @@ class MatrixAdapter(BasePlatformAdapter):
                 force_redact=True,
             )
         deputy = str(redirect_context["deputy"])
-        chunks = _redirect_chunks(
-            redirected["body"], self.max_message_length, deputy, self.message_len_fn, self.truncate_message,
-        ) or [""]
         edit_body_limit = max(0, self.max_message_length - self.message_len_fn("* "))
         event_ids = [str(value) for value in redirect_context.get("event_ids", ()) if value is not None]
         if not event_ids:
@@ -1812,6 +1876,23 @@ class MatrixAdapter(BasePlatformAdapter):
             "alert_route_checked": True,
             "alert_deputy": deputy,
         }
+
+        def chunk_payload(text: str, target_id: str | None) -> dict[str, Any]:
+            chunk_content = self._build_text_message_content(text)
+            chunk_content["m.mentions"] = {"user_ids": [deputy]} if deputy and text else {}
+            if target_id is None:
+                return chunk_content
+            payload: dict[str, Any] = {
+                "msgtype": "m.text",
+                "body": f"* {_edit_fallback_text(text, edit_body_limit, self.message_len_fn)}",
+                "m.new_content": chunk_content,
+                "m.mentions": chunk_content["m.mentions"],
+                "m.relates_to": {"rel_type": "m.replace", "event_id": target_id},
+            }
+            if "formatted_body" in chunk_content:
+                payload["format"] = "org.matrix.custom.html"
+                payload["formatted_body"] = f"* {chunk_content['formatted_body']}"
+            return payload
 
         def plain_payload(
             text: str, target_id: str | None, *, fallback_text: str | None = None,
@@ -1844,35 +1925,26 @@ class MatrixAdapter(BasePlatformAdapter):
                 payload = plain_payload("", target_id, fallback_text="...")
             return payload
 
+        size_target_id = max(event_ids, key=len)
+
+        def edit_event_size(text: str) -> int:
+            return _content_bytes(chunk_payload(text, size_target_id))
+
+        chunks = _redirect_chunks(
+            redirected["body"], self.max_message_length, deputy, self.message_len_fn, self.truncate_message,
+            event_size_fn=edit_event_size,
+        ) or [""]
+
         logical_ids: list[str] = []
         last_nonempty_id: str | None = None
         for index in range(max(len(chunks), len(event_ids))):
             chunk = chunks[index] if index < len(chunks) else ""
             target_id = event_ids[index] if index < len(event_ids) else None
-            chunk_content = self._build_text_message_content(chunk)
-            chunk_content["m.mentions"] = {"user_ids": [deputy]} if deputy and chunk else {}
-            if target_id is None:
-                payload = capped_payload(chunk_content, chunk, target_id)
-                result = await self._send_content_event(
-                    redirect_context["room"], payload, metadata=metadata,
-                )
-                logical_id = result.message_id
-            else:
-                payload: dict[str, Any] = {
-                    "msgtype": "m.text",
-                    "body": f"* {_edit_fallback_text(chunk, edit_body_limit, self.message_len_fn)}",
-                    "m.new_content": chunk_content,
-                    "m.mentions": chunk_content["m.mentions"],
-                    "m.relates_to": {"rel_type": "m.replace", "event_id": target_id},
-                }
-                if "formatted_body" in chunk_content:
-                    payload["format"] = "org.matrix.custom.html"
-                    payload["formatted_body"] = f"* {chunk_content['formatted_body']}"
-                payload = capped_payload(payload, chunk, target_id)
-                result = await self._send_content_event(
-                    redirect_context["room"], payload, metadata=metadata,
-                )
-                logical_id = target_id
+            payload = capped_payload(chunk_payload(chunk, target_id), chunk, target_id)
+            result = await self._send_content_event(
+                redirect_context["room"], payload, metadata=metadata,
+            )
+            logical_id = result.message_id if target_id is None else target_id
             if not result.success:
                 return result
             if logical_id is None:
