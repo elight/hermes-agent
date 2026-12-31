@@ -103,11 +103,23 @@ def _mentions_have_protected(mentions: Mapping, protected: list[str]) -> bool:
 _MATRIX_TO_TARGET_RE = re.compile(r"matrix\.to/#/([^\s\)<\"']+)", re.IGNORECASE)
 
 
+def _emphasis_alternatives(body: str, boundary: str) -> str:
+    """Match exact one-to-three-underscore emphasis without consuming delimiters."""
+    alternatives = []
+    for count in (1, 2, 3):
+        marks = "_" * count
+        alternatives.append(
+            rf"(?<!{marks}_)(?<={marks})(?<![A-Za-z0-9]{marks})"
+            rf"{body}(?={marks}(?!_){boundary})"
+        )
+    return "(?:" + "|".join(alternatives) + ")"
+
+
 def _full_mxid_pattern(protected_id: str) -> re.Pattern:
     """Match one complete MXID, not a prefix of a different user's identity."""
     boundary = r"(?![\w=+-]|[.:/-][\w=+:-]|:\d)"
     ordinary = rf"(?<![A-Za-z0-9/@]){re.escape(protected_id)}{boundary}"
-    emphasized = rf"(?<=_)(?<![A-Za-z0-9]_){re.escape(protected_id)}(?=(?:_){boundary})"
+    emphasized = _emphasis_alternatives(re.escape(protected_id), boundary)
     return re.compile(rf"(?:{ordinary}|{emphasized})", re.IGNORECASE)
 
 
@@ -123,7 +135,7 @@ def _bare_handle_pattern(protected_id: str, *, with_at: bool = True) -> re.Patte
         return re.compile(ordinary, re.IGNORECASE)
     # Markdown underscores around a handle are formatting, not a longer
     # localpart. Do not treat a word-char + underscore prefix as emphasis.
-    emphasized = rf"(?<=_)(?<![\w]_){prefix}{local}(?=(?:_){boundary})"
+    emphasized = _emphasis_alternatives(rf"{prefix}{local}", boundary)
     return re.compile(rf"(?:{ordinary}|{emphasized})", re.IGNORECASE)
 
 
