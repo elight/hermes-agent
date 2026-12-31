@@ -232,6 +232,8 @@ def test_standalone_mentions_use_exact_room_and_full_mxid_boundaries():
         "hello @room%foo",
         "hello @room&foo",
         f"{evan}%3Dfoo",
+        f"{evan}#1234",
+        f"{evan}#foo",
     ):
         mentions = _standalone_mentions(text)
         assert not mentions.get("room", False), text

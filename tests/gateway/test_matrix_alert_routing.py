@@ -140,6 +140,8 @@ async def test_adapter_preserves_another_users_mxid(tmp_path, monkeypatch):
     "@evan%2Efoo",
     "@evan%2Dfoo",
     "@evan%2Bfoo",
+    "@evan#1234",
+    "@evan#foo",
     "https://example.org/?q=@evan%3Dfoo%3Aother.example.org",
     "%40evan%3Dfoo%3Aother.example.org",
 ])
@@ -260,6 +262,26 @@ async def test_adapter_real_evan_query_parameter_still_mentions(tmp_path, monkey
     content = adapter._client.calls[0][2]
     assert EVAN in content["m.mentions"].get("user_ids", [])
     assert f"matrix.to/#/{EVAN}" in content["body"] or f"matrix.to/#/{EVAN}" in content.get("formatted_body", "")
+
+
+@pytest.mark.asyncio
+async def test_adapter_preserves_full_mxid_discord_suffix_without_evan_pill(
+    tmp_path, monkeypatch,
+):
+    adapter, _ = _adapter(
+        tmp_path, monkeypatch, mode="off",
+        members=[OPS, EVAN, "@other:example.org"],
+    )
+    adapter._client = _FakeClientWithMembers([OPS, EVAN, "@other:example.org"])
+    text = f"{EVAN}#1234"
+
+    result = await adapter.send(ROOM, text)
+
+    assert result.success
+    content = adapter._client.calls[0][2]
+    assert content["body"] == text
+    assert EVAN not in content["m.mentions"].get("user_ids", [])
+    assert f"matrix.to/#/{EVAN}" not in content.get("formatted_body", "")
 
 
 @pytest.mark.asyncio
