@@ -216,17 +216,34 @@ async def test_adapter_longer_room_handles_stay_in_original_room(
 
 
 @pytest.mark.asyncio
-async def test_adapter_real_room_mention_is_still_flagged(tmp_path, monkeypatch):
+@pytest.mark.parametrize("text", ["hello @room?", "Deploy failed, @room?!"])
+async def test_adapter_real_room_mention_is_still_flagged(tmp_path, monkeypatch, text):
     members = [OPS, "@alice:example.org"]
     adapter, _ = _adapter(tmp_path, monkeypatch, mode="off", members=members)
     adapter._client = _FakeClientWithMembers(members)
     adapter._allow_room_mentions = True
 
-    result = await adapter.send(ROOM, "hello @room?")
+    result = await adapter.send(ROOM, text)
 
     assert result.success
     assert adapter._client.calls[0][0] == ROOM
     assert adapter._client.calls[0][2]["m.mentions"]["room"] is True
+
+
+@pytest.mark.asyncio
+async def test_adapter_real_evan_encoded_space_still_mentions(tmp_path, monkeypatch):
+    adapter, _ = _adapter(
+        tmp_path, monkeypatch, mode="off", members=[OPS, EVAN],
+    )
+    adapter._client = _FakeClientWithMembers([OPS, EVAN])
+    text = f"{EVAN}%20"
+
+    result = await adapter.send(ROOM, text)
+
+    assert result.success
+    content = adapter._client.calls[0][2]
+    assert EVAN in content["m.mentions"].get("user_ids", [])
+    assert f"matrix.to/#/{EVAN}" in content["body"] or f"matrix.to/#/{EVAN}" in content.get("formatted_body", "")
 
 
 @pytest.mark.asyncio

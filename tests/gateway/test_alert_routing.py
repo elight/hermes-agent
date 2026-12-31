@@ -220,6 +220,8 @@ def test_decision_table(seat, origin, room, content, expected, rule):
         "@evan%2Efoo",
         "@evan%2Dfoo",
         "@evan%2Bfoo",
+        "@evan%20foo",
+        f"{EVAN}%20foo",
         "https://example.org/?q=@evan%3Dfoo%3Aother.example.org",
         f"{EVAN}%3Dfoo",
         "%40evan%3Dfoo%3Aother.example.org",
@@ -281,7 +283,7 @@ def test_longer_room_handles_are_not_room_mentions_or_neutralized(text):
     assert text in redirected["body"]
 
 
-@pytest.mark.parametrize("text", ["@room stand up", "hello @room?", "hello @room!"])
+@pytest.mark.parametrize("text", ["@room stand up", "hello @room?", "hello @room!", "Deploy failed, @room?!"])
 def test_real_room_mentions_remain_protected(text):
     from gateway.alert_routing import route_rule
 
@@ -305,7 +307,13 @@ def test_real_room_mentions_remain_protected(text):
         "https://matrix.to/#/%40evan%3Allmbox.tail291e4.ts.net",
         "<https://matrix.to/#/%40evan%3Allmbox.tail291e4.ts.net>",
         "https://example.org/?q=@evan%3Allmbox.tail291e4.ts.net",
+        "https://example.org/?q=%40evan:llmbox.tail291e4.ts.net",
+        "%40evan:llmbox.tail291e4.ts.net",
         "@evan%3Allmbox.tail291e4.ts.net",
+        f"{EVAN}%20",
+        "@evan%20",
+        f"{EVAN}%20!",
+        "@evan%20!",
         "https://matrix.to/#/@evan",
         "https://matrix.to/#/%40evan",
     ],

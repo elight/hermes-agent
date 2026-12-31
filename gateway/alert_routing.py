@@ -102,7 +102,8 @@ def _mentions_have_protected(mentions: Mapping, protected: list[str]) -> bool:
 
 _MATRIX_TO_TARGET_RE = re.compile(r"matrix\.to/#/([^\s\)<\"']+)", re.IGNORECASE)
 _ROOM_MENTION_RE = re.compile(
-    r"(?<![\w/])@room(?![\w:./=+%-]|[?#&]\S)",
+    r"(?<![\w/])@room(?!(?:[\w:./=+]|-|"
+    r"%(?!(?:20|09|0A|0D)(?![\w=/+.%:-]))|[?#&][\w=/+.%:-]))",
     re.IGNORECASE,
 )
 
@@ -119,32 +120,44 @@ def _emphasis_alternatives(body: str, boundary: str) -> str:
     return "(?:" + "|".join(alternatives) + ")"
 
 
+def _recipient_body_pattern(value: str) -> str:
+    """Match each character literally or as its percent-encoded UTF-8 bytes."""
+    alternatives = []
+    for char in value:
+        choices = []
+        for variant in dict.fromkeys((char, char.lower(), char.upper())):
+            choices.append(re.escape(variant))
+            choices.append("".join(f"%{byte:02X}" for byte in variant.encode("utf-8")))
+        alternatives.append("(?:" + "|".join(choices) + ")")
+    return "".join(alternatives)
+
+
 def _full_mxid_pattern(protected_id: str) -> re.Pattern:
     """Match one complete MXID, not a prefix of a different user's identity."""
-    # Include the usual raw and percent-encoded spellings as complete
-    # alternatives. A percent sign after a match is a continuation, never a
-    # boundary: otherwise an encoded suffix can make another user look like
-    # the protected recipient.
-    boundary = r"(?![\w=+-]|[.:/-][\w=+:-]|:\d|%)"
-    encoded_forms = dict.fromkeys((
-        protected_id,
-        quote(protected_id, safe=""),
-        quote(protected_id, safe="@"),
-    ))
-    recipient = "(?:" + "|".join(re.escape(form) for form in encoded_forms) + ")"
+    # Percent-encoded whitespace ends a recipient; other encoded bytes remain
+    # continuations so another user's identity cannot be truncated. URL
+    # separators only continue a token when identity text follows them.
+    boundary = (
+        r"(?!(?:[\w=+-]|[.:/-][\w=+:-]|:\d|"
+        r"%(?!(?:20|09|0A|0D)(?![\w=/+.%:-]))|[?#&][\w=/+.%:-]))"
+    )
+    recipient = _recipient_body_pattern(protected_id)
     ordinary = rf"(?<![A-Za-z0-9/@]){recipient}{boundary}"
     emphasized = _emphasis_alternatives(recipient, boundary)
     return re.compile(rf"(?:{ordinary}|{emphasized})", re.IGNORECASE)
 
 
 def _bare_handle_pattern(protected_id: str, *, with_at: bool = True) -> re.Pattern:
-    local = re.escape(_localpart(protected_id))
-    prefix = "@" if with_at else ""
+    prefix = _recipient_body_pattern("@" if with_at else "")
+    local = _recipient_body_pattern(_localpart(protected_id))
     # A dot or colon is punctuation only when it is not followed by identity
     # text. Any other localpart character makes this a longer handle, never
     # the protected bare handle. Percent-encoded identity text is also a
     # continuation, not a reason to match the raw ``@evan`` prefix.
-    boundary = r"(?![\w=/+%-]|[.:][\w=/+.:-])"
+    boundary = (
+        r"(?!(?:[\w=/+-]|[.:][\w=/+.:-]|"
+        r"%(?!(?:20|09|0A|0D)(?![\w=/+.%:-]))|[?#&][\w=/+.%:-]))"
+    )
     ordinary = rf"(?<![\w/@]){prefix}{local}{boundary}"
     if not with_at:
         return re.compile(ordinary, re.IGNORECASE)
