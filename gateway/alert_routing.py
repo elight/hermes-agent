@@ -101,6 +101,10 @@ def _mentions_have_protected(mentions: Mapping, protected: list[str]) -> bool:
 
 
 _MATRIX_TO_TARGET_RE = re.compile(r"matrix\.to/#/([^\s\)<\"']+)", re.IGNORECASE)
+_ROOM_MENTION_RE = re.compile(
+    r"(?<![\w/])@room(?![\w:./=+%-]|[?#&]\S)",
+    re.IGNORECASE,
+)
 
 
 def _emphasis_alternatives(body: str, boundary: str) -> str:
@@ -196,9 +200,7 @@ def _text_has_protected(text: str, protected: list[str]) -> bool:
 def _has_room_mention(body: str, formatted: str, mentions: Mapping) -> bool:
     if mentions.get("room") is True:
         return True
-    pattern = r"(?<![\w/])@room(?![\w:.-])"
-    return bool(re.search(pattern, body, flags=re.IGNORECASE)
-                or re.search(pattern, formatted, flags=re.IGNORECASE))
+    return bool(_ROOM_MENTION_RE.search(body) or _ROOM_MENTION_RE.search(formatted))
 
 
 def _is_two_person_with_protected(room, protected: list[str]) -> bool:
@@ -302,7 +304,7 @@ def _neutralize(text: str, protected: list[str]) -> str:
         result = _bare_handle_pattern(protected_id).sub("Evan", result)
         encoded = quote(protected_id, safe="")
         result = re.sub(re.escape(encoded), "Evan", result, flags=re.IGNORECASE)
-    return re.sub(r"(?<![\w/])@room(?![\w:.-])", "room", result, flags=re.IGNORECASE)
+    return _ROOM_MENTION_RE.sub("room", result)
 
 
 def build_redirect_content(policy: Mapping, seat: str, origin, room, content, *, force_redact: bool = False) -> dict:

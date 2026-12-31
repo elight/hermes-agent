@@ -217,3 +217,25 @@ async def test_member_lookup_is_cached_within_ttl():
         await a._resolve_bare_mentions("!room:example.org", content, "@evan ping")
         assert content["m.mentions"]["user_ids"] == ["@evan:example.org"]
     assert a._client.calls == 1
+
+
+def test_standalone_mentions_use_exact_room_and_full_mxid_boundaries():
+    from plugins.platforms.matrix.adapter import _standalone_mentions
+
+    evan = "@evan:example.org"
+    for text in (
+        "hello @room=foo",
+        "hello @room+foo",
+        "hello @room/foo",
+        "hello @room?foo",
+        "hello @room#foo",
+        "hello @room%foo",
+        "hello @room&foo",
+        f"{evan}%3Dfoo",
+    ):
+        mentions = _standalone_mentions(text)
+        assert not mentions.get("room", False), text
+        assert evan not in mentions.get("user_ids", []), text
+
+    assert _standalone_mentions("hello @room?")["room"] is True
+    assert _standalone_mentions(evan)["user_ids"] == [evan]

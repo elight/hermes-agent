@@ -259,6 +259,36 @@ def test_equals_in_other_localpart_is_not_evan_or_neutralized():
     assert "hello @evan=foo" in redirected["body"]
 
 
+@pytest.mark.parametrize("text", [
+    "hello @room=foo",
+    "hello @room+foo",
+    "hello @room/foo",
+    "hello @room?foo",
+    "hello @room#foo",
+    "hello @room%foo",
+    "hello @room&foo",
+    "hello @room_foo",
+    "hello @room.foo",
+    "hello @room:foo",
+    "hello @room-foo",
+])
+def test_longer_room_handles_are_not_room_mentions_or_neutralized(text):
+    from gateway.alert_routing import build_redirect_content, route_rule
+
+    content = {"body": text, "formatted_body": text, "m.mentions": {}}
+    assert route_rule(_policy(), "ops", _origin(), _room(), content) == "no_notification"
+    redirected = build_redirect_content(_policy(), "ops", _origin(), _room(), content)
+    assert text in redirected["body"]
+
+
+@pytest.mark.parametrize("text", ["@room stand up", "hello @room?", "hello @room!"])
+def test_real_room_mentions_remain_protected(text):
+    from gateway.alert_routing import route_rule
+
+    content = {"body": text, "formatted_body": text, "m.mentions": {}}
+    assert route_rule(_policy(), "ops", _origin(), _room(), content) == "room_mention"
+
+
 @pytest.mark.parametrize(
     "text",
     [

@@ -491,6 +491,10 @@ _BARE_OUTBOUND_MENTION_RE = re.compile(
     r"(?<![\w/:#])@([0-9A-Za-z._=/+-]*[0-9A-Za-z_=/+-]+)"
     r"(?![\w=/+%-]|[.:][\w=/+.:-])"
 )
+_ROOM_MENTION_RE = re.compile(
+    r"(?<![\w/])@room(?![\w:./=+%-]|[?#&]\S)",
+    re.IGNORECASE,
+)
 _BARE_MENTION_MEMBERS_TTL_SECONDS = 300.0
 
 # Non-conversational status family: gateway lifecycle bumps ("💾 Self-improvement review: …",
@@ -3567,7 +3571,7 @@ class MatrixAdapter(BasePlatformAdapter):
     def _has_outbound_room_mention(self, text: str) -> bool:
         """Return True when outbound text contains @room outside protected spans."""
         protected, _ = self._protect_outbound_mention_regions(text)
-        return bool(re.search(r"(?<![\w/])@room(?![\w:.-])", protected))
+        return bool(_ROOM_MENTION_RE.search(protected))
 
     def _bare_mention_handles(self, text: str) -> list[str]:
         """Bare ``@handle`` localparts in *text*, outside code spans and existing links.
@@ -4039,7 +4043,7 @@ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_f
 def _standalone_mentions(message: str) -> dict[str, Any]:
     mention_ids = list(dict.fromkeys(match.group(1) for match in _OUTBOUND_MENTION_RE.finditer(message)))
     mentions: dict[str, Any] = {"user_ids": mention_ids} if mention_ids else {}
-    if re.search(r"(?<![\w/])@room(?![\w:.-])", message):
+    if _ROOM_MENTION_RE.search(message):
         mentions["room"] = True
     return mentions
 

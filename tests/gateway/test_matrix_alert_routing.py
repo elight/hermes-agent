@@ -185,6 +185,51 @@ async def test_adapter_preserves_encoded_full_mxid_suffix_without_evan_pill(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("text", [
+    "hello @room=foo",
+    "hello @room+foo",
+    "hello @room/foo",
+    "hello @room?foo",
+    "hello @room#foo",
+    "hello @room%foo",
+    "hello @room&foo",
+    "hello @room_foo",
+    "hello @room.foo",
+    "hello @room:foo",
+    "hello @room-foo",
+])
+async def test_adapter_longer_room_handles_stay_in_original_room(
+    tmp_path, monkeypatch, text,
+):
+    members = [OPS, "@alice:example.org"]
+    adapter, _ = _adapter(tmp_path, monkeypatch, mode="on", members=members)
+    adapter._client = _FakeClientWithMembers(members)
+    adapter._allow_room_mentions = True
+
+    result = await adapter.send(ROOM, text)
+
+    assert result.success
+    assert [call[0] for call in adapter._client.calls] == [ROOM]
+    content = adapter._client.calls[0][2]
+    assert content["body"] == text
+    assert not content["m.mentions"].get("room", False)
+
+
+@pytest.mark.asyncio
+async def test_adapter_real_room_mention_is_still_flagged(tmp_path, monkeypatch):
+    members = [OPS, "@alice:example.org"]
+    adapter, _ = _adapter(tmp_path, monkeypatch, mode="off", members=members)
+    adapter._client = _FakeClientWithMembers(members)
+    adapter._allow_room_mentions = True
+
+    result = await adapter.send(ROOM, "hello @room?")
+
+    assert result.success
+    assert adapter._client.calls[0][0] == ROOM
+    assert adapter._client.calls[0][2]["m.mentions"]["room"] is True
+
+
+@pytest.mark.asyncio
 async def test_adapter_preserves_unicode_full_mxid_suffix_without_evan_pill(
     tmp_path, monkeypatch,
 ):
