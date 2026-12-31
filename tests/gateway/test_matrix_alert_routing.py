@@ -247,6 +247,22 @@ async def test_adapter_real_evan_encoded_space_still_mentions(tmp_path, monkeypa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("text", [f"{EVAN}&view=full", f"{EVAN}&foo"])
+async def test_adapter_real_evan_query_parameter_still_mentions(tmp_path, monkeypatch, text):
+    adapter, _ = _adapter(
+        tmp_path, monkeypatch, mode="off", members=[OPS, EVAN],
+    )
+    adapter._client = _FakeClientWithMembers([OPS, EVAN])
+
+    result = await adapter.send(ROOM, text)
+
+    assert result.success
+    content = adapter._client.calls[0][2]
+    assert EVAN in content["m.mentions"].get("user_ids", [])
+    assert f"matrix.to/#/{EVAN}" in content["body"] or f"matrix.to/#/{EVAN}" in content.get("formatted_body", "")
+
+
+@pytest.mark.asyncio
 async def test_adapter_preserves_unicode_full_mxid_suffix_without_evan_pill(
     tmp_path, monkeypatch,
 ):

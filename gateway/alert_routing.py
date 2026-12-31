@@ -135,11 +135,10 @@ def _recipient_body_pattern(value: str) -> str:
 def _full_mxid_pattern(protected_id: str) -> re.Pattern:
     """Match one complete MXID, not a prefix of a different user's identity."""
     # Percent-encoded whitespace ends a recipient; other encoded bytes remain
-    # continuations so another user's identity cannot be truncated. URL
-    # separators only continue a token when identity text follows them.
+    # continuations so another user's identity cannot be truncated.
     boundary = (
         r"(?!(?:[\w=+-]|[.:/-][\w=+:-]|:\d|"
-        r"%(?!(?:20|09|0A|0D)(?![\w=/+.%:-]))|[?#&][\w=/+.%:-]))"
+        r"%(?!(?:20|09|0A|0D)(?![\w=/+.%:-]))))"
     )
     recipient = _recipient_body_pattern(protected_id)
     ordinary = rf"(?<![A-Za-z0-9/@]){recipient}{boundary}"
@@ -156,7 +155,7 @@ def _bare_handle_pattern(protected_id: str, *, with_at: bool = True) -> re.Patte
     # continuation, not a reason to match the raw ``@evan`` prefix.
     boundary = (
         r"(?!(?:[\w=/+-]|[.:][\w=/+.:-]|"
-        r"%(?!(?:20|09|0A|0D)(?![\w=/+.%:-]))|[?#&][\w=/+.%:-]))"
+        r"%(?!(?:20|09|0A|0D)(?![\w=/+.%:-]))))"
     )
     ordinary = rf"(?<![\w/@]){prefix}{local}{boundary}"
     if not with_at:

@@ -308,6 +308,8 @@ def test_real_room_mentions_remain_protected(text):
         "<https://matrix.to/#/%40evan%3Allmbox.tail291e4.ts.net>",
         "https://example.org/?q=@evan%3Allmbox.tail291e4.ts.net",
         "https://example.org/?q=%40evan:llmbox.tail291e4.ts.net",
+        "https://example.org/?q=@evan:llmbox.tail291e4.ts.net&view=full",
+        "https://example.org/?q=@evan:llmbox.tail291e4.ts.net&foo",
         "%40evan:llmbox.tail291e4.ts.net",
         "@evan%3Allmbox.tail291e4.ts.net",
         f"{EVAN}%20",

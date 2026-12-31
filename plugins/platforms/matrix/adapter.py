@@ -480,7 +480,7 @@ _STARTUP_GRACE_SECONDS = 5  # ignore messages older than this many seconds befor
 _OUTBOUND_MENTION_RE = re.compile(
     r"(?<![\w/])(@[0-9A-Za-z._=/-]+:[0-9A-Za-z.-]+(?::\d+)?)"
     r"(?!(?:[\w=+-]|[.:/-][\w=+:-]|:\d|"
-    r"%(?!(?:20|09|0A|0D)(?![\w=/+.%:-]))|[?#&][\w=/+.%:-]))"
+    r"%(?!(?:20|09|0A|0D)(?![\w=/+.%:-]))))"
 )
 
 # Bare handles (``@evan``) carry no domain, so they can only be resolved against the target
@@ -491,7 +491,7 @@ _OUTBOUND_MENTION_RE = re.compile(
 _BARE_OUTBOUND_MENTION_RE = re.compile(
     r"(?<![\w/:#])@([0-9A-Za-z._=/+-]*[0-9A-Za-z_=/+-]+)"
     r"(?!(?:[\w=/+-]|[.:][\w=/+.:-]|"
-    r"%(?!(?:20|09|0A|0D)(?![\w=/+.%:-]))|[?#&][\w=/+.%:-]))"
+    r"%(?!(?:20|09|0A|0D)(?![\w=/+.%:-]))))"
 )
 _ROOM_MENTION_RE = re.compile(
     r"(?<![\w/])@room(?!(?:[\w:./=+]|-|"

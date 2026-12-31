@@ -239,4 +239,6 @@ def test_standalone_mentions_use_exact_room_and_full_mxid_boundaries():
 
     assert _standalone_mentions("hello @room?")["room"] is True
     assert _standalone_mentions("Deploy failed, @room?!")["room"] is True
+    assert _standalone_mentions(f"{evan}&view=full")["user_ids"] == [evan]
+    assert _standalone_mentions(f"{evan}&foo")["user_ids"] == [evan]
     assert _standalone_mentions(evan)["user_ids"] == [evan]
