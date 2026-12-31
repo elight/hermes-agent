@@ -67,6 +67,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
+from hermes_cli._startup_fast import project_root_str
 from hermes_cli.kanban_db.microhelpers import _json_dict, _row_get
 
 logger = logging.getLogger(__name__)
@@ -196,7 +197,7 @@ _STABLE_TAG_PREFIX = "elight-stable-"
 def _ship_repo() -> Path:
     """The checkout this code runs from — the deploy line, whose history
     decides ancestry (clause 2) and the changelog coverage floor."""
-    return Path(__file__).resolve().parents[2]
+    return Path(project_root_str())
 
 
 def _git(repo: Path, *args: str) -> Optional[str]:
