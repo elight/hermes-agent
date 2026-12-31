@@ -141,6 +141,7 @@ class GatewayTurnPersistenceMixin:
             )
             _intentional_silence = False
             response = _unexpected_silence_reply()
+            agent_result["runtime_reply"] = True
         elif _intentional_silence and not is_machinery_display_kind(_silence_kind):
             logger.debug(
                 "silence marker suppressed on an unaddressed or opted-in turn: platform=%s chat=%s",
@@ -150,7 +151,10 @@ class GatewayTurnPersistenceMixin:
         # "(empty)" = the model produced no visible content after exhausting all retries. One
         # text with the CLI explainer and the desktop (agent/turn_explainers.py) so the user
         # reads the same words on every surface.
-        if not automatic_notices_allowed(source) and (response == "(empty)" or agent_result.get("failed")):
+        # Copy bound for the notice room is safe to write: no peer hears that room.
+        from gateway.system_notices import diverting_adapter
+        _failure_copy_allowed = automatic_notices_allowed(source) or diverting_adapter(self, source) is not None
+        if not _failure_copy_allowed and (response == "(empty)" or agent_result.get("failed")):
             # A failed or empty turn's text is runtime failure copy, never the model's answer: a bot
             # peer would take it as a message to answer (#137027).
             response = ""
@@ -159,6 +163,7 @@ class GatewayTurnPersistenceMixin:
 
             _model = str(agent_result.get("model") or "").strip() or t("gateway.errors.empty_response_model_label")
             response = t("gateway.shared.warn_passthrough", error=EMPTY_RESPONSE_EXPLANATION.format(model=_model))
+            agent_result["runtime_reply"] = True
         agent_messages = agent_result.get("messages", [])
         logger.info(
             "response ready: platform=%s chat=%s session=%s time=%.1fs api_calls=%d response=%d chars",
@@ -181,8 +186,11 @@ class GatewayTurnPersistenceMixin:
             response = strip_trailing_silence_marker(response)
             # A bot peer gets the model's own words only: the runtime's retry hints and "not
             # processed" lines are new inbound messages for its turn loop (#137027).
-            if automatic_notices_allowed(source):
+            if _failure_copy_allowed:
+                _model_text = response
                 response = _normalize_empty_agent_response(agent_result, response, history_len=len(history))
+                if response and not _model_text:
+                    agent_result["runtime_reply"] = True
             response = _sanitize_gateway_final_response(source.platform, response)
 
         # The agent thread already updated the contextvar; propagate to SessionEntry + _save() only
@@ -895,7 +903,8 @@ class GatewayTurnPersistenceMixin:
         elif status_code == 400:
             status_hint = t("gateway.errors.hint_rejected")
         from gateway.session_results import record_unexecuted_failure
-        if not automatic_notices_allowed(source):
+        from gateway.system_notices import diverting_adapter
+        if not automatic_notices_allowed(source) and diverting_adapter(self, source) is None:
             # The failure is recorded for the operator; the bot peer gets no apology to answer (#137027).
             record_unexecuted_failure(t("gateway.errors.generic_failed"))
             return None

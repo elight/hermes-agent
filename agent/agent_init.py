@@ -1701,6 +1701,9 @@ def _select_context_engine(_agent_cfg):
             # falls back to the built-in compressor with an ACCURATE message, not "not found".
             try:
                 _selected_engine = _candidate.clone_for_agent()
+                if _selected_engine is not _candidate:  # never the shared instance other agents clone from
+                    with suppress(Exception):
+                        _selected_engine._hermes_agent_clone = True
             except Exception as _copy_err:
                 _copy_failed = True
                 _ra().logger.warning(
