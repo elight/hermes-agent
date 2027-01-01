@@ -497,12 +497,13 @@ def _redirect_text_chunks(content: str, max_length: int, deputy: str, len_fn, tr
 
 def _event_bounded_chunks(
     chunks: list[str], event_size_fn, event_cap: int, *, prefix: str = "",
+    truncate=None, text_max_length: int | None = None, text_len_fn=None,
 ) -> list[str]:
     """Split only chunks whose serialized event payload exceeds *event_cap*.
 
     The normal text split remains unchanged. When JSON escaping makes a candidate too
-    large, split its body using the same payload measurement and restore any mandatory
-    deputy prefix on every piece.
+    large, use Markdown-aware splitting when possible, then a binary payload-size
+    fallback; restore any mandatory deputy prefix on every piece.
     """
     bounded: list[str] = []
     for chunk in chunks:
@@ -516,6 +517,23 @@ def _event_bounded_chunks(
                 raise ValueError("Matrix event metadata exceeds the content byte cap")
             bounded.append(chunk_prefix)
             continue
+        if truncate is not None:
+            markdown_pieces = list(truncate(
+                body,
+                event_cap,
+                len_fn=lambda piece: event_size_fn(f"{chunk_prefix}{piece}"),
+            )) or [""]
+            candidates = [f"{chunk_prefix}{piece}" for piece in markdown_pieces]
+            if all(
+                event_size_fn(candidate) <= event_cap
+                and (
+                    text_max_length is None
+                    or (text_len_fn is not None and text_len_fn(candidate) <= text_max_length)
+                )
+                for candidate in candidates
+            ):
+                bounded.extend(candidates)
+                continue
         remaining = body
         pieces: list[str] = []
         while remaining:
@@ -550,7 +568,10 @@ def _redirect_chunks(
     if event_size_fn is None:
         return chunks
     prefix = f"{deputy}\n" if deputy else ""
-    return _event_bounded_chunks(chunks, event_size_fn, event_cap, prefix=prefix)
+    return _event_bounded_chunks(
+        chunks, event_size_fn, event_cap, prefix=prefix,
+        truncate=truncate, text_max_length=max_length, text_len_fn=len_fn,
+    )
 
 
 def _resolve_max_message_length(config) -> int:
@@ -1663,6 +1684,9 @@ class MatrixAdapter(BasePlatformAdapter):
                 self.truncate_message(formatted_content, chunk_limit, len_fn=self.message_len_fn),
                 event_size,
                 _MAX_CONTENT_BYTES,
+                truncate=self.truncate_message,
+                text_max_length=chunk_limit,
+                text_len_fn=self.message_len_fn,
             )
         )
         for index, chunk in enumerate(chunks):
@@ -4195,6 +4219,8 @@ def _standalone_payloads(message: str) -> list[dict[str, Any]]:
     )
     chunks = _event_bounded_chunks(
         chunks, lambda chunk: _content_bytes(payload_for(chunk)), _MAX_CONTENT_BYTES,
+        truncate=BasePlatformAdapter.truncate_message,
+        text_max_length=MATRIX_MAX_MESSAGE_LENGTH_CEILING, text_len_fn=_utf8_len,
     )
     return [payload_for(chunk) for chunk in chunks]
 

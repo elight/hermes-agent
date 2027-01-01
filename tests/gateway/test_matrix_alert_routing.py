@@ -527,6 +527,20 @@ async def test_send_relation_metadata_is_included_in_event_budget(tmp_path, monk
 
 
 @pytest.mark.asyncio
+async def test_event_bounded_redirect_preserves_fenced_markdown(tmp_path, monkeypatch):
+    from plugins.platforms.matrix.adapter import _MAX_CONTENT_BYTES, _content_bytes
+
+    adapter, _ = _adapter(tmp_path, monkeypatch)
+    result = await adapter.send(ROOM, "```text\n" + "x" * 12000 + "\n```\n" + EVAN)
+
+    assert result.success
+    assert len(adapter._client.calls) > 1
+    for _room, _event_type, content in adapter._client.calls:
+        assert content["body"].count("```") % 2 == 0
+        assert _content_bytes(content) <= _MAX_CONTENT_BYTES
+
+
+@pytest.mark.asyncio
 async def test_split_redirect_edit_chunks_fit_event_cap_without_truncation(tmp_path, monkeypatch):
     from plugins.platforms.matrix.adapter import _MAX_CONTENT_BYTES, _content_bytes
 
