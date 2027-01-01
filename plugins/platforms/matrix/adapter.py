@@ -47,6 +47,7 @@ import array
 import inspect
 import json
 from contextlib import suppress
+from copy import deepcopy
 import logging
 import mimetypes
 import os
@@ -486,9 +487,12 @@ def _with_redirect_provenance(result: Any, chat_id: Any, *, state: Any = None) -
         raw = dict(result)
         redirect_state = dict(state or raw.get("alert_redirect_state") or {})
         delivered = raw.get("delivered_message_ids") or raw.get("message_ids") or []
+        next_index = raw.get("next_chunk_index")
+        if next_index is None:
+            next_index = redirect_state.get("next_chunk_index", redirect_state.get("next_index"))
         redirect_state.update({
             "delivery": raw.get("delivery") or ("delivered" if raw.get("success") else "none"),
-            "next_chunk_index": raw.get("next_chunk_index", redirect_state.get("next_chunk_index")),
+            "next_chunk_index": next_index,
             "delivered_message_ids": [str(value) for value in delivered if value is not None],
         })
         raw.update({
@@ -508,7 +512,9 @@ def _with_redirect_provenance(result: Any, chat_id: Any, *, state: Any = None) -
         delivered = raw.get("delivered_message_ids") or raw.get("message_ids") or []
     next_index = getattr(result, "next_chunk_index", None)
     if next_index is None:
-        next_index = raw.get("next_chunk_index", redirect_state.get("next_chunk_index"))
+        next_index = raw.get("next_chunk_index")
+    if next_index is None:
+        next_index = redirect_state.get("next_chunk_index", redirect_state.get("next_index"))
     delivery = (
         getattr(result, "delivery", None) or raw.get("delivery")
         or ("delivered" if getattr(result, "success", False) else "none")
@@ -4194,8 +4200,17 @@ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_f
                     if routing_metadata and routing_metadata.get("alert_redirect"):
                         result = _with_redirect_provenance(result, chat_id, state=redirect_state)
                     return result
+            relation_id = thread_id or (routing_metadata or {}).get("thread_id")
+            relation_metadata = {}
+            if relation_id:
+                relation_metadata["m.relates_to"] = {
+                    "rel_type": "m.thread", "event_id": str(relation_id),
+                    "is_falling_back": True,
+                    "m.in_reply_to": {"event_id": str(relation_id)},
+                }
             whole_payload = {
                 "msgtype": "m.text", "body": message, "m.mentions": _standalone_mentions(message),
+                **relation_metadata,
             }
             # One prefix per logical redirect send. Retries reuse every chunk's id, while
             # separate chunks never share a transaction id.
@@ -4207,10 +4222,11 @@ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_f
                 redirect_state.update({"redirected": True, "target": target})
                 event_id = ""
                 delivered_ids = []
-                for index, chunk in enumerate(_standalone_payloads(redirected["body"])):
+                for index, chunk in enumerate(_standalone_payloads(
+                    redirected["body"], mentions=redirected["m.mentions"], extra=relation_metadata,
+                )):
                     if index < redirect_state["next_index"]:
                         continue
-                    chunk["m.mentions"] = redirected["m.mentions"]
                     try:
                         event_id = await _post_standalone(
                             pconfig, target, chunk, txn_id=f"{redirect_txn_prefix}_{index}",
@@ -4272,7 +4288,7 @@ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_f
                 return result
             delivered_ids = []
             result = None
-            for payload in _standalone_payloads(message):
+            for payload in _standalone_payloads(message, extra=relation_metadata):
                 routed = await route_standalone_payload(
                     pconfig, chat_id, payload, metadata={"alert_route_checked": True},
                 )
@@ -4311,16 +4327,25 @@ def _standalone_mentions(message: str) -> dict[str, Any]:
     return mentions
 
 
-def _standalone_payloads(message: str) -> list[dict[str, Any]]:
-    """Build bounded m.room.message contents for each standalone chunk."""
+def _standalone_payloads(
+    message: str, *, mentions: dict[str, Any] | None = None, extra: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Build bounded m.room.message contents for each standalone chunk.
+
+    ``mentions`` and ``extra`` are applied before the serialized-size check so a deputy mention or
+    relation added by a redirect cannot grow the final event past the homeserver cap.
+    """
     _md = None
     with suppress(ImportError):
         import markdown as _md
 
     def payload_for(chunk: str) -> dict[str, Any]:
         payload = {
-            "msgtype": "m.text", "body": chunk, "m.mentions": _standalone_mentions(chunk),
+            "msgtype": "m.text", "body": chunk,
+            "m.mentions": deepcopy(mentions) if mentions is not None else _standalone_mentions(chunk),
         }
+        if extra:
+            payload.update(deepcopy(extra))
         if _md is not None:
             tokenized, tex_store = _latex_to_tokens(chunk)
             html = _md.markdown(tokenized, extensions=["fenced_code", "tables"])

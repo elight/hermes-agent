@@ -268,6 +268,8 @@ async def _send_redirect(adapter, policy: dict, seat: str, origin: dict, room: d
     if result is not None:
         from plugins.platforms.matrix.adapter import _with_redirect_provenance
         result = _with_redirect_provenance(result, policy["room"])
+    if result is None:
+        return SendResult(success=False, error="alert redirect failed: no result")
     _remember_redirect(adapter, room, policy, seat, origin, result)
     return result
 
@@ -381,6 +383,14 @@ async def _post_standalone(
     pconfig, room_id: str, content: dict, *, txn_id: str | None = None,
 ) -> str:
     """Small HTTP sender used only for a redirected standalone payload."""
+    # Lazy import avoids the adapter <-> alert-routing module cycle at import time.
+    from plugins.platforms.matrix.adapter import _MAX_CONTENT_BYTES, _content_bytes
+
+    event_bytes = _content_bytes(content)
+    if event_bytes > _MAX_CONTENT_BYTES:
+        raise ValueError(
+            f"Matrix standalone event content is {event_bytes} bytes; content byte cap is {_MAX_CONTENT_BYTES}"
+        )
     import aiohttp
     from agent.secret_scope import get_secret
     from gateway.platforms.base import gateway_trust_env

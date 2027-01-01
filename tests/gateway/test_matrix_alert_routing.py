@@ -1253,3 +1253,70 @@ async def test_standalone_redirect_result_carries_actual_destination(tmp_path, m
     assert result["alert_redirect"] is True
     assert result["alert_destination"] == {"platform": "matrix", "chat_id": ALERTS}
     assert result["alert_redirect_state"]["delivery"] == "delivered"
+    assert result["alert_redirect_state"]["next_chunk_index"] == 1
+
+
+@pytest.mark.asyncio
+async def test_standalone_redirect_sizes_after_deputy_mention_replacement(tmp_path, monkeypatch):
+    from gateway import alert_routing
+    from plugins.platforms.matrix import adapter as matrix_adapter
+    from plugins.platforms.matrix.adapter import _MAX_CONTENT_BYTES, _content_bytes
+
+    _adapter_path = _adapter(tmp_path, monkeypatch)
+    policy_path = _adapter_path[1]
+    policy = json.loads(policy_path.read_text(encoding="utf-8"))
+    deputy = "@pm:" + "p" * 200 + ":example.org"
+    policy["deputy"] = deputy
+    policy_path.write_text(json.dumps(policy), encoding="utf-8")
+    alert_routing._POLICY_CACHE.clear()
+    urls = []
+    payloads = []
+    _install_fake_aiohttp(monkeypatch, urls, payloads=payloads)
+    pconfig = PlatformConfig(
+        enabled=True, token="token",
+        extra={"homeserver": "https://matrix.example.org"},
+    )
+
+    result = await matrix_adapter._standalone_send(
+        pconfig, ROOM, "\x01" * 8000 + " " + EVAN,
+    )
+
+    assert result["success"] is True
+    assert payloads
+    assert all(_content_bytes(payload) <= _MAX_CONTENT_BYTES for payload in payloads)
+    assert all(payload["m.mentions"] == {"user_ids": [deputy]} for payload in payloads)
+    assert all(EVAN not in json.dumps(payload, ensure_ascii=False) for payload in payloads)
+
+
+@pytest.mark.asyncio
+async def test_standalone_redirect_relation_metadata_is_included_in_cap(tmp_path, monkeypatch):
+    from gateway import alert_routing
+    from plugins.platforms.matrix import adapter as matrix_adapter
+    from plugins.platforms.matrix.adapter import _MAX_CONTENT_BYTES, _content_bytes
+
+    _adapter_result = _adapter(tmp_path, monkeypatch)
+    policy_path = _adapter_result[1]
+    policy = json.loads(policy_path.read_text(encoding="utf-8"))
+    deputy = "@pm:" + "p" * 200 + ":example.org"
+    policy["deputy"] = deputy
+    policy_path.write_text(json.dumps(policy), encoding="utf-8")
+    alert_routing._POLICY_CACHE.clear()
+    urls = []
+    payloads = []
+    _install_fake_aiohttp(monkeypatch, urls, payloads=payloads)
+    pconfig = PlatformConfig(
+        enabled=True, token="token",
+        extra={"homeserver": "https://matrix.example.org"},
+    )
+
+    result = await matrix_adapter._standalone_send(
+        pconfig, ROOM, "\x01" * 8000 + " " + EVAN, thread_id="$thread-root",
+    )
+
+    assert result["success"] is True
+    assert payloads
+    assert all(_content_bytes(payload) <= _MAX_CONTENT_BYTES for payload in payloads)
+    assert all(
+        payload["m.relates_to"]["event_id"] == "$thread-root"
+        for payload in payloads
+    )
