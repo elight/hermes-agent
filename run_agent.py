@@ -1011,10 +1011,16 @@ class AIAgent(
             _quietly(forget_message_token_memo, (session_messages, getattr(self, "_cached_system_prompt", None),
                                                  getattr(self, "_cached_system_prompt_static", None)))
         _quietly(self._trim_process_memory)
+        context_engine = getattr(self, "context_compressor", None)
+        context_engine_shutdown = getattr(context_engine, "shutdown", None)
         from agent.conversation_compression import close_context_engine_session_db
         from agent.conversation_compression.session_engine import shut_down_owned_context_engine
         _quietly(shut_down_owned_context_engine, self)
-        _quietly(close_context_engine_session_db, self)
+        if (
+            not callable(context_engine_shutdown)
+            or getattr(context_engine, "_hermes_agent_clone", False) is not True
+        ):
+            _quietly(close_context_engine_session_db, self)
         _quietly(self._finalize_owned_session_row)
 
     # -- close()/release_clients() phases -------------------------------------------------------------

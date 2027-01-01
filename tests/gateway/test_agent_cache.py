@@ -375,6 +375,22 @@ class TestAgentCacheActiveSafety:
         m._last_activity_ts = _t.time() - idle_seconds
         return m
 
+    def test_plain_eviction_retires_a_running_agent_after_its_turn(self):
+        runner = self._runner()
+        agent = self._fake_agent()
+        state = MagicMock()
+        state.turn.retired_agents = []
+        runner._peek_session_state = lambda _key: state
+        runner._spawn_release_thread = MagicMock()
+        runner._agent_cache["s"] = (agent, "sig")
+        runner._running_agents["s"] = agent
+
+        runner._evict_cached_agent("s")
+
+        assert "s" not in runner._agent_cache
+        assert state.turn.retired_agents == [agent]
+        runner._spawn_release_thread.assert_not_called()
+
     def test_cap_skips_active_lru_entry(self, monkeypatch):
         """Active LRU entry is skipped; cache stays over cap rather than
         compensating by evicting a newer entry.
