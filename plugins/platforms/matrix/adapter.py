@@ -377,16 +377,27 @@ _REDIRECT_METADATA_RESERVE = 256
 
 
 def _redirect_chunk_size(adapter, text: str, deputy: str, edit_body_limit: int, len_fn) -> int:
-    """Size a redirect chunk for both its send and plain-edit representations.
+    """Size a redirect chunk for send, rich-edit, and plain-edit representations.
 
-    The reserve covers relation/event IDs added after the initial send. The edit
-    representation deliberately uses a short fallback and plain new content; the
-    sender can fall back to that representation without truncating the text.
+    The reserve covers relation/event IDs added after the initial send. The rich
+    edit keeps HTML and the full fallback; the plain edit is a last-resort
+    representation that preserves text without truncating it.
     """
     chunk_content = adapter._build_text_message_content(text)
     chunk_content["m.mentions"] = {"user_ids": [deputy]} if deputy and text else {}
     send_size = _content_bytes(chunk_content) + _REDIRECT_METADATA_RESERVE
     mentions = {"user_ids": [deputy]} if deputy and text else {}
+    rich_edit = {
+        "msgtype": "m.text",
+        "body": f"* {_edit_fallback_text(text, edit_body_limit, len_fn)}",
+        "m.new_content": chunk_content,
+        "m.mentions": chunk_content["m.mentions"],
+        "m.relates_to": {"rel_type": "m.replace", "event_id": ""},
+    }
+    if "formatted_body" in chunk_content:
+        rich_edit["format"] = "org.matrix.custom.html"
+        rich_edit["formatted_body"] = f"* {chunk_content['formatted_body']}"
+    rich_size = _content_bytes(rich_edit) + _REDIRECT_METADATA_RESERVE
     plain_new_content = {"msgtype": "m.text", "body": text, "m.mentions": mentions}
     plain_edit = {
         "msgtype": "m.text",
@@ -396,7 +407,7 @@ def _redirect_chunk_size(adapter, text: str, deputy: str, edit_body_limit: int, 
         "m.relates_to": {"rel_type": "m.replace", "event_id": ""},
     }
     edit_size = _content_bytes(plain_edit) + _REDIRECT_METADATA_RESERVE
-    return max(send_size, edit_size)
+    return max(send_size, rich_size, edit_size)
 
 
 async def _send_matrix_event(client, room_id, event_type, content, txn_id=None):

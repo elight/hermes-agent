@@ -573,6 +573,28 @@ async def test_unchanged_split_redirect_edit_reuses_chunk_targets(tmp_path, monk
 
 
 @pytest.mark.asyncio
+async def test_unchanged_split_redirect_edit_preserves_markdown_formatting(tmp_path, monkeypatch):
+    line = "The **quick** brown fox jumps over the *lazy* dog, and `code` too.\n"
+    adapter, _ = _adapter(tmp_path, monkeypatch)
+    text = line * 600 + " " + EVAN
+    sent = await adapter.send(ROOM, text)
+    assert sent.success and sent.message_id is not None
+    original_call_count = len(adapter._client.calls)
+
+    edited = await adapter.edit_message(ROOM, sent.message_id, text, finalize=True)
+
+    assert edited.success
+    new_calls = adapter._client.calls[original_call_count:]
+    formatted_calls = [
+        call[2] for call in new_calls
+        if "quick" in call[2].get("m.new_content", call[2])["body"]
+    ]
+    assert formatted_calls
+    assert all("formatted_body" in call["m.new_content"] for call in formatted_calls)
+    assert all("quick" in call["body"] for call in formatted_calls)
+
+
+@pytest.mark.asyncio
 async def test_split_redirect_edit_chunks_reserve_deputy_prefix(tmp_path, monkeypatch):
     from plugins.platforms.matrix.adapter import _MAX_CONTENT_BYTES, _content_bytes
 
