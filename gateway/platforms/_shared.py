@@ -665,11 +665,16 @@ def send_result_delivery_fields(result: Any) -> dict:
         value = getattr(result, key, None)
         if value not in (None, (), []):
             fields[key] = value
+    for key in ("alert_redirect", "alert_destination", "alert_redirect_state"):
+        value = getattr(result, key, None)
+        if value is not None:
+            fields[key] = value
     raw = getattr(result, "raw_response", None)
     if isinstance(raw, dict):
         for key in (
             "partial_overflow", "delivery", "delivered_message_ids", "message_ids",
             "last_message_id", "continuation_message_ids", "next_chunk_index", "ambiguous",
+            "alert_redirect", "alert_destination", "alert_redirect_state",
         ):
             if key in raw:
                 fields[key] = raw[key]

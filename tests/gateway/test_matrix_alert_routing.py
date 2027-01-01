@@ -1142,6 +1142,7 @@ async def test_standalone_redirect_failure_preserves_landed_chunk_ids(tmp_path, 
     assert not result.get("success", False)
     assert result.get("delivery") == "partial"
     assert result.get("delivered_message_ids") == ["$event1", "$event3"]
+    assert result["alert_redirect_state"]["delivery"] == "partial"
 
 
 @pytest.mark.asyncio
@@ -1347,3 +1348,71 @@ async def test_standalone_redirect_actual_json_encoder_stays_within_cap(tmp_path
         len(json.dumps(payload).encode("utf-8")) <= _MAX_CONTENT_BYTES
         for payload in payloads
     )
+
+
+@pytest.mark.asyncio
+async def test_matrix_send_core_preserves_redirect_provenance():
+    from gateway.outbound.senders import _matrix_send_core
+    from gateway.platforms.base import SendResult
+
+    class Adapter:
+        async def send(self, chat_id, message, **kwargs):
+            return SendResult(
+                success=True, message_id="$event1",
+                raw_response={
+                    "alert_redirect": True,
+                    "alert_destination": {"platform": "matrix", "chat_id": ALERTS},
+                    "alert_redirect_state": {"delivery": "delivered"},
+                },
+            )
+
+    result = await _matrix_send_core(Adapter(), ROOM, "hello", [], {})
+
+    assert result["chat_id"] == ALERTS
+    assert result["alert_redirect"] is True
+    assert result["alert_destination"] == {"platform": "matrix", "chat_id": ALERTS}
+    assert result["alert_redirect_state"]["delivery"] == "delivered"
+
+
+@pytest.mark.asyncio
+async def test_prerouted_standalone_redirect_preserves_deputy_and_state(tmp_path, monkeypatch):
+    from plugins.platforms.matrix import adapter as matrix_adapter
+
+    _adapter(tmp_path, monkeypatch)
+    urls = []
+    payloads = []
+    _install_fake_aiohttp(monkeypatch, urls, payloads=payloads)
+    pconfig = PlatformConfig(
+        enabled=True, token="token",
+        extra={"homeserver": "https://matrix.example.org"},
+    )
+    message = PM + "\n" + "x" * 20000
+    metadata = {
+        "alert_redirect": True, "alert_deputy": PM, "alert_route_checked": True,
+        "cron": True, "job_id": "job-1",
+    }
+
+    result = await matrix_adapter._standalone_send(
+        pconfig, ALERTS, message, routing_metadata=metadata,
+    )
+
+    assert result["success"] is True
+    assert len(payloads) > 1
+    assert all(payload["m.mentions"] == {"user_ids": [PM]} for payload in payloads)
+    assert all(payload["body"].startswith(PM + "\n") for payload in payloads)
+    assert result["alert_redirect_state"]["next_chunk_index"] == len(payloads)
+    assert result["alert_redirect_state"]["delivered_message_ids"] == result["delivered_message_ids"]
+
+
+def test_redirect_provenance_uses_raw_ids_when_result_tuple_is_empty():
+    from gateway.platforms.base import SendResult
+    from plugins.platforms.matrix.adapter import _with_redirect_provenance
+
+    result = SendResult(
+        success=False,
+        raw_response={"delivery": "partial", "delivered_message_ids": ["$event1"]},
+    )
+
+    annotated = _with_redirect_provenance(result, ALERTS)
+
+    assert annotated.raw_response["alert_redirect_state"]["delivered_message_ids"] == ["$event1"]

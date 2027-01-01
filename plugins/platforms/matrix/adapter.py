@@ -491,7 +491,10 @@ def _with_redirect_provenance(result: Any, chat_id: Any, *, state: Any = None) -
     if isinstance(result, dict):
         raw = dict(result)
         redirect_state = dict(state or raw.get("alert_redirect_state") or {})
-        delivered = raw.get("delivered_message_ids") or raw.get("message_ids") or []
+        delivered = (
+            raw.get("delivered_message_ids") or raw.get("message_ids")
+            or redirect_state.get("delivered_ids") or []
+        )
         next_index = raw.get("next_chunk_index")
         if next_index is None:
             next_index = redirect_state.get("next_chunk_index", redirect_state.get("next_index"))
@@ -513,8 +516,11 @@ def _with_redirect_provenance(result: Any, chat_id: Any, *, state: Any = None) -
     raw = dict(getattr(result, "raw_response", None) or {})
     redirect_state = dict(state or raw.get("alert_redirect_state") or {})
     delivered = getattr(result, "delivered_message_ids", None)
-    if delivered is None:
-        delivered = raw.get("delivered_message_ids") or raw.get("message_ids") or []
+    if not delivered:
+        delivered = (
+            raw.get("delivered_message_ids") or raw.get("message_ids")
+            or redirect_state.get("delivered_ids") or delivered or []
+        )
     next_index = getattr(result, "next_chunk_index", None)
     if next_index is None:
         next_index = raw.get("next_chunk_index")
@@ -4164,16 +4170,20 @@ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_f
         "delivered_ids": [],
         "ambiguous": False,
     }
+    redirect_deputy = ""
+    redirect_mentions = None
     if routing_metadata and routing_metadata.get("alert_redirect"):
+        redirect_deputy = str(routing_metadata.get("alert_deputy") or "")
+        redirect_mentions = {"user_ids": [redirect_deputy]} if redirect_deputy else {}
         redirect_state.update({"redirected": True, "target": chat_id})
 
     def redirect_failure(error):
+        if redirect_outcome.has_landed or redirect_outcome.is_ambiguous:
+            error = redirect_outcome.failure(error)
         if redirect_state["redirected"]:
             error = _with_redirect_provenance(
                 error, redirect_state["target"], state=redirect_state,
             )
-        if redirect_outcome.has_landed or redirect_outcome.is_ambiguous:
-            return redirect_outcome.failure(error)
         return error
 
     extra = getattr(pconfig, "extra", {}) or {}
@@ -4205,9 +4215,14 @@ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_f
                     if resp.status not in {200, 201}:
                         return send_error(f"Matrix API error ({resp.status}): {await resp.text()}")
                     data = await resp.json()
+                    event_id = data.get("event_id")
                     result = {"success": True, "platform": "matrix", "chat_id": chat_id,
-                              "message_id": data.get("event_id")}
-                    if routing_metadata and routing_metadata.get("alert_redirect"):
+                              "message_id": event_id}
+                    if redirect_state["redirected"]:
+                        redirect_state["next_index"] += 1
+                        if event_id is not None:
+                            redirect_state["delivered_ids"].append(str(event_id))
+                            redirect_outcome.landed(event_id)
                         result = _with_redirect_provenance(result, chat_id, state=redirect_state)
                     return result
             relation_id = thread_id or (routing_metadata or {}).get("thread_id")
@@ -4219,7 +4234,10 @@ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_f
                     "m.in_reply_to": {"event_id": str(relation_id)},
                 }
             whole_payload = {
-                "msgtype": "m.text", "body": message, "m.mentions": _standalone_mentions(message),
+                "msgtype": "m.text", "body": message,
+                "m.mentions": (
+                    redirect_mentions if redirect_mentions is not None else _standalone_mentions(message)
+                ),
                 **relation_metadata,
             }
             # One prefix per logical redirect send. Retries reuse every chunk's id, while
@@ -4230,10 +4248,12 @@ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_f
                 from plugins.platforms.matrix.alert_routing import _post_standalone
 
                 redirect_state.update({"redirected": True, "target": target})
+                deputy = next(iter((redirected.get("m.mentions") or {}).get("user_ids") or []), "")
                 event_id = ""
                 delivered_ids = []
                 for index, chunk in enumerate(_standalone_payloads(
                     redirected["body"], mentions=redirected["m.mentions"], extra=relation_metadata,
+                    deputy=deputy,
                 )):
                     if index < redirect_state["next_index"]:
                         continue
@@ -4298,7 +4318,9 @@ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_f
                 return result
             delivered_ids = []
             result = None
-            for payload in _standalone_payloads(message, extra=relation_metadata):
+            for payload in _standalone_payloads(
+                message, mentions=redirect_mentions, extra=relation_metadata, deputy=redirect_deputy,
+            ):
                 routed = await route_standalone_payload(
                     pconfig, chat_id, payload, metadata={"alert_route_checked": True},
                 )
@@ -4339,12 +4361,17 @@ def _standalone_mentions(message: str) -> dict[str, Any]:
 
 def _standalone_payloads(
     message: str, *, mentions: dict[str, Any] | None = None, extra: dict[str, Any] | None = None,
+    deputy: str | None = None,
 ) -> list[dict[str, Any]]:
     """Build bounded m.room.message contents for each standalone chunk.
 
     ``mentions`` and ``extra`` are applied before the serialized-size check so a deputy mention or
-    relation added by a redirect cannot grow the final event past the homeserver cap.
+    relation added by a redirect cannot grow the final event past the homeserver cap. ``deputy``
+    also reserves the mandatory prefix while splitting an already-redirected payload.
     """
+    if mentions is None and deputy:
+        mentions = {"user_ids": [deputy]}
+    prefix = f"{deputy}\n" if deputy else ""
     _md = None
     with suppress(ImportError):
         import markdown as _md
@@ -4367,15 +4394,22 @@ def _standalone_payloads(
         return payload
 
     def build(*, formatted_required: bool) -> list[dict[str, Any]]:
-        chunks = BasePlatformAdapter.truncate_message(
-            message, MATRIX_MAX_MESSAGE_LENGTH_CEILING, _utf8_len,
-        )
+        if deputy:
+            chunks = _redirect_text_chunks(
+                message, MATRIX_MAX_MESSAGE_LENGTH_CEILING, deputy, _utf8_len,
+                BasePlatformAdapter.truncate_message,
+            )
+        else:
+            chunks = BasePlatformAdapter.truncate_message(
+                message, MATRIX_MAX_MESSAGE_LENGTH_CEILING, _utf8_len,
+            )
         chunks = _event_bounded_chunks(
             chunks,
             lambda chunk: _standalone_event_bytes(
                 payload_for(chunk, formatted_required=formatted_required)
             ),
             _MAX_CONTENT_BYTES,
+            prefix=prefix,
             truncate=BasePlatformAdapter.truncate_message,
             text_max_length=MATRIX_MAX_MESSAGE_LENGTH_CEILING, text_len_fn=_utf8_len,
         )

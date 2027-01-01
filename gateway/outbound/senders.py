@@ -256,14 +256,20 @@ async def _send_matrix_via_adapter(pconfig, chat_id, message, media_files=None, 
 async def _matrix_send_core(adapter, chat_id, message, media_files, metadata, max_message_length=None):
     """Core send logic shared by live and ephemeral Matrix adapters."""
     last_result = None
+    result_chat_id = chat_id
     if message.strip():
         last_result = await adapter.send(
             chat_id, message, metadata=metadata, max_message_length=max_message_length,
         )
+        raw_response = getattr(last_result, "raw_response", None)
+        destination = raw_response.get("alert_destination", {}) if isinstance(raw_response, dict) else {}
+        result_chat_id = destination.get("chat_id") or chat_id
         if not last_result.success:
             response = _error(f"Matrix send failed: {last_result.error}")
             from gateway.platforms._shared import send_result_delivery_fields
             response.update(send_result_delivery_fields(last_result))
+            if destination.get("chat_id"):
+                response["chat_id"] = result_chat_id
             return response
     for media_path, is_voice in media_files:
         if not os.path.exists(media_path):
@@ -276,7 +282,7 @@ async def _matrix_send_core(adapter, chat_id, message, media_files, metadata, ma
     if last_result is None:
         return {"error": _NO_DELIVERABLE}
     response = _success(
-        "matrix", chat_id, message_id=last_result.message_id,
+        "matrix", result_chat_id, message_id=last_result.message_id,
         continuation_message_ids=getattr(last_result, "continuation_message_ids", ()),
     )
     from gateway.platforms._shared import send_result_delivery_fields
