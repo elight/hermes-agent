@@ -123,3 +123,25 @@ def test_long_cjk_standalone_chunks_have_consistent_part_numbers():
     assert [int(parts[0][0]) for parts in markers] == list(range(1, len(payloads) + 1))
     assert all(int(parts[0][1]) == len(payloads) for parts in markers)
     assert all(_standalone_event_bytes(payload) <= _MAX_CONTENT_BYTES for payload in payloads)
+
+
+def test_long_plain_standalone_chunks_have_consistent_part_numbers_and_caps():
+    import re
+
+    from plugins.platforms.matrix.adapter import (
+        MATRIX_MAX_MESSAGE_LENGTH_CEILING, _MAX_CONTENT_BYTES, _standalone_event_bytes,
+        _standalone_payloads, _utf8_len,
+    )
+
+    payloads = _standalone_payloads("word " * 4000)
+
+    assert len(payloads) > 1
+    markers = [re.findall(r"\((\d+)/(\d+)\)", payload["body"]) for payload in payloads]
+    assert all(len(parts) == 1 for parts in markers), markers
+    assert [int(parts[0][0]) for parts in markers] == list(range(1, len(payloads) + 1))
+    assert all(int(parts[0][1]) == len(payloads) for parts in markers)
+    assert all(
+        _utf8_len(payload["body"]) <= MATRIX_MAX_MESSAGE_LENGTH_CEILING
+        for payload in payloads
+    )
+    assert all(_standalone_event_bytes(payload) <= _MAX_CONTENT_BYTES for payload in payloads)

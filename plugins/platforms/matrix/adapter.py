@@ -4417,9 +4417,13 @@ def _standalone_payloads(
             text_max_length=MATRIX_MAX_MESSAGE_LENGTH_CEILING, text_len_fn=_utf8_len,
         )
         if len(chunks) > 1:
-            # _event_bounded_chunks removes old indicators before splitting. Add a fresh,
-            # consistent sequence afterwards, using the largest possible indicator while
-            # checking the split so the added bytes cannot push an event over the cap.
+            # The text splitter may already have added indicators.  When no event-size
+            # split is needed, _event_bounded_chunks returns before removing them, so
+            # strip that old suffix before adding the final sequence below.
+            chunks = [re.sub(r" \(\d+/\d+\)$", "", chunk) for chunk in chunks]
+            # Add a fresh, consistent sequence afterwards, using the largest possible
+            # indicator while checking the split so the added bytes cannot push an event
+            # over the cap.
             for _ in range(4):
                 total = len(chunks)
                 probe = f" ({total}/{total})"
