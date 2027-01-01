@@ -94,3 +94,74 @@ def test_tex_in_link_text_still_renders(render):
     assert '<span data-mx-maths="x^2">x^2</span>' in html
     assert '<div data-mx-maths="y">y</div>' in html
     assert 'href="https://example.com"' in html
+
+
+def test_long_cjk_standalone_chunks_keep_formatted_payloads():
+    from plugins.platforms.matrix.adapter import (
+        _MAX_CONTENT_BYTES, _standalone_event_bytes, _standalone_payloads,
+    )
+
+    payloads = _standalone_payloads("# " + "界" * 4200)
+
+    assert payloads
+    assert any("formatted_body" in payload for payload in payloads)
+    assert all(_standalone_event_bytes(payload) <= _MAX_CONTENT_BYTES for payload in payloads)
+
+
+def test_long_cjk_standalone_chunks_have_consistent_part_numbers():
+    import re
+
+    from plugins.platforms.matrix.adapter import (
+        _MAX_CONTENT_BYTES, _standalone_event_bytes, _standalone_payloads,
+    )
+
+    payloads = _standalone_payloads("# " + "界" * 4200)
+
+    assert len(payloads) > 1
+    markers = [re.findall(r"\((\d+)/(\d+)\)", payload["body"]) for payload in payloads]
+    assert all(len(parts) == 1 for parts in markers)
+    assert [int(parts[0][0]) for parts in markers] == list(range(1, len(payloads) + 1))
+    assert all(int(parts[0][1]) == len(payloads) for parts in markers)
+    assert all(_standalone_event_bytes(payload) <= _MAX_CONTENT_BYTES for payload in payloads)
+
+
+def test_long_plain_standalone_chunks_have_consistent_part_numbers_and_caps():
+    import re
+
+    from plugins.platforms.matrix.adapter import (
+        MATRIX_MAX_MESSAGE_LENGTH_CEILING, _MAX_CONTENT_BYTES, _standalone_event_bytes,
+        _standalone_payloads, _utf8_len,
+    )
+
+    payloads = _standalone_payloads("word " * 4000)
+
+    assert len(payloads) > 1
+    markers = [re.findall(r"\((\d+)/(\d+)\)", payload["body"]) for payload in payloads]
+    assert all(len(parts) == 1 for parts in markers), markers
+    assert [int(parts[0][0]) for parts in markers] == list(range(1, len(payloads) + 1))
+    assert all(int(parts[0][1]) == len(payloads) for parts in markers)
+    assert all(
+        _utf8_len(payload["body"]) <= MATRIX_MAX_MESSAGE_LENGTH_CEILING
+        for payload in payloads
+    )
+    assert all(_standalone_event_bytes(payload) <= _MAX_CONTENT_BYTES for payload in payloads)
+
+
+def test_standalone_split_preserves_literal_part_like_suffix():
+    from plugins.platforms.matrix.adapter import _standalone_payloads
+
+    payloads = _standalone_payloads("word " * 4000 + " (1/2)")
+
+    assert len(payloads) > 1
+    total = len(payloads)
+    assert payloads[-1]["body"].endswith(f" (1/2) ({total}/{total})"), payloads[-1]["body"][-80:]
+
+
+def test_standalone_event_split_preserves_literal_part_like_suffix():
+    from plugins.platforms.matrix.adapter import _standalone_payloads
+
+    payloads = _standalone_payloads("界" * 4200 + " (1/2)")
+
+    assert len(payloads) > 1
+    total = len(payloads)
+    assert payloads[-1]["body"].endswith(f" (1/2) ({total}/{total})"), payloads[-1]["body"][-80:]

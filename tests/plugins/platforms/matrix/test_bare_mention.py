@@ -44,7 +44,7 @@ def _adapter(members, mxid="@bot:example.org", fail=False):
 async def test_bare_handle_resolves_to_mention_and_pill():
     a = _adapter(["@evan:example.org"])
     content = a._build_text_message_content("@evan — ready. Details follow.")
-    assert "m.mentions" not in content  # pre-fix behaviour: literal text, no notification
+    assert content["m.mentions"] == {}  # explicit empty mentions before bare-handle resolution
     await a._resolve_bare_mentions("!room:example.org", content, "@evan — ready. Details follow.")
     assert content["m.mentions"]["user_ids"] == ["@evan:example.org"]
     assert "https://matrix.to/#/@evan:example.org" in content["body"]
@@ -69,13 +69,13 @@ async def test_unknown_and_ambiguous_handles_stay_literal():
     a = _adapter(["@evan:example.org", "@evan:other.org"])
     content = a._build_text_message_content("@evan ping")
     await a._resolve_bare_mentions("!room:example.org", content, "@evan ping")
-    assert "m.mentions" not in content
+    assert content["m.mentions"] == {}
     assert content["body"] == "@evan ping"
 
     b = _adapter(["@someone:example.org"])
     content = b._build_text_message_content("@ghost ping")
     await b._resolve_bare_mentions("!room:example.org", content, "@ghost ping")
-    assert "m.mentions" not in content
+    assert content["m.mentions"] == {}
     assert content["body"] == "@ghost ping"
 
 
@@ -85,7 +85,7 @@ async def test_code_spans_and_links_are_not_touched():
     text = "run `@evan` and see [profile](https://example.org/@evan) plus\n```\n@evan\n```"
     content = a._build_text_message_content(text)
     await a._resolve_bare_mentions("!room:example.org", content, text)
-    assert "m.mentions" not in content
+    assert content["m.mentions"] == {}
     assert content["body"] == text
 
 
@@ -105,7 +105,7 @@ async def test_transient_failure_is_not_negative_cached():
     a = _adapter(["@evan:example.org"], fail=True)
     content = a._build_text_message_content("@evan ping")
     await a._resolve_bare_mentions("!room:example.org", content, "@evan ping")
-    assert "m.mentions" not in content  # first attempt failed -> literal
+    assert content["m.mentions"] == {}  # first attempt failed -> literal
     a._client._fail = False  # endpoint recovers; no stale empty cache may block it
     content = a._build_text_message_content("@evan ping")
     await a._resolve_bare_mentions("!room:example.org", content, "@evan ping")
@@ -118,7 +118,7 @@ async def test_room_handle_never_resolves_to_a_member():
     text = "@room attention"
     content = a._build_text_message_content(text)
     await a._resolve_bare_mentions("!room:example.org", content, text)
-    assert "m.mentions" not in content
+    assert content["m.mentions"] == {}
     assert content["body"] == text
 
 
@@ -168,7 +168,7 @@ async def test_hyphenated_and_dotted_longer_handles_are_not_partial_matched():
     for text in ("ping @evan-smith now", "mail @evan.example.org instead"):
         content = a._build_text_message_content(text)
         await a._resolve_bare_mentions("!room:example.org", content, text)
-        assert "m.mentions" not in content, text  # longer handle != this member
+        assert content["m.mentions"] == {}, text  # longer handle != this member
         assert content["body"] == text, text
 
 
@@ -189,7 +189,7 @@ async def test_email_at_sign_is_not_a_handle():
     text = "mail me at bob@evan.example please"
     content = a._build_text_message_content(text)
     await a._resolve_bare_mentions("!room:example.org", content, text)
-    assert "m.mentions" not in content
+    assert content["m.mentions"] == {}
 
 
 @pytest.mark.asyncio
@@ -197,7 +197,7 @@ async def test_self_handle_never_self_mentions():
     a = _adapter(["@bot:example.org", "@evan:example.org"], mxid="@bot:example.org")
     content = a._build_text_message_content("@bot thinking")
     await a._resolve_bare_mentions("!room:example.org", content, "@bot thinking")
-    assert "m.mentions" not in content
+    assert content["m.mentions"] == {}
 
 
 @pytest.mark.asyncio
@@ -205,7 +205,7 @@ async def test_member_lookup_failure_degrades_to_literal():
     a = _adapter([], fail=True)
     content = a._build_text_message_content("@evan ping")
     await a._resolve_bare_mentions("!room:example.org", content, "@evan ping")
-    assert "m.mentions" not in content
+    assert content["m.mentions"] == {}
     assert content["body"] == "@evan ping"
 
 
@@ -217,3 +217,30 @@ async def test_member_lookup_is_cached_within_ttl():
         await a._resolve_bare_mentions("!room:example.org", content, "@evan ping")
         assert content["m.mentions"]["user_ids"] == ["@evan:example.org"]
     assert a._client.calls == 1
+
+
+def test_standalone_mentions_use_exact_room_and_full_mxid_boundaries():
+    from plugins.platforms.matrix.adapter import _standalone_mentions
+
+    evan = "@evan:example.org"
+    for text in (
+        "hello @room=foo",
+        "hello @room+foo",
+        "hello @room/foo",
+        "hello @room?foo",
+        "hello @room#foo",
+        "hello @room%foo",
+        "hello @room&foo",
+        f"{evan}%3Dfoo",
+        f"{evan}#1234",
+        f"{evan}#foo",
+    ):
+        mentions = _standalone_mentions(text)
+        assert not mentions.get("room", False), text
+        assert evan not in mentions.get("user_ids", []), text
+
+    assert _standalone_mentions("hello @room?")["room"] is True
+    assert _standalone_mentions("Deploy failed, @room?!")["room"] is True
+    assert _standalone_mentions(f"{evan}&view=full")["user_ids"] == [evan]
+    assert _standalone_mentions(f"{evan}&foo")["user_ids"] == [evan]
+    assert _standalone_mentions(evan)["user_ids"] == [evan]

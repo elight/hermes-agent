@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- pm-first redirect provenance needs destination/state at this existing cron delivery chokepoint; the added branches are minimal fail-closed guards for the original-room copy
 """Cron delivery: target resolution (origin/home/explicit/bot-chat/room), transcript mirroring and
 session seeding, live-adapter / relay / standalone send lanes, and ``_deliver_result``.
 
@@ -17,7 +18,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, List, Optional
 
-from gateway.inbound_reply_context import record_cron_delivery, recording_cron_delivery
+from gateway.inbound_reply_context import (
+    record_cron_delivery, recording_cron_delivery, redirect_delivery_metadata,
+)
+from cron.alert_routing import cron_alert_metadata, delivery_payload, route_cron_targets
 
 
 # Log-record parity with the origin module.
@@ -1029,6 +1033,30 @@ def _result_field(send_result, key: str, default=None):
     return getattr(send_result, key, default)
 
 
+def _redirect_state_for_target(target, result=None) -> Optional[dict]:
+    """Remember actual redirect provenance without changing the original transport target."""
+    metadata = redirect_delivery_metadata(result) if result is not None else None
+    if metadata is not None:
+        target.redirect_state = metadata
+        return metadata
+    existing = getattr(target, "redirect_state", None)
+    if existing is not None:
+        return existing
+    job = getattr(target, "job", None) or {}
+    if job.get("_alert_redirect"):
+        state = {
+            "alert_redirect": True,
+            "alert_destination": {
+                "platform": str(target.platform_name),
+                "chat_id": str(target.chat_id),
+            },
+            "alert_redirect_state": {},
+        }
+        target.redirect_state = state
+        return state
+    return None
+
+
 def _confirm_adapter_delivery(
     send_result, job_id: str = "?", unverified: Optional[list] = None) -> bool:
     """Return True only if ``send_result`` unambiguously confirms delivery. ``None`` or no
@@ -1173,6 +1201,9 @@ class _TargetDelivery:
     # is not — so the queue gate keys on this flag, not on widening a string set.
     live_retryable: Optional[bool] = None
     standalone_in_flight: bool = False  # the standalone send may have delivered (timeout, lost answer, partial)
+    # Actual destination/provenance when Matrix moved this delivery to ALERTS. Keeping this separate
+    # from chat_id preserves the original transport target while preventing original-room bookkeeping.
+    redirect_state: Optional[dict] = None
 
     @property
     def is_relay(self) -> bool:
@@ -1322,6 +1353,8 @@ def _live_route_metadata(t: _TargetDelivery) -> tuple[Optional[str], dict, dict]
         if thread_id:
             media_metadata["thread_id"] = thread_id
 
+    route_metadata.update(cron_alert_metadata(job, t.platform_name))
+    media_metadata.update(cron_alert_metadata(job, t.platform_name))
     # Relay egress discriminators (scope_id / user_id) from the persisted origin: the adapter's caches are cold
     # after a restart. See cron/scheduler_delivery_origin.py.
     _origin.stamp_origin_discriminators(t, route_metadata, media_metadata)
@@ -1389,6 +1422,7 @@ def _live_send_text(
         return True, True, None
     except PartialDeliveryError as ex:
         # The head of a split send is already on screen: a standalone resend would duplicate it.
+        _redirect_state_for_target(t, getattr(ex, "result", None))
         raw = getattr(ex.result, "raw_response", None) or {}
         _note_target_error(
             job, f"live adapter send to {t.where} delivered {raw.get('delivered_chunks', '?')} of "
@@ -1405,6 +1439,7 @@ def _live_send_text(
 
     # _deliver_to_platform returns a SendResult, or a plain dict {"success": True, "delivered":
     # False, ...} when the silence-narration filter drops the message.
+    _redirect_state_for_target(t, send_result)
     send_raw_response = _result_field(send_result, "raw_response")
     delivered_message_id = _result_field(send_result, "message_id")
     _evidence_gap: list = []
@@ -1496,6 +1531,12 @@ def _live_send_media(
 def _seed_live_delivery_sessions(t: _TargetDelivery, delivered_message_id) -> None:
     """After a confirmed live send, seed continuation session(s) and run the generic mirror.
     Thread seeding is deferred here so open-succeeds/deliver-fails never seeds an unseen brief."""
+    message_redirect = getattr(delivered_message_id, "redirect_state", None)
+    if message_redirect is not None:
+        t.redirect_state = message_redirect
+    if _redirect_state_for_target(t) is not None:
+        # A redirected alert may not copy the original room/body into an original-room session.
+        return
     job = t.job
     origin = t.origin
     seed_kwargs = dict(
@@ -1549,7 +1590,8 @@ def _deliver_via_live_adapter(
     """Deliver one target via the live gateway adapter; True once delivered. ``target_errors`` =
     this lane's soft failures (surfaced only if standalone also fails); ``delivery_errors`` =
     partial failures (media, thread fallback) that surface even on success."""
-    job = t.job
+    job, cleaned_text, media_files = delivery_payload(t, cleaned_text, media_files)
+    _redirect_state_for_target(t)
     route_thread_id, route_metadata, media_metadata = _live_route_metadata(t)
     delivered = False
     try:
@@ -1607,7 +1649,8 @@ def _deliver_standalone(
 ) -> Optional[bool]:
     """Standalone fallback for a target the live lane did not deliver; True once the text was sent,
     in full or in part (a split send that failed after a chunk landed)."""
-    job = t.job
+    job, content, media_files = delivery_payload(t, content, media_files)
+    _redirect_state_for_target(t)
     if t.is_relay:
         # Relay owns the destination and credential; a native retry could duplicate — fail closed.
         if not target_errors:
@@ -1615,6 +1658,7 @@ def _deliver_standalone(
         delivery_errors.extend(target_errors)
         return
     result, err = _standalone_send(t, content, media_files)
+    redirected = _redirect_state_for_target(t, result) is not None
     partial = False
     if err is None and result and result.get("error"):
         # Not inside an except block — the error comes from the result dict, no traceback.
@@ -1630,7 +1674,8 @@ def _deliver_standalone(
         target_errors.append(err)
         delivery_errors.extend(target_errors)
         # A partial split send: replies to the chunks that landed are framed as a past report too.
-        record_cron_delivery(t.platform_name, t.chat_id, content.strip(), result or {})
+        if not redirected:
+            record_cron_delivery(t.platform_name, t.chat_id, content.strip(), result or {})
         if t.standalone_in_flight:
             # The payload may be on screen (in full or in part); queueing it would let the
             # redelivery sweep post it twice. Possible loss over certain duplication: surface the
@@ -1652,6 +1697,15 @@ def _deliver_standalone(
         msg = f"delivery warning: {_w} (target {t.where})"
         logger.error("Job '%s': %s", job["id"], msg)
         delivery_errors.append(msg)
+    if redirected:
+        state = getattr(t, "redirect_state", None) or {}
+        destination = state.get("alert_destination") or {}
+        logger.info(
+            "Job '%s': delivered via alert redirect to %s:%s",
+            job["id"], destination.get("platform", t.platform_name),
+            destination.get("chat_id", t.chat_id),
+        )
+        return True
     logger.info("Job '%s': delivered to %s:%s", job["id"], t.platform_name, t.chat_id)
     record_cron_delivery(t.platform_name, t.chat_id, content.strip(), result)  # replies to ANY chunk framed
     # Thread seeding only happens on the live lane, so no thread_seeded gate applies here.
@@ -1920,7 +1974,7 @@ def _deliver_result(
     delivery_errors = list(skipped)
     reached = 0  # targets that received the text (bot chat / room / local count when error-free)
     suppressed_targets = 0  # local: `job` is snapshotted into durable deferred records mid-loop
-    for target in targets:
+    for target in (routed_targets := route_cron_targets(job, targets, cleaned_delivery_content)):
         # A failure notice for a platform that hides warning notifications is a suppressed
         # disposition, not a send; requested (non-failure) results are never gated.
         from gateway.warning_notifications import warning_notifications_enabled
@@ -1959,7 +2013,7 @@ def _deliver_result(
             continue
 
         t = _prepare_target_delivery(
-            job, target, adapters=adapters, loop=loop, config=config,
+            target.get("_alert_job", job), target, adapters=adapters, loop=loop, config=config,
             notify_delivery=notify_delivery,
             mirror_enabled=mirror_enabled, mirror_text=mirror_text, delivery_errors=delivery_errors)
         if t is None:
@@ -1975,7 +2029,7 @@ def _deliver_result(
 
     # Filter-time drops apply to every target; report them once. A run whose every target was
     # suppressed sent nothing, so there is no drop to report.
-    if suppressed_targets == len(targets):
+    if suppressed_targets == len(routed_targets):
         job["_notification_all_targets_suppressed"] = True
     else:
         delivery_errors.extend(policy_drop_errors)

@@ -706,6 +706,8 @@ class _KanbanNotification:
         metadata: dict[str, Any] = dict(delivery_metadata) if isinstance(delivery_metadata, dict) else {}
         if sub.get("thread_id") and not metadata.get("thread_id"):
             metadata["thread_id"] = sub["thread_id"]
+        # This is a subscribed status notification, not an unsolicited agent alert.
+        metadata["kanban_notice"] = True
         _send_res = None
         async def send_ping():
             nonlocal _send_res

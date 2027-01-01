@@ -15,6 +15,8 @@ import functools
 import logging
 from typing import TYPE_CHECKING, Any, Optional
 
+from cron.alert_routing import cron_alert_metadata
+
 if TYPE_CHECKING:
     from cron.scheduler_delivery import _TargetDelivery
 
@@ -46,7 +48,8 @@ def _standalone_send(
         # notify: the live lane's metadata["notify"] (cron.delivery.notify), so a brief rings either way.
         return await asyncio.wait_for(_send_to_platform(
             t.platform, t.pconfig, t.chat_id, content, thread_id=t.thread_id,
-            media_files=media_files, notify=t.notify_delivery, force_document=t.force_document),
+            media_files=media_files, notify=t.notify_delivery, force_document=t.force_document,
+            routing_metadata=cron_alert_metadata(t.job, t.platform_name)),
             timeout=send_timeout)
 
     def _warned(msg: str) -> tuple[None, str]:

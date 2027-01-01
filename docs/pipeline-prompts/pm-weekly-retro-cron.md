@@ -32,7 +32,7 @@ should have).
 
 If the Script Output block is missing, is not parseable JSON, or `errors` is non-empty,
 that is a job-health incident, not a retro: skip the draft, skip the consult, and deliver
-one Matrix message whose first line is the bare mention `@evan:llmbox.tail291e4.ts.net`
+one Matrix message whose first line is the bare mention `@pm:llmbox.tail291e4.ts.net`
 saying the weekly spec-retro collector degraded, with the exact error text. Never
 deliver a silent week when the collector is broken.
 

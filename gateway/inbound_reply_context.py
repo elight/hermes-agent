@@ -26,9 +26,25 @@ def _field(result: Any, key: str) -> Any:
     return result.get(key) if isinstance(result, dict) else getattr(result, key, None)
 
 
+def redirect_delivery_metadata(send_result: Any) -> Optional[dict]:
+    """Return redirect provenance when a sender moved a cron payload to another room.
+
+    Matrix live sends carry this in ``raw_response``; standalone senders return a plain dict.
+    The original room and body must not be used for receipt or mirror bookkeeping after a redirect.
+    """
+    if isinstance(send_result, dict) and send_result.get("alert_redirect"):
+        return send_result
+    raw = _field(send_result, "raw_response")
+    if isinstance(raw, dict) and raw.get("alert_redirect"):
+        return raw
+    return None
+
+
 def record_cron_delivery(platform: Any, chat_id: Any, text: str, send_result: Any) -> None:
     """Tag every message id of a delivered wrapped cron report with its header line."""
     if not text.startswith(CRON_DELIVERY_PREFIX):
+        return
+    if redirect_delivery_metadata(send_result) is not None:
         return
     raw = _field(send_result, "raw_response")
     raw = raw if isinstance(raw, dict) else {}

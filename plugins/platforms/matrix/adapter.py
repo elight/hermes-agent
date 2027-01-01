@@ -47,6 +47,7 @@ import array
 import inspect
 import json
 from contextlib import suppress
+from copy import deepcopy
 import logging
 import mimetypes
 import os
@@ -67,7 +68,7 @@ from agent.secret_scope import get_secret
 from gateway.platforms._shared import (
     apply_yaml_bridge as _apply_yaml_bridge, csv_set as _csv_set,
     extra_csv_set as _extra_csv_set, extra_or_secret as _extra_or_secret,
-    get_scoped_secret as _get_scoped_secret, send_error
+    get_scoped_secret as _get_scoped_secret, request_never_left, send_error
 )
 
 try:
@@ -101,6 +102,9 @@ from plugins.platforms.matrix.adapter_html import _latex_to_tokens, _pre_sanitiz
 from plugins.platforms.matrix.session_proxy import matrix_redaction_proxy
 from plugins.platforms.matrix.voice_mention import ParkedVoices, VoiceGate, has_voice_marker, is_voice_event
 from plugins.platforms.matrix import ask_ledger as _ask_ledger, drop_marker as _drop_marker, echo_guard as _echo_guard, mautrix_compat as _mc
+from plugins.platforms.matrix.alert_routing import (
+    AlertRoutingError, route_adapter_message, route_standalone_payload,
+)
 from plugins.platforms.matrix import notice_routing as _notice_routing
 
 logger = logging.getLogger(__name__)
@@ -343,8 +347,387 @@ def _utf8_len(text: str) -> int:
 
 
 def _content_bytes(content: dict[str, Any]) -> int:
-    """Size of event content as the homeserver counts it (canonical JSON is UTF-8, not \\u-escaped)."""
+    """Size of canonical homeserver JSON (UTF-8, not ``\\u``-escaped)."""
     return _utf8_len(json.dumps(content, ensure_ascii=False, separators=(",", ":")))
+
+
+def _wire_content_bytes(content: dict[str, Any]) -> int:
+    """Size of the JSON body mautrix sends (its default ``json.dumps`` encoder)."""
+    return _utf8_len(json.dumps(content))
+
+
+def _standalone_event_bytes(content: dict[str, Any]) -> int:
+    """Bound both canonical homeserver JSON and the default JSON wire encoder."""
+    return max(_content_bytes(content), _wire_content_bytes(content))
+
+
+def _hard_chunks(text: str, max_length: int, len_fn) -> list[str]:
+    """Bounded UTF-8/codepoint fallback when Markdown chunking cannot fit an affix."""
+    if max_length < 1:
+        return [""]
+    chunks: list[str] = []
+    current = ""
+    for char in text:
+        if current and len_fn(current + char) > max_length:
+            chunks.append(current)
+            current = char
+        else:
+            current += char
+    if current or not chunks:
+        chunks.append(current)
+    return chunks
+
+
+def _edit_fallback_text(text: str, max_length: int, len_fn) -> str:
+    if len_fn(text) <= max_length:
+        return text
+    return _hard_chunks(text, max_length, len_fn)[0]
+
+
+_REDIRECT_METADATA_RESERVE = 256
+
+
+def _redirect_chunk_size(adapter, text: str, deputy: str, edit_body_limit: int, len_fn) -> int:
+    """Size a redirect chunk for send, rich-edit, and plain-edit representations.
+
+    The reserve covers relation/event IDs added after the initial send. The rich
+    edit keeps HTML and the full fallback; the plain edit is a last-resort
+    representation that preserves text without truncating it.
+    """
+    chunk_content = adapter._build_text_message_content(text)
+    chunk_content["m.mentions"] = {"user_ids": [deputy]} if deputy and text else {}
+    send_size = _wire_content_bytes(chunk_content) + _REDIRECT_METADATA_RESERVE
+    mentions = {"user_ids": [deputy]} if deputy and text else {}
+    rich_edit = {
+        "msgtype": "m.text",
+        "body": f"* {_edit_fallback_text(text, edit_body_limit, len_fn)}",
+        "m.new_content": chunk_content,
+        "m.mentions": chunk_content["m.mentions"],
+        "m.relates_to": {"rel_type": "m.replace", "event_id": ""},
+    }
+    if "formatted_body" in chunk_content:
+        rich_edit["format"] = "org.matrix.custom.html"
+        rich_edit["formatted_body"] = f"* {chunk_content['formatted_body']}"
+    rich_size = _wire_content_bytes(rich_edit) + _REDIRECT_METADATA_RESERVE
+    plain_new_content = {"msgtype": "m.text", "body": text, "m.mentions": mentions}
+    plain_edit = {
+        "msgtype": "m.text",
+        "body": f"* {_edit_fallback_text('...', edit_body_limit, len_fn)}",
+        "m.new_content": plain_new_content,
+        "m.mentions": mentions,
+        "m.relates_to": {"rel_type": "m.replace", "event_id": ""},
+    }
+    edit_size = _wire_content_bytes(plain_edit) + _REDIRECT_METADATA_RESERVE
+    return max(send_size, rich_size, edit_size)
+
+
+async def _send_matrix_event(client, room_id, event_type, content, txn_id=None):
+    """Send with a stable transaction id when the installed client supports it."""
+    event_bytes = _wire_content_bytes(content)
+    if event_bytes > _MAX_CONTENT_BYTES:
+        raise ValueError(
+            f"Matrix event content is {event_bytes} bytes; content byte cap is {_MAX_CONTENT_BYTES}"
+        )
+    supports_txn = True
+    if txn_id:
+        try:
+            parameters = inspect.signature(client.send_message_event).parameters.values()
+        except (TypeError, ValueError):
+            pass
+        else:
+            supports_txn = any(
+                parameter.name == "txn_id" or parameter.kind == inspect.Parameter.VAR_KEYWORD
+                for parameter in parameters
+            )
+    kwargs = {"txn_id": txn_id} if txn_id and supports_txn else {}
+    return await client.send_message_event(room_id, event_type, content, **kwargs)
+
+
+def _redirect_send_result(event_ids, *, success, error=None, next_index, ambiguous=False):
+    ids = tuple(dict.fromkeys(str(value) for value in event_ids if value is not None))
+    state = "delivered" if success else (
+        "partial" if ids else ("uncertain" if ambiguous else "none")
+    )
+    raw = {
+        "delivery": state,
+        "delivered_message_ids": list(ids),
+        "message_ids": list(ids),
+        "next_chunk_index": next_index,
+    }
+    if ambiguous:
+        raw["ambiguous"] = True
+    if not success and state in {"partial", "uncertain"}:
+        raw["partial_overflow"] = True
+    return SendResult(
+        success=success,
+        message_id=ids[-1] if ids else None,
+        error=error,
+        raw_response=raw,
+        retryable=not success and state == "none",
+        continuation_message_ids=ids[:-1] if ids else (),
+        delivered_message_ids=ids,
+        delivery=state,
+        next_chunk_index=next_index,
+    )
+
+
+class _RedirectedMessageID(str):
+    """A Matrix event id string that carries redirect provenance to cron's post-send hooks."""
+
+    redirect_state: dict
+
+    def __new__(cls, value: str, metadata: Optional[dict] = None):
+        instance = super().__new__(cls, value)
+        instance.redirect_state = metadata or {}
+        return instance
+
+    def __reduce__(self):
+        return (type(self), (str(self), self.redirect_state))
+
+
+def _with_redirect_provenance(result: Any, chat_id: Any, *, state: Any = None) -> Any:
+    """Attach the real destination and delivery state to a redirect result.
+
+    Live Matrix adapters return ``SendResult`` objects while the standalone HTTP lane returns a
+    dict. Keep the original result shape, but make both shapes self-describing to cron bookkeeping.
+    """
+    if result is None:
+        return None
+    if isinstance(result, dict):
+        raw = dict(result)
+        redirect_state = dict(state or raw.get("alert_redirect_state") or {})
+        delivered = (
+            raw.get("delivered_message_ids") or raw.get("message_ids")
+            or redirect_state.get("delivered_ids") or []
+        )
+        next_index = raw.get("next_chunk_index")
+        if next_index is None:
+            next_index = redirect_state.get("next_chunk_index", redirect_state.get("next_index"))
+        redirect_state.update({
+            "delivery": raw.get("delivery") or ("delivered" if raw.get("success") else "none"),
+            "next_chunk_index": next_index,
+            "delivered_message_ids": [str(value) for value in delivered if value is not None],
+        })
+        raw.update({
+            "alert_redirect": True,
+            "alert_destination": {
+                "platform": "matrix",
+                "chat_id": str(chat_id) if chat_id is not None else None,
+            },
+            "alert_redirect_state": redirect_state,
+        })
+        return raw
+
+    raw = dict(getattr(result, "raw_response", None) or {})
+    redirect_state = dict(state or raw.get("alert_redirect_state") or {})
+    delivered = getattr(result, "delivered_message_ids", None)
+    if not delivered:
+        delivered = (
+            raw.get("delivered_message_ids") or raw.get("message_ids")
+            or redirect_state.get("delivered_ids") or delivered or []
+        )
+    next_index = getattr(result, "next_chunk_index", None)
+    if next_index is None:
+        next_index = raw.get("next_chunk_index")
+    if next_index is None:
+        next_index = redirect_state.get("next_chunk_index", redirect_state.get("next_index"))
+    delivery = (
+        getattr(result, "delivery", None) or raw.get("delivery")
+        or ("delivered" if getattr(result, "success", False) else "none")
+    )
+    redirect_state.update({
+        "delivery": delivery,
+        "next_chunk_index": next_index,
+        "delivered_message_ids": [str(value) for value in delivered if value is not None],
+    })
+    raw.update({
+        "alert_redirect": True,
+        "alert_destination": {
+            "platform": "matrix",
+            "chat_id": str(chat_id) if chat_id is not None else None,
+        },
+        "alert_redirect_state": redirect_state,
+    })
+    result.raw_response = raw
+    message_id = getattr(result, "message_id", None)
+    if message_id is not None:
+        result.message_id = _RedirectedMessageID(str(message_id), raw)
+    return result
+
+
+def _redirect_text_chunks(content: str, max_length: int, deputy: str, len_fn, truncate) -> list[str]:
+    """Split a redirect with its mandatory deputy prefix included in the budget."""
+    prefix = f"{deputy}\n" if deputy else ""
+    if not prefix:
+        return list(truncate(content, max_length, len_fn=len_fn)) or [""]
+    prefix_len = len_fn(prefix)
+    if prefix_len >= max_length:
+        # A cap smaller than the full MXID cannot also carry that prefix. Keep
+        # the emitted chunks bounded; structured mentions still name pm.
+        return _hard_chunks(content, max_length, len_fn)
+    body = content.removeprefix(prefix)
+    budget = max_length - prefix_len
+    if budget >= 64:
+        # Leave room for Markdown's indicator/fence overhead. If that chunking
+        # is well behaved, it avoids splitting the indicators in the fallback.
+        markdown_chunks = list(truncate(body, budget, len_fn=len_fn)) or [""]
+        candidates = [chunk if chunk.startswith(prefix) else f"{prefix}{chunk}" for chunk in markdown_chunks]
+        if all(len_fn(candidate) <= max_length for candidate in candidates):
+            return candidates
+    chunks = list(truncate(body, max_length, len_fn=len_fn)) or [""]
+    result: list[str] = []
+    for chunk in chunks:
+        candidate = chunk if chunk.startswith(prefix) else f"{prefix}{chunk}"
+        if len_fn(candidate) <= max_length:
+            result.append(candidate)
+            continue
+        body_chunk = chunk.removeprefix(prefix)
+        pieces = (
+            _hard_chunks(body_chunk, budget, len_fn)
+            if budget > 0 else _hard_chunks(candidate, max_length, len_fn)
+        )
+        result.extend(piece if piece.startswith(prefix) else f"{prefix}{piece}" for piece in pieces)
+    return result
+
+
+def _event_bounded_chunks(
+    chunks: list[str], event_size_fn, event_cap: int, *, prefix: str = "",
+    truncate=None, text_max_length: int | None = None, text_len_fn=None,
+) -> list[str]:
+    """Split only chunks whose serialized event payload exceeds *event_cap*.
+
+    The normal text split remains unchanged. When JSON escaping makes a candidate too
+    large, use Markdown-aware splitting when possible, then a binary payload-size
+    fallback; restore any mandatory deputy prefix on every piece.
+    """
+    if not any(event_size_fn(chunk) > event_cap for chunk in chunks):
+        return list(chunks)
+
+    total = len(chunks)
+
+    def without_marker(text: str, index: int, count: int) -> str:
+        if count > 1:
+            marker = f" ({index + 1}/{count})"
+            if text.endswith(marker):
+                return text[:-len(marker)]
+        return text
+
+    # The first Markdown split already numbered its output. If event sizing
+    # splits again, discard those generated suffixes so old and new labels
+    # cannot conflict; an unsplit message never enters this normalization.
+    chunks = [without_marker(chunk, index, total) for index, chunk in enumerate(chunks)]
+    bounded: list[str] = []
+    for chunk in chunks:
+        if event_size_fn(chunk) <= event_cap:
+            bounded.append(chunk)
+            continue
+        chunk_prefix = prefix if prefix and chunk.startswith(prefix) else ""
+        body = chunk[len(chunk_prefix):] if chunk_prefix else chunk
+        if not body:
+            if event_size_fn(chunk_prefix) > event_cap:
+                raise ValueError("Matrix event metadata exceeds the content byte cap")
+            bounded.append(chunk_prefix)
+            continue
+        if truncate is not None:
+            raw_markdown_pieces = list(truncate(
+                body,
+                event_cap,
+                len_fn=lambda piece: event_size_fn(f"{chunk_prefix}{piece}"),
+            )) or [""]
+            markdown_pieces = [
+                without_marker(piece, index, len(raw_markdown_pieces))
+                for index, piece in enumerate(raw_markdown_pieces)
+            ]
+            candidates = [f"{chunk_prefix}{piece}" for piece in markdown_pieces]
+            if all(
+                event_size_fn(candidate) <= event_cap
+                and (
+                    text_max_length is None
+                    or (text_len_fn is not None and text_len_fn(candidate) <= text_max_length)
+                )
+                for candidate in candidates
+            ):
+                bounded.extend(candidates)
+                continue
+        remaining = body
+        pieces: list[str] = []
+        while remaining:
+            if event_size_fn(f"{chunk_prefix}{remaining}") <= event_cap:
+                pieces.append(f"{chunk_prefix}{remaining}")
+                break
+            # Payload size is monotonic for ordinary text and JSON escaping. Find
+            # the largest fitting codepoint prefix instead of rebuilding the payload
+            # for every character in an escape-heavy message.
+            low, high = 0, len(remaining)
+            while low < high:
+                midpoint = (low + high + 1) // 2
+                candidate = f"{chunk_prefix}{remaining[:midpoint]}"
+                if event_size_fn(candidate) <= event_cap:
+                    low = midpoint
+                else:
+                    high = midpoint - 1
+            if low == 0:
+                raise ValueError("Matrix event metadata exceeds the content byte cap")
+            pieces.append(f"{chunk_prefix}{remaining[:low]}")
+            remaining = remaining[low:]
+        bounded.extend(pieces)
+    return bounded
+
+
+def _number_live_chunks(
+    chunks: list[str], event_size_fn, event_cap: int, *,
+    truncate, text_max_length: int, text_len_fn,
+) -> list[str]:
+    """Keep one sequential part label on each ordinary live send chunk.
+
+    The text splitter may already have numbered the chunks. If event sizing splits them again,
+    rebuild the labels and measure the largest possible label before accepting the result.
+    """
+    if len(chunks) <= 1:
+        return chunks
+    if all(chunk.endswith(f" ({index + 1}/{len(chunks)})") for index, chunk in enumerate(chunks)):
+        return chunks
+    for _ in range(4):
+        total = len(chunks)
+        probe = f" ({total}/{total})"
+        chunks = _event_bounded_chunks(
+            chunks,
+            lambda chunk: event_size_fn(f"{chunk}{probe}"),
+            event_cap,
+            truncate=truncate,
+            text_max_length=text_max_length,
+            text_len_fn=text_len_fn,
+        )
+        numbered = [
+            f"{chunk} ({index + 1}/{len(chunks)})"
+            for index, chunk in enumerate(chunks)
+        ]
+        if all(
+            event_size_fn(chunk) <= event_cap and text_len_fn(chunk) <= text_max_length
+            for chunk in numbered
+        ):
+            return numbered
+    if all(
+        event_size_fn(chunk) <= event_cap and text_len_fn(chunk) <= text_max_length
+        for chunk in chunks
+    ):
+        return chunks
+    raise ValueError("Matrix event metadata exceeds the content byte cap")
+
+
+def _redirect_chunks(
+    content: str, max_length: int, deputy: str, len_fn, truncate,
+    *, event_size_fn=None, event_cap: int = _MAX_CONTENT_BYTES,
+) -> list[str]:
+    """Split a redirect by text length and, when needed, serialized event size."""
+    chunks = _redirect_text_chunks(content, max_length, deputy, len_fn, truncate)
+    if event_size_fn is None:
+        return chunks
+    prefix = f"{deputy}\n" if deputy else ""
+    return _event_bounded_chunks(
+        chunks, event_size_fn, event_cap, prefix=prefix,
+        truncate=truncate, text_max_length=max_length, text_len_fn=len_fn,
+    )
 
 
 def _resolve_max_message_length(config) -> int:
@@ -371,14 +754,27 @@ from hermes_constants import get_hermes_dir as _get_hermes_dir, get_hermes_home,
 
 _STARTUP_GRACE_SECONDS = 5  # ignore messages older than this many seconds before startup
 
-_OUTBOUND_MENTION_RE = re.compile(r"(?<![\w/])(@[0-9A-Za-z._=/-]+:[0-9A-Za-z.-]+(?::\d+)?)")
+_OUTBOUND_MENTION_RE = re.compile(
+    r"(?<![\w/])(@[0-9A-Za-z._=/-]+:[0-9A-Za-z.-]+(?::\d+)?)"
+    r"(?!(?:[\w=+-]|[.:/-][\w=+:-]|:\d|"
+    r"%(?!(?:20|09|0A|0D)(?![\w=/+.%:-]))|#[\w=/+.%:-]))"
+)
 
 # Bare handles (``@evan``) carry no domain, so they can only be resolved against the target
-# room's members. The lookbehind keeps e-mails and the inside of markdown link URLs out of
-# range. The lookahead rejects a full MXID (``:domain`` — already handled) but allows a
-# sentence-final or clause-leading colon (``@evan: done``), and never lets the capture end
-# on punctuation (``thanks @evan.`` resolves ``evan``, not ``evan.``).
-_BARE_OUTBOUND_MENTION_RE = re.compile(r"(?<![\w/:#])@([0-9A-Za-z._=-]+?)(?![\w/-]|[:.][\w.-])")
+# room's members. Capture the whole possible localpart: a longer handle must never fall back
+# to a shorter member. A dot or colon followed by identity text is a full MXID/continuation;
+# a sentence-final dot or clause-leading colon stays outside the handle. Percent-encoded
+# whitespace ends a handle; other encoded bytes remain continuations.
+_BARE_OUTBOUND_MENTION_RE = re.compile(
+    r"(?<![\w/:#])@([0-9A-Za-z._=/+-]*[0-9A-Za-z_=/+-]+)"
+    r"(?!(?:[\w=/+-]|[.:][\w=/+.:-]|"
+    r"%(?!(?:20|09|0A|0D)(?![\w=/+.%:-]))|#[\w=/+.%:-]))"
+)
+_ROOM_MENTION_RE = re.compile(
+    r"(?<![\w/])@room(?!(?:[\w:./=+]|-|"
+    r"%(?!(?:20|09|0A|0D)(?![\w=/+.%:-]))|[?#&][\w=/+.%:-]))",
+    re.IGNORECASE,
+)
 _BARE_MENTION_MEMBERS_TTL_SECONDS = 300.0
 
 # Non-conversational status family: gateway lifecycle bumps ("💾 Self-improvement review: …",
@@ -1386,7 +1782,7 @@ class MatrixAdapter(BasePlatformAdapter):
 
     async def send(
         self, chat_id: str, content: str, reply_to: Optional[str] = None,
-        metadata: Optional[dict[str, Any]] = None) -> SendResult:
+        metadata: Optional[dict[str, Any]] = None, max_message_length: Optional[int] = None) -> SendResult:
         if not content:
             return SendResult(success=True)
         if self._notice_room and (
@@ -1398,32 +1794,175 @@ class MatrixAdapter(BasePlatformAdapter):
                         chat_id, hash_for_log(content), len(content))
             logger.debug("Matrix: suppressed send content: %.160s", content)
             return SendResult(success=True)
-        last_event_id = None
-        for chunk in self.truncate_message(
-                self.format_message(content), self.max_message_length, len_fn=self.message_len_fn):
-            msg_content = self._build_text_message_content(chunk)
-            await self._resolve_bare_mentions(chat_id, msg_content, chunk)
-            self._apply_relation_metadata(msg_content, reply_to=reply_to, metadata=metadata)
-            try:
-                last_event_id = await self._send_room_message(chat_id, msg_content)
-                logger.info("Matrix: sent event %s to %s", last_event_id, chat_id)
-            except Exception as exc:
-                if not (self._encryption and getattr(self._client, "crypto", None)):
-                    logger.error("Matrix: failed to send to %s: %s", chat_id, exc)
-                    return SendResult(success=False, error=str(exc))
-                try:  # E2EE error: retry once after sharing keys
-                    await self._client.crypto.share_keys()
-                    last_event_id = await self._send_room_message(chat_id, msg_content)
-                    logger.info("Matrix: sent event %s to %s (after key share)", last_event_id, chat_id)
-                except Exception as retry_exc:
-                    logger.error("Matrix: failed to send to %s after retry: %s", chat_id, retry_exc)
-                    return SendResult(success=False, error=str(retry_exc))
-        return SendResult(success=True, message_id=last_event_id)
+        formatted_content = self.format_message(content)
+        route_metadata = dict(metadata or {})
+        if not route_metadata.get("alert_redirect"):
+            # Decide before splitting: a mention in a later chunk must redirect
+            # the earlier chunks too, rather than leaking them to the original room.
+            whole_content = self._build_text_message_content(formatted_content)
+            routed = await route_adapter_message(self, str(chat_id), whole_content, metadata=route_metadata)
+            if routed is not None:
+                return routed
+        route_metadata["alert_route_checked"] = True
+        metadata = route_metadata
+        is_redirect = bool(route_metadata.get("alert_redirect"))
+        resume_index = max(0, int(route_metadata.get("alert_resume_index") or 0)) if is_redirect else 0
+        txn_prefix = str(route_metadata.get("alert_txn_prefix") or "") if is_redirect else ""
+        if is_redirect and not txn_prefix:
+            txn_prefix = f"hermes_alert_{int(time.time() * 1000)}_{os.urandom(4).hex()}"
+        event_ids = (
+            [str(value) for value in (route_metadata.get("alert_delivered_ids") or [])]
+            if is_redirect else []
+        )
+        last_event_id = event_ids[-1] if event_ids else None
+        ambiguous = bool(route_metadata.get("alert_ambiguous")) if is_redirect else False
 
-    async def _send_room_message(self, chat_id: str, msg_content: dict[str, Any]) -> str:
+        chunk_limit = max_message_length or self.max_message_length
+        deputy = str(route_metadata.get("alert_deputy") or "") if is_redirect else ""
+
+        edit_body_limit = max(0, self.max_message_length - self.message_len_fn("* "))
+        resolved_mentions = (
+            await self._bare_mention_resolution(chat_id, formatted_content)
+            if not is_redirect else {}
+        )
+
+        def redirect_event_size(text: str) -> int:
+            return _redirect_chunk_size(self, text, deputy, edit_body_limit, self.message_len_fn)
+
+        def event_size(text: str) -> int:
+            payload = self._build_text_message_content(text)
+            if not is_redirect:
+                self._apply_bare_mention_resolution(payload, text, resolved_mentions)
+            self._apply_relation_metadata(payload, reply_to=reply_to, metadata=metadata)
+            return _wire_content_bytes(payload)
+
+        chunks = (
+            _redirect_chunks(
+                formatted_content, chunk_limit, deputy, self.message_len_fn, self.truncate_message,
+                event_size_fn=redirect_event_size,
+            )
+            if is_redirect
+            else _event_bounded_chunks(
+                self.truncate_message(formatted_content, chunk_limit, len_fn=self.message_len_fn),
+                event_size,
+                _MAX_CONTENT_BYTES,
+                truncate=self.truncate_message,
+                text_max_length=chunk_limit,
+                text_len_fn=self.message_len_fn,
+            )
+        )
+        if not is_redirect:
+            chunks = _number_live_chunks(
+                chunks, event_size, _MAX_CONTENT_BYTES,
+                truncate=self.truncate_message,
+                text_max_length=chunk_limit, text_len_fn=self.message_len_fn,
+            )
+        for index, chunk in enumerate(chunks):
+            if index < resume_index:
+                continue
+            msg_content = self._build_text_message_content(chunk)
+            if is_redirect:
+                await self._resolve_bare_mentions(chat_id, msg_content, chunk)
+                if deputy:
+                    msg_content["m.mentions"] = {"user_ids": [deputy]}
+            else:
+                self._apply_bare_mention_resolution(msg_content, chunk, resolved_mentions)
+            self._apply_relation_metadata(msg_content, reply_to=reply_to, metadata=metadata)
+            txn_id = f"{txn_prefix}_{index}" if txn_prefix else None
+            sent = await self._send_chunk(
+                chat_id, msg_content, metadata=metadata, txn_id=txn_id,
+                is_redirect=is_redirect, event_ids=event_ids, ambiguous=ambiguous, index=index,
+            )
+            if isinstance(sent, SendResult):
+                return _with_redirect_provenance(sent, chat_id) if is_redirect else sent
+            last_event_id = sent
+        if is_redirect:
+            return _with_redirect_provenance(
+                _redirect_send_result(event_ids, success=True, next_index=len(chunks)), chat_id,
+            )
+        return SendResult(
+            success=True,
+            message_id=last_event_id,
+            continuation_message_ids=tuple(event_ids[:-1]),
+        )
+
+    async def _send_chunk(
+        self, chat_id: str, msg_content: dict[str, Any], *, metadata: dict,
+        txn_id: Optional[str], is_redirect: bool, event_ids: list[str], ambiguous: bool, index: int,
+    ):
+        """Send one chunk, preserving redirect receipts and the E2EE key-share retry."""
+        try:
+            event_id = await self._send_room_message(
+                chat_id, msg_content, metadata=metadata,
+                **({"txn_id": txn_id} if txn_id is not None else {}),
+            )
+            if event_id:
+                event_ids.append(str(event_id))
+            elif is_redirect:
+                return _redirect_send_result(
+                    event_ids, success=False, error="Matrix redirect returned no event id",
+                    next_index=index, ambiguous=True,
+                )
+            logger.info("Matrix: sent event %s to %s", event_id, chat_id)
+            return event_id
+        except AlertRoutingError as exc:
+            logger.error("Matrix: alert redirect failed for %s: %s", chat_id, exc)
+            if is_redirect:
+                return _redirect_send_result(
+                    event_ids, success=False, error=str(exc), next_index=index, ambiguous=True,
+                )
+            return SendResult(success=False, error=str(exc))
+        except Exception as exc:
+            attempt_ambiguous = ambiguous or not request_never_left(exc)
+            if not (self._encryption and getattr(self._client, "crypto", None)):
+                logger.error("Matrix: failed to send to %s: %s", chat_id, exc, exc_info=True)
+                if is_redirect:
+                    return _redirect_send_result(
+                        event_ids, success=False, error=str(exc), next_index=index,
+                        ambiguous=attempt_ambiguous,
+                    )
+                return SendResult(success=False, error=str(exc))
+            try:  # E2EE error: retry once after sharing keys
+                await self._client.crypto.share_keys()
+                event_id = await self._send_room_message(
+                    chat_id, msg_content, metadata=metadata,
+                    **({"txn_id": txn_id} if txn_id is not None else {}),
+                )
+                if event_id:
+                    event_ids.append(str(event_id))
+                elif is_redirect:
+                    return _redirect_send_result(
+                        event_ids, success=False, error="Matrix redirect returned no event id",
+                        next_index=index, ambiguous=True,
+                    )
+                logger.info("Matrix: sent event %s to %s (after key share)", event_id, chat_id)
+                return event_id
+            except Exception as retry_exc:
+                logger.error("Matrix: failed to send to %s after retry: %s", chat_id, retry_exc, exc_info=True)
+                if is_redirect:
+                    return _redirect_send_result(
+                        event_ids, success=False, error=str(retry_exc), next_index=index,
+                        ambiguous=attempt_ambiguous or not request_never_left(retry_exc),
+                    )
+                return SendResult(success=False, error=str(retry_exc))
+
+    async def _send_room_message(
+        self, chat_id: str, msg_content: dict[str, Any], *, metadata: Optional[dict] = None,
+        txn_id: Optional[str] = None,
+    ) -> str:
         """Send one m.room.message event (45s cap) and return its event ID as str."""
+        msg_content.setdefault("m.mentions", {})
+        routed = await route_adapter_message(self, str(chat_id), msg_content, metadata=metadata)
+        if routed is not None:
+            if not routed.success:
+                raise AlertRoutingError(routed.error or "alert redirect failed")
+            return routed.message_id or ""
         event_id = await asyncio.wait_for(
-            self._client.send_message_event(RoomID(chat_id), EventType.ROOM_MESSAGE, msg_content), timeout=45)
+            _send_matrix_event(
+                self._client, RoomID(chat_id), EventType.ROOM_MESSAGE, msg_content, txn_id=txn_id,
+            ),
+            timeout=45,
+        )
         return str(event_id)
 
     async def create_handoff_thread(self, parent_chat_id: str, name: str) -> Optional[str]:
@@ -1486,9 +2025,14 @@ class MatrixAdapter(BasePlatformAdapter):
         await self._set_typing(chat_id, 0)
 
     async def edit_message(self, chat_id: str, message_id: str, content: str, *, finalize: bool = False) -> SendResult:
+        redirect_context = getattr(self, "_alert_redirect_events", {}).get(
+            (str(chat_id), str(message_id)),
+        )
         formatted = self.format_message(content)
         new_content = self._build_text_message_content(formatted)
         await self._resolve_bare_mentions(chat_id, new_content, formatted)
+        if redirect_context and len(redirect_context.get("event_ids", ())) > 1:
+            return await self._edit_split_redirect(redirect_context, new_content)
         msg_content: dict[str, Any] = {"msgtype": "m.text", "body": f"* {formatted}", "m.new_content": new_content}
         if "m.mentions" in new_content:
             msg_content["m.mentions"] = new_content["m.mentions"]
@@ -1496,21 +2040,176 @@ class MatrixAdapter(BasePlatformAdapter):
             msg_content["format"] = "org.matrix.custom.html"
             msg_content["formatted_body"] = f'* {new_content["formatted_body"]}'
         msg_content["m.relates_to"] = {"rel_type": "m.replace", "event_id": message_id}
-        if _content_bytes(msg_content) > _MAX_CONTENT_BYTES:
+        if redirect_context:
+            from gateway import alert_routing as routing
+
+            try:
+                redirected = routing.build_redirect_content(
+                    redirect_context["policy"], redirect_context["seat"],
+                    redirect_context["origin"], redirect_context["source_room"], new_content,
+                )
+            except Exception:  # health: allow BLE001 -- a failed edit must not lose the redirected update
+                logger.exception("Matrix alert edit redirect formatting failed")
+                redirected = routing.build_redirect_content(
+                    redirect_context["policy"], redirect_context["seat"],
+                    redirect_context["origin"], redirect_context["source_room"], new_content,
+                    force_redact=True,
+                )
+            formatted = redirected["body"]
+            new_content = self._build_text_message_content(formatted)
+            deputy = redirect_context["deputy"]
+            new_content["m.mentions"] = {"user_ids": [deputy]} if deputy else {}
+            chat_id = redirect_context["room"]
+            msg_content["body"] = f"* {formatted}"
+            msg_content["m.new_content"] = new_content
+            msg_content["m.mentions"] = new_content["m.mentions"]
+            if "formatted_body" in new_content:
+                msg_content["format"] = "org.matrix.custom.html"
+                msg_content["formatted_body"] = f'* {new_content["formatted_body"]}'
+            else:
+                msg_content.pop("format", None)
+                msg_content.pop("formatted_body", None)
+        if _wire_content_bytes(msg_content) > _MAX_CONTENT_BYTES:
             # The top-level copy is only the fallback for clients without edit support (edit-aware
             # clients render m.new_content); shorten it rather than double the event past the cap.
             msg_content.pop("format", None)
             msg_content.pop("formatted_body", None)
             msg_content["body"] = ""
-            if _content_bytes(msg_content) > _MAX_CONTENT_BYTES:
-                # Many distinct mentions: the top-level list only drives this edit's notifications,
-                # while m.new_content keeps the full list, so the duplicate goes rather than the edit.
-                msg_content.pop("m.mentions", None)
-            room = _MAX_CONTENT_BYTES - _content_bytes(msg_content)
+            if _wire_content_bytes(msg_content) > _MAX_CONTENT_BYTES:
+                # Keep the field present: Synapse 1.165 can infer a push from a bare
+                # localpart when m.mentions is absent.  An empty field is safe.
+                msg_content["m.mentions"] = {}
+            room = _MAX_CONTENT_BYTES - _wire_content_bytes(msg_content)
             # JSON escaping grows a character at most sixfold (\u00XX).
             fallback = formatted.encode("utf-8")[: max(0, room // 6)].decode("utf-8", "ignore")
             msg_content["body"] = f"* {fallback}…"
+        if redirect_context:
+            return await self._send_content_event(
+                chat_id, msg_content,
+                metadata={
+                    "alert_redirect": True,
+                    "alert_route_checked": True,
+                    "alert_deputy": redirect_context["deputy"],
+                },
+            )
         return await self._send_content_event(chat_id, msg_content)
+
+    async def _edit_split_redirect(
+        self, redirect_context: dict, new_content: dict[str, Any],
+    ) -> SendResult:
+        """Edit every event in a split redirected logical message."""
+        from gateway import alert_routing as routing
+
+        try:
+            redirected = routing.build_redirect_content(
+                redirect_context["policy"], redirect_context["seat"],
+                redirect_context["origin"], redirect_context["source_room"], new_content,
+            )
+        except Exception:  # health: allow BLE001 -- a failed edit must not lose the redirected update
+            logger.exception("Matrix alert edit redirect formatting failed")
+            redirected = routing.build_redirect_content(
+                redirect_context["policy"], redirect_context["seat"],
+                redirect_context["origin"], redirect_context["source_room"], new_content,
+                force_redact=True,
+            )
+        deputy = str(redirect_context["deputy"])
+        edit_body_limit = max(0, self.max_message_length - self.message_len_fn("* "))
+        event_ids = [str(value) for value in redirect_context.get("event_ids", ()) if value is not None]
+        if not event_ids:
+            return SendResult(success=False, error="redirect edit context has no event ids")
+        metadata = {
+            "alert_redirect": True,
+            "alert_route_checked": True,
+            "alert_deputy": deputy,
+        }
+
+        def chunk_payload(text: str, target_id: str | None) -> dict[str, Any]:
+            chunk_content = self._build_text_message_content(text)
+            chunk_content["m.mentions"] = {"user_ids": [deputy]} if deputy and text else {}
+            if target_id is None:
+                return chunk_content
+            payload: dict[str, Any] = {
+                "msgtype": "m.text",
+                "body": f"* {_edit_fallback_text(text, edit_body_limit, self.message_len_fn)}",
+                "m.new_content": chunk_content,
+                "m.mentions": chunk_content["m.mentions"],
+                "m.relates_to": {"rel_type": "m.replace", "event_id": target_id},
+            }
+            if "formatted_body" in chunk_content:
+                payload["format"] = "org.matrix.custom.html"
+                payload["formatted_body"] = f"* {chunk_content['formatted_body']}"
+            return payload
+
+        def plain_payload(
+            text: str, target_id: str | None, *, fallback_text: str | None = None,
+        ) -> dict[str, Any]:
+            mentions = {"user_ids": [deputy]} if deputy and text else {}
+            content = {"msgtype": "m.text", "body": text, "m.mentions": mentions}
+            if target_id is None:
+                return content
+            fallback = text if fallback_text is None else fallback_text
+            return {
+                "msgtype": "m.text",
+                "body": f"* {_edit_fallback_text(fallback, edit_body_limit, self.message_len_fn)}",
+                "m.new_content": content,
+                "m.mentions": mentions,
+                "m.relates_to": {"rel_type": "m.replace", "event_id": target_id},
+            }
+
+        def capped_payload(
+            payload: dict[str, Any], text: str, target_id: str | None,
+        ) -> dict[str, Any]:
+            if _wire_content_bytes(payload) <= _MAX_CONTENT_BYTES:
+                return payload
+            payload = plain_payload(text, target_id, fallback_text="...")
+            if _wire_content_bytes(payload) > _MAX_CONTENT_BYTES:
+                # Two copies of text can each be JSON-escaped sixfold.
+                budget = max(0, (_MAX_CONTENT_BYTES - 4096) // 12)
+                fallback = text.encode("utf-8")[:budget].decode("utf-8", "ignore")
+                payload = plain_payload(fallback, target_id, fallback_text="...")
+            if _wire_content_bytes(payload) > _MAX_CONTENT_BYTES:
+                payload = plain_payload("", target_id, fallback_text="...")
+            return payload
+
+        def edit_event_size(text: str) -> int:
+            return _redirect_chunk_size(self, text, deputy, edit_body_limit, self.message_len_fn)
+
+        chunks = _redirect_chunks(
+            redirected["body"], self.max_message_length, deputy, self.message_len_fn, self.truncate_message,
+            event_size_fn=edit_event_size,
+        ) or [""]
+
+        logical_ids: list[str] = []
+        last_nonempty_id: str | None = None
+        for index in range(max(len(chunks), len(event_ids))):
+            chunk = chunks[index] if index < len(chunks) else ""
+            target_id = event_ids[index] if index < len(event_ids) else None
+            payload = capped_payload(chunk_payload(chunk, target_id), chunk, target_id)
+            result = await self._send_content_event(
+                redirect_context["room"], payload, metadata=metadata,
+            )
+            logical_id = result.message_id if target_id is None else target_id
+            if not result.success:
+                return result
+            if logical_id is None:
+                return SendResult(success=False, error="redirect edit returned no event id")
+            logical_ids.append(str(logical_id))
+            if chunk:
+                last_nonempty_id = str(logical_id)
+        if not logical_ids:
+            return SendResult(success=False, error="redirect edit produced no events")
+        primary_id = last_nonempty_id or logical_ids[-1]
+        context = {**redirect_context, "event_ids": logical_ids}
+        mapping = getattr(self, "_alert_redirect_events", None)
+        if mapping is not None:
+            source_room_id = str(redirect_context["source_room"].get("id") or "")
+            for event_id in logical_ids:
+                mapping[(source_room_id, event_id)] = context
+        return SendResult(
+            success=True,
+            message_id=primary_id,
+            continuation_message_ids=tuple(value for value in logical_ids if value != primary_id),
+        )
 
     async def send_image(
         self, chat_id: str, image_url: str, caption: Optional[str] = None, reply_to: Optional[str] = None,
@@ -1654,6 +2353,8 @@ class MatrixAdapter(BasePlatformAdapter):
         label: str) -> SendResult:
         """Send *text*, register ``make_prompt(message_id, requester, expires_at)`` under
         the resulting event, then seed the bot's reaction controls (recording their IDs)."""
+        if label == "approval":
+            metadata = {**(metadata or {}), "is_approval_prompt": True}
         result = await self.send(chat_id, text, metadata=metadata)
         if not result.success or not result.message_id:
             return result
@@ -1866,8 +2567,11 @@ class MatrixAdapter(BasePlatformAdapter):
         except Exception as exc:
             logger.error("Matrix: upload failed: %s", exc)
             return SendResult(success=False, error=str(exc))
+        caption_content = self._build_text_message_content(caption or filename)
         msg_content: dict[str, Any] = {
-            "msgtype": msgtype, "body": caption or filename, "info": {"mimetype": content_type, "size": len(data)}}
+            "msgtype": msgtype, "body": caption or filename, "info": {"mimetype": content_type, "size": len(data)},
+            "m.mentions": caption_content["m.mentions"],
+        }
         if encrypted_file is not None:
             msg_content["file"] = {**encrypted_file.serialize(), "url": str(mxc_url)}
         else:
@@ -1881,7 +2585,7 @@ class MatrixAdapter(BasePlatformAdapter):
             if audio_metadata:
                 msg_content["org.matrix.msc1767.audio"] = audio_metadata
         self._apply_relation_metadata(msg_content, reply_to=reply_to, metadata=metadata)
-        return await self._send_content_event(room_id, msg_content)
+        return await self._send_content_event(room_id, msg_content, metadata=metadata)
 
     async def _room_needs_encrypted_upload(self, room_id: str) -> bool:
         """E2EE on, Olm machine loaded, and the state store says the room is encrypted."""
@@ -1899,10 +2603,19 @@ class MatrixAdapter(BasePlatformAdapter):
         return SendResult(
             success=False, error=f"Media file exceeds Matrix limit ({size} > {self._max_media_bytes} bytes)")
 
-    async def _send_content_event(self, room_id: str, msg_content: dict[str, Any]) -> SendResult:
+    async def _send_content_event(
+        self, room_id: str, msg_content: dict[str, Any], *, metadata: Optional[dict] = None,
+        txn_id: Optional[str] = None,
+    ) -> SendResult:
         """Send a prebuilt m.room.message payload, mapping exceptions to SendResult."""
+        msg_content.setdefault("m.mentions", {})
+        routed = await route_adapter_message(self, str(room_id), msg_content, metadata=metadata)
+        if routed is not None:
+            return routed
         try:
-            event_id = await self._client.send_message_event(RoomID(room_id), EventType.ROOM_MESSAGE, msg_content)
+            event_id = await _send_matrix_event(
+                self._client, RoomID(room_id), EventType.ROOM_MESSAGE, msg_content, txn_id=txn_id,
+            )
             return SendResult(success=True, message_id=str(event_id))
         except Exception as exc:
             return SendResult(success=False, error=str(exc))
@@ -3026,6 +3739,20 @@ class MatrixAdapter(BasePlatformAdapter):
                     return len(ids)
         return None
 
+    async def _get_room_member_ids(self, room_id: str) -> Optional[list[str]]:
+        """Joined MXIDs for alert routing; None when the homeserver cannot provide them."""
+        state_store = getattr(self._client, "state_store", None) if self._client else None
+        if state_store:
+            with suppress(Exception):
+                members = await state_store.get_members(room_id)
+                if members is not None:
+                    return [str(member) for member in members]
+        method = _mc.joined_members_method(getattr(self, "_client", None))
+        if method is not None:
+            with suppress(Exception):
+                return _mc.joined_member_ids(await method(room_id))
+        return None
+
     async def _get_room_state_value(self, room_id: str, event_type: str, key: str) -> Optional[str]:
         """Fetch a stripped string field from a room state event, or None."""
         if not self._client or not hasattr(self._client, "get_state_event"):
@@ -3125,7 +3852,7 @@ class MatrixAdapter(BasePlatformAdapter):
 
     def _build_text_message_content(self, text: str, msgtype: str = "m.text") -> dict[str, Any]:
         """Build Matrix text content with HTML and outbound mention metadata."""
-        msg_content: dict[str, Any] = {"msgtype": msgtype, "body": text}
+        msg_content: dict[str, Any] = {"msgtype": msgtype, "body": text, "m.mentions": {}}
         mention_user_ids = self._extract_outbound_mentions(text)
         if mention_user_ids:
             msg_content["m.mentions"] = {"user_ids": mention_user_ids}
@@ -3135,7 +3862,7 @@ class MatrixAdapter(BasePlatformAdapter):
         if html and html != text:
             msg_content["format"] = "org.matrix.custom.html"
             msg_content["formatted_body"] = html
-            if _content_bytes(msg_content) > _MAX_CONTENT_BYTES:
+            if _wire_content_bytes(msg_content) > _MAX_CONTENT_BYTES:
                 # Escape-heavy text can outgrow the budget as HTML; send it as plain text instead.
                 del msg_content["format"], msg_content["formatted_body"]
         return msg_content
@@ -3163,7 +3890,7 @@ class MatrixAdapter(BasePlatformAdapter):
     def _has_outbound_room_mention(self, text: str) -> bool:
         """Return True when outbound text contains @room outside protected spans."""
         protected, _ = self._protect_outbound_mention_regions(text)
-        return bool(re.search(r"(?<![\w/])@room(?![\w:.-])", protected))
+        return bool(_ROOM_MENTION_RE.search(protected))
 
     def _bare_mention_handles(self, text: str) -> list[str]:
         """Bare ``@handle`` localparts in *text*, outside code spans and existing links.
@@ -3208,23 +3935,24 @@ class MatrixAdapter(BasePlatformAdapter):
             return by_localpart
         return cached_map
 
-    async def _resolve_bare_mentions(self, chat_id: str, msg_content: dict[str, Any], text: str) -> None:
-        """Turn bare ``@handle`` text into real mentions (MSC3952 ``m.mentions`` + pill link).
-
-        Clients and push rules only notify on ``m.mentions.user_ids`` (or a legacy matrix.to
-        link); literal ``@name`` text never pings anyone. A bare handle resolves only when it
-        matches exactly one *joined* member of the target room (never the sender), so a typo
-        or a member-less handle stays literal text instead of firing a bogus notification.
-        """
+    async def _bare_mention_resolution(self, chat_id: str, text: str) -> dict[str, str]:
+        """Resolve handles to unique joined members without changing the payload."""
         handles = self._bare_mention_handles(text)
         if not handles:
-            return
+            return {}
         by_localpart = await self._room_members_by_localpart(chat_id)
         resolved: dict[str, str] = {}
         for handle in handles:
             candidates = by_localpart.get(handle.lower(), [])
             if len(candidates) == 1:
                 resolved[handle.lower()] = candidates[0]
+        return resolved
+
+    def _apply_bare_mention_resolution(
+        self, msg_content: dict[str, Any], text: str, resolved: dict[str, str],
+    ) -> None:
+        """Apply a previously computed handle resolution to one outbound payload."""
+        msg_content.setdefault("m.mentions", {})
         if not resolved:
             return
         ids = msg_content.setdefault("m.mentions", {}).setdefault("user_ids", [])
@@ -3243,13 +3971,24 @@ class MatrixAdapter(BasePlatformAdapter):
         if linked != text:
             msg_content["body"] = linked
             html = self._markdown_to_html(self._inject_outbound_mention_links(linked))
-            if html and html != linked and _content_bytes({**msg_content, "format": "org.matrix.custom.html", "formatted_body": html}) <= _MAX_CONTENT_BYTES:
+            if html and html != linked and _wire_content_bytes({**msg_content, "format": "org.matrix.custom.html", "formatted_body": html}) <= _MAX_CONTENT_BYTES:
                 msg_content["format"] = "org.matrix.custom.html"
                 msg_content["formatted_body"] = html
             elif "formatted_body" in msg_content:
                 # Body changed but new HTML doesn't fit: drop the stale pre-rewrite HTML so
                 # clients never render a formatted_body that contradicts the plain body.
                 del msg_content["format"], msg_content["formatted_body"]
+
+    async def _resolve_bare_mentions(self, chat_id: str, msg_content: dict[str, Any], text: str) -> None:
+        """Turn bare ``@handle`` text into real mentions (MSC3952 ``m.mentions`` + pill link).
+
+        Clients and push rules only notify on ``m.mentions.user_ids`` (or a legacy matrix.to
+        link); literal ``@name`` text never pings anyone. A bare handle resolves only when it
+        matches exactly one *joined* member of the target room (never the sender), so a typo
+        or a member-less handle stays literal text instead of firing a bogus notification.
+        """
+        resolved = await self._bare_mention_resolution(chat_id, text)
+        self._apply_bare_mention_resolution(msg_content, text, resolved)
 
     def _inject_outbound_mention_links(self, text: str) -> str:
         """Wrap outbound Matrix mentions in markdown links outside code spans."""
@@ -3490,8 +4229,35 @@ class MatrixAdapter(BasePlatformAdapter):
         return result
 
 
-async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_files=None, force_document=False):
+async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_files=None, force_document=False,
+                           routing_metadata=None):
     """standalone_sender_fn: out-of-process delivery via the Client-Server API (cron without gateway)."""
+    from gateway.platforms._shared import DeliveryOutcome
+
+    redirect_outcome = DeliveryOutcome()
+    redirect_state = {
+        "redirected": False,
+        "target": None,
+        "next_index": 0,
+        "delivered_ids": [],
+        "ambiguous": False,
+    }
+    redirect_deputy = ""
+    redirect_mentions = None
+    if routing_metadata and routing_metadata.get("alert_redirect"):
+        redirect_deputy = str(routing_metadata.get("alert_deputy") or "")
+        redirect_mentions = {"user_ids": [redirect_deputy]} if redirect_deputy else {}
+        redirect_state.update({"redirected": True, "target": chat_id})
+
+    def redirect_failure(error):
+        if redirect_outcome.has_landed or redirect_outcome.is_ambiguous:
+            error = redirect_outcome.failure(error)
+        if redirect_state["redirected"]:
+            error = _with_redirect_provenance(
+                error, redirect_state["target"], state=redirect_state,
+            )
+        return error
+
     extra = getattr(pconfig, "extra", {}) or {}
     try:
         import aiohttp
@@ -3510,44 +4276,278 @@ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_f
         # run_coroutine_threadsafe ("Timeout context manager should be used inside a task").
         async with aiohttp.ClientSession() as session:
             async def _do_send(payload):
+                event_bytes = _standalone_event_bytes(payload)
+                if event_bytes > _MAX_CONTENT_BYTES:
+                    return send_error(
+                        f"Matrix standalone event content is {event_bytes} bytes; content byte cap is {_MAX_CONTENT_BYTES}"
+                    )
                 txn_id = f"hermes_{int(time.time() * 1000)}_{os.urandom(4).hex()}"
                 url = f"{homeserver}/_matrix/client/v3/rooms/{quote(chat_id, safe='')}/send/m.room.message/{txn_id}"
                 async with session.put(url, headers=headers, json=payload) as resp:
                     if resp.status not in {200, 201}:
                         return send_error(f"Matrix API error ({resp.status}): {await resp.text()}")
                     data = await resp.json()
-                    return {"success": True, "platform": "matrix", "chat_id": chat_id,
-                            "message_id": data.get("event_id")}
-            for payload in _standalone_payloads(message):
+                    event_id = data.get("event_id")
+                    result = {"success": True, "platform": "matrix", "chat_id": chat_id,
+                              "message_id": event_id}
+                    if redirect_state["redirected"]:
+                        redirect_state["next_index"] += 1
+                        if event_id is not None:
+                            redirect_state["delivered_ids"].append(str(event_id))
+                            redirect_outcome.landed(event_id)
+                        result = _with_redirect_provenance(result, chat_id, state=redirect_state)
+                    return result
+            relation_id = thread_id or (routing_metadata or {}).get("thread_id")
+            relation_metadata = {}
+            if relation_id:
+                relation_metadata["m.relates_to"] = {
+                    "rel_type": "m.thread", "event_id": str(relation_id),
+                    "is_falling_back": True,
+                    "m.in_reply_to": {"event_id": str(relation_id)},
+                }
+            if redirect_state["redirected"]:
+                # An already-redirected cron target has no original thread root in ALERTS.
+                relation_metadata = {}
+            whole_payload = {
+                "msgtype": "m.text", "body": message,
+                "m.mentions": (
+                    redirect_mentions if redirect_mentions is not None else _standalone_mentions(message)
+                ),
+                **relation_metadata,
+            }
+            # One prefix per logical redirect send. Retries reuse every chunk's id, while
+            # separate chunks never share a transaction id.
+            redirect_txn_prefix = f"hermes_alert_{int(time.time() * 1000)}_{os.urandom(4).hex()}"
+
+            async def post_redirect(target, redirected):
+                from plugins.platforms.matrix.alert_routing import _post_standalone
+
+                redirect_state.update({"redirected": True, "target": target})
+                deputy = next(iter((redirected.get("m.mentions") or {}).get("user_ids") or []), "")
+                event_id = ""
+                delivered_ids = []
+                for index, chunk in enumerate(_standalone_payloads(
+                    redirected["body"], mentions=redirected["m.mentions"], extra={},
+                    deputy=deputy,
+                )):
+                    if index < redirect_state["next_index"]:
+                        continue
+                    try:
+                        event_id = await _post_standalone(
+                            pconfig, target, chunk, txn_id=f"{redirect_txn_prefix}_{index}",
+                        )
+                    except Exception:  # health: allow BLE001 -- a failed request may have landed
+                        redirect_state["next_index"] = index
+                        redirect_state["ambiguous"] = True
+                        redirect_outcome.ambiguous()
+                        raise
+                    if not event_id:
+                        redirect_state["next_index"] = index
+                        redirect_state["ambiguous"] = True
+                        redirect_outcome.ambiguous()
+                        raise RuntimeError("Matrix redirect returned no event id")
+                    redirect_state["next_index"] = index + 1
+                    redirect_state["delivered_ids"].append(str(event_id))
+                    redirect_outcome.landed(event_id)
+                    delivered_ids.append(str(event_id))
+                if len(delivered_ids) > 1:
+                    return {"event_id": event_id, "delivered_message_ids": delivered_ids}
+                return event_id
+
+            async def resolve_room():
+                from plugins.platforms.matrix.alert_routing import _standalone_room_context
+
+                return await _standalone_room_context(pconfig, chat_id, session=session)
+
+            def result_from_event(event_id):
+                if isinstance(event_id, dict):
+                    ids = [
+                        str(value) for value in event_id.get("delivered_message_ids") or []
+                        if value is not None
+                    ]
+                    primary_id = event_id.get("event_id")
+                else:
+                    primary_id = event_id
+                    ids = [str(event_id)] if event_id else []
+                ids = list(dict.fromkeys([*redirect_outcome.message_ids, *ids]))
+                destination = redirect_state["target"] or chat_id
+                result = {
+                    "success": True, "platform": "matrix", "chat_id": destination,
+                    "message_id": primary_id,
+                }
+                if len(ids) > 1:
+                    result["delivered_message_ids"] = ids
+                if redirect_state["redirected"]:
+                    result = _with_redirect_provenance(result, destination, state=redirect_state)
+                return result, ids
+
+            routed = await route_standalone_payload(
+                pconfig, chat_id, whole_payload, post=post_redirect, metadata=routing_metadata,
+                room_context=resolve_room,
+            )
+            if routed is not None:
+                event_id, error = routed
+                if error:
+                    return redirect_failure(send_error(error))
+                result, _ids = result_from_event(event_id)
+                return result
+            delivered_ids = []
+            result = None
+            for payload in _standalone_payloads(
+                message, mentions=redirect_mentions, extra=relation_metadata, deputy=redirect_deputy,
+            ):
+                routed = await route_standalone_payload(
+                    pconfig, chat_id, payload, metadata={"alert_route_checked": True},
+                )
+                if routed is not None:
+                    event_id, error = routed
+                    if error:
+                        return redirect_failure(send_error(error))
+                    result, ids = result_from_event(event_id)
+                    delivered_ids.extend(value for value in ids if value not in delivered_ids)
+                    continue
                 try:
                     result = await asyncio.wait_for(_do_send(payload), timeout=30)
                 except TimeoutError:
                     return send_error("Matrix API timeout (30s)")
                 if not result.get("success"):
+                    if delivered_ids:
+                        result = {
+                            **result, "delivery": "partial",
+                            "delivered_message_ids": delivered_ids,
+                        }
                     return result
+                if result.get("message_id") is not None:
+                    delivered_ids.append(str(result["message_id"]))
+            if result is not None and len(delivered_ids) > 1:
+                result = {**result, "delivered_message_ids": delivered_ids}
             return result
     except Exception as e:
-        return send_error(f"Matrix send failed: {e}")
+        return redirect_failure(send_error(f"Matrix send failed: {e}"))
 
 
-def _standalone_payloads(message: str) -> list[dict[str, Any]]:
-    """One m.room.message content per chunk. The caller chunks on characters, and a chunk of
-    non-Latin text can still exceed the homeserver's byte cap, so re-chunk on UTF-8 bytes."""
+def _standalone_mentions(message: str) -> dict[str, Any]:
+    mention_ids = list(dict.fromkeys(match.group(1) for match in _OUTBOUND_MENTION_RE.finditer(message)))
+    mentions: dict[str, Any] = {"user_ids": mention_ids} if mention_ids else {}
+    if _ROOM_MENTION_RE.search(message):
+        mentions["room"] = True
+    return mentions
+
+
+def _standalone_payloads(
+    message: str, *, mentions: dict[str, Any] | None = None, extra: dict[str, Any] | None = None,
+    deputy: str | None = None,
+) -> list[dict[str, Any]]:
+    """Build bounded m.room.message contents for each standalone chunk.
+
+    ``mentions`` and ``extra`` are applied before the serialized-size check so a deputy mention or
+    relation added by a redirect cannot grow the final event past the homeserver cap. ``deputy``
+    also reserves the mandatory prefix while splitting an already-redirected payload.
+    """
+    if mentions is None and deputy:
+        mentions = {"user_ids": [deputy]}
+    prefix = f"{deputy}\n" if deputy else ""
     _md = None
     with suppress(ImportError):
         import markdown as _md
-    payloads = []
-    for chunk in BasePlatformAdapter.truncate_message(message, MATRIX_MAX_MESSAGE_LENGTH_CEILING, _utf8_len):
-        payload = {"msgtype": "m.text", "body": chunk}
+
+    def payload_for(chunk: str, *, formatted_required: bool = False) -> dict[str, Any]:
+        payload = {
+            "msgtype": "m.text", "body": chunk,
+            "m.mentions": deepcopy(mentions) if mentions is not None else _standalone_mentions(chunk),
+        }
+        if extra:
+            payload.update(deepcopy(extra))
         if _md is not None:
             tokenized, tex_store = _latex_to_tokens(chunk)
             html = _md.markdown(tokenized, extensions=["fenced_code", "tables"])
             # Same allowlist as the adapter path: Markdown passes raw HTML and any link scheme through.
             html = _sanitize_matrix_html(re.sub(r"<h[1-6]>(.*?)</h[1-6]>", r"<strong>\1</strong>", html), tex_store)
             formatted = {"format": "org.matrix.custom.html", "formatted_body": html}
-            if _content_bytes({**payload, **formatted}) <= _MAX_CONTENT_BYTES:
+            if formatted_required or _standalone_event_bytes({**payload, **formatted}) <= _MAX_CONTENT_BYTES:
                 payload.update(formatted)
-        payloads.append(payload)
+        return payload
+
+    def build(*, formatted_required: bool) -> list[dict[str, Any]]:
+        if deputy:
+            chunks = _redirect_text_chunks(
+                message, MATRIX_MAX_MESSAGE_LENGTH_CEILING, deputy, _utf8_len,
+                BasePlatformAdapter.truncate_message,
+            )
+        else:
+            chunks = BasePlatformAdapter.truncate_message(
+                message, MATRIX_MAX_MESSAGE_LENGTH_CEILING, _utf8_len,
+            )
+        initial_chunks = chunks
+        chunks = _event_bounded_chunks(
+            chunks,
+            lambda chunk: _standalone_event_bytes(
+                payload_for(chunk, formatted_required=formatted_required)
+            ),
+            _MAX_CONTENT_BYTES,
+            prefix=prefix,
+            truncate=BasePlatformAdapter.truncate_message,
+            text_max_length=MATRIX_MAX_MESSAGE_LENGTH_CEILING, text_len_fn=_utf8_len,
+        )
+        already_numbered = (
+            chunks == initial_chunks
+            and len(chunks) > 1
+            and all(
+                chunk.endswith(f" ({index + 1}/{len(chunks)})")
+                for index, chunk in enumerate(chunks)
+            )
+        )
+        if len(chunks) > 1 and not already_numbered:
+            # Unchanged chunks already carry the splitter's sequence. If event
+            # sizing split them, its normalization removed those generated
+            # indicators; add a fresh sequence without stripping literal text.
+            # Use the largest possible indicator while checking the split so the
+            # added bytes cannot push an event over the cap.
+            for _ in range(4):
+                total = len(chunks)
+                probe = f" ({total}/{total})"
+                chunks = _event_bounded_chunks(
+                    chunks,
+                    lambda chunk: _standalone_event_bytes(
+                        payload_for(f"{chunk}{probe}", formatted_required=formatted_required)
+                    ),
+                    _MAX_CONTENT_BYTES,
+                    prefix=prefix,
+                    truncate=BasePlatformAdapter.truncate_message,
+                    text_max_length=MATRIX_MAX_MESSAGE_LENGTH_CEILING, text_len_fn=_utf8_len,
+                )
+                numbered = [
+                    f"{chunk} ({index + 1}/{len(chunks)})"
+                    for index, chunk in enumerate(chunks)
+                ]
+                if all(
+                    _standalone_event_bytes(
+                        payload_for(chunk, formatted_required=formatted_required)
+                    ) <= _MAX_CONTENT_BYTES
+                    for chunk in numbered
+                ):
+                    chunks = numbered
+                    break
+            else:
+                if not all(
+                    _standalone_event_bytes(
+                        payload_for(chunk, formatted_required=formatted_required)
+                    ) <= _MAX_CONTENT_BYTES
+                    for chunk in chunks
+                ):
+                    raise ValueError("Matrix event metadata exceeds the content byte cap")
+        return [payload_for(chunk, formatted_required=formatted_required) for chunk in chunks]
+
+    # First use the traditional plain-text fallback. If that fallback had to drop HTML, retry with
+    # HTML included in the size calculation so long CJK/Markdown reports are split instead of losing
+    # their formatting. If even one formatted chunk cannot fit, keep the safe plain-text result.
+    payloads = build(formatted_required=False)
+    if _md is not None and any("formatted_body" not in payload for payload in payloads):
+        try:
+            return build(formatted_required=True)
+        except ValueError as error:
+            if "content byte cap" not in str(error):
+                raise
     return payloads
 
 

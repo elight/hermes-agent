@@ -40,6 +40,25 @@ def _make_adapter():
         "homeserver": "https://matrix.example.org", "user_id": "@bot:example.org"}))
 
 
+def test_redirect_chunk_size_uses_mautrix_wire_json():
+    from plugins.platforms.matrix.adapter import (
+        _REDIRECT_METADATA_RESERVE, _redirect_chunk_size,
+    )
+
+    adapter = _make_adapter()
+    text = "Ā" * 7500
+    deputy = "@pm:example.org"
+    expected = adapter._build_text_message_content(text)
+    expected["m.mentions"] = {"user_ids": [deputy]}
+    edit_body_limit = max(0, adapter.max_message_length - adapter.message_len_fn("* "))
+
+    size = _redirect_chunk_size(
+        adapter, text, deputy, edit_body_limit, adapter.message_len_fn,
+    )
+
+    assert size >= len(json.dumps(expected).encode("utf-8")) + _REDIRECT_METADATA_RESERVE
+
+
 @pytest.mark.asyncio
 async def test_sends_and_budget_sized_edits_fit_one_event():
     from gateway.platforms.base import SendResult, _custom_unit_to_cp
@@ -47,7 +66,7 @@ async def test_sends_and_budget_sized_edits_fit_one_event():
     adapter = _make_adapter()
     sent, edits = [], []
 
-    async def send_room_message(chat_id, content):
+    async def send_room_message(chat_id, content, *, metadata=None) -> str:
         sent.append(content)
         return "$sent"
 
@@ -69,6 +88,49 @@ async def test_sends_and_budget_sized_edits_fit_one_event():
     assert oversized == []
     # Chunking keeps Markdown rendering: an ordinary chunk still carries its HTML.
     assert all("formatted_body" in c for c in sent if "quick" in c["body"])
+
+
+@pytest.mark.asyncio
+async def test_transport_refuses_event_over_content_cap():
+    from plugins.platforms.matrix.adapter import _send_matrix_event
+
+    class Client:
+        def __init__(self):
+            self.calls = []
+
+        async def send_message_event(self, room_id, event_type, content, **kwargs):
+            self.calls.append(content)
+            return "$event"
+
+    client = Client()
+    with pytest.raises(ValueError, match="content byte cap"):
+        await _send_matrix_event(
+            client, "!room:example.org", "m.room.message", {"body": "\x01" * 15000},
+        )
+    assert client.calls == []
+
+
+@pytest.mark.asyncio
+async def test_transport_refuses_default_json_non_ascii_over_cap():
+    from plugins.platforms.matrix.adapter import _MAX_CONTENT_BYTES, _send_matrix_event
+
+    content = {"body": "Ā" * 7500}
+    assert len(json.dumps(content).encode("utf-8")) > _MAX_CONTENT_BYTES
+
+    class Client:
+        def __init__(self):
+            self.calls = []
+
+        async def send_message_event(self, room_id, event_type, content, **kwargs):
+            self.calls.append(content)
+            return "$event"
+
+    client = Client()
+    with pytest.raises(ValueError, match="content byte cap"):
+        await _send_matrix_event(
+            client, "!room:example.org", "m.room.message", content,
+        )
+    assert client.calls == []
 
 
 @pytest.mark.asyncio
