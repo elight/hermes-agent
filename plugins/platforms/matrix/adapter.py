@@ -505,6 +505,22 @@ def _event_bounded_chunks(
     large, use Markdown-aware splitting when possible, then a binary payload-size
     fallback; restore any mandatory deputy prefix on every piece.
     """
+    if not any(event_size_fn(chunk) > event_cap for chunk in chunks):
+        return list(chunks)
+
+    total = len(chunks)
+
+    def without_marker(text: str, index: int, count: int) -> str:
+        if count > 1:
+            marker = f" ({index + 1}/{count})"
+            if text.endswith(marker):
+                return text[:-len(marker)]
+        return text
+
+    # The first Markdown split already numbered its output. If event sizing
+    # splits again, discard those generated suffixes so old and new labels
+    # cannot conflict; an unsplit message never enters this normalization.
+    chunks = [without_marker(chunk, index, total) for index, chunk in enumerate(chunks)]
     bounded: list[str] = []
     for chunk in chunks:
         if event_size_fn(chunk) <= event_cap:
@@ -518,11 +534,15 @@ def _event_bounded_chunks(
             bounded.append(chunk_prefix)
             continue
         if truncate is not None:
-            markdown_pieces = list(truncate(
+            raw_markdown_pieces = list(truncate(
                 body,
                 event_cap,
                 len_fn=lambda piece: event_size_fn(f"{chunk_prefix}{piece}"),
             )) or [""]
+            markdown_pieces = [
+                without_marker(piece, index, len(raw_markdown_pieces))
+                for index, piece in enumerate(raw_markdown_pieces)
+            ]
             candidates = [f"{chunk_prefix}{piece}" for piece in markdown_pieces]
             if all(
                 event_size_fn(candidate) <= event_cap
