@@ -534,6 +534,10 @@ async def _send_via_adapter(platform, pconfig, chat_id, chunk, *, thread_id=None
         )
         from gateway.platforms._shared import send_result_delivery_fields
         response.update(send_result_delivery_fields(result))
+        raw_response = getattr(result, "raw_response", None)
+        destination = raw_response.get("alert_destination", {}) if isinstance(raw_response, dict) else {}
+        if destination.get("chat_id"):
+            response["chat_id"] = destination["chat_id"]
         return response
     try:
         # Discover first: a fresh process (cron/CLI) has not registered plugin platforms yet.

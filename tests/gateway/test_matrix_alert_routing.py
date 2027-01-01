@@ -1416,3 +1416,71 @@ def test_redirect_provenance_uses_raw_ids_when_result_tuple_is_empty():
     annotated = _with_redirect_provenance(result, ALERTS)
 
     assert annotated.raw_response["alert_redirect_state"]["delivered_message_ids"] == ["$event1"]
+
+
+@pytest.mark.asyncio
+async def test_send_via_adapter_preserves_redirect_destination(monkeypatch):
+    from gateway.config import Platform
+    from gateway.outbound import send as outbound
+    from gateway.platforms.base import SendResult
+
+    class Adapter:
+        async def send(self, chat_id, content, metadata=None):
+            return SendResult(
+                success=True, message_id="$event1",
+                raw_response={
+                    "alert_redirect": True,
+                    "alert_destination": {"platform": "matrix", "chat_id": ALERTS},
+                    "alert_redirect_state": {"delivery": "delivered"},
+                },
+            )
+
+    adapter = Adapter()
+    monkeypatch.setattr(outbound, "_live_adapter", lambda *args, **kwargs: (object(), adapter))
+
+    async def dispatch(_runner, coro, *_args, **_kwargs):
+        return await coro()
+
+    monkeypatch.setattr(outbound, "_dispatch_on_gateway_loop", dispatch)
+    result = await outbound._send_via_adapter(
+        Platform.MATRIX, PlatformConfig(enabled=True, token="token"), ROOM, "hello",
+    )
+
+    assert result["chat_id"] == ALERTS
+    assert result["alert_redirect"] is True
+
+
+@pytest.mark.asyncio
+async def test_matrix_send_core_routes_media_to_redirect_destination(tmp_path):
+    from gateway.outbound.senders import _matrix_send_core
+    from gateway.platforms.base import SendResult
+
+    class Adapter:
+        def __init__(self):
+            self.media_chat_id = None
+
+        async def send(self, chat_id, message, **kwargs):
+            return SendResult(
+                success=True, message_id="$text",
+                raw_response={
+                    "alert_redirect": True,
+                    "alert_destination": {"platform": "matrix", "chat_id": ALERTS},
+                    "alert_redirect_state": {"delivery": "delivered"},
+                },
+            )
+
+        async def send_document(self, chat_id, path, **kwargs):
+            self.media_chat_id = chat_id
+            return SendResult(success=True, message_id="$media")
+
+    adapter = Adapter()
+    media = tmp_path / "note.txt"
+    media.write_text("attachment", encoding="utf-8")
+
+    result = await _matrix_send_core(
+        adapter, ROOM, "hello", [(str(media), False)], {},
+    )
+
+    assert adapter.media_chat_id == ALERTS
+    assert result["chat_id"] == ALERTS
+    assert result["alert_redirect"] is True
