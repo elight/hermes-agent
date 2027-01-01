@@ -550,6 +550,53 @@ async def test_send_relation_metadata_is_included_in_event_budget(tmp_path, monk
 
 
 @pytest.mark.asyncio
+async def test_live_send_resolves_mentions_before_wire_sizing(tmp_path, monkeypatch):
+    from plugins.platforms.matrix.adapter import _MAX_CONTENT_BYTES
+
+    adapter, _ = _adapter(tmp_path, monkeypatch, mode="off")
+    monkeypatch.setattr(
+        adapter, "_room_members_by_localpart", AsyncMock(return_value={"pm": [PM]}),
+    )
+
+    result = await adapter.send(ROOM, "Ā" * 7490 + " @pm")
+
+    assert result.success, result.error
+    payloads = [call[2] for call in adapter._client.calls]
+    assert payloads
+    assert all(len(json.dumps(payload).encode("utf-8")) <= _MAX_CONTENT_BYTES for payload in payloads)
+    assert any(PM in (payload.get("m.mentions") or {}).get("user_ids", []) for payload in payloads)
+
+
+@pytest.mark.asyncio
+async def test_live_event_split_keeps_sequential_part_numbers(tmp_path, monkeypatch):
+    from plugins.platforms.matrix.adapter import _MAX_CONTENT_BYTES
+
+    adapter, _ = _adapter(tmp_path, monkeypatch, mode="off")
+    result = await adapter.send(ROOM, "Ж" * 9000)
+
+    assert result.success, result.error
+    payloads = [call[2] for call in adapter._client.calls]
+    assert len(payloads) > 1
+    assert all(len(json.dumps(payload).encode("utf-8")) <= _MAX_CONTENT_BYTES for payload in payloads)
+    markers = [re.findall(r"\((\d+)/(\d+)\)", payload["body"]) for payload in payloads]
+    assert all(len(parts) == 1 for parts in markers), markers
+    assert [int(parts[0][0]) for parts in markers] == list(range(1, len(payloads) + 1))
+    assert all(int(parts[0][1]) == len(payloads) for parts in markers)
+
+
+@pytest.mark.asyncio
+async def test_live_event_split_preserves_literal_part_like_suffix(tmp_path, monkeypatch):
+    adapter, _ = _adapter(tmp_path, monkeypatch, mode="off")
+    result = await adapter.send(ROOM, "word " * 4000 + " (1/2)")
+
+    assert result.success, result.error
+    payloads = [call[2] for call in adapter._client.calls]
+    assert len(payloads) > 1
+    total = len(payloads)
+    assert payloads[-1]["body"].endswith(f" (1/2) ({total}/{total})"), payloads[-1]["body"][-80:]
+
+
+@pytest.mark.asyncio
 async def test_live_send_non_ascii_matches_mautrix_wire_cap(tmp_path, monkeypatch):
     from plugins.platforms.matrix.adapter import _MAX_CONTENT_BYTES
 

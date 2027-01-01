@@ -724,6 +724,47 @@ def _event_bounded_chunks(
     return bounded
 
 
+def _number_live_chunks(
+    chunks: list[str], event_size_fn, event_cap: int, *,
+    truncate, text_max_length: int, text_len_fn,
+) -> list[str]:
+    """Keep one sequential part label on each ordinary live send chunk.
+
+    The text splitter may already have numbered the chunks. If event sizing splits them again,
+    rebuild the labels and measure the largest possible label before accepting the result.
+    """
+    if len(chunks) <= 1:
+        return chunks
+    if all(chunk.endswith(f" ({index + 1}/{len(chunks)})") for index, chunk in enumerate(chunks)):
+        return chunks
+    for _ in range(4):
+        total = len(chunks)
+        probe = f" ({total}/{total})"
+        chunks = _event_bounded_chunks(
+            chunks,
+            lambda chunk: event_size_fn(f"{chunk}{probe}"),
+            event_cap,
+            truncate=truncate,
+            text_max_length=text_max_length,
+            text_len_fn=text_len_fn,
+        )
+        numbered = [
+            f"{chunk} ({index + 1}/{len(chunks)})"
+            for index, chunk in enumerate(chunks)
+        ]
+        if all(
+            event_size_fn(chunk) <= event_cap and text_len_fn(chunk) <= text_max_length
+            for chunk in numbered
+        ):
+            return numbered
+    if all(
+        event_size_fn(chunk) <= event_cap and text_len_fn(chunk) <= text_max_length
+        for chunk in chunks
+    ):
+        return chunks
+    raise ValueError("Matrix event metadata exceeds the content byte cap")
+
+
 def _redirect_chunks(
     content: str, max_length: int, deputy: str, len_fn, truncate,
     *, event_size_fn=None, event_cap: int = _MAX_CONTENT_BYTES,
@@ -1830,12 +1871,18 @@ class MatrixAdapter(BasePlatformAdapter):
         deputy = str(route_metadata.get("alert_deputy") or "") if is_redirect else ""
 
         edit_body_limit = max(0, self.max_message_length - self.message_len_fn("* "))
+        resolved_mentions = (
+            await self._bare_mention_resolution(chat_id, formatted_content)
+            if not is_redirect else {}
+        )
 
         def redirect_event_size(text: str) -> int:
             return _redirect_chunk_size(self, text, deputy, edit_body_limit, self.message_len_fn)
 
         def event_size(text: str) -> int:
             payload = self._build_text_message_content(text)
+            if not is_redirect:
+                self._apply_bare_mention_resolution(payload, text, resolved_mentions)
             self._apply_relation_metadata(payload, reply_to=reply_to, metadata=metadata)
             return _wire_content_bytes(payload)
 
@@ -1854,13 +1901,22 @@ class MatrixAdapter(BasePlatformAdapter):
                 text_len_fn=self.message_len_fn,
             )
         )
+        if not is_redirect:
+            chunks = _number_live_chunks(
+                chunks, event_size, _MAX_CONTENT_BYTES,
+                truncate=self.truncate_message,
+                text_max_length=chunk_limit, text_len_fn=self.message_len_fn,
+            )
         for index, chunk in enumerate(chunks):
             if index < resume_index:
                 continue
             msg_content = self._build_text_message_content(chunk)
-            await self._resolve_bare_mentions(chat_id, msg_content, chunk)
-            if is_redirect and deputy:
-                msg_content["m.mentions"] = {"user_ids": [deputy]}
+            if is_redirect:
+                await self._resolve_bare_mentions(chat_id, msg_content, chunk)
+                if deputy:
+                    msg_content["m.mentions"] = {"user_ids": [deputy]}
+            else:
+                self._apply_bare_mention_resolution(msg_content, chunk, resolved_mentions)
             self._apply_relation_metadata(msg_content, reply_to=reply_to, metadata=metadata)
             txn_id = f"{txn_prefix}_{index}" if txn_prefix else None
             sent = await self._send_chunk(
@@ -3931,24 +3987,24 @@ class MatrixAdapter(BasePlatformAdapter):
             return by_localpart
         return cached_map
 
-    async def _resolve_bare_mentions(self, chat_id: str, msg_content: dict[str, Any], text: str) -> None:
-        """Turn bare ``@handle`` text into real mentions (MSC3952 ``m.mentions`` + pill link).
-
-        Clients and push rules only notify on ``m.mentions.user_ids`` (or a legacy matrix.to
-        link); literal ``@name`` text never pings anyone. A bare handle resolves only when it
-        matches exactly one *joined* member of the target room (never the sender), so a typo
-        or a member-less handle stays literal text instead of firing a bogus notification.
-        """
-        msg_content.setdefault("m.mentions", {})
+    async def _bare_mention_resolution(self, chat_id: str, text: str) -> dict[str, str]:
+        """Resolve handles to unique joined members without changing the payload."""
         handles = self._bare_mention_handles(text)
         if not handles:
-            return
+            return {}
         by_localpart = await self._room_members_by_localpart(chat_id)
         resolved: dict[str, str] = {}
         for handle in handles:
             candidates = by_localpart.get(handle.lower(), [])
             if len(candidates) == 1:
                 resolved[handle.lower()] = candidates[0]
+        return resolved
+
+    def _apply_bare_mention_resolution(
+        self, msg_content: dict[str, Any], text: str, resolved: dict[str, str],
+    ) -> None:
+        """Apply a previously computed handle resolution to one outbound payload."""
+        msg_content.setdefault("m.mentions", {})
         if not resolved:
             return
         ids = msg_content.setdefault("m.mentions", {}).setdefault("user_ids", [])
@@ -3974,6 +4030,17 @@ class MatrixAdapter(BasePlatformAdapter):
                 # Body changed but new HTML doesn't fit: drop the stale pre-rewrite HTML so
                 # clients never render a formatted_body that contradicts the plain body.
                 del msg_content["format"], msg_content["formatted_body"]
+
+    async def _resolve_bare_mentions(self, chat_id: str, msg_content: dict[str, Any], text: str) -> None:
+        """Turn bare ``@handle`` text into real mentions (MSC3952 ``m.mentions`` + pill link).
+
+        Clients and push rules only notify on ``m.mentions.user_ids`` (or a legacy matrix.to
+        link); literal ``@name`` text never pings anyone. A bare handle resolves only when it
+        matches exactly one *joined* member of the target room (never the sender), so a typo
+        or a member-less handle stays literal text instead of firing a bogus notification.
+        """
+        resolved = await self._bare_mention_resolution(chat_id, text)
+        self._apply_bare_mention_resolution(msg_content, text, resolved)
 
     def _inject_outbound_mention_links(self, text: str) -> str:
         """Wrap outbound Matrix mentions in markdown links outside code spans."""
