@@ -460,6 +460,79 @@ def _redirect_send_result(event_ids, *, success, error=None, next_index, ambiguo
     )
 
 
+class _RedirectedMessageID(str):
+    """A Matrix event id string that carries redirect provenance to cron's post-send hooks."""
+
+    redirect_state: dict
+
+    def __new__(cls, value: str, metadata: Optional[dict] = None):
+        instance = super().__new__(cls, value)
+        instance.redirect_state = metadata or {}
+        return instance
+
+    def __reduce__(self):
+        return (type(self), (str(self), self.redirect_state))
+
+
+def _with_redirect_provenance(result: Any, chat_id: Any, *, state: Any = None) -> Any:
+    """Attach the real destination and delivery state to a redirect result.
+
+    Live Matrix adapters return ``SendResult`` objects while the standalone HTTP lane returns a
+    dict. Keep the original result shape, but make both shapes self-describing to cron bookkeeping.
+    """
+    if result is None:
+        return None
+    if isinstance(result, dict):
+        raw = dict(result)
+        redirect_state = dict(state or raw.get("alert_redirect_state") or {})
+        delivered = raw.get("delivered_message_ids") or raw.get("message_ids") or []
+        redirect_state.update({
+            "delivery": raw.get("delivery") or ("delivered" if raw.get("success") else "none"),
+            "next_chunk_index": raw.get("next_chunk_index", redirect_state.get("next_chunk_index")),
+            "delivered_message_ids": [str(value) for value in delivered if value is not None],
+        })
+        raw.update({
+            "alert_redirect": True,
+            "alert_destination": {
+                "platform": "matrix",
+                "chat_id": str(chat_id) if chat_id is not None else None,
+            },
+            "alert_redirect_state": redirect_state,
+        })
+        return raw
+
+    raw = dict(getattr(result, "raw_response", None) or {})
+    redirect_state = dict(state or raw.get("alert_redirect_state") or {})
+    delivered = getattr(result, "delivered_message_ids", None)
+    if delivered is None:
+        delivered = raw.get("delivered_message_ids") or raw.get("message_ids") or []
+    next_index = getattr(result, "next_chunk_index", None)
+    if next_index is None:
+        next_index = raw.get("next_chunk_index", redirect_state.get("next_chunk_index"))
+    delivery = (
+        getattr(result, "delivery", None) or raw.get("delivery")
+        or ("delivered" if getattr(result, "success", False) else "none")
+    )
+    redirect_state.update({
+        "delivery": delivery,
+        "next_chunk_index": next_index,
+        "delivered_message_ids": [str(value) for value in delivered if value is not None],
+    })
+    raw.update({
+        "alert_redirect": True,
+        "alert_destination": {
+            "platform": "matrix",
+            "chat_id": str(chat_id) if chat_id is not None else None,
+        },
+        "alert_redirect_state": redirect_state,
+    })
+    result.raw_response = raw
+    message_id = getattr(result, "message_id", None)
+    if message_id is not None:
+        result.message_id = _RedirectedMessageID(str(message_id), raw)
+    return result
+
+
 def _redirect_text_chunks(content: str, max_length: int, deputy: str, len_fn, truncate) -> list[str]:
     """Split a redirect with its mandatory deputy prefix included in the budget."""
     prefix = f"{deputy}\n" if deputy else ""
@@ -1723,10 +1796,12 @@ class MatrixAdapter(BasePlatformAdapter):
                 is_redirect=is_redirect, event_ids=event_ids, ambiguous=ambiguous, index=index,
             )
             if isinstance(sent, SendResult):
-                return sent
+                return _with_redirect_provenance(sent, chat_id) if is_redirect else sent
             last_event_id = sent
         if is_redirect:
-            return _redirect_send_result(event_ids, success=True, next_index=len(chunks))
+            return _with_redirect_provenance(
+                _redirect_send_result(event_ids, success=True, next_index=len(chunks)), chat_id,
+            )
         return SendResult(
             success=True,
             message_id=last_event_id,
@@ -4071,8 +4146,21 @@ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_f
     from gateway.platforms._shared import DeliveryOutcome
 
     redirect_outcome = DeliveryOutcome()
+    redirect_state = {
+        "redirected": False,
+        "target": None,
+        "next_index": 0,
+        "delivered_ids": [],
+        "ambiguous": False,
+    }
+    if routing_metadata and routing_metadata.get("alert_redirect"):
+        redirect_state.update({"redirected": True, "target": chat_id})
 
     def redirect_failure(error):
+        if redirect_state["redirected"]:
+            error = _with_redirect_provenance(
+                error, redirect_state["target"], state=redirect_state,
+            )
         if redirect_outcome.has_landed or redirect_outcome.is_ambiguous:
             return redirect_outcome.failure(error)
         return error
@@ -4101,19 +4189,22 @@ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_f
                     if resp.status not in {200, 201}:
                         return send_error(f"Matrix API error ({resp.status}): {await resp.text()}")
                     data = await resp.json()
-                    return {"success": True, "platform": "matrix", "chat_id": chat_id,
-                            "message_id": data.get("event_id")}
+                    result = {"success": True, "platform": "matrix", "chat_id": chat_id,
+                              "message_id": data.get("event_id")}
+                    if routing_metadata and routing_metadata.get("alert_redirect"):
+                        result = _with_redirect_provenance(result, chat_id, state=redirect_state)
+                    return result
             whole_payload = {
                 "msgtype": "m.text", "body": message, "m.mentions": _standalone_mentions(message),
             }
             # One prefix per logical redirect send. Retries reuse every chunk's id, while
             # separate chunks never share a transaction id.
             redirect_txn_prefix = f"hermes_alert_{int(time.time() * 1000)}_{os.urandom(4).hex()}"
-            redirect_state = {"next_index": 0}
 
             async def post_redirect(target, redirected):
                 from plugins.platforms.matrix.alert_routing import _post_standalone
 
+                redirect_state.update({"redirected": True, "target": target})
                 event_id = ""
                 delivered_ids = []
                 for index, chunk in enumerate(_standalone_payloads(redirected["body"])):
@@ -4126,13 +4217,16 @@ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_f
                         )
                     except Exception:  # health: allow BLE001 -- a failed request may have landed
                         redirect_state["next_index"] = index
+                        redirect_state["ambiguous"] = True
                         redirect_outcome.ambiguous()
                         raise
                     if not event_id:
                         redirect_state["next_index"] = index
+                        redirect_state["ambiguous"] = True
                         redirect_outcome.ambiguous()
                         raise RuntimeError("Matrix redirect returned no event id")
                     redirect_state["next_index"] = index + 1
+                    redirect_state["delivered_ids"].append(str(event_id))
                     redirect_outcome.landed(event_id)
                     delivered_ids.append(str(event_id))
                 if len(delivered_ids) > 1:
@@ -4155,12 +4249,15 @@ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_f
                     primary_id = event_id
                     ids = [str(event_id)] if event_id else []
                 ids = list(dict.fromkeys([*redirect_outcome.message_ids, *ids]))
+                destination = redirect_state["target"] or chat_id
                 result = {
-                    "success": True, "platform": "matrix", "chat_id": chat_id,
+                    "success": True, "platform": "matrix", "chat_id": destination,
                     "message_id": primary_id,
                 }
                 if len(ids) > 1:
                     result["delivered_message_ids"] = ids
+                if redirect_state["redirected"]:
+                    result = _with_redirect_provenance(result, destination, state=redirect_state)
                 return result, ids
 
             routed = await route_standalone_payload(
@@ -4182,7 +4279,7 @@ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_f
                 if routed is not None:
                     event_id, error = routed
                     if error:
-                        return send_error(error)
+                        return redirect_failure(send_error(error))
                     result, ids = result_from_event(event_id)
                     delivered_ids.extend(value for value in ids if value not in delivered_ids)
                     continue

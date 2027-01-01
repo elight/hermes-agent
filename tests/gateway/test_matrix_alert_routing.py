@@ -1218,3 +1218,38 @@ async def test_standalone_redirect_uses_scoped_homeserver_fallback(tmp_path, mon
 
     assert event_id == "$event1"
     assert urls[0].startswith("https://scoped.example.invalid/")
+
+
+@pytest.mark.asyncio
+async def test_redirect_result_carries_actual_destination_and_state(tmp_path, monkeypatch):
+    adapter, _ = _adapter(tmp_path, monkeypatch)
+
+    result = await adapter.send(ROOM, f"hello {EVAN}")
+
+    assert result.success
+    raw = result.raw_response
+    assert raw["alert_redirect"] is True
+    assert raw["alert_destination"] == {"platform": "matrix", "chat_id": ALERTS}
+    assert raw["alert_redirect_state"]["delivery"] == "delivered"
+    assert raw["alert_redirect_state"]["next_chunk_index"] == 1
+
+
+@pytest.mark.asyncio
+async def test_standalone_redirect_result_carries_actual_destination(tmp_path, monkeypatch):
+    from plugins.platforms.matrix import adapter as matrix_adapter
+
+    _adapter(tmp_path, monkeypatch)
+    urls = []
+    _install_fake_aiohttp(monkeypatch, urls)
+    pconfig = PlatformConfig(
+        enabled=True, token="token",
+        extra={"homeserver": "https://matrix.example.org"},
+    )
+
+    result = await matrix_adapter._standalone_send(pconfig, ROOM, f"hello {EVAN}")
+
+    assert result["success"] is True
+    assert result["chat_id"] == ALERTS
+    assert result["alert_redirect"] is True
+    assert result["alert_destination"] == {"platform": "matrix", "chat_id": ALERTS}
+    assert result["alert_redirect_state"]["delivery"] == "delivered"

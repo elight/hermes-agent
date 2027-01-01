@@ -258,11 +258,16 @@ async def _send_redirect(adapter, policy: dict, seat: str, origin: dict, room: d
         send_one, policy, seat, origin, room, redirected, rule=rule,
     )
     if error:
-        if isinstance(result, SendResult):
-            return result
-        return SendResult(
-            success=False, error=error, raw_response=result if isinstance(result, dict) else None,
-        )
+        if not isinstance(result, SendResult):
+            result = SendResult(
+                success=False, error=error,
+                raw_response=result if isinstance(result, dict) else None,
+            )
+        from plugins.platforms.matrix.adapter import _with_redirect_provenance
+        return _with_redirect_provenance(result, policy["room"])
+    if result is not None:
+        from plugins.platforms.matrix.adapter import _with_redirect_provenance
+        result = _with_redirect_provenance(result, policy["room"])
     _remember_redirect(adapter, room, policy, seat, origin, result)
     return result
 
