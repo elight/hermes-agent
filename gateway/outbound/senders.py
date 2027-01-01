@@ -295,7 +295,14 @@ async def _matrix_send_core(adapter, chat_id, message, media_files, metadata, ma
             return failure_response(f"Media file not found: {media_path}")
         ext = os.path.splitext(media_path)[1].lower()
         method, _ = _adapter_media_method(ext, (ext in _VOICE_EXTS and is_voice) or ext in _AUDIO_EXTS)
-        last_result = await getattr(adapter, method)(result_chat_id, media_path, metadata=metadata)
+        media_metadata = metadata
+        if alert_fields.get("alert_redirect"):
+            # The original thread root is not present in ALERTS; do not emit a dangling relation.
+            media_metadata = {
+                key: value for key, value in (metadata or {}).items()
+                if key not in {"thread_id", "reply_to"}
+            }
+        last_result = await getattr(adapter, method)(result_chat_id, media_path, metadata=media_metadata)
         remember_destination(last_result)
         if not last_result.success:
             return failure_response(f"Matrix media send failed: {last_result.error}", last_result)

@@ -1290,12 +1290,12 @@ async def test_standalone_redirect_sizes_after_deputy_mention_replacement(tmp_pa
 
 
 @pytest.mark.asyncio
-async def test_standalone_redirect_relation_metadata_is_included_in_cap(tmp_path, monkeypatch):
+async def test_standalone_relation_metadata_is_included_in_cap(tmp_path, monkeypatch):
     from gateway import alert_routing
     from plugins.platforms.matrix import adapter as matrix_adapter
     from plugins.platforms.matrix.adapter import _MAX_CONTENT_BYTES, _content_bytes
 
-    _adapter_result = _adapter(tmp_path, monkeypatch)
+    _adapter_result = _adapter(tmp_path, monkeypatch, mode="off")
     policy_path = _adapter_result[1]
     policy = json.loads(policy_path.read_text(encoding="utf-8"))
     deputy = "@pm:" + "p" * 200 + ":example.org"
@@ -1458,6 +1458,7 @@ async def test_matrix_send_core_routes_media_to_redirect_destination(tmp_path):
     class Adapter:
         def __init__(self):
             self.media_chat_id = None
+            self.media_metadata = None
 
         async def send(self, chat_id, message, **kwargs):
             return SendResult(
@@ -1471,6 +1472,7 @@ async def test_matrix_send_core_routes_media_to_redirect_destination(tmp_path):
 
         async def send_document(self, chat_id, path, **kwargs):
             self.media_chat_id = chat_id
+            self.media_metadata = kwargs.get("metadata")
             return SendResult(success=True, message_id="$media")
 
     adapter = Adapter()
@@ -1478,9 +1480,44 @@ async def test_matrix_send_core_routes_media_to_redirect_destination(tmp_path):
     media.write_text("attachment", encoding="utf-8")
 
     result = await _matrix_send_core(
-        adapter, ROOM, "hello", [(str(media), False)], {},
+        adapter, ROOM, "hello", [(str(media), False)], {"thread_id": "$original-thread"},
     )
 
     assert adapter.media_chat_id == ALERTS
+    assert "thread_id" not in (adapter.media_metadata or {})
     assert result["chat_id"] == ALERTS
     assert result["alert_redirect"] is True
+
+
+@pytest.mark.asyncio
+async def test_redirected_text_drops_original_thread_relation(tmp_path, monkeypatch):
+    adapter, _ = _adapter(tmp_path, monkeypatch)
+
+    result = await adapter.send(ROOM, f"hello {EVAN}", metadata={"thread_id": "$original-thread"})
+
+    assert result.success
+    content = adapter._client.calls[0][2]
+    assert content["m.mentions"] == {"user_ids": [PM]}
+    assert "m.relates_to" not in content
+
+
+@pytest.mark.asyncio
+async def test_standalone_redirect_drops_original_thread_relation(tmp_path, monkeypatch):
+    from plugins.platforms.matrix import adapter as matrix_adapter
+
+    _adapter(tmp_path, monkeypatch)
+    urls = []
+    payloads = []
+    _install_fake_aiohttp(monkeypatch, urls, payloads=payloads)
+    pconfig = PlatformConfig(
+        enabled=True, token="token",
+        extra={"homeserver": "https://matrix.example.org"},
+    )
+
+    result = await matrix_adapter._standalone_send(
+        pconfig, ROOM, f"hello {EVAN}", thread_id="$original-thread",
+    )
+
+    assert result["success"] is True
+    assert payloads
+    assert all("m.relates_to" not in payload for payload in payloads)

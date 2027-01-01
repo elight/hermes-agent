@@ -4233,6 +4233,9 @@ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_f
                     "is_falling_back": True,
                     "m.in_reply_to": {"event_id": str(relation_id)},
                 }
+            if redirect_state["redirected"]:
+                # An already-redirected cron target has no original thread root in ALERTS.
+                relation_metadata = {}
             whole_payload = {
                 "msgtype": "m.text", "body": message,
                 "m.mentions": (
@@ -4252,7 +4255,7 @@ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_f
                 event_id = ""
                 delivered_ids = []
                 for index, chunk in enumerate(_standalone_payloads(
-                    redirected["body"], mentions=redirected["m.mentions"], extra=relation_metadata,
+                    redirected["body"], mentions=redirected["m.mentions"], extra={},
                     deputy=deputy,
                 )):
                     if index < redirect_state["next_index"]:
@@ -4413,6 +4416,43 @@ def _standalone_payloads(
             truncate=BasePlatformAdapter.truncate_message,
             text_max_length=MATRIX_MAX_MESSAGE_LENGTH_CEILING, text_len_fn=_utf8_len,
         )
+        if len(chunks) > 1:
+            # _event_bounded_chunks removes old indicators before splitting. Add a fresh,
+            # consistent sequence afterwards, using the largest possible indicator while
+            # checking the split so the added bytes cannot push an event over the cap.
+            for _ in range(4):
+                total = len(chunks)
+                probe = f" ({total}/{total})"
+                chunks = _event_bounded_chunks(
+                    chunks,
+                    lambda chunk: _standalone_event_bytes(
+                        payload_for(f"{chunk}{probe}", formatted_required=formatted_required)
+                    ),
+                    _MAX_CONTENT_BYTES,
+                    prefix=prefix,
+                    truncate=BasePlatformAdapter.truncate_message,
+                    text_max_length=MATRIX_MAX_MESSAGE_LENGTH_CEILING, text_len_fn=_utf8_len,
+                )
+                numbered = [
+                    f"{chunk} ({index + 1}/{len(chunks)})"
+                    for index, chunk in enumerate(chunks)
+                ]
+                if all(
+                    _standalone_event_bytes(
+                        payload_for(chunk, formatted_required=formatted_required)
+                    ) <= _MAX_CONTENT_BYTES
+                    for chunk in numbered
+                ):
+                    chunks = numbered
+                    break
+            else:
+                if not all(
+                    _standalone_event_bytes(
+                        payload_for(chunk, formatted_required=formatted_required)
+                    ) <= _MAX_CONTENT_BYTES
+                    for chunk in chunks
+                ):
+                    raise ValueError("Matrix event metadata exceeds the content byte cap")
         return [payload_for(chunk, formatted_required=formatted_required) for chunk in chunks]
 
     # First use the traditional plain-text fallback. If that fallback had to drop HTML, retry with
