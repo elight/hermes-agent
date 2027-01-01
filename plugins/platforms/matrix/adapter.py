@@ -4349,7 +4349,7 @@ def _standalone_payloads(
     with suppress(ImportError):
         import markdown as _md
 
-    def payload_for(chunk: str) -> dict[str, Any]:
+    def payload_for(chunk: str, *, formatted_required: bool = False) -> dict[str, Any]:
         payload = {
             "msgtype": "m.text", "body": chunk,
             "m.mentions": deepcopy(mentions) if mentions is not None else _standalone_mentions(chunk),
@@ -4362,19 +4362,36 @@ def _standalone_payloads(
             # Same allowlist as the adapter path: Markdown passes raw HTML and any link scheme through.
             html = _sanitize_matrix_html(re.sub(r"<h[1-6]>(.*?)</h[1-6]>", r"<strong>\1</strong>", html), tex_store)
             formatted = {"format": "org.matrix.custom.html", "formatted_body": html}
-            if _standalone_event_bytes({**payload, **formatted}) <= _MAX_CONTENT_BYTES:
+            if formatted_required or _standalone_event_bytes({**payload, **formatted}) <= _MAX_CONTENT_BYTES:
                 payload.update(formatted)
         return payload
 
-    chunks = BasePlatformAdapter.truncate_message(
-        message, MATRIX_MAX_MESSAGE_LENGTH_CEILING, _utf8_len,
-    )
-    chunks = _event_bounded_chunks(
-        chunks, lambda chunk: _standalone_event_bytes(payload_for(chunk)), _MAX_CONTENT_BYTES,
-        truncate=BasePlatformAdapter.truncate_message,
-        text_max_length=MATRIX_MAX_MESSAGE_LENGTH_CEILING, text_len_fn=_utf8_len,
-    )
-    return [payload_for(chunk) for chunk in chunks]
+    def build(*, formatted_required: bool) -> list[dict[str, Any]]:
+        chunks = BasePlatformAdapter.truncate_message(
+            message, MATRIX_MAX_MESSAGE_LENGTH_CEILING, _utf8_len,
+        )
+        chunks = _event_bounded_chunks(
+            chunks,
+            lambda chunk: _standalone_event_bytes(
+                payload_for(chunk, formatted_required=formatted_required)
+            ),
+            _MAX_CONTENT_BYTES,
+            truncate=BasePlatformAdapter.truncate_message,
+            text_max_length=MATRIX_MAX_MESSAGE_LENGTH_CEILING, text_len_fn=_utf8_len,
+        )
+        return [payload_for(chunk, formatted_required=formatted_required) for chunk in chunks]
+
+    # First use the traditional plain-text fallback. If that fallback had to drop HTML, retry with
+    # HTML included in the size calculation so long CJK/Markdown reports are split instead of losing
+    # their formatting. If even one formatted chunk cannot fit, keep the safe plain-text result.
+    payloads = build(formatted_required=False)
+    if _md is not None and any("formatted_body" not in payload for payload in payloads):
+        try:
+            return build(formatted_required=True)
+        except ValueError as error:
+            if "content byte cap" not in str(error):
+                raise
+    return payloads
 
 
 def interactive_setup() -> None:
