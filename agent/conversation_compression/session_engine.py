@@ -10,6 +10,7 @@ import math
 import os
 import uuid
 import threading
+import time
 from typing import Any, Optional
 from agent.context_compressor_summary import accepts_keyword_argument
 from storage_user_copy import error_type_name
@@ -31,6 +32,14 @@ if TYPE_CHECKING:
     from agent.conversation_compression.commit_fence import (
         CompressionCommitFence,
     )
+
+
+_SHUTDOWN_RETRY_INTERVAL_SECONDS = 0.05
+# A context engine may wait for compaction before reporting completion. Bound the host's
+# retry loop so a persistent deferral cannot spin forever on a daemon thread.
+_SHUTDOWN_RETRY_DEADLINE_SECONDS = 30.0
+
+
 def _rebind_session_context(session_id: str) -> None:
     """Point the worker thread's session ContextVar and log context at ``session_id``."""
     try:
@@ -78,9 +87,9 @@ def shut_down_owned_context_engine(agent):
 
     Dropping the reference is not enough: an engine with queued background work stays reachable from
     its scheduler, and its database handles stay open for the life of the process. ``shutdown()`` may
-    wait for a running compaction, so it runs on its own thread. An engine can return ``False`` when
-    that wait expired without closing anything; keep ownership and retry until it reports completion
-    (``True`` or the legacy ``None``). The ``SessionDB`` opened for the engine closes only after that.
+    wait for a running compaction, so it runs on its own thread. Only an explicit ``True`` result means
+    that cleanup completed; ``False`` and the legacy ambiguous ``None`` keep ownership and are retried
+    until a monotonic deadline. The ``SessionDB`` opened for the engine closes only after completion.
     Returns the thread, or ``None`` when the agent owns no such engine.
     """
     engine = getattr(agent, "context_compressor", None)
@@ -96,33 +105,48 @@ def shut_down_owned_context_engine(agent):
     engine._hermes_agent_shutdown_started = True
     plugin_db, agent._context_engine_session_db = getattr(agent, "_context_engine_session_db", None), None
 
+    def restore_ownership():
+        engine._hermes_agent_clone = True
+        engine._hermes_agent_shutdown_started = False
+        agent._context_engine_session_db = plugin_db
+
     def run():
+        deadline = time.monotonic() + _SHUTDOWN_RETRY_DEADLINE_SECONDS
         try:
-            while shutdown() is False:
-                # Deferred cleanup must not turn into a busy loop or drop the agent's ownership.
-                threading.Event().wait(0.05)
+            while True:
+                result = shutdown()
+                if result is True:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    # A timeout is not permission to close the SessionDB underneath an engine
+                    # that still owns connections. Restore both so a later close can retry.
+                    restore_ownership()
+                    logger.warning("Context engine shutdown did not complete before its retry deadline")
+                    return
+                threading.Event().wait(min(_SHUTDOWN_RETRY_INTERVAL_SECONDS, remaining))
         except Exception:
-            engine._hermes_agent_clone = True
-            engine._hermes_agent_shutdown_started = False
-            agent._context_engine_session_db = plugin_db
+            restore_ownership()
             logger.warning("Context engine shutdown failed for a discarded agent", exc_info=True)
             return
-        engine._hermes_agent_clone = False
-        engine._hermes_agent_shutdown_started = False
         if plugin_db is not None:
             try:
                 plugin_db.close()
             except Exception:
-                agent._context_engine_session_db = plugin_db
+                # The engine may already be closed, but the host-owned SessionDB is not.
+                # Keep the clone owned so the next close retries both idempotent shutdown and close.
+                restore_ownership()
                 logger.warning("Context engine SessionDB close failed for a discarded agent", exc_info=True)
+                return
+        engine._hermes_agent_clone = False
+        engine._hermes_agent_shutdown_started = False
 
-    thread = threading.Thread(target=contextvars.copy_context().run, args=(run,),
-                              name="context-engine-shutdown", daemon=True)
     try:
+        thread = threading.Thread(target=contextvars.copy_context().run, args=(run,),
+                                  name="context-engine-shutdown", daemon=True)
         thread.start()
     except Exception:
-        engine._hermes_agent_shutdown_started = False
-        agent._context_engine_session_db = plugin_db
+        restore_ownership()
         raise
     return thread
 

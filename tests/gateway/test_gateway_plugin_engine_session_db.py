@@ -179,6 +179,41 @@ def test_cold_owned_engine_is_shut_down_before_its_session_db_closes():
     assert events == ["session_end", "shutdown", "db_close"]
 
 
+def test_cold_owned_engine_retries_legacy_none_before_its_session_db_closes():
+    from gateway.session_mutation_compress import _end_engine
+
+    events = []
+
+    class Engine:
+        _hermes_agent_clone = True
+
+        def __init__(self):
+            self.calls = 0
+            self.results = iter([None, True])
+
+        def on_session_end(self, _session_id, _messages):
+            events.append("session_end")
+
+        def shutdown(self):
+            self.calls += 1
+            events.append("shutdown")
+            return next(self.results)
+
+    class DB:
+        def close(self):
+            events.append("db_close")
+
+    engine = Engine()
+    owner = SimpleNamespace(context_compressor=engine, _context_engine_session_db=DB())
+    _end_engine(owner, "s1", [])
+    for thread in list(threading.enumerate()):
+        if thread.name == "context-engine-shutdown":
+            thread.join(5)
+
+    assert engine.calls == 2
+    assert events == ["session_end", "shutdown", "shutdown", "db_close"]
+
+
 def test_cold_owned_engine_without_shutdown_still_closes_its_session_db():
     from gateway.session_mutation_compress import _end_engine
 

@@ -145,7 +145,6 @@ def _end_engine(owner, session_id, messages):
     from agent.conversation_compression import close_context_engine_session_db
     from agent.conversation_compression.session_engine import shut_down_owned_context_engine
     context_engine = getattr(owner, "context_compressor", None)
-    owned = getattr(context_engine, "_hermes_agent_clone", False) is True
     context_engine_shutdown = getattr(context_engine, "shutdown", None)
     try:
         owner.context_compressor.on_session_end(session_id, messages)
@@ -155,7 +154,10 @@ def _end_engine(owner, session_id, messages):
         shut_down_owned_context_engine(owner)
     except Exception:
         logger.warning('context engine shutdown failed', exc_info=True)
-    if not owned or not callable(context_engine_shutdown):
+    if (
+        not callable(context_engine_shutdown)
+        or getattr(context_engine, "_hermes_agent_clone", False) is not True
+    ):
         close_context_engine_session_db(owner)
 
 
