@@ -1,0 +1,169 @@
+--- a/ssdi_watch_check.py
++++ b/ssdi_watch_check.py
+@@ -28,10 +28,16 @@
+ PROMPT_POLICY = (
+     f"REPORT: maintain {REMINDER_STATE_PATH} with only a state signature and last reminder timestamp; "
+     "never store letter, recipient, subject, medical, or claim contents.\n"
+-    f"KNOWN-HOLD BASELINE: exempt only {KNOWN_HOLD_BASELINE['file']} with mtime "
++    f"KNOWN-HOLD BASELINE: recognize only {KNOWN_HOLD_BASELINE['file']} with mtime "
+     f"{KNOWN_HOLD_BASELINE['mtime_utc']} and sha256 {KNOWN_HOLD_BASELINE['sha256']}. "
+-    "Any different or new ssdi_hold is actionable; do not suppress pending drafts or other states.\n"
+-    "ACTIONABLE: a pending draft older than 36 hours, any non-baseline hold, or a missing state folder.\n"
++    "Its JSON period_end must be valid; it suppresses only a pending draft whose validated "
++    "period_end is the same calendar date. Any different or new ssdi_hold is actionable, even "
++    "when its period_end matches; do not suppress other states.\n"
++    "ACTIONABLE: a pending draft older than 36 hours is actionable unless the exact known hold "
++    "above has a valid period_end equal to the draft's period_end. A missing or invalid draft period "
++    "(period_start/period_end, including reversed dates), a missing or invalid period_end on the "
++    "known hold, a malformed or unreadable hold, an unreadable draft, or a missing state folder "
++    "must alert. Sent or absent drafts with the exact known hold are silent.\n"
+     "REMINDER: deliver the first warning and at most one reminder per America/New_York calendar day "
+     "for an unchanged actionable signature; a later day delivers again. If unchanged and not due, "
+     "reply exactly NO_REPLY (a cron-supported silence marker), not [SILENT]. Reply exactly [SILENT] "
+@@ -56,31 +62,95 @@
+     return dt.datetime.fromtimestamp(path.stat().st_mtime, dt.timezone.utc).isoformat()
+ 
+ 
++def canonical_period(value):
++    """Return an ISO calendar date, or None for an unusable value."""
++    if not isinstance(value, str):
++        return None
++    try:
++        return dt.date.fromisoformat(value).isoformat()
++    except (TypeError, ValueError):
++        return None
++
++
++def require_period(value, error_code):
++    parsed = canonical_period(value)
++    if parsed is None:
++        raise RuntimeError(error_code)
++    return parsed
++
++
++def path_present(path, error_code):
++    """Distinguish an absent state file from an unreadable or malformed one."""
++    try:
++        path.lstat()
++    except FileNotFoundError:
++        return False
++    except OSError as error:
++        raise RuntimeError(error_code) from error
++    if not path.is_file():
++        raise RuntimeError(error_code)
++    return True
++
++
+ def read_pending(path):
+-    result = {"file": path.name, "present": path.is_file()}
++    result = {"file": path.name, "present": path_present(path, "pending_unreadable")}
+     if not result["present"]:
+-        result.update(status="missing", created=None, mtime_utc=None)
++        result.update(status="missing", created=None, mtime_utc=None, period_end=None)
+         return result
+     try:
+         with path.open(encoding="utf-8") as handle:
+             data = json.load(handle)
++        if not isinstance(data, dict):
++            raise TypeError("draft is not an object")
++        status = data.get("status")
++        if status not in {"pending", "sent"}:
++            raise RuntimeError("pending_unreadable")
+         result.update(
+-            status=data.get("status") if isinstance(data.get("status"), str) else "unknown",
++            status=status,
+             created=date_value(data.get("created")),
+             mtime_utc=mtime_value(path),
++            period_end=None,
+         )
++        if status == "pending":
++            # Match the sender's fail-closed period validation, but retain only
++            # the end date in the watcher report; never copy draft contents.
++            period_start = require_period(data.get("period_start"), "pending_period_invalid")
++            period_end = require_period(data.get("period_end"), "pending_period_invalid")
++            if dt.date.fromisoformat(period_start) > dt.date.fromisoformat(period_end):
++                raise RuntimeError("pending_period_invalid")
++            result["period_end"] = period_end
+     except (OSError, ValueError, TypeError, AttributeError):
+         raise RuntimeError(f"cannot read state file: {path}")
+     return result
+ 
+ 
+ def read_hold(path):
+-    present = path.is_file()
+-    return {
++    present = path_present(path, "hold_unreadable")
++    result = {
+         "file": path.name,
+         "present": present,
+         "mtime_utc": mtime_value(path) if present else None,
++        "period_end": None,
++        "period_valid": False,
+     }
++    if not present:
++        return result
++    try:
++        with path.open(encoding="utf-8") as handle:
++            raw = handle.read()
++    except OSError as error:
++        raise RuntimeError("hold_unreadable") from error
++    try:
++        parsed = json.loads(raw)
++    except (TypeError, ValueError):
++        return result
++    if not isinstance(parsed, dict):
++        return result
++    period_end = canonical_period(parsed.get("period_end"))
++    if period_end is not None:
++        result["period_end"] = period_end
++        result["period_valid"] = True
++    return result
+ 
+ 
+ def read_sent_log(path):
+@@ -130,7 +200,7 @@
+     return resolved
+ 
+ 
+-def pending_warning(report, now):
++def pending_warning(report, state_dir, now):
+     pending = report["pending"]
+     if not pending.get("present") or pending.get("status") != "pending":
+         return None
+@@ -139,6 +209,16 @@
+         return {"file": pending["file"], "date": None, "state": "pending_unknown_age"}
+     if now - created <= dt.timedelta(hours=36):
+         return None
++    hold = report["hold"]
++    if (
++        hold.get("present")
++        and hold.get("period_valid")
++        and known_hold(state_dir, hold)
++        and hold.get("period_end") == pending.get("period_end")
++    ):
++        # Only the reviewed hold can suppress a pending draft, and only for
++        # the same validated period.  Every other case remains actionable.
++        return None
+     return {
+         "file": pending["file"],
+         "date": pending.get("created") or pending.get("mtime_utc"),
+@@ -168,14 +248,17 @@
+ 
+ def hold_warning(report, state_dir):
+     hold = report["hold"]
+-    if not hold.get("present") or known_hold(state_dir, hold):
++    if not hold.get("present"):
++        return None
++    if hold.get("period_valid") and known_hold(state_dir, hold):
+         return None
++    # A different, malformed, or unreadable hold is never an exemption.
+     return {"file": hold["file"], "date": hold.get("mtime_utc"), "state": "hold"}
+ 
+ 
+ def actionable_warnings(report, state_dir, now):
+     warnings = []
+-    pending = pending_warning(report, now)
++    pending = pending_warning(report, state_dir, now)
+     if pending:
+         warnings.append(pending)
+     hold = hold_warning(report, state_dir)

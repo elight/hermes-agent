@@ -1,0 +1,18 @@
+{
+  "changed_fields": [
+    "prompt"
+  ],
+  "delivery_preserved": true,
+  "enabled_preserved": true,
+  "job_id": "361af3c42746",
+  "live_sha256_after": "f86887b3618fdfa3995ed780fd0a526bf90fe3afa493eae51e238daec0cced94",
+  "live_sha256_before": "f86887b3618fdfa3995ed780fd0a526bf90fe3afa493eae51e238daec0cced94",
+  "live_unchanged": true,
+  "new_policy_sha256": "84a0c9d084bad5b3f87cd11deb3de3defdd92233d395f01bb5d0f5304b3fbcc1",
+  "old_policy_sha256": "4dd892ba9b21f7355be3f509b0564547a0f547b71ddd085159fd8f4e9b695ab0",
+  "owner": "/mnt/sdj2/hermes/profiles/bones/cron/jobs.json",
+  "prompt_sha256_after": "1a526e21245989b5eb859580ecc1500fc1e892c31fc3b48de43ccbdd27e9cded",
+  "prompt_sha256_before": "aed89ba0eeb69dc939f97f3b80af65941747126f28263a81c9115f031ec10dd8",
+  "schedule_preserved": true,
+  "scratch_sha256": "0308639b6d937faf8a2479b3b85748e2a686d7d2c4b8b5c59d22cd681932ba41"
+}

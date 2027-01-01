@@ -1,0 +1,9 @@
+test_known_hold_is_exempt_but_different_hold_alerts (__main__.SSDIWatchPolicyTests.test_known_hold_is_exempt_but_different_hold_alerts) ... ok
+test_missing_folder_error_uses_failure_pm_route (__main__.SSDIWatchPolicyTests.test_missing_folder_error_uses_failure_pm_route) ... ok
+test_silent_only_when_no_actionable_state (__main__.SSDIWatchPolicyTests.test_silent_only_when_no_actionable_state) ... ok
+test_unchanged_actionable_state_reminds_once_per_day (__main__.SSDIWatchPolicyTests.test_unchanged_actionable_state_reminds_once_per_day) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.870s
+
+OK

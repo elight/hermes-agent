@@ -1,0 +1,60 @@
+test_daily_reminder_rules_are_unchanged (__main__.SSDIWatchHoldDesignTests.test_daily_reminder_rules_are_unchanged) ... ok
+test_different_hold_does_not_suppress_matching_period (__main__.SSDIWatchHoldDesignTests.test_different_hold_does_not_suppress_matching_period) ... ok
+test_known_hold_different_pending_period_still_reminds (__main__.SSDIWatchHoldDesignTests.test_known_hold_different_pending_period_still_reminds) ... ok
+test_known_hold_matching_pending_period_is_silent (__main__.SSDIWatchHoldDesignTests.test_known_hold_matching_pending_period_is_silent) ... FAIL
+test_malformed_known_hold_fails_closed_even_for_sent_draft (__main__.SSDIWatchHoldDesignTests.test_malformed_known_hold_fails_closed_even_for_sent_draft) ... FAIL
+test_missing_hold_period_end_fails_closed_even_for_sent_draft (__main__.SSDIWatchHoldDesignTests.test_missing_hold_period_end_fails_closed_even_for_sent_draft) ... FAIL
+test_missing_pending_period_end_fails_closed (__main__.SSDIWatchHoldDesignTests.test_missing_pending_period_end_fails_closed) ... FAIL
+test_reports_and_warnings_exclude_content_fields (__main__.SSDIWatchHoldDesignTests.test_reports_and_warnings_exclude_content_fields) ... ok
+test_reviewed_known_hold_identity_is_unchanged (__main__.SSDIWatchHoldDesignTests.test_reviewed_known_hold_identity_is_unchanged) ... ok
+test_sent_and_absent_draft_with_known_hold_are_silent (__main__.SSDIWatchHoldDesignTests.test_sent_and_absent_draft_with_known_hold_are_silent) ... ok
+test_unreadable_draft_fails_closed (__main__.SSDIWatchHoldDesignTests.test_unreadable_draft_fails_closed) ... ok
+
+======================================================================
+FAIL: test_known_hold_matching_pending_period_is_silent (__main__.SSDIWatchHoldDesignTests.test_known_hold_matching_pending_period_is_silent)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/home/hermes-ops/repos/elight/hermes-agent/.worktrees/t_00969793/design/t_00969793-test_ssdi_watch_hold.py", line 118, in test_known_hold_matching_pending_period_is_silent
+    self.assert_silent(self.evaluate())
+  File "/home/hermes-ops/repos/elight/hermes-agent/.worktrees/t_00969793/design/t_00969793-test_ssdi_watch_hold.py", line 95, in assert_silent
+    self.assertEqual(result["decision"], "silent", result)
+AssertionError: 'reminder' != 'silent'
+- reminder
++ silent
+ : {'decision': 'reminder', 'response': '@pm:llmbox.tail291e4.ts.net\n{"warnings": [{"date": "2026-12-01T00:00:00+00:00", "file": "ssdi_pending_draft.json", "state": "pending"}]}', 'deliver': True, 'delivery_route': 'matrix:!gTeWa5ICS1u39v72f3JVEcrPzRHzkYyubBm4lu3eN9o', 'route_lane': 'normal', 'reminder_due': True, 'actionable': [{'file': 'ssdi_pending_draft.json', 'date': '2026-12-01T00:00:00+00:00', 'state': 'pending'}], 'next_previous': {'signature': '{"hold_sha256":"5670db853426724850a1fd54f410011aba960fe31c833fd97a776dcb523e40be","warnings":[{"date":"2026-12-01T00:00:00+00:00","file":"ssdi_pending_draft.json","state":"pending"}]}', 'last_reminder_at': '2026-12-30T12:00:00+00:00'}}
+
+======================================================================
+FAIL: test_malformed_known_hold_fails_closed_even_for_sent_draft (__main__.SSDIWatchHoldDesignTests.test_malformed_known_hold_fails_closed_even_for_sent_draft)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/home/hermes-ops/repos/elight/hermes-agent/.worktrees/t_00969793/design/t_00969793-test_ssdi_watch_hold.py", line 162, in test_malformed_known_hold_fails_closed_even_for_sent_draft
+    self.assert_alerts(self.evaluate())
+  File "/home/hermes-ops/repos/elight/hermes-agent/.worktrees/t_00969793/design/t_00969793-test_ssdi_watch_hold.py", line 100, in assert_alerts
+    self.assertIn(result["decision"], {"reminder", "error"}, result)
+AssertionError: 'silent' not found in {'error', 'reminder'} : {'decision': 'silent', 'response': '[SILENT]', 'deliver': False, 'delivery_route': None, 'route_lane': None, 'reminder_due': False, 'actionable': [], 'next_previous': {'signature': '', 'last_reminder_at': None}}
+
+======================================================================
+FAIL: test_missing_hold_period_end_fails_closed_even_for_sent_draft (__main__.SSDIWatchHoldDesignTests.test_missing_hold_period_end_fails_closed_even_for_sent_draft)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/home/hermes-ops/repos/elight/hermes-agent/.worktrees/t_00969793/design/t_00969793-test_ssdi_watch_hold.py", line 139, in test_missing_hold_period_end_fails_closed_even_for_sent_draft
+    self.assert_alerts(self.evaluate())
+  File "/home/hermes-ops/repos/elight/hermes-agent/.worktrees/t_00969793/design/t_00969793-test_ssdi_watch_hold.py", line 100, in assert_alerts
+    self.assertIn(result["decision"], {"reminder", "error"}, result)
+AssertionError: 'silent' not found in {'error', 'reminder'} : {'decision': 'silent', 'response': '[SILENT]', 'deliver': False, 'delivery_route': None, 'route_lane': None, 'reminder_due': False, 'actionable': [], 'next_previous': {'signature': '', 'last_reminder_at': None}}
+
+======================================================================
+FAIL: test_missing_pending_period_end_fails_closed (__main__.SSDIWatchHoldDesignTests.test_missing_pending_period_end_fails_closed)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/home/hermes-ops/repos/elight/hermes-agent/.worktrees/t_00969793/design/t_00969793-test_ssdi_watch_hold.py", line 132, in test_missing_pending_period_end_fails_closed
+    self.assertEqual(result["decision"], "error", result)
+AssertionError: 'reminder' != 'error'
+- reminder
++ error
+ : {'decision': 'reminder', 'response': '@pm:llmbox.tail291e4.ts.net\n{"warnings": [{"date": "2026-12-01T00:00:00+00:00", "file": "ssdi_pending_draft.json", "state": "pending"}]}', 'deliver': True, 'delivery_route': 'matrix:!gTeWa5ICS1u39v72f3JVEcrPzRHzkYyubBm4lu3eN9o', 'route_lane': 'normal', 'reminder_due': True, 'actionable': [{'file': 'ssdi_pending_draft.json', 'date': '2026-12-01T00:00:00+00:00', 'state': 'pending'}], 'next_previous': {'signature': '{"hold_sha256":"5670db853426724850a1fd54f410011aba960fe31c833fd97a776dcb523e40be","warnings":[{"date":"2026-12-01T00:00:00+00:00","file":"ssdi_pending_draft.json","state":"pending"}]}', 'last_reminder_at': '2026-12-30T12:00:00+00:00'}}
+
+----------------------------------------------------------------------
+Ran 11 tests in 0.029s
+
+FAILED (failures=4)
