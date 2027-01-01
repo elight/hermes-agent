@@ -167,6 +167,28 @@ async def test_adapter_does_not_add_evan_for_other_localpart_shapes(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("suffix", [".evil", ":8080"])
+async def test_adapter_redirect_preserves_encoded_other_mxid_sharing_evan_prefix(
+    tmp_path, monkeypatch, suffix,
+):
+    from urllib.parse import quote
+
+    adapter, _ = _adapter(
+        tmp_path, monkeypatch, mode="on", members=[OPS, EVAN, "@other:example.org"],
+    )
+    adapter._client = _FakeClientWithMembers([OPS, EVAN, "@other:example.org"])
+    other_text = quote(EVAN + suffix, safe="")
+
+    result = await adapter.send(ROOM, f"{EVAN} {other_text}")
+
+    assert result.success
+    assert [call[0] for call in adapter._client.calls] == [ALERTS]
+    content = adapter._client.calls[0][2]
+    assert content["body"].splitlines()[1] == f"Evan {other_text}"
+    assert content["m.mentions"] == {"user_ids": [PM]}
+
+
+@pytest.mark.asyncio
 async def test_adapter_preserves_encoded_full_mxid_suffix_without_evan_pill(
     tmp_path, monkeypatch,
 ):

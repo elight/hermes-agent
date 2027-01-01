@@ -13,7 +13,7 @@ import re
 from collections.abc import Mapping
 from copy import deepcopy
 from pathlib import Path
-from urllib.parse import quote, unquote
+from urllib.parse import unquote
 
 SEND = "send"
 REDIRECT = "redirect"
@@ -314,8 +314,8 @@ def _neutralize(text: str, protected: list[str]) -> str:
         )
         result = _full_mxid_pattern(protected_id).sub("Evan", result)
         result = _bare_handle_pattern(protected_id).sub("Evan", result)
-        encoded = quote(protected_id, safe="")
-        result = re.sub(re.escape(encoded), "Evan", result, flags=re.IGNORECASE)
+        # Those recipient-aware patterns also cover percent-encoded forms. A
+        # separate encoded-prefix substitution would rewrite another user's MXID.
     return _ROOM_MENTION_RE.sub("room", result)
 
 

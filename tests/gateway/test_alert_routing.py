@@ -265,6 +265,27 @@ def test_equals_in_other_localpart_is_not_evan_or_neutralized():
     assert "hello @evan=foo" in redirected["body"]
 
 
+@pytest.mark.parametrize("suffix", [".evil", ":8080"])
+@pytest.mark.parametrize("protected_form", ["raw", "encoded"])
+def test_redirect_preserves_encoded_other_mxid_sharing_evan_prefix(suffix, protected_form):
+    from urllib.parse import quote
+
+    from gateway.alert_routing import build_redirect_content, evaluate_alert_route
+
+    protected_text = EVAN if protected_form == "raw" else quote(EVAN, safe="")
+    other_text = quote(EVAN + suffix, safe="")
+    text = f"{protected_text} {other_text}"
+    content = {"body": text, "formatted_body": text, "m.mentions": {}}
+    assert evaluate_alert_route(
+        _policy(), "ops", _origin(), _room(), content
+    ) == ("redirect", "protected_mention")
+
+    redirected = build_redirect_content(_policy(), "ops", _origin(), _room(), content)
+
+    assert redirected["body"].splitlines()[1] == f"Evan {other_text}"
+    assert redirected["m.mentions"] == {"user_ids": [PM]}
+
+
 @pytest.mark.parametrize("text", [
     "hello @room=foo",
     "hello @room+foo",
