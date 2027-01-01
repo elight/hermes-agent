@@ -543,16 +543,20 @@ async def test_event_bounded_redirect_preserves_fenced_markdown(tmp_path, monkey
 
 @pytest.mark.asyncio
 async def test_event_bounded_redirect_has_consistent_part_numbers(tmp_path, monkeypatch):
+    from plugins.platforms.matrix.adapter import _MAX_CONTENT_BYTES, _content_bytes
+
     line = "The **quick** brown fox jumps over the *lazy* dog, and `code` too.\n"
     adapter, _ = _adapter(tmp_path, monkeypatch)
     result = await adapter.send(ROOM, line * 600 + " " + EVAN)
 
     assert result.success
-    bodies = [content["body"] for _room, _event_type, content in adapter._client.calls]
+    bodies = []
+    for _room, _event_type, content in adapter._client.calls:
+        assert _content_bytes(content) <= _MAX_CONTENT_BYTES
+        bodies.append(content["body"])
     assert bodies
     markers = [re.findall(r"\((\d+)/(\d+)\)", body) for body in bodies]
-    assert all(len(parts) <= 1 for parts in markers)
-    assert len({denominator for parts in markers for _numerator, denominator in parts}) <= 1
+    assert all(not parts for parts in markers)
 
 
 @pytest.mark.asyncio
