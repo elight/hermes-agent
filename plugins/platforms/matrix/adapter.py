@@ -351,6 +351,11 @@ def _content_bytes(content: dict[str, Any]) -> int:
     return _utf8_len(json.dumps(content, ensure_ascii=False, separators=(",", ":")))
 
 
+def _standalone_event_bytes(content: dict[str, Any]) -> int:
+    """Bound both canonical homeserver JSON and aiohttp's default JSON encoder."""
+    return max(_content_bytes(content), _utf8_len(json.dumps(content)))
+
+
 def _hard_chunks(text: str, max_length: int, len_fn) -> list[str]:
     """Bounded UTF-8/codepoint fallback when Markdown chunking cannot fit an affix."""
     if max_length < 1:
@@ -4189,6 +4194,11 @@ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_f
         # run_coroutine_threadsafe ("Timeout context manager should be used inside a task").
         async with aiohttp.ClientSession() as session:
             async def _do_send(payload):
+                event_bytes = _standalone_event_bytes(payload)
+                if event_bytes > _MAX_CONTENT_BYTES:
+                    return send_error(
+                        f"Matrix standalone event content is {event_bytes} bytes; content byte cap is {_MAX_CONTENT_BYTES}"
+                    )
                 txn_id = f"hermes_{int(time.time() * 1000)}_{os.urandom(4).hex()}"
                 url = f"{homeserver}/_matrix/client/v3/rooms/{quote(chat_id, safe='')}/send/m.room.message/{txn_id}"
                 async with session.put(url, headers=headers, json=payload) as resp:
@@ -4352,7 +4362,7 @@ def _standalone_payloads(
             # Same allowlist as the adapter path: Markdown passes raw HTML and any link scheme through.
             html = _sanitize_matrix_html(re.sub(r"<h[1-6]>(.*?)</h[1-6]>", r"<strong>\1</strong>", html), tex_store)
             formatted = {"format": "org.matrix.custom.html", "formatted_body": html}
-            if _content_bytes({**payload, **formatted}) <= _MAX_CONTENT_BYTES:
+            if _standalone_event_bytes({**payload, **formatted}) <= _MAX_CONTENT_BYTES:
                 payload.update(formatted)
         return payload
 
@@ -4360,7 +4370,7 @@ def _standalone_payloads(
         message, MATRIX_MAX_MESSAGE_LENGTH_CEILING, _utf8_len,
     )
     chunks = _event_bounded_chunks(
-        chunks, lambda chunk: _content_bytes(payload_for(chunk)), _MAX_CONTENT_BYTES,
+        chunks, lambda chunk: _standalone_event_bytes(payload_for(chunk)), _MAX_CONTENT_BYTES,
         truncate=BasePlatformAdapter.truncate_message,
         text_max_length=MATRIX_MAX_MESSAGE_LENGTH_CEILING, text_len_fn=_utf8_len,
     )

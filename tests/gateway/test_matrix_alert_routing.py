@@ -1320,3 +1320,30 @@ async def test_standalone_redirect_relation_metadata_is_included_in_cap(tmp_path
         payload["m.relates_to"]["event_id"] == "$thread-root"
         for payload in payloads
     )
+
+
+@pytest.mark.asyncio
+async def test_standalone_redirect_actual_json_encoder_stays_within_cap(tmp_path, monkeypatch):
+    from plugins.platforms.matrix import adapter as matrix_adapter
+    from plugins.platforms.matrix.adapter import _MAX_CONTENT_BYTES, _content_bytes
+
+    _adapter(tmp_path, monkeypatch)
+    urls = []
+    payloads = []
+    _install_fake_aiohttp(monkeypatch, urls, payloads=payloads)
+    pconfig = PlatformConfig(
+        enabled=True, token="token",
+        extra={"homeserver": "https://matrix.example.org"},
+    )
+
+    result = await matrix_adapter._standalone_send(
+        pconfig, ROOM, "界" * 8000 + " " + EVAN,
+    )
+
+    assert result["success"] is True
+    assert payloads
+    assert all(_content_bytes(payload) <= _MAX_CONTENT_BYTES for payload in payloads)
+    assert all(
+        len(json.dumps(payload).encode("utf-8")) <= _MAX_CONTENT_BYTES
+        for payload in payloads
+    )

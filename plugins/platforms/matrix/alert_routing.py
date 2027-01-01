@@ -384,9 +384,9 @@ async def _post_standalone(
 ) -> str:
     """Small HTTP sender used only for a redirected standalone payload."""
     # Lazy import avoids the adapter <-> alert-routing module cycle at import time.
-    from plugins.platforms.matrix.adapter import _MAX_CONTENT_BYTES, _content_bytes
+    from plugins.platforms.matrix.adapter import _MAX_CONTENT_BYTES, _standalone_event_bytes
 
-    event_bytes = _content_bytes(content)
+    event_bytes = _standalone_event_bytes(content)
     if event_bytes > _MAX_CONTENT_BYTES:
         raise ValueError(
             f"Matrix standalone event content is {event_bytes} bytes; content byte cap is {_MAX_CONTENT_BYTES}"
