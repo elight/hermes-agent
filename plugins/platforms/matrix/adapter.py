@@ -347,13 +347,18 @@ def _utf8_len(text: str) -> int:
 
 
 def _content_bytes(content: dict[str, Any]) -> int:
-    """Size of event content as the homeserver counts it (canonical JSON is UTF-8, not \\u-escaped)."""
+    """Size of canonical homeserver JSON (UTF-8, not ``\\u``-escaped)."""
     return _utf8_len(json.dumps(content, ensure_ascii=False, separators=(",", ":")))
 
 
+def _wire_content_bytes(content: dict[str, Any]) -> int:
+    """Size of the JSON body mautrix sends (its default ``json.dumps`` encoder)."""
+    return _utf8_len(json.dumps(content))
+
+
 def _standalone_event_bytes(content: dict[str, Any]) -> int:
-    """Bound both canonical homeserver JSON and aiohttp's default JSON encoder."""
-    return max(_content_bytes(content), _utf8_len(json.dumps(content)))
+    """Bound both canonical homeserver JSON and the default JSON wire encoder."""
+    return max(_content_bytes(content), _wire_content_bytes(content))
 
 
 def _hard_chunks(text: str, max_length: int, len_fn) -> list[str]:
@@ -379,6 +384,56 @@ def _edit_fallback_text(text: str, max_length: int, len_fn) -> str:
     return _hard_chunks(text, max_length, len_fn)[0]
 
 
+def _bound_edit_payload(payload: dict[str, Any], max_bytes: int) -> dict[str, Any]:
+    """Shorten an edit's nested body until mautrix's wire JSON fits.
+
+    The top-level body is only a fallback for clients without edit support. Keep it short and
+    put the usable prefix in ``m.new_content``; formatted HTML is dropped rather than allowed to
+    contradict the shortened plain body. Relation and mention metadata remain in every measurement.
+    """
+    if _wire_content_bytes(payload) <= max_bytes:
+        return payload
+    nested = payload.get("m.new_content")
+    if not isinstance(nested, dict) or not isinstance(nested.get("body"), str):
+        return payload
+    full_body = nested["body"]
+
+    def candidate(body: str) -> dict[str, Any]:
+        result = deepcopy(payload)
+        new_content = result["m.new_content"]
+        new_content["body"] = body
+        new_content.pop("format", None)
+        new_content.pop("formatted_body", None)
+        result.pop("format", None)
+        result.pop("formatted_body", None)
+        result["body"] = "* ..."
+        return result
+
+    # JSON escaping is monotonic as a codepoint prefix grows. Binary search avoids rebuilding
+    # the whole payload for every character of an escape-heavy edit.
+    low, high = 0, len(full_body)
+    best = None
+    while low <= high:
+        midpoint = (low + high) // 2
+        candidate_payload = candidate(full_body[:midpoint])
+        if _wire_content_bytes(candidate_payload) <= max_bytes:
+            best = candidate_payload
+            low = midpoint + 1
+        else:
+            high = midpoint - 1
+    if best is not None:
+        return best
+
+    # Metadata alone can be too large. An empty, plain edit without mentions is the last safe
+    # representation; if even that cannot fit, the transport guard will reject it.
+    empty = candidate("")
+    empty["m.mentions"] = {}
+    empty["m.new_content"]["m.mentions"] = {}
+    if _wire_content_bytes(empty) <= max_bytes:
+        return empty
+    return payload
+
+
 _REDIRECT_METADATA_RESERVE = 256
 
 
@@ -391,7 +446,7 @@ def _redirect_chunk_size(adapter, text: str, deputy: str, edit_body_limit: int, 
     """
     chunk_content = adapter._build_text_message_content(text)
     chunk_content["m.mentions"] = {"user_ids": [deputy]} if deputy and text else {}
-    send_size = _content_bytes(chunk_content) + _REDIRECT_METADATA_RESERVE
+    send_size = _wire_content_bytes(chunk_content) + _REDIRECT_METADATA_RESERVE
     mentions = {"user_ids": [deputy]} if deputy and text else {}
     rich_edit = {
         "msgtype": "m.text",
@@ -403,7 +458,7 @@ def _redirect_chunk_size(adapter, text: str, deputy: str, edit_body_limit: int, 
     if "formatted_body" in chunk_content:
         rich_edit["format"] = "org.matrix.custom.html"
         rich_edit["formatted_body"] = f"* {chunk_content['formatted_body']}"
-    rich_size = _content_bytes(rich_edit) + _REDIRECT_METADATA_RESERVE
+    rich_size = _wire_content_bytes(rich_edit) + _REDIRECT_METADATA_RESERVE
     plain_new_content = {"msgtype": "m.text", "body": text, "m.mentions": mentions}
     plain_edit = {
         "msgtype": "m.text",
@@ -412,13 +467,13 @@ def _redirect_chunk_size(adapter, text: str, deputy: str, edit_body_limit: int, 
         "m.mentions": mentions,
         "m.relates_to": {"rel_type": "m.replace", "event_id": ""},
     }
-    edit_size = _content_bytes(plain_edit) + _REDIRECT_METADATA_RESERVE
+    edit_size = _wire_content_bytes(plain_edit) + _REDIRECT_METADATA_RESERVE
     return max(send_size, rich_size, edit_size)
 
 
 async def _send_matrix_event(client, room_id, event_type, content, txn_id=None):
     """Send with a stable transaction id when the installed client supports it."""
-    event_bytes = _content_bytes(content)
+    event_bytes = _wire_content_bytes(content)
     if event_bytes > _MAX_CONTENT_BYTES:
         raise ValueError(
             f"Matrix event content is {event_bytes} bytes; content byte cap is {_MAX_CONTENT_BYTES}"
@@ -1782,7 +1837,7 @@ class MatrixAdapter(BasePlatformAdapter):
         def event_size(text: str) -> int:
             payload = self._build_text_message_content(text)
             self._apply_relation_metadata(payload, reply_to=reply_to, metadata=metadata)
-            return _content_bytes(payload)
+            return _wire_content_bytes(payload)
 
         chunks = (
             _redirect_chunks(
@@ -2008,20 +2063,22 @@ class MatrixAdapter(BasePlatformAdapter):
             else:
                 msg_content.pop("format", None)
                 msg_content.pop("formatted_body", None)
-        if _content_bytes(msg_content) > _MAX_CONTENT_BYTES:
+        if _wire_content_bytes(msg_content) > _MAX_CONTENT_BYTES:
             # The top-level copy is only the fallback for clients without edit support (edit-aware
             # clients render m.new_content); shorten it rather than double the event past the cap.
             msg_content.pop("format", None)
             msg_content.pop("formatted_body", None)
             msg_content["body"] = ""
-            if _content_bytes(msg_content) > _MAX_CONTENT_BYTES:
+            if _wire_content_bytes(msg_content) > _MAX_CONTENT_BYTES:
                 # Keep the field present: Synapse 1.165 can infer a push from a bare
                 # localpart when m.mentions is absent.  An empty field is safe.
                 msg_content["m.mentions"] = {}
-            room = _MAX_CONTENT_BYTES - _content_bytes(msg_content)
+            room = _MAX_CONTENT_BYTES - _wire_content_bytes(msg_content)
             # JSON escaping grows a character at most sixfold (\u00XX).
             fallback = formatted.encode("utf-8")[: max(0, room // 6)].decode("utf-8", "ignore")
             msg_content["body"] = f"* {fallback}…"
+        if _wire_content_bytes(msg_content) > _MAX_CONTENT_BYTES:
+            msg_content = _bound_edit_payload(msg_content, _MAX_CONTENT_BYTES)
         if redirect_context:
             return await self._send_content_event(
                 chat_id, msg_content,
@@ -2098,15 +2155,15 @@ class MatrixAdapter(BasePlatformAdapter):
         def capped_payload(
             payload: dict[str, Any], text: str, target_id: str | None,
         ) -> dict[str, Any]:
-            if _content_bytes(payload) <= _MAX_CONTENT_BYTES:
+            if _wire_content_bytes(payload) <= _MAX_CONTENT_BYTES:
                 return payload
             payload = plain_payload(text, target_id, fallback_text="...")
-            if _content_bytes(payload) > _MAX_CONTENT_BYTES:
+            if _wire_content_bytes(payload) > _MAX_CONTENT_BYTES:
                 # Two copies of text can each be JSON-escaped sixfold.
                 budget = max(0, (_MAX_CONTENT_BYTES - 4096) // 12)
                 fallback = text.encode("utf-8")[:budget].decode("utf-8", "ignore")
                 payload = plain_payload(fallback, target_id, fallback_text="...")
-            if _content_bytes(payload) > _MAX_CONTENT_BYTES:
+            if _wire_content_bytes(payload) > _MAX_CONTENT_BYTES:
                 payload = plain_payload("", target_id, fallback_text="...")
             return payload
 
@@ -3801,7 +3858,7 @@ class MatrixAdapter(BasePlatformAdapter):
         if html and html != text:
             msg_content["format"] = "org.matrix.custom.html"
             msg_content["formatted_body"] = html
-            if _content_bytes(msg_content) > _MAX_CONTENT_BYTES:
+            if _wire_content_bytes(msg_content) > _MAX_CONTENT_BYTES:
                 # Escape-heavy text can outgrow the budget as HTML; send it as plain text instead.
                 del msg_content["format"], msg_content["formatted_body"]
         return msg_content
@@ -3910,7 +3967,7 @@ class MatrixAdapter(BasePlatformAdapter):
         if linked != text:
             msg_content["body"] = linked
             html = self._markdown_to_html(self._inject_outbound_mention_links(linked))
-            if html and html != linked and _content_bytes({**msg_content, "format": "org.matrix.custom.html", "formatted_body": html}) <= _MAX_CONTENT_BYTES:
+            if html and html != linked and _wire_content_bytes({**msg_content, "format": "org.matrix.custom.html", "formatted_body": html}) <= _MAX_CONTENT_BYTES:
                 msg_content["format"] = "org.matrix.custom.html"
                 msg_content["formatted_body"] = html
             elif "formatted_body" in msg_content:

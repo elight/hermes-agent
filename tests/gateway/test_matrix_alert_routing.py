@@ -550,6 +550,58 @@ async def test_send_relation_metadata_is_included_in_event_budget(tmp_path, monk
 
 
 @pytest.mark.asyncio
+async def test_live_send_non_ascii_matches_mautrix_wire_cap(tmp_path, monkeypatch):
+    from plugins.platforms.matrix.adapter import _MAX_CONTENT_BYTES
+
+    adapter, _ = _adapter(tmp_path, monkeypatch, mode="off")
+    result = await adapter.send(ROOM, "Ā" * 7500, reply_to="$old")
+
+    assert result.success, result.error
+    payloads = [call[2] for call in adapter._client.calls]
+    assert payloads
+    assert all(payload["m.relates_to"]["m.in_reply_to"]["event_id"] == "$old" for payload in payloads)
+    assert all(
+        len(json.dumps(payload).encode("utf-8")) <= _MAX_CONTENT_BYTES
+        for payload in payloads
+    )
+
+
+@pytest.mark.asyncio
+async def test_live_redirect_non_ascii_matches_mautrix_wire_cap(tmp_path, monkeypatch):
+    from plugins.platforms.matrix.adapter import _MAX_CONTENT_BYTES
+
+    adapter, _ = _adapter(tmp_path, monkeypatch)
+    result = await adapter.send(ROOM, "Ā" * 7500 + " " + EVAN)
+
+    assert result.success, result.error
+    payloads = [call[2] for call in adapter._client.calls]
+    assert payloads
+    assert all(len(json.dumps(payload).encode("utf-8")) <= _MAX_CONTENT_BYTES for payload in payloads)
+    assert all(payload["m.mentions"] == {"user_ids": [PM]} for payload in payloads)
+
+
+@pytest.mark.asyncio
+async def test_live_edit_non_ascii_matches_mautrix_wire_cap(tmp_path, monkeypatch):
+    from plugins.platforms.matrix.adapter import _MAX_CONTENT_BYTES
+
+    adapter, _ = _adapter(tmp_path, monkeypatch, mode="off")
+    sent = await adapter.send(ROOM, "short")
+    assert sent.success, sent.error
+    assert sent.message_id is not None
+    before = len(adapter._client.calls)
+
+    edited = await adapter.edit_message(ROOM, sent.message_id, "Ā" * 7500)
+
+    assert edited.success, edited.error
+    payloads = [call[2] for call in adapter._client.calls[before:]]
+    assert payloads
+    assert all(
+        len(json.dumps(payload).encode("utf-8")) <= _MAX_CONTENT_BYTES
+        for payload in payloads
+    )
+
+
+@pytest.mark.asyncio
 async def test_event_bounded_redirect_preserves_fenced_markdown(tmp_path, monkeypatch):
     from plugins.platforms.matrix.adapter import _MAX_CONTENT_BYTES, _content_bytes
 
