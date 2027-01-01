@@ -141,13 +141,22 @@ def _engine_compress(engine, head, tail, messages, request, memory_context):
 
 
 def _end_engine(owner, session_id, messages):
-    """End a one-off engine's session, then close the SessionDB it was bound with."""
+    """End a one-off engine's session, then release its engine and SessionDB."""
     from agent.conversation_compression import close_context_engine_session_db
+    from agent.conversation_compression.session_engine import shut_down_owned_context_engine
+    context_engine = getattr(owner, "context_compressor", None)
+    owned = getattr(context_engine, "_hermes_agent_clone", False) is True
+    context_engine_shutdown = getattr(context_engine, "shutdown", None)
     try:
         owner.context_compressor.on_session_end(session_id, messages)
     except Exception:  # health: allow BLE001 -- releasing a one-off engine must not fail /compress
         logger.warning('context engine on_session_end failed', exc_info=True)
-    close_context_engine_session_db(owner)
+    try:
+        shut_down_owned_context_engine(owner)
+    except Exception:
+        logger.warning('context engine shutdown failed', exc_info=True)
+    if not owned or not callable(context_engine_shutdown):
+        close_context_engine_session_db(owner)
 
 
 def _configured_context_length(config, model, provider, base_url, custom_providers):

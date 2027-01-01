@@ -78,27 +78,52 @@ def shut_down_owned_context_engine(agent):
 
     Dropping the reference is not enough: an engine with queued background work stays reachable from
     its scheduler, and its database handles stay open for the life of the process. ``shutdown()`` may
-    wait for a running compaction, so it runs on its own thread. The ``SessionDB`` opened for the
-    engine closes after it. Returns the thread, or ``None`` when the agent owns no such engine."""
+    wait for a running compaction, so it runs on its own thread. An engine can return ``False`` when
+    that wait expired without closing anything; keep ownership and retry until it reports completion
+    (``True`` or the legacy ``None``). The ``SessionDB`` opened for the engine closes only after that.
+    Returns the thread, or ``None`` when the agent owns no such engine.
+    """
     engine = getattr(agent, "context_compressor", None)
-    shutdown = getattr(engine, "shutdown", None)
-    if getattr(engine, "_hermes_agent_clone", False) is not True or not callable(shutdown):
+    if engine is None:
         return None
-    engine._hermes_agent_clone = False  # release_clients() and close() may both run
+    shutdown = getattr(engine, "shutdown", None)
+    if (
+        getattr(engine, "_hermes_agent_clone", False) is not True
+        or getattr(engine, "_hermes_agent_shutdown_started", False)
+        or not callable(shutdown)
+    ):
+        return None
+    engine._hermes_agent_shutdown_started = True
     plugin_db, agent._context_engine_session_db = getattr(agent, "_context_engine_session_db", None), None
 
     def run():
         try:
-            shutdown()
+            while shutdown() is False:
+                # Deferred cleanup must not turn into a busy loop or drop the agent's ownership.
+                threading.Event().wait(0.05)
         except Exception:
+            engine._hermes_agent_clone = True
+            engine._hermes_agent_shutdown_started = False
+            agent._context_engine_session_db = plugin_db
             logger.warning("Context engine shutdown failed for a discarded agent", exc_info=True)
-        finally:
-            if plugin_db is not None:
+            return
+        engine._hermes_agent_clone = False
+        engine._hermes_agent_shutdown_started = False
+        if plugin_db is not None:
+            try:
                 plugin_db.close()
+            except Exception:
+                agent._context_engine_session_db = plugin_db
+                logger.warning("Context engine SessionDB close failed for a discarded agent", exc_info=True)
 
     thread = threading.Thread(target=contextvars.copy_context().run, args=(run,),
                               name="context-engine-shutdown", daemon=True)
-    thread.start()
+    try:
+        thread.start()
+    except Exception:
+        engine._hermes_agent_shutdown_started = False
+        agent._context_engine_session_db = plugin_db
+        raise
     return thread
 
 

@@ -4,6 +4,7 @@ on the session's profile store, on a cold ``/compress`` and on session hygiene's
 hygiene agent closes."""
 
 import asyncio
+import threading
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -148,3 +149,52 @@ def test_session_hygiene_rebinds_a_plugin_engine_to_the_agents_session_db(store,
     assert closes == [session_db]
     if isinstance(engine, _StorePluginEngine):
         assert engine.stores == [store, store]
+
+
+def test_cold_owned_engine_is_shut_down_before_its_session_db_closes():
+    from gateway.session_mutation_compress import _end_engine
+
+    events = []
+
+    class Engine:
+        _hermes_agent_clone = True
+
+        def on_session_end(self, _session_id, _messages):
+            events.append("session_end")
+
+        def shutdown(self):
+            events.append("shutdown")
+            return True
+
+    class DB:
+        def close(self):
+            events.append("db_close")
+
+    owner = SimpleNamespace(context_compressor=Engine(), _context_engine_session_db=DB())
+    _end_engine(owner, "s1", [])
+    for thread in list(threading.enumerate()):
+        if thread.name == "context-engine-shutdown":
+            thread.join(5)
+
+    assert events == ["session_end", "shutdown", "db_close"]
+
+
+def test_cold_owned_engine_without_shutdown_still_closes_its_session_db():
+    from gateway.session_mutation_compress import _end_engine
+
+    events = []
+
+    class Engine:
+        _hermes_agent_clone = True
+
+        def on_session_end(self, _session_id, _messages):
+            events.append("session_end")
+
+    class DB:
+        def close(self):
+            events.append("db_close")
+
+    owner = SimpleNamespace(context_compressor=Engine(), _context_engine_session_db=DB())
+    _end_engine(owner, "s1", [])
+
+    assert events == ["session_end", "db_close"]

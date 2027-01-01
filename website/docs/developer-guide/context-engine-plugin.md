@@ -324,6 +324,12 @@ def clone_for_agent(self):
 
 `on_session_reset()` is called on `/new` or `/reset` to clear per-session state without a full shutdown.
 
+When a per-agent clone is discarded, the host may call its optional `shutdown()` method. An engine can
+return `False` to report that cleanup is deferred, for example while compaction is still running; the
+host keeps ownership and retries without closing the engine's `SessionDB` prematurely. Return `True`
+(or `None` for legacy engines) after the resources are actually closed. Engines without `shutdown()`
+keep the existing `SessionDB` cleanup path.
+
 Manual `/compress` on every surface (classic CLI, TUI, Desktop, messaging, ACP) calls your
 engine's `compress()` with `force=True` and the optional focus topic, never the built-in
 compressor. Once the compacted history is committed, the engine receives

@@ -26,9 +26,10 @@ class _Engine:
     def clone_for_agent(self):
         return _Engine()
 
-    def shutdown(self):
+    def shutdown(self) -> bool:
         self.shutdowns += 1
         self.threads.append(threading.current_thread())
+        return True
 
 
 def _agent(shared):
@@ -76,3 +77,56 @@ def test_both_ways_of_discarding_an_agent_release_the_engine(release):
         if thread.name == "context-engine-shutdown":
             thread.join(5)
     assert agent.context_compressor.shutdowns == 1
+
+
+class _DeferredEngine(_Engine):
+    def __init__(self, results, events=None):
+        super().__init__()
+        self._results = iter(results)
+        self.events = events if events is not None else []
+        self.calls = 0
+
+    def shutdown(self):
+        self.calls += 1
+        self.events.append("shutdown")
+        result = next(self._results, True)
+        if result is not False:
+            self.shutdowns += 1
+        return result
+
+
+def test_deferred_shutdown_is_retried_before_the_session_db_closes():
+    shared = _Engine()
+    events = []
+    engine = _DeferredEngine([False, False, True], events)
+    shared.clone_for_agent = lambda: engine
+    agent = _agent(shared)
+    db = agent._context_engine_session_db = MagicMock()
+    db.close.side_effect = lambda: events.append("db_close")
+
+    thread = shut_down_owned_context_engine(agent)
+    assert thread is not None
+    thread.join(5)
+
+    assert not thread.is_alive()
+    assert engine.calls == 3
+    assert engine.shutdowns == 1
+    assert engine.__dict__["_hermes_agent_clone"] is False
+    db.close.assert_called_once_with()
+    assert events == ["shutdown", "shutdown", "shutdown", "db_close"]
+
+
+def test_thread_start_failure_keeps_the_agent_ownership_for_retry(monkeypatch):
+    agent = _agent(_Engine())
+    db = agent._context_engine_session_db = MagicMock()
+
+    def fail_start(_thread):
+        raise RuntimeError("thread start failed")
+
+    monkeypatch.setattr(threading.Thread, "start", fail_start)
+    with pytest.raises(RuntimeError, match="thread start failed"):
+        shut_down_owned_context_engine(agent)
+
+    assert agent.context_compressor._hermes_agent_clone is True
+    assert agent._context_engine_session_db is db
+    db.close.assert_not_called()

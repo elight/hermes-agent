@@ -849,8 +849,8 @@ class GatewayAgentCacheMixin:
         required to keep gateway RSS flat across many /new, /model, undo and reset operations (#29298, same
         leak class as #25315).
 
-        ``release_after_turn``: an agent still mid-turn is released when that turn's running slot
-        clears (``_release_running_agent_state``) instead of being left to the garbage collector.
+        ``release_after_turn`` is retained for one-turn callers. A running agent is retired in either
+        case because its cache entry has already been removed; otherwise it has no later release path.
         """
         from gateway.run import _AGENT_PENDING_SENTINEL
         # Prompt-stability state rides the agent-cache lifecycle: a fresh agent must re-render its
@@ -875,7 +875,9 @@ class GatewayAgentCacheMixin:
         if agent is None or agent is _AGENT_PENDING_SENTINEL:
             return
         if id(agent) in self._running_agent_ids():
-            if release_after_turn and state is not None:
+            if state is not None:
+                # The cache entry is already gone; retire it even when this was a plain eviction.
+                # Otherwise its engine and clients have no later release path after the turn clears.
                 state.turn.retired_agents.append(agent)
             return
         if commit_memory:
