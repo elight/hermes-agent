@@ -373,6 +373,32 @@ def _edit_fallback_text(text: str, max_length: int, len_fn) -> str:
     return _hard_chunks(text, max_length, len_fn)[0]
 
 
+_REDIRECT_METADATA_RESERVE = 256
+
+
+def _redirect_chunk_size(adapter, text: str, deputy: str, edit_body_limit: int, len_fn) -> int:
+    """Size a redirect chunk for both its send and plain-edit representations.
+
+    The reserve covers relation/event IDs added after the initial send. The edit
+    representation deliberately uses a short fallback and plain new content; the
+    sender can fall back to that representation without truncating the text.
+    """
+    chunk_content = adapter._build_text_message_content(text)
+    chunk_content["m.mentions"] = {"user_ids": [deputy]} if deputy and text else {}
+    send_size = _content_bytes(chunk_content) + _REDIRECT_METADATA_RESERVE
+    mentions = {"user_ids": [deputy]} if deputy and text else {}
+    plain_new_content = {"msgtype": "m.text", "body": text, "m.mentions": mentions}
+    plain_edit = {
+        "msgtype": "m.text",
+        "body": f"* {_edit_fallback_text('...', edit_body_limit, len_fn)}",
+        "m.new_content": plain_new_content,
+        "m.mentions": mentions,
+        "m.relates_to": {"rel_type": "m.replace", "event_id": ""},
+    }
+    edit_size = _content_bytes(plain_edit) + _REDIRECT_METADATA_RESERVE
+    return max(send_size, edit_size)
+
+
 async def _send_matrix_event(client, room_id, event_type, content, txn_id=None):
     """Send with a stable transaction id when the installed client supports it."""
     event_bytes = _content_bytes(content)
@@ -1606,10 +1632,13 @@ class MatrixAdapter(BasePlatformAdapter):
         chunk_limit = max_message_length or self.max_message_length
         deputy = str(route_metadata.get("alert_deputy") or "") if is_redirect else ""
 
+        edit_body_limit = max(0, self.max_message_length - self.message_len_fn("* "))
+
         def redirect_event_size(text: str) -> int:
+            return _redirect_chunk_size(self, text, deputy, edit_body_limit, self.message_len_fn)
+
+        def event_size(text: str) -> int:
             payload = self._build_text_message_content(text)
-            if deputy and text:
-                payload["m.mentions"] = {"user_ids": [deputy]}
             self._apply_relation_metadata(payload, reply_to=reply_to, metadata=metadata)
             return _content_bytes(payload)
 
@@ -1619,7 +1648,11 @@ class MatrixAdapter(BasePlatformAdapter):
                 event_size_fn=redirect_event_size,
             )
             if is_redirect
-            else self.truncate_message(formatted_content, chunk_limit, len_fn=self.message_len_fn)
+            else _event_bounded_chunks(
+                self.truncate_message(formatted_content, chunk_limit, len_fn=self.message_len_fn),
+                event_size,
+                _MAX_CONTENT_BYTES,
+            )
         )
         for index, chunk in enumerate(chunks):
             if index < resume_index:
@@ -1930,10 +1963,8 @@ class MatrixAdapter(BasePlatformAdapter):
                 payload = plain_payload("", target_id, fallback_text="...")
             return payload
 
-        size_target_id = max(event_ids, key=len)
-
         def edit_event_size(text: str) -> int:
-            return _content_bytes(chunk_payload(text, size_target_id))
+            return _redirect_chunk_size(self, text, deputy, edit_body_limit, self.message_len_fn)
 
         chunks = _redirect_chunks(
             redirected["body"], self.max_message_length, deputy, self.message_len_fn, self.truncate_message,

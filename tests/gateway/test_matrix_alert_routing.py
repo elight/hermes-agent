@@ -514,6 +514,19 @@ async def test_redirect_send_chunks_fit_serialized_event_cap(tmp_path, monkeypat
 
 
 @pytest.mark.asyncio
+async def test_send_relation_metadata_is_included_in_event_budget(tmp_path, monkeypatch):
+    from plugins.platforms.matrix.adapter import _MAX_CONTENT_BYTES, _content_bytes
+
+    adapter, _ = _adapter(tmp_path, monkeypatch, mode="off")
+    result = await adapter.send(ROOM, "*x* " * 2990, reply_to="$old")
+
+    assert result.success
+    assert adapter._client.calls
+    for _room, _event_type, content in adapter._client.calls:
+        assert _content_bytes(content) <= _MAX_CONTENT_BYTES
+
+
+@pytest.mark.asyncio
 async def test_split_redirect_edit_chunks_fit_event_cap_without_truncation(tmp_path, monkeypatch):
     from plugins.platforms.matrix.adapter import _MAX_CONTENT_BYTES, _content_bytes
 
@@ -537,6 +550,26 @@ async def test_split_redirect_edit_chunks_fit_event_cap_without_truncation(tmp_p
         content.get("m.new_content", content)["body"].count("\x01")
         for _room, _event_type, content in new_calls
     ) == 15000
+
+
+@pytest.mark.asyncio
+async def test_unchanged_split_redirect_edit_reuses_chunk_targets(tmp_path, monkeypatch):
+    line = "The **quick** brown fox jumps over the *lazy* dog, and `code` too.\n"
+    adapter, _ = _adapter(tmp_path, monkeypatch)
+    text = line * 600 + " " + EVAN
+    sent = await adapter.send(ROOM, text)
+    assert sent.success and sent.message_id is not None
+    original_ids = [*sent.continuation_message_ids, sent.message_id]
+    original_call_count = len(adapter._client.calls)
+
+    edited = await adapter.edit_message(ROOM, sent.message_id, text, finalize=True)
+
+    assert edited.success
+    new_calls = adapter._client.calls[original_call_count:]
+    assert len(new_calls) == len(original_ids)
+    assert [
+        call[2].get("m.relates_to", {}).get("event_id") for call in new_calls
+    ] == original_ids
 
 
 @pytest.mark.asyncio
