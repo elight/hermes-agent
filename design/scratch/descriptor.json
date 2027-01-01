@@ -1,0 +1,26 @@
+{
+  "changed_fields": [
+    "prompt",
+    "script"
+  ],
+  "delivery_preserved": true,
+  "enabled_preserved": true,
+  "gate_script_wired": true,
+  "job_id": "361af3c42746",
+  "live_sha256_after": "f86887b3618fdfa3995ed780fd0a526bf90fe3afa493eae51e238daec0cced94",
+  "live_sha256_before": "f86887b3618fdfa3995ed780fd0a526bf90fe3afa493eae51e238daec0cced94",
+  "live_unchanged": true,
+  "new_check_sha256": "b7a78bd8f1c5c00e23fb5e29ea34bd50db6fe9fcebaf172c0ebaa923dd7293d4",
+  "new_policy_sha256": "84a0c9d084bad5b3f87cd11deb3de3defdd92233d395f01bb5d0f5304b3fbcc1",
+  "no_agent": false,
+  "no_agent_preserved": true,
+  "old_check_sha256": "33f479e1a31e52af2d1332ecda2ca61d6a4b09227c8fd9ed924fc58fe2ccc882",
+  "old_policy_sha256": "4dd892ba9b21f7355be3f509b0564547a0f547b71ddd085159fd8f4e9b695ab0",
+  "owner": "/mnt/sdj2/hermes/profiles/bones/cron/jobs.json",
+  "period_check_wired": true,
+  "prompt_sha256_after": "ca716870a557c589b472fce755344dffbfcf93b4b81c32adbc27d35ce9ae103b",
+  "prompt_sha256_before": "aed89ba0eeb69dc939f97f3b80af65941747126f28263a81c9115f031ec10dd8",
+  "schedule_preserved": true,
+  "scratch_sha256": "372148cedfea5639b7d093da271699c50816f82c2784e231f32b5ab1106d5429",
+  "script": "ssdi_watch_gate.py"
+}

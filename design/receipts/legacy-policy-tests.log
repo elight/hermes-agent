@@ -4,6 +4,6 @@ test_silent_only_when_no_actionable_state (__main__.SSDIWatchPolicyTests.test_si
 test_unchanged_actionable_state_reminds_once_per_day (__main__.SSDIWatchPolicyTests.test_unchanged_actionable_state_reminds_once_per_day) ... ok
 
 ----------------------------------------------------------------------
-Ran 4 tests in 0.870s
+Ran 4 tests in 0.820s
 
 OK

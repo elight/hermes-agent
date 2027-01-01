@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from typing import Any
 
 
 SCRIPT = Path(os.environ.get("WATCH_SCRIPT", ""))
@@ -20,7 +21,7 @@ if not SCRIPT:
 _spec = importlib.util.spec_from_file_location("ssdi_watch_check_under_test", SCRIPT)
 if _spec is None or _spec.loader is None:
     raise RuntimeError(f"cannot load {SCRIPT}")
-watch = importlib.util.module_from_spec(_spec)
+watch: Any = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(watch)
 PRODUCTION_BASELINE = dict(watch.KNOWN_HOLD_BASELINE)
 TEMP_PARENT = Path(os.environ.get("TMPDIR", "/mnt/sdj2/hermes/profiles/code-monkey/cache/scratch"))
@@ -40,7 +41,7 @@ class SSDIWatchHoldDesignTests(unittest.TestCase):
         self.known_hold_bytes = b'{"period_end":"2026-12-12","reason":"synthetic"}\n'
 
     def tearDown(self):
-        setattr(watch, "KNOWN_HOLD_BASELINE", self.original_baseline)
+        watch.KNOWN_HOLD_BASELINE = self.original_baseline
         self.temporary.cleanup()
 
     def write_pending(self, status="pending", period_end="2026-12-12", include_period=True,
@@ -69,11 +70,11 @@ class SSDIWatchHoldDesignTests(unittest.TestCase):
     def make_known_hold(self, raw=None):
         raw = self.known_hold_bytes if raw is None else raw
         self.hold_path.write_bytes(raw)
-        setattr(watch, "KNOWN_HOLD_BASELINE", {
+        watch.KNOWN_HOLD_BASELINE = {
             "file": "ssdi_hold",
             "mtime_utc": watch.mtime_value(self.hold_path),
             "sha256": hashlib.sha256(raw).hexdigest(),
-        })
+        }
 
     def make_different_hold(self, raw=b'{"period_end":"2026-12-12","reason":"different"}\n'):
         # Keep the old timestamp so the test also proves that mtime alone is not

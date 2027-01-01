@@ -1,0 +1,68 @@
+{
+  "jobs": [
+    {
+      "id": "361af3c42746",
+      "name": "[redde-notify] SSDI mail gateway watch",
+      "prompt": "You are Bones' mail-gateway watch. No chat context exists; everything needed is here, plus the loaded ssdi-monthly-report skill.\n\nCHECK (do all, fresh every run, keep only reminder metadata):\n0. STATE ROOT CHECK: verify /mnt/sdj2/hermes/profiles/bones/state is an existing directory. If it is missing, send @pm:llmbox.tail291e4.ts.net, then `ERROR: state folder missing: /mnt/sdj2/hermes/profiles/bones/state` to matrix:!gTeWa5ICS1u39v72f3JVEcrPzRHzkYyubBm4lu3eN9o through the failure lane. A missing folder is an error, never [SILENT], NO_REPLY, or an empty-state result. Use only this absolute root for all state reads; do not fall back to HOME-relative paths.\n1. Kanban statuses on board island-of-misfit-cards for: t_d6fe9a3d (SMTP incident) and its pipeline cards, t_8b380577 (Evan's 7 calendar rulings). Use kanban_list/kanban_show with board island-of-misfit-cards.\n2. Read /mnt/sdj2/hermes/profiles/bones/state/ssdi_pending_draft.json and /mnt/sdj2/hermes/profiles/bones/state/ssdi_hold. For a pending draft, read and validate both period_start and period_end as ISO calendar dates with start not after end; read and validate the hold's period_end. Keep only file names, canonical dates, states, and exact-known-hold metadata. A missing or invalid period, a malformed or unreadable draft or hold, or a different hold must alert. Only the exact known hold with an equal canonical period_end suppresses an old pending draft; sent or absent drafts with that exact valid hold are silent. The pre-run ssdi_watch_gate.py applies the same validation before this agent runs; a Script Output error or wakeAgent=true must follow the alert rules below.\n3. /mnt/sdj2/hermes/profiles/bones/state/ssdi_sent_log.jsonl: latest line (last letter sent, when).\n\nREPORT: maintain /mnt/sdj2/hermes/profiles/bones/state/ssdi_watch_reminder.json with only a state signature and last reminder timestamp; never store letter, recipient, subject, medical, or claim contents.\nKNOWN-HOLD BASELINE: recognize only ssdi_hold with mtime 2026-12-12T21:49:00.724624+00:00 and sha256 28fdd8d50b69c64c27760903d68e169fe4931b74a2b3faca3158b00e40cfe7b3. Its JSON period_end must be valid; it suppresses only a pending draft whose validated period_end is the same calendar date. Any different or new ssdi_hold is actionable, even when its period_end matches; do not suppress other states.\nACTIONABLE: a pending draft older than 36 hours is actionable unless the exact known hold above has a valid period_end equal to the draft's period_end. A missing or invalid draft period (period_start/period_end, including reversed dates), a missing or invalid period_end on the known hold, a malformed or unreadable hold, an unreadable draft, or a missing state folder must alert. Sent or absent drafts with the exact known hold are silent.\nREMINDER: deliver the first warning and at most one reminder per America/New_York calendar day for an unchanged actionable signature; a later day delivers again. If unchanged and not due, reply exactly NO_REPLY (a cron-supported silence marker), not [SILENT]. Reply exactly [SILENT] only when there is no actionable state and no reminder due.\nDELIVERY: normal warnings and failures go to matrix:!gTeWa5ICS1u39v72f3JVEcrPzRHzkYyubBm4lu3eN9o. Every delivered warning starts with @pm:llmbox.tail291e4.ts.net on the first line, followed by only file names, dates, and states. A missing folder always reports @pm:llmbox.tail291e4.ts.net, then ERROR: state folder missing: /mnt/sdj2/hermes/profiles/bones/state, and is never silenced.\n",
+      "skills": [
+        "ssdi-monthly-report"
+      ],
+      "skill": "ssdi-monthly-report",
+      "model": null,
+      "provider": null,
+      "base_url": null,
+      "script": "ssdi_watch_gate.py",
+      "no_agent": false,
+      "monitor_script": null,
+      "monitor_url": null,
+      "monitor_state": null,
+      "context_from": [
+        "self"
+      ],
+      "schedule": {
+        "kind": "cron",
+        "expr": "0 10,12,14,16,18,20 * * *",
+        "display": "0 10,12,14,16,18,20 * * *"
+      },
+      "schedule_display": "0 10,12,14,16,18,20 * * *",
+      "repeat": {
+        "times": null,
+        "completed": 107
+      },
+      "enabled": true,
+      "state": "scheduled",
+      "paused_at": null,
+      "paused_reason": null,
+      "created_at": "2026-12-11T13:08:49.725538-05:00",
+      "next_run_at": "2027-01-01T12:00:00-05:00",
+      "last_run_at": "2027-01-01T10:05:07.958235-05:00",
+      "last_status": "ok",
+      "last_error": null,
+      "last_delivery_error": null,
+      "last_delivery_unverified": null,
+      "last_failure": {
+        "at": "2026-12-30T14:12:23.939107-05:00",
+        "detail": "Restart-safe cron worker dispatch failed: unable to open database file"
+      },
+      "failure_streak": 0,
+      "deliver": "matrix:!gTeWa5ICS1u39v72f3JVEcrPzRHzkYyubBm4lu3eN9o",
+      "origin": null,
+      "enabled_toolsets": null,
+      "workdir": null,
+      "failure_deliver": "matrix:!gTeWa5ICS1u39v72f3JVEcrPzRHzkYyubBm4lu3eN9o",
+      "timezone": "America/New_York",
+      "wrap_response": false,
+      "last_dispatch": {
+        "scheduled_at": "2027-01-01T10:00:00-05:00",
+        "dispatched_at": "2027-01-01T10:00:04.736677-05:00",
+        "lateness_seconds": 4.7,
+        "kind": "on_time"
+      },
+      "fire_claim": null,
+      "canonical_completions": [
+        "43c6d49e51b24a56a9a9103e600b96e2"
+      ]
+    }
+  ],
+  "updated_at": "2027-01-01T10:05:09.183343-05:00"
+}

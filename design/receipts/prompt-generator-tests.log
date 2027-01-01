@@ -1,8 +1,8 @@
 test_missing_old_policy_is_refused_without_output (__main__.SSDIHoldPromptGeneratorTests.test_missing_old_policy_is_refused_without_output) ... ok
 test_new_policy_is_not_applied_twice (__main__.SSDIHoldPromptGeneratorTests.test_new_policy_is_not_applied_twice) ... ok
-test_only_target_prompt_changes_and_live_copy_is_unchanged (__main__.SSDIHoldPromptGeneratorTests.test_only_target_prompt_changes_and_live_copy_is_unchanged) ... ok
+test_only_target_prompt_and_script_change_and_live_copy_is_unchanged (__main__.SSDIHoldPromptGeneratorTests.test_only_target_prompt_and_script_change_and_live_copy_is_unchanged) ... ok
 
 ----------------------------------------------------------------------
-Ran 3 tests in 0.376s
+Ran 3 tests in 0.367s
 
 OK

@@ -1,0 +1,16 @@
+test_daily_reminder_rules_are_unchanged (__main__.SSDIWatchHoldDesignTests.test_daily_reminder_rules_are_unchanged) ... ok
+test_different_hold_does_not_suppress_matching_period (__main__.SSDIWatchHoldDesignTests.test_different_hold_does_not_suppress_matching_period) ... ok
+test_known_hold_different_pending_period_still_reminds (__main__.SSDIWatchHoldDesignTests.test_known_hold_different_pending_period_still_reminds) ... ok
+test_known_hold_matching_pending_period_is_silent (__main__.SSDIWatchHoldDesignTests.test_known_hold_matching_pending_period_is_silent) ... ok
+test_malformed_known_hold_fails_closed_even_for_sent_draft (__main__.SSDIWatchHoldDesignTests.test_malformed_known_hold_fails_closed_even_for_sent_draft) ... ok
+test_missing_hold_period_end_fails_closed_even_for_sent_draft (__main__.SSDIWatchHoldDesignTests.test_missing_hold_period_end_fails_closed_even_for_sent_draft) ... ok
+test_missing_pending_period_end_fails_closed (__main__.SSDIWatchHoldDesignTests.test_missing_pending_period_end_fails_closed) ... ok
+test_reports_and_warnings_exclude_content_fields (__main__.SSDIWatchHoldDesignTests.test_reports_and_warnings_exclude_content_fields) ... ok
+test_reviewed_known_hold_identity_is_unchanged (__main__.SSDIWatchHoldDesignTests.test_reviewed_known_hold_identity_is_unchanged) ... ok
+test_sent_and_absent_draft_with_known_hold_are_silent (__main__.SSDIWatchHoldDesignTests.test_sent_and_absent_draft_with_known_hold_are_silent) ... ok
+test_unreadable_draft_fails_closed (__main__.SSDIWatchHoldDesignTests.test_unreadable_draft_fails_closed) ... ok
+
+----------------------------------------------------------------------
+Ran 11 tests in 0.024s
+
+OK

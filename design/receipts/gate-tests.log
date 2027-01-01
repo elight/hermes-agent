@@ -1,0 +1,12 @@
+test_different_hold_wakes_agent_even_with_matching_period (__main__.SSDIWatchGateDesignTests.test_different_hold_wakes_agent_even_with_matching_period) ... ok
+test_known_hold_different_pending_period_wakes_agent (__main__.SSDIWatchGateDesignTests.test_known_hold_different_pending_period_wakes_agent) ... ok
+test_known_hold_matching_pending_period_skips_agent (__main__.SSDIWatchGateDesignTests.test_known_hold_matching_pending_period_skips_agent) ... ok
+test_malformed_hold_and_unreadable_draft_wake_with_errors (__main__.SSDIWatchGateDesignTests.test_malformed_hold_and_unreadable_draft_wake_with_errors) ... ok
+test_missing_pending_period_end_wakes_with_error (__main__.SSDIWatchGateDesignTests.test_missing_pending_period_end_wakes_with_error) ... ok
+test_no_hold_old_pending_wakes_as_pending (__main__.SSDIWatchGateDesignTests.test_no_hold_old_pending_wakes_as_pending) ... ok
+test_sent_and_absent_draft_with_known_hold_skip_agent (__main__.SSDIWatchGateDesignTests.test_sent_and_absent_draft_with_known_hold_skip_agent) ... ok
+
+----------------------------------------------------------------------
+Ran 7 tests in 0.020s
+
+OK

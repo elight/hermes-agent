@@ -1,183 +1,206 @@
 # Design: SSDI watcher hold fix
 
-## Recommendation
+## Recommendation — gate-backed, not prompt-only
 
-Make the smallest live change inside the existing prompt-based watcher: replace only the
-`KNOWN-HOLD BASELINE` and `ACTIONABLE` paragraphs in the prompt for bones cron job
-`361af3c42746`. Keep the schedule, enabled state, skill, delivery routes, 36-hour rule, and
-daily reminder rules unchanged.
+Supersedes the prompt-only recommendation in commit `1fa63e22e8101c83b2710844ece0d631c11b99ac`.
 
-The accompanying patch is an executable reference for the scratch tests. It is **not** a live
-checker installation. The live job has `script=null` and `no_agent=false`; the earlier install
-receipt also says there is no live destination for the scratch checker. Do not deploy that
-checker or flip the job to script-backed mode in this card. If deterministic enforcement
-independent of model adherence is required, file a separate design for a script-backed job.
+Install a read-only pre-run wake gate as `ssdi_watch_gate.py` in the bones profile's
+`scripts/` directory, and wire the existing job to it with `script="ssdi_watch_gate.py"`.
+Keep `no_agent=false`. Also replace CHECK step 2 and the known-hold/actionable paragraphs
+in the job prompt with the explicit period-validation text in the scratch generator.
 
-**Design only:** no live cron, state, draft, hold, sent log, mail, or service was changed.
+This is the smallest change that puts the rule on the real cron execution path without
+replacing the existing agent, reminder, or delivery machinery:
 
-## Current facts and ownership
+- The gate runs before the agent on every fire.
+- Only the exact reviewed hold, with valid matching period metadata and an old pending
+  draft, returns `{"wakeAgent":false}`. Hermes then skips the agent and delivery.
+- Every other state returns `wakeAgent=true`, with safe metadata or a fixed error code.
+  The existing agent then applies the unchanged daily reminder and delivery rules.
+- The gate never writes the reminder file, sends mail, or changes cron/state.
 
-- The Social Security disability insurance (SSDI) watcher is bones cron job `361af3c42746`.
-  Its owner is `/mnt/sdj2/hermes/profiles/bones/cron/jobs.json`; the job is prompt-based
-  (`script=null`, `no_agent=false`). The current prompt explicitly says not to suppress pending
-  drafts, which is the false-alarm mechanism.
-- The reviewed hold identity remains `ssdi_hold`, mtime
+The current live job is prompt-based (`script=null`, `no_agent=false`). The proposed
+scratch job changes exactly `prompt` and `script`; schedule, enabled/state, skills,
+`deliver`, and `failure_deliver` are preserved. No live change is authorized or made by
+this design run.
+
+**Design only:** no live cron, state, draft, hold, sent log, reminder, mail, or service
+was changed.
+
+## Current facts and execution path
+
+- The SSDI watcher is bones cron job `361af3c42746`, owned by
+  `/mnt/sdj2/hermes/profiles/bones/cron/jobs.json` on `vinzclortho`.
+- The reviewed hold identity is file `ssdi_hold`, mtime
   `2026-12-12T21:49:00.724624+00:00`, SHA-256
   `28fdd8d50b69c64c27760903d68e169fe4931b74a2b3faca3158b00e40cfe7b3`.
-  Its safe metadata includes `period_end=2026-12-12`; the hold reason is not used or reported.
-- The sender already has the desired fail-closed period semantics in
-  `/mnt/sdj2/hermes/profiles/bones/scripts/ssdi_monthly.py:487-539`: it validates the draft
-  period, canonicalizes ISO dates, and compares the hold and draft dates. The send path checks
-  that validation before sending at lines 547-564. The watcher should mirror that rule, not
-  invent a second date interpretation.
-- At the read-only checkpoint on `vinzclortho` at `2027-01-01T15:25:40Z`, the pending path was
-  absent. The live cron, hold, and sent-log hashes were respectively
-  `f86887b3618fdfa3995ed780fd0a526bf90fe3afa493eae51e238daec0cced94`,
-  `28fdd8d50b69c64c27760903d68e169fe4931b74a2b3faca3158b00e40cfe7b3`, and
-  `92b184604255a2a6f4821b1117d1b9475ec8571b3e8c1c404d6e532cf6545b6e`.
-  These are checkpoint values, not claims about earlier scheduler metadata.
+  Its valid `period_end` is `2026-12-12`; its reason is never read into a report.
+- The sender's reference validation is in
+  `/mnt/sdj2/hermes/profiles/bones/scripts/ssdi_monthly.py:487-539`: both pending period
+  fields are required, ISO dates are canonicalized, start must not follow end, and the
+  hold comparison uses the canonical end date. The gate mirrors that rule.
+- Hermes' real pre-agent path is `cron/scheduler.py:2329-2355`, which runs the job script
+  and honors its wake gate. `cron/scheduler_prompt.py:21-35` recognizes only a final JSON
+  object with `wakeAgent` exactly `false` as the silent signal. The gate uses that contract;
+  it does not rely on a model to notice a date comparison.
+- The gate's default state root is the absolute `state` directory beside its owning
+  profile's `scripts/` directory. Deployment must verify that this resolves to
+  `/mnt/sdj2/hermes/profiles/bones/state`; a different resolved root is a deployment
+  refusal, not a fallback.
 
-## Required decision rule
+## Gate decision contract
 
-1. **Read without guessing.** An absent draft or hold is different from an unreadable or
-   malformed one. Invalid JSON, an invalid draft shape/status, an unreadable file, or a
-   non-file at either state path must produce an alert/error, never silence.
-2. **Validate a pending draft.** Require valid `period_start` and `period_end` strings,
-   canonicalize them as calendar dates with `date.fromisoformat`, and require start not after
-   end. A missing or invalid period is `pending_period_invalid`. Sent or absent drafts do not
-   need a pending period and do not produce a pending warning.
-3. **Identify the hold narrowly.** Only the exact reviewed file/mtime/SHA-256 baseline is the
-   known hold. Parse its JSON and require a valid `period_end`. A different hold, a plain-text
-   or malformed hold, a missing/invalid hold period, or an unreadable hold is actionable; it is
-   never an exemption, even if its date happens to match.
-4. **Suppress only an exact match.** For a pending draft older than 36 hours, suppress the
-   pending warning only when the exact known hold is valid and its canonical `period_end` equals
-   the draft's canonical `period_end`. The known hold itself remains exempt. If the dates differ,
-   the pending warning remains. With no hold, the existing pending rule remains.
-5. **Fail closed.** A missing period, malformed hold, different hold, or unreadable draft must
-   alert. Do not turn a parse/read error into “no hold” or “no draft.”
-6. **Preserve the other lanes.** Genuinely actionable warnings keep the existing signature,
-   first-warning, same-day `NO_REPLY`, later-day reminder, PM route, and failure route behavior.
-   Reports contain only file names, dates, and states. Never copy the hold reason, draft recipient,
-   subject, body, medical details, claim details, visit count, or raw calendar data.
+The gate reads only the state metadata needed for the decision. It distinguishes an absent
+file from an unreadable or malformed file and emits no letter, recipient, subject, body,
+medical, claim, hold-reason, or raw-calendar content.
 
-## Implementation package
+1. Require an existing state directory. A missing/unreadable directory, draft, hold, sent
+   log, or reminder file produces a wake-with-error result, never silence.
+2. For a present pending draft, require string `period_start` and `period_end`, parse both
+   with `date.fromisoformat`, canonicalize them, and require start <= end. A missing or
+   invalid period returns `pending_period_invalid` with `wakeAgent=true`.
+3. For a present hold, require readable JSON object metadata and a valid `period_end`.
+   Malformed JSON, a non-object, a missing/invalid period, or an unreadable hold returns a
+   wake-with-error result. A different hold returns `reason="hold"` and wakes even when its
+   date matches the draft.
+4. Recognize the exemption only when file name, mtime, and SHA-256 all match the reviewed
+   baseline. For an old pending draft (strictly greater than 36 hours), return
+   `{"wakeAgent":false}` only when the exact known hold and draft have equal canonical
+   `period_end` values.
+5. A sent or absent draft with that exact valid known hold also returns
+   `{"wakeAgent":false}`. The gate first checks sent-log and reminder readability so it
+   cannot hide an existing auxiliary-state error.
+6. With no hold, an old pending draft returns `reason="pending"` and wakes. A young draft
+   returns `reason="none"`; an unknown age returns `reason="pending_unknown_age"`. These
+   wake cases retain the existing agent policy.
+7. Unexpected gate failures return `wakeAgent=true` with `error="gate_error"`. The gate
+   never converts a read/parse/validation error into `wakeAgent=false`.
 
-- `t_00969793-ssdi_watch_check.patch` applies to the reviewed round-3
-  `ssdi_watch_check.py`. It adds canonical period parsing, safe read/error handling, safe hold
-  metadata, and the exact-match suppression in `pending_warning`/`hold_warning`. It leaves the
-  reminder and delivery functions unchanged.
-- The patch also updates `PROMPT_POLICY` with the same rule. The old contradictory phrase
-  “do not suppress pending drafts” is removed. The replacement explicitly says that a different
-  hold alerts even when its date matches, and that sent or absent drafts with the exact known
-  hold are silent.
-- `t_00969793-make_ssdi_hold_prompt_change.py` is a current-prompt scratch generator. It finds
-  exactly one old policy block, refuses a missing or already-updated block, changes only the
-  target job's `prompt`, and optionally writes a prompt file for the later authorized CLI edit.
-  It does not rewrite `jobs.json` by hand and does not change delivery, schedule, or enabled
-  fields.
-- Update the old test fixtures to the real producer shape: pending fixtures need
-  `period_start` and `period_end`. Update safe report-key assertions for the new `period_end`
-  and hold `period_valid` metadata. Do not weaken the content-privacy assertions.
-- No change is needed in `ssdi_monthly.py`; its sender validation is the reference. No live
-  checker destination is invented.
+The last stdout line is compact JSON suitable for Hermes' wake-gate parser. Wake results
+contain only fixed error codes, states, canonical dates, and exact-known-hold metadata.
 
-## Five-case acceptance matrix
+## Prompt and job implementation package
 
-| Case | Synthetic fixture | Required result | Test |
+- `t_00969793-ssdi_watch_gate.py` is the production-reference gate. It is read-only and
+  uses only the Python standard library.
+- `t_00969793-make_ssdi_hold_prompt_change.py` is a scratch generator. It requires the
+  current old CHECK step 2 and old policy block, replaces both, sets only
+  `script="ssdi_watch_gate.py"`, and refuses any other target-field change or a
+  `no_agent=true` target. It writes only beneath this worktree and re-hashes the live
+  `jobs.json` before and after to prove it was not edited.
+- The new CHECK step 2 explicitly names both `period_start` and `period_end`, requires
+  start <= end, requires the hold's `period_end`, limits reports to safe metadata, and
+  says that errors/different holds must alert. The new policy block says that only the
+  exact known hold with an equal canonical end date suppresses an old pending draft.
+- `t_00969793-test_ssdi_watch_gate.py` covers the gate decision matrix and safe output.
+- `test_ssdi_cron_path_t_00969793.py` feeds real gate decisions into Hermes'
+  `_prepare_job_prompt`/`_build_job_prompt` path. Only the subprocess runner is replaced
+  to inject synthetic gate JSON; the scheduler's real wake-gate and prompt assembly run.
+- `t_00969793-test_ssdi_watch_hold.py` retains the 11 legacy policy/reminder/privacy
+  checks. `t_00969793-test_ssdi_hold_prompt.py` checks generator preservation and refusal
+  behavior.
+- The earlier `t_00969793-ssdi_watch_check.patch` and its candidate/control files are
+  historical scratch controls only. They are not the recommended live installation and
+  must not be deployed as a substitute for the gate plus job wiring above.
+
+## Required five-case acceptance matrix
+
+| Case | Synthetic fixture | Required gate/result | Test |
 |---|---|---|---|
-| Known hold + matching pending period | Old pending draft, both end dates `2026-12-12`, exact reviewed hold identity | `decision=silent`, `deliver=false`, no actionable warnings | `test_known_hold_matching_pending_period_is_silent` |
-| Known hold + different pending period | Same exact hold, old pending draft ends `2026-12-11` | `decision=reminder`, `deliver=true`, pending warning remains | `test_known_hold_different_pending_period_still_reminds` |
-| Missing pending `period_end` | Old pending draft without `period_end`, exact known hold | Error envelope, `deliver=true`, safe `pending_period_invalid`; never suppressed | `test_missing_pending_period_end_fails_closed` |
-| Different hold | Different hold with the same period as the pending draft | Reminder/alert; the different hold is not exempt | `test_different_hold_does_not_suppress_matching_period` |
-| Sent or absent draft + known hold | Valid sent draft without a pending period, and separately no draft file | Both subcases are silent with the exact known hold | `test_sent_and_absent_draft_with_known_hold_are_silent` |
+| Known hold + matching pending period | Old pending draft and exact known hold both end `2026-12-12` | `wakeAgent=false`; real scheduler silent branch; no delivery | `test_known_hold_matching_pending_period_skips_agent`, `test_matching_known_hold_takes_real_scheduler_silent_branch` |
+| Known hold + different pending period | Same exact hold, pending ends `2026-12-11` | `wakeAgent=true`, `reason="pending"`; existing reminder path remains | `test_known_hold_different_pending_period_wakes_agent`, `test_different_period_and_missing_period_do_not_take_silent_branch` |
+| Missing pending `period_end` | Old pending draft without the field | `wakeAgent=true`, `error="pending_period_invalid"`; prompt still says `must alert` | `test_missing_pending_period_end_wakes_with_error`, scheduler missing-period leg |
+| Different hold | Different hold with the same period as the pending draft | `wakeAgent=true`, `reason="hold"`; no exemption | `test_different_hold_wakes_agent_even_with_matching_period`, `test_different_hold_does_not_take_real_scheduler_silent_branch` |
+| Sent or absent draft + known hold | Valid sent draft without a pending period, and separately no draft file | `wakeAgent=false`; real scheduler silent branch | `test_sent_and_absent_draft_with_known_hold_skip_agent`, `test_sent_and_absent_known_hold_take_real_scheduler_silent_branch` |
 
-Additional required regression coverage is in the same test file: missing hold `period_end`,
-malformed known hold, unreadable draft, daily reminder cadence, exact reviewed hold identity,
-and exclusion of synthetic recipient/subject/body/medical/raw markers. Warning objects must have
-exactly `file`, `date`, and `state` keys.
+Additional gate coverage includes no hold with an old pending draft, malformed hold,
+unreadable draft, and exclusion of synthetic recipient/subject/body/medical markers.
+The legacy suite separately covers first reminder, same-day `NO_REPLY`, later-day reminder,
+missing-folder failure routing, and content privacy.
 
-The tests use synthetic state and override only the hold identity baseline. A separate assertion
-pins the production baseline hash and mtime. They do not read or write live SSDI state, cron, or
-mail. The current-live probe is read-only and writes its reminder only inside scratch.
+## Verification and read-only evidence
 
-## Verification receipts
+The durable receipts are under `design/receipts/`; `design/receipts/README.md` identifies the
+canonical final logs and marks the earlier prompt-only artifacts as superseded controls. The
+scratch generated job and descriptor are under `design/scratch/`. Final verification checkpoint:
+`2027-01-01T15:48:59Z` on `vinzclortho`; gate SHA-256
+`afa84143a129361e3412ccdbc81abb1a2bf4da29b523ffd5d884fa25be50e631`.
 
-The durable files are under `design/receipts/` in this branch.
-
-- Old control: **11 tests, 4 expected failures** (`old-control-red.log`). The failures are the
-  matching-hold case and the missing/malformed period cases; this proves the new tests bite.
-- Proposed watcher: **11/11 passed** (`candidate-green.log`).
-- Current-prompt generator: **3/3 passed** (`prompt-generator-tests.log`), including refusal of
-  a missing old block and refusal to apply the new block twice.
-- Prior policy suite after the real-period fixture correction: **4/4 passed**
-  (`legacy-policy-tests.log`). This covers first reminder, same-day cooldown, later-day reminder,
-  missing-folder failure routing, and the existing known/different-hold behavior.
-- The patch was dry-run applied and actually applied to a scratch copy of the reviewed round-3
-  watcher; `cmp` against the tested candidate was empty. Control SHA-256:
-  `e3644699a19f87f0e266b91827b3ebe32ee6e37e099883690a5e13f7d8f6a543`; candidate SHA-256:
-  `9680a98c23db08f93cb9c36ae1567a5b5023c8dc0ddd07fbb5218f5be95162da`; patch SHA-256:
-  `9e2406a58e5d339dbb3b227242c0f623d8c3c6bd3ef7c94e7d66a4392150cafc`.
-- Current-live scratch generation returned `live_unchanged=True; changed_fields=prompt`
-  (`current-live-generator.log`). The descriptor records before/after live hash
-  `f86887b3618fdfa3995ed780fd0a526bf90fe3afa493eae51e238daec0cced94`, prompt hash before
-  `aed89ba0eeb69dc939f97f3b80af65941747126f28263a81c9115f031ec10dd8`, and after
-  `1a526e21245989b5eb859580ecc1500fc1e892c31fc3b48de43ccbdd27e9cded`.
-- Read-only real-state probe: ordinary return code `0`; policy return code `0`,
-  `decision=silent`, `deliver=false`, `actionable=[]` (`live-state-probe.json` and
-  `live-state-policy.json`). The pending file was absent and the hold metadata was valid. No
-  message was sent and no live reminder file was used.
-
-Example test invocation used for the candidate (the same command shape works with any reviewed
-script path):
-
-```bash
-WATCH_SCRIPT=/mnt/sdj2/hermes/profiles/code-monkey/cache/scratch/t_00969793-hold-design/candidate/ssdi_watch_check.py \
-TMPDIR=/mnt/sdj2/hermes/profiles/code-monkey/cache/scratch \
-PYTHONDONTWRITEBYTECODE=1 \
-python3 /home/hermes-ops/repos/elight/hermes-agent/.worktrees/t_00969793/design/t_00969793-test_ssdi_watch_hold.py -v
-```
+- `ruff check design` passes with the pinned Ruff 0.15.22; the two former B010 findings are
+  removed by direct assignment in the test harness.
+- Gate acceptance: 7 tests passed. Legacy watcher policy/privacy: 11 tests passed.
+  Prompt generator: 3 tests passed. Scheduler-path acceptance: 4 tests passed.
+  Legacy reminder/delivery policy: 4 tests passed.
+- The new gate tests were run against the old scratch checker before implementation and
+  failed because that checker had no gate API; the old checker is not evidence of a live fix.
+- The scratch generator was run against the real `jobs.json` read-only. Its descriptor
+  records `changed_fields=["prompt","script"]`, `gate_script_wired=true`,
+  `period_check_wired=true`, `no_agent=false`, and preserved delivery/schedule/enabled
+  fields. Live SHA-256 before and after was
+  `f86887b3618fdfa3995ed780fd0a526bf90fe3afa493eae51e238daec0cced94`.
+- A read-only invocation of the gate against the live state with the pending path absent
+  returned `{"wakeAgent":false}` and exit code 0. The live `jobs.json` hash was unchanged.
+  This is an absent-draft check, not a claim that a live matching pending draft was created.
+- No live cron, state, draft, hold, sent log, reminder, or mail was changed and no job was
+  manually fired.
 
 ## Deployment recommendation — not executed
 
-1. Principal-engineer/PM reviews this design and chooses the normal controlled-change window.
-   This run does not authorize or perform that window.
-2. In the authorized run, make a dated backup of the live job entry and `jobs.json`. Regenerate
-   from the then-current live job with the scratch generator; require `changed_fields=["prompt"]`,
-   `live_unchanged=true`, and preserved schedule, enabled state, `deliver`, and
-   `failure_deliver`. Do not use the old round-3 generator against the already-updated prompt.
-3. Apply only the generated prompt through the profile-scoped CLI route, using the generated
-   prompt file. The CLI supports `hermes -p bones cron edit 361af3c42746 --prompt ...`; do not
-   pass schedule, delivery, skill, script, or enabled-state options. Do not hand-edit
-   `jobs.json`.
-4. Read back the job and hashes. Let the next normal scheduled run happen; do not manually fire
-   the job or send a test message. Verify redacted metadata only. The current live absent-draft
-   case should be silent; matching-pending behavior must be proved in scratch, not by creating a
-   live draft.
-5. Rollback is to restore the backed-up prior prompt through the same authorized CLI route and
-   read back the prior prompt hash and preserved fields. No rollback was needed or performed here.
+1. PM/principal-engineer reviews this design and authorizes a controlled change window.
+   Back up the target job entry, its prompt, and `jobs.json` through the approved
+   profile-scoped route. Do not use this run as deployment authorization.
+2. Install the reviewed gate bytes at
+   `/mnt/sdj2/hermes/profiles/bones/scripts/ssdi_watch_gate.py` through that approved
+   route. Verify its SHA-256 against the reviewed artifact and verify that its resolved
+   default state root is exactly `/mnt/sdj2/hermes/profiles/bones/state`. Do not use sudo
+   or edit a system path.
+3. Regenerate from the then-current live job and require the descriptor to show only
+   `prompt` and `script` changes, `no_agent=false`, and preserved delivery/schedule/enabled
+   fields. Pass the generated prompt contents through the profile-scoped CLI; do not hand
+   edit `jobs.json`. The supported edit shape is:
+
+   ```bash
+   hermes -p bones cron edit 361af3c42746 \
+     --script ssdi_watch_gate.py \
+     --prompt "$(cat /authorized/path/generated-prompt.txt)"
+   ```
+
+   Do not pass `--no-agent`, schedule, delivery, skill, or enabled-state options.
+4. Read back the job and script hash. Confirm `script="ssdi_watch_gate.py"`,
+   `no_agent=false`, the new CHECK step 2, and unchanged delivery/schedule fields. Let the
+   next normal scheduled run happen; do not manually fire it or send a test message.
+   Verify only redacted metadata and the gate's wake result.
+5. Rollback is to restore the backed-up prior prompt and clear the added script through the
+   same authorized CLI route, then read back the prior prompt hash and preserved fields:
+
+   ```bash
+   hermes -p bones cron edit 361af3c42746 \
+     --script "" \
+     --prompt "$(cat /authorized/path/prior-prompt.txt)"
+   ```
+
+   Remove the installed gate file only through the approved file-deployment route after the
+   job no longer references it. No rollback was needed or performed here.
 
 ## Incident report
 
-1. **Problem:** The watcher treats every pending draft older than 36 hours as actionable even
-   when the exact intentional hold covers the same period, so it can page about a held draft.
-2. **Source:** `/mnt/sdj2/hermes/profiles/bones/cron/jobs.json`, job `361af3c42746`, on
-   `vinzclortho`; the old policy is also visible in the reviewed round-3 checker at lines 28-42
-   and 133-184.
-3. **Impact felt at:** A future PM reminder for this watcher on `vinzclortho`; the reported
-   January 1 reminder was a false alarm. The current pending draft was already cleared before
-   this design run, so no new live page is claimed.
-4. **Measurable impact:** The old scratch control failed 4 of 11 acceptance tests; the proposed
-   candidate passed 11 of 11 and the prompt generator passed 3 of 3. The exact time and count of
-   real-world false pages are unknown; the January 1 event is reported by the card.
-5. **Hosts/services:** `vinzclortho`; bones cron job `361af3c42746`; PM Matrix route
-   `matrix:!gTeWa5ICS1u39v72f3JVEcrPzRHzkYyubBm4lu3eN9o`; no port measured.
-6. **Time of event:** Reported as the 2027-01-01 reminder; exact event timestamp unknown.
-   Verification checkpoint: `2027-01-01T15:25:40Z` on `vinzclortho`.
-7. **Blast radius:** Affected future pending drafts handled by this one watcher. Not affected by
-   this design run: the already-cleared draft, other watchers/jobs, the sender, live cron/state,
-   mail, delivery routes, or any other profile.
-8. **Evidence:** The patch, test files, `design/receipts/old-control-red.log`,
-   `candidate-green.log`, `prompt-generator-tests.log`, `legacy-policy-tests.log`,
-   `current-live-generator.log`, `current-live-prompt-change.json`, `live-state-probe.json`, and
-   `live-state-policy.json`; the read-only hash and `hostname`/`date` checkpoint above.
+1. **Problem:** The old prompt told the watcher not to suppress pending drafts and did not
+   require period reads. A prompt-only patch therefore left the false-alarm mechanism on
+   the live path; the old test harness also had two pinned Ruff B010 errors.
+2. **Source:** `vinzclortho`, `/mnt/sdj2/hermes/profiles/bones/cron/jobs.json`, job
+   `361af3c42746`; design files under `design/` in this worktree.
+3. **Impact felt at:** Future PM reminders for held pending drafts and final-head lint;
+   this design-only run caused no live service impact.
+4. **Measurable impact:** Review round 2 measured two Ruff errors (rc=1) and a generator
+   that changed only `prompt`. The revised gate/generator checks are recorded in the
+   receipts; the live job hash remained `f86887…c94` during the scratch generation.
+5. **Hosts/services:** `vinzclortho`; bones cron job `361af3c42746`; existing PM delivery
+   routes; no port measured.
+6. **Time of event:** Review feedback was recorded on 2027-01-01 at 10:34 EST. Exact
+   verification timestamps are in the receipt logs.
+7. **Blast radius:** Future pending drafts handled by this one watcher if deployed. This
+   run did not affect the cleared draft, live cron/state/mail, other jobs, the sender, or
+   other profiles.
+8. **Evidence:** `design/t_00969793-ssdi_watch_gate.py`, the generator and test files,
+   `design/scratch/descriptor.json`, and `design/receipts/`; the read-only live probe and
+   hash readbacks are recorded there.

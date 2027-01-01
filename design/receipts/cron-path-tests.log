@@ -1,0 +1,38 @@
+▶ environment missing or stale for /home/hermes-ops/repos/elight/hermes-agent/.worktrees/t_00969793 — re-running under run-in-hermes-env
+
+[0;36m☤ Hermes Agent Setup[0m
+
+[0;36m→[0m Checking for uv...
+[0;32m✓[0m pinned uv found (uv 0.13.5 (x86_64-unknown-linux-gnu))
+[0;36m→[0m Installing python + tools + dependencies via pm (hash-verified via uv.lock)...
+[0;36m→[0m (first run on a fresh checkout can take 1-5 minutes)
+Python 3.14 is already installed
+✓ ffmpeg
+✓ node
+✓ npm
+✓ pnpm
+✓ python
+✓ ripgrep
+✓ just
+✓ venv
+✓ test environment
+✓ chromium
+✓ cua-driver
+[0;32m✓[0m Tools + dependencies installed (hash-verified via pm + uv.lock)
+▶ running per-file parallel test suite via run_tests_parallel.py
+  (TZ=UTC LANG=C.UTF-8 PYTHONHASHSEED=0; clean env)
+▶ pre-compiling bytecode cache
+▶ launching test runner
+Discovered 1 test files (~4 tests) under ['design/test_ssdi_cron_path_t_00969793.py']; running with -j 1
+[100.0% |     4/~4 | ✓4 | ✗0] ✓ design/test_ssdi_cron_path_t_00969793.py (4✓, 1.4s)
+
+=== Summary: 1 files, 4 tests passed, 0 failed (100% complete) in 1.7s (1 workers) ===
+  Durations cached to test_durations.json (1 files)
+
+=== Per-file subprocess time distribution ===
+  Files:   1
+  Total subprocess CPU-wall: 1.4s  (runner wall: 1.7s, parallelism: 1x)
+  P50: 1.41s  P90: 1.41s  P95: 1.41s  P99: 1.41s  Max: 1.41s
+  <1s: 0 files (0%)  <2s: 1 files (100%)
+  Top 10 slowest:
+      1.41s  design/test_ssdi_cron_path_t_00969793.py
