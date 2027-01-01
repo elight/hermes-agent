@@ -224,7 +224,10 @@ def _handle_send(args):
         if isinstance(result, dict) and result.get("success"):
             if used_home_channel:
                 result["note"] = f"Sent to {platform_name} home channel (chat_id: {chat_id})"
-            if mirror_text and _mirror_sent_message(platform_name, chat_id, mirror_text, thread_id):
+            from gateway.inbound_reply_context import redirect_delivery_metadata
+            redirected = redirect_delivery_metadata(result) is not None
+            # Never mirror the original body back into the original room after a redirect.
+            if mirror_text and not redirected and _mirror_sent_message(platform_name, chat_id, mirror_text, thread_id):
                 result["mirrored"] = True
             if media_dropped:
                 # The text went out but an attachment the caller asked for did not: a script reading
