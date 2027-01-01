@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- pm-first redirect provenance needs destination/state at this existing cron delivery chokepoint; the added branches are minimal fail-closed guards for the original-room copy
 """Cron delivery: target resolution (origin/home/explicit/bot-chat/room), transcript mirroring and
 session seeding, live-adapter / relay / standalone send lanes, and ``_deliver_result``.
 
