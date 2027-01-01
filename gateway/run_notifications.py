@@ -202,8 +202,9 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         """Deliver a setup/operational notice using platform-specific privacy rules."""
         from gateway.bot_peer_notices import automatic_notices_allowed
         from gateway.run import _is_slack_ignored_channel
-        adapter = self._delivery_adapter_for(source) if automatic_notices_allowed(source) else None
-        if not adapter:
+        from gateway.system_notices import routes_system_notices, system_notice_metadata
+        adapter = self._delivery_adapter_for(source)
+        if not adapter or not (automatic_notices_allowed(source) or routes_system_notices(adapter)):
             return
         config = getattr(self, "config", None)
         chat_id = getattr(source, "chat_id", None)
@@ -222,8 +223,8 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                 config.get_notice_delivery(source.platform) if config and hasattr(config, "get_notice_delivery")
                 else "public"
             )
-        metadata = self._thread_metadata_for_source(source)
-        if notice_delivery == "private" and getattr(source, "user_id", None):
+        metadata = system_notice_metadata(self._thread_metadata_for_source(source), adapter)
+        if notice_delivery == "private" and not routes_system_notices(adapter) and getattr(source, "user_id", None):
             with _log_suppressed(
                 logging.DEBUG, "[%s] send_private_notice failed, falling back to public",
                 getattr(source, "platform", "?"), exc_info=True,
@@ -481,7 +482,9 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                     metadata["user_id"] = home.user_id
                 if home.scope_id:
                     metadata["scope_id"] = home.scope_id
-            send_metadata = _non_conversational_metadata(metadata, platform=platform, lifecycle=lifecycle)
+            from gateway.system_notices import system_notice_metadata
+            send_metadata = system_notice_metadata(
+                _non_conversational_metadata(metadata, platform=platform, lifecycle=lifecycle), transport.adapter)
             if send_metadata is not None or transport.is_relay:
                 result = await transport.send(platform, str(home.chat_id), message, metadata=send_metadata)
             else:

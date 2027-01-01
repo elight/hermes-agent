@@ -59,6 +59,22 @@ from hermes_cli.kanban_db_dispatch.spawnability import (
 # tree) and its restart-safe scope wrap. Both names stay re-exported here: _default_spawn
 # and the tests call/patch them on this module. Safe at import time (no cycle).
 from hermes_cli.kanban_db_dispatch.worker_argv import _restart_safe_worker_argv, _worker_argv
+# Facade surface (t_52020f03): the hermes-argv topic module — how the dispatcher resolves the
+# ``hermes`` invocation argv (``$HERMES_BIN``, interpreter module form, PATH fallback). The
+# names stay re-exported here because callers and tests pin them on this module; internal
+# lookups between them resolve in hermes_argv.py (patch where the name is looked up).
+# Safe at import time — hermes_argv.py imports no dispatcher state (no cycle).
+from hermes_cli.kanban_db_dispatch import hermes_argv  # re-export: tests patch via kbd.hermes_argv
+from hermes_cli.kanban_db_dispatch.hermes_argv import (
+    _absolute_hermes_path,
+    _hermes_path_argv,
+    _is_windows_batch_shim,
+    _looks_like_path,
+    _module_hermes_argv,
+    _path_search_names,
+    _resolve_hermes_argv,
+    _safe_which_no_cwd,
+)
 # Facade surface (t_fce58510): the worker-exit-evidence topic module — how a dead worker's exit
 # code is learned (the reaped wait status, the authority's recorded result, or the trailer the
 # worker wrote to its own log) and what each code means. Its surface is re-exported here because
@@ -70,6 +86,9 @@ from hermes_cli.kanban_db_dispatch.worker_exit_evidence import (
     _exit_code_kind,
     _worker_log_exit_code,
 )
+# Facade surface (t_f93d5df2): the park-shaped bookings that live beside the exit-code table —
+# how a death a retry cannot cure is booked, and the hand-off comment it leaves on the card.
+from hermes_cli.kanban_db_dispatch.crash_parking import dead_worker_for_exit, park_uncured_failure
 # Facade surface (t_b670a34c): the review-lane gates the merged dispatch queue
 # runs per review row before claiming — dependency park (D2), unchanged-head
 # dedup (D3), ping-pong escalation (D4).
@@ -481,6 +500,18 @@ def _terminate_reclaimed_worker(
     kill = _kill_fn(signal_fn)
     if kill is None:
         return info
+    if started_at is None:
+        # Legacy row written before fingerprint capture existed: identity cannot be
+        # proven. The UNVERIFIED rule applies verbatim — a dead PID is "gone" (reclaim
+        # proceeds), a live one is held and NEVER signalled: a kill that cannot prove
+        # whose pid it signals refuses and logs (t_f9d1e6b0 item 3, #99558 doctrine).
+        info["signal_refused"] = True
+        info["terminated"] = not _kb._pid_alive(pid)
+        info["legacy_fingerprint"] = True
+        _kb._log.warning("kanban: refusing to signal worker pid %s under lock %s: no start-time "
+                         "fingerprint recorded (legacy row); reclaim holds until it exits",
+                         pid, claim_lock)
+        return info
     if started_at == UNVERIFIED_WORKER_FINGERPRINT:
         # Never signal by bare number: a dead PID is "gone" (reclaim proceeds), a live one is held.
         info["signal_refused"] = True
@@ -636,9 +667,10 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
         pid = int(row["worker_pid"])
         tid = row["id"]
         started_at = _kb._row_get(row, "worker_started_at")
-        if started_at == UNVERIFIED_WORKER_FINGERPRINT and _kb._pid_alive(pid):
-            # Fingerprint capture failed at spawn: we cannot prove this live PID is our worker, so
-            # it is neither signalled nor released beside (duplicate). It is reclaimed once it exits.
+        if (started_at is None or started_at == UNVERIFIED_WORKER_FINGERPRINT) and _kb._pid_alive(pid):
+            # Identity unprovable (capture failed, or a legacy pre-fingerprint row): we cannot
+            # prove this live PID is our worker, so it is neither signalled nor released beside
+            # (duplicate). It is reclaimed once it exits.
             _kb._log.warning("kanban: task %s worker pid %s exceeded max runtime but has no verified "
                              "identity; not signalled", tid, pid)
             continue
@@ -1067,18 +1099,10 @@ def _classify_dead_worker_exit(
             {"pid": pid, "claimer": claimer, "exit_code": code},
             rate_limited=True,
         )
-    if kind == "terminal_provider":
-        # The worker classified its own provider failure as unhealable (credential
-        # revoked, model gone): every further spawn would hit the same wall, so
-        # ``_account_crashes`` trips the breaker now instead of after ``failure_limit``.
-        return _DeadWorker(
-            kind, code,
-            f"pid {pid} exited on a terminal provider error (exit {code}): the provider rejected "
-            "this profile's credential or model — fix the configuration, then unblock.",
-            "crashed",
-            {"pid": pid, "claimer": claimer, "exit_kind": kind, "exit_code": code, "terminal_provider": True},
-            terminal_provider=True,
-        )
+    # An exit a retry cannot cure (terminal provider, exhausted context) is booked in
+    # ``crash_parking``, beside the card paperwork that booking produces.
+    if (parked := dead_worker_for_exit(kind, pid, claimer, code)) is not None:
+        return parked
     if kind == "nonzero_exit":
         error_text = f"pid {pid} exited with code {code}"
     elif kind == "signaled":
@@ -1237,20 +1261,12 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
                     "protocol_violation_limit": violation_limit,
                 },
             )
-        elif dead.terminal_provider:
-            # A retry cannot heal a revoked credential or a missing model, so
-            # the whole ``failure_limit`` budget would be spent on identical
-            # failures. ``force_trip`` blocks now, sticky: ``recompute_ready``
-            # must not auto-resume it before the operator fixes the provider.
-            tripped = _record_task_failure(
-                conn, tid,
-                error=error_text,
-                outcome="crashed",
-                force_trip=True,
-                release_claim=False,
-                end_run=False,
-                event_payload_extra={"pid": pid, "claimer": claimer, "terminal_provider": True},
-            )
+        elif dead.terminal_provider or dead.compression_exhausted:
+            # Neither heals on retry: a provider wall (the whole ``failure_limit`` budget would
+            # go on identical spawns, so ``force_trip`` blocks now, sticky) or a context the
+            # compressor cannot shrink (parked with a hand-off, nothing charged). Both live in
+            # ``crash_parking`` so the booking and its paperwork cannot drift.
+            tripped = park_uncured_failure(conn, tid, pid, claimer, dead)
         elif dead.infrastructure:
             # Already excluded from the systemic census above, so ``is_systemic`` is False here by
             # construction. ``infrastructure=True`` is what keeps ``consecutive_failures`` and the
@@ -1330,7 +1346,10 @@ def detect_crashed_workers(conn: sqlite3.Connection, board: Optional[str] = None
                 board=_board,
                 **hook_fields,
             )
-    return sweep.crashed
+    # A park is not a crash: this list IS the dispatcher's per-tick crash report, and a context
+    # the compressor cannot shrink is neither a crash nor a retry the card should have spent.
+    parked = {tid for tid, _, _, dead in sweep.crash_details if dead.compression_exhausted}
+    return [tid for tid in sweep.crashed if tid not in parked]
 
 
 def _record_task_failure(
@@ -2172,106 +2191,6 @@ def _positive_int(value: Any, default: int, *, minimum: int = 1) -> int:
     except (TypeError, ValueError):
         return default
     return parsed if parsed >= minimum else default
-
-
-def _module_hermes_argv() -> list[str]:
-    """Interpreter-bound Hermes CLI invocation (``hermes_cli.main`` is the
-    console-script target — there is no top-level ``hermes`` package)."""
-    return [sys.executable, "-m", "hermes_cli.main"]
-
-
-def _absolute_hermes_path(path: str) -> str:
-    """Return an absolute filesystem path for a resolved Hermes shim."""
-    expanded = os.path.expanduser(path)
-    return expanded if os.path.isabs(expanded) else os.path.abspath(expanded)
-
-
-def _looks_like_path(value: str) -> bool:
-    """Return true when a command override is an explicit path, not a name."""
-    expanded = os.path.expanduser(value)
-    return (
-        expanded.startswith("~")
-        or os.path.isabs(expanded)
-        or bool(os.path.dirname(expanded))
-        or "\\" in expanded
-        or bool(re.match(r"^[A-Za-z]:", expanded))
-    )
-
-
-def _is_windows_batch_shim(path: str) -> bool:
-    """Return true for Windows shell/batch shims that should not be argv[0]."""
-    return path.lower().endswith((".cmd", ".bat"))
-
-
-def _path_search_names(command: str) -> list[str]:
-    """Return executable names to try for an unqualified command."""
-    if not _kb._IS_WINDOWS or os.path.splitext(command)[1]:
-        return [command]
-    raw = os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD"
-    return [command + ext for ext in raw.split(";") if ext]
-
-
-def _safe_which_no_cwd(command: str) -> Optional[str]:
-    """Resolve a bare command from PATH without implicit current-dir search.
-
-    On Windows ``shutil.which`` may search the current directory before PATH
-    for bare names — unsafe for a dispatcher. Only explicit PATH entries are
-    considered; empty / ``.`` entries are skipped.
-    """
-    for raw_dir in os.environ.get("PATH", "").split(os.pathsep):
-        if not raw_dir or raw_dir == ".":
-            continue
-        directory = os.path.expanduser(raw_dir)
-        for name in _path_search_names(command):
-            candidate = os.path.join(directory, name)
-            if os.path.isfile(candidate) and (_kb._IS_WINDOWS or os.access(candidate, os.X_OK)):
-                return candidate
-    return None
-
-
-def _hermes_path_argv(path: str) -> list[str]:
-    """argv for a resolved Hermes executable path. Windows batch shims
-    (``.cmd``/``.bat``) are unsafe as argv[0] because the argument vector
-    includes task-derived values; prefer the module form."""
-    if _kb._IS_WINDOWS and _is_windows_batch_shim(path):
-        return _module_hermes_argv()
-    return [_absolute_hermes_path(path)]
-
-
-def _resolve_hermes_argv() -> list[str]:
-    """Resolve the ``hermes`` invocation as argv for ``Popen``: ``$HERMES_BIN``
-    (path-like -> absolute; bare names keep PATH semantics, never a
-    same-directory file), then the running interpreter's ``sys.executable -m
-    hermes_cli.main`` (exactly this install; also covers shim-less cron,
-    systemd ``User=``, launchd), then ``which("hermes")`` (Windows: safe PATH
-    search, batch shims fall back to the module form) only when ``hermes_cli``
-    is not importable. The module argv must win over PATH: a PATH-first lookup
-    lets an attacker-planted ``hermes`` shadow the running install (#111569).
-    Mirrors ``gateway.run._resolve_hermes_bin``; local because ``hermes_cli``
-    sits below ``gateway`` in the dependency order.
-    """
-    import importlib.util
-    import shutil
-
-    env_bin = os.environ.get("HERMES_BIN", "").strip()
-    if env_bin:
-        if _looks_like_path(env_bin):
-            return _hermes_path_argv(env_bin)
-        resolved_env_bin = _safe_which_no_cwd(env_bin)
-        if resolved_env_bin:
-            return _hermes_path_argv(resolved_env_bin)
-        return _module_hermes_argv()
-
-    try:
-        if importlib.util.find_spec("hermes_cli") is not None:
-            return _module_hermes_argv()
-    except Exception:
-        pass
-
-    hermes_bin = _safe_which_no_cwd("hermes") if _kb._IS_WINDOWS else shutil.which("hermes")
-    if hermes_bin:
-        return _hermes_path_argv(hermes_bin)
-    return _module_hermes_argv()
 
 
 def _worker_terminal_timeout_env(

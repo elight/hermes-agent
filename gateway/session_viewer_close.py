@@ -49,8 +49,9 @@ def _busy(authority, session_id, target):
 # both of which main's TUI followed with on_session_reset for the session it opened next).
 _RESET_REASONS = frozenset({'new_session', 'tui_close'})
 # Ends nobody asked for (#143547 LC-35/LC-37): the last viewer vanished without closing (a killed
-# terminal, a dropped socket), or the previous gateway stopped under it. Both stay resumable.
-ORPHAN_REASONS = frozenset({'ws_orphan_reap', 'startup_orphan_reap'})
+# terminal, a dropped socket), the previous gateway stopped under it, or the stale-open close found
+# nobody owning the row (ADR-284). All stay resumable.
+ORPHAN_REASONS = frozenset({'ws_orphan_reap', 'startup_orphan_reap', 'stale_open_close'})
 # The legacy startup sweep's session TTL (tui_gateway ``_SESSION_TTL_S``): see arm_startup_orphan_closes.
 STARTUP_IDLE_S = 6 * 3600.0
 

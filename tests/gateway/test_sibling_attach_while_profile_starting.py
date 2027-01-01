@@ -8,6 +8,12 @@ first and never reached the reserved one.
 
 The real ``handle_ws`` lanes and a real multiplexing runtime; only the starting profile's
 ``initialize_session_authority`` is held, or failed, to keep the start in progress.
+
+The probes that witness serial-lane progress here are ``runtime.describe``, not ``ping``: a BARE
+heartbeat is answered on the reader, ahead of the lane, and never appears on it
+(``_WS_READER_HEARTBEAT_RESULTS``, t_c137161f). A ``ping`` that carries params — one naming a
+profile — is not the bare probe shape and does take the lane, where the hold below catches it
+(t_2080a16b).
 """
 import asyncio
 import json
@@ -18,13 +24,6 @@ import pytest_asyncio
 
 from tests.gateway.test_session_authorities_multiplex import _reserve_homes, _runner
 from persistence_assembly import close_stores_under
-
-
-# Fork debt (t_2080a16b): the ws held-frame park lane drifted from this file's a358e rewrite
-# inside the persistence-interface campaign (cfe09695dec..f1cd9b07038). Deterministic red on
-# CI 647, direwolf and the hermes box — the card carries the repro. strict=True: an XPASS
-# (a fix landing, or further drift) must flag the nightly, never shrink silently.
-_DEBT_PARK_LANE = "fork debt t_2080a16b: held-frame park lane drifted in the persistence-interface campaign"
 
 
 class _Socket:
@@ -148,6 +147,13 @@ async def rig(tmp_path, monkeypatch):
             process_ownership.release(Path(home))
 
 
+def lane_probe(sock, request_id):
+    """Queue a serial-lane witness: ``runtime.describe`` runs on the lane (a bare heartbeat does
+    not — the reader answers it there, ``_WS_READER_HEARTBEAT_RESULTS``), so its reply arriving
+    means the lane took everything queued before it."""
+    sock.inbound.put_nowait({'jsonrpc': '2.0', 'id': request_id, 'method': 'runtime.describe', 'params': {}})
+
+
 @pytest.mark.asyncio
 async def test_a_running_profile_is_answered_while_a_frame_waits_for_another_profile_to_start(rig):
     """Head-of-line: the frame for the starting profile waits off the socket's serial lane, so the
@@ -205,7 +211,6 @@ async def test_a_profile_bound_grant_naming_a_starting_profile_is_refused_at_onc
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, reason=_DEBT_PARK_LANE)
 async def test_frames_held_for_a_starting_profile_still_park_the_reader(rig, monkeypatch):
     """Held frames count against the socket's dispatch bound: a flood naming the starting profile stops
     being read off the socket once that many wait, instead of piling up in memory, and every frame is
@@ -240,7 +245,6 @@ async def test_frames_held_for_a_starting_profile_still_park_the_reader(rig, mon
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, reason=_DEBT_PARK_LANE)
 async def test_a_frame_read_after_the_start_ends_still_queues_behind_the_held_frames(rig, monkeypatch):
     """The start ended but its lane is still answering the frames held for it: a frame for that profile
     read now joins the end of that queue instead of running on the serial lane ahead of them."""
@@ -269,7 +273,7 @@ async def test_a_frame_read_after_the_start_ends_still_queues_behind_the_held_fr
 
     ping('held-0', profile='beta')
     ping('held-1', profile='beta')
-    ping('probe-held')  # the serial lane answers it only after it set both beta frames aside
+    lane_probe(sock, 'probe-held')  # the serial lane answers it only after it set both beta frames aside
     await sock.reply('probe-held', timeout=10)
     assert ran == ['probe-held']
 
@@ -277,7 +281,7 @@ async def test_a_frame_read_after_the_start_ends_still_queues_behind_the_held_fr
     await asyncio.wait_for(rig.serving, 30)
     await asyncio.wait_for(first_held_running.wait(), 10)  # the lane drains: held-0 runs, held-1 waits
     ping('late', profile='beta')
-    ping('probe-late')  # answered only after the serial lane took 'late'
+    lane_probe(sock, 'probe-late')  # answered only after the serial lane took 'late'
     await sock.reply('probe-late', timeout=10)
     # 'late' was read while held-0 was still at its gate and held-1 behind it, so the order checked
     # below is that interleaving, not frames that had all finished before 'late' arrived.
@@ -313,7 +317,24 @@ def _record_dispatch(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, reason=_DEBT_PARK_LANE)
+async def test_a_bare_ping_skips_the_lane_even_while_frames_are_held(rig, monkeypatch):
+    """The Vory/desktop liveness contract (t_c137161f) holds across a hold: with beta frames parked
+    waiting for the start, a bare ping is still answered on the reader — never dispatched, never
+    held — while the profile-named pings wait. A slow sibling start must not blackout heartbeats."""
+    ran = _record_dispatch(monkeypatch)
+    sock = await rig.connect()
+    for n in range(2):
+        sock.inbound.put_nowait({'jsonrpc': '2.0', 'id': f'held-{n}', 'method': 'ping', 'params': {'profile': 'beta'}})
+    sock.inbound.put_nowait({'jsonrpc': '2.0', 'id': 'bare', 'method': 'ping', 'params': {}})
+    reply = await sock.reply('bare', timeout=10)
+    assert reply['result'] == {'pong': True}, reply
+    assert ran == [], ran  # the probe never touched the lane, and nothing held ran while beta starts
+    await asyncio.sleep(0.2)  # health: allow HX013 -- a reader answer sets no event; staying absent needs a delay
+    assert ran == [], ran
+    assert 'held-0' not in sock.replies and 'held-1' not in sock.replies, sock.order
+
+
+@pytest.mark.asyncio
 async def test_a_disconnect_drops_the_frames_held_for_a_start_that_has_not_ended(rig, monkeypatch):
     """Nobody reads the replies once the client is gone: the socket's handler ends without waiting
     out the start, and the held frames are never run, not even once the start ends."""
@@ -324,7 +345,7 @@ async def test_a_disconnect_drops_the_frames_held_for_a_start_that_has_not_ended
     sock = await rig.connect()
     for n in range(2):
         sock.inbound.put_nowait({'jsonrpc': '2.0', 'id': f'held-{n}', 'method': 'ping', 'params': {'profile': 'beta'}})
-    sock.inbound.put_nowait({'jsonrpc': '2.0', 'id': 'probe', 'method': 'ping', 'params': {}})
+    lane_probe(sock, 'probe')
     await sock.reply('probe', timeout=10)  # both beta frames were set aside before it
     sock.inbound.put_nowait(None)  # the client disconnects
 
@@ -355,7 +376,6 @@ def _on_disconnect_path(monkeypatch, sock, step):
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, reason=_DEBT_PARK_LANE)
 @pytest.mark.parametrize('start_ends', ['just_after_the_disconnect', 'just_before_the_disconnect'])
 async def test_held_frames_run_only_when_their_start_ended_before_the_disconnect(rig, monkeypatch, start_ends):
     """Whether held frames run is decided when the client leaves, not when their lane next resumes:
@@ -368,7 +388,7 @@ async def test_held_frames_run_only_when_their_start_ended_before_the_disconnect
     sock = await rig.connect()
     for n in range(2):
         sock.inbound.put_nowait({'jsonrpc': '2.0', 'id': f'held-{n}', 'method': 'ping', 'params': {'profile': 'beta'}})
-    sock.inbound.put_nowait({'jsonrpc': '2.0', 'id': 'probe', 'method': 'ping', 'params': {}})
+    lane_probe(sock, 'probe')
     await sock.reply('probe', timeout=10)  # both beta frames were set aside before it
     _, started = rig.runner.session_authorities.starting('beta')
     if start_ends == 'just_after_the_disconnect':
@@ -385,7 +405,6 @@ async def test_held_frames_run_only_when_their_start_ended_before_the_disconnect
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, reason=_DEBT_PARK_LANE)
 async def test_frames_held_for_a_start_that_ended_before_the_disconnect_still_run(rig, monkeypatch):
     """Frames whose start ended while the client was connected finish as the serial lane's queue does:
     the disconnect reaches the handler while held-0 is still running, and does not stop it."""
@@ -410,7 +429,7 @@ async def test_frames_held_for_a_start_that_ended_before_the_disconnect_still_ru
     sock = await rig.connect()
     for n in range(2):
         sock.inbound.put_nowait({'jsonrpc': '2.0', 'id': f'held-{n}', 'method': 'ping', 'params': {'profile': 'beta'}})
-    sock.inbound.put_nowait({'jsonrpc': '2.0', 'id': 'probe', 'method': 'ping', 'params': {}})
+    lane_probe(sock, 'probe')
     await sock.reply('probe', timeout=10)
     rig.release.set()
     await asyncio.wait_for(rig.serving, 30)

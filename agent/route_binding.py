@@ -47,10 +47,45 @@ def resolve_route_entry_client(entry: dict[str, Any], provider: str, model: str,
     if base_url_hint and base_url_host_matches(base_url_hint, "ollama.com") and not api_key_hint:
         from agent.secret_scope import get_secret
         api_key_hint = get_secret("OLLAMA_API_KEY") or None
+    warm_entry = isinstance(model, str) and model.strip().endswith(":warm")
+    if warm_entry:
+        from hermes_cli.warm_resolution import (
+            WarmResolutionError, resolve_warm_aux_route, resolve_warm_route,
+        )
+
+        # One fallback entry means its own box only. In particular, do not let
+        # resolve_warm_route_with_fallback replace a down box with another
+        # entry from the global chain; WarmUnavailableError must reach the
+        # caller so it can advance to the next user-listed entry.
+        resolved_provider, resolved_model, resolved_base_url, resolved_api_key, resolved_api_mode = (
+            resolve_warm_aux_route(
+                provider=provider,
+                model=model,
+                base_url=base_url_hint,
+                api_key=api_key_hint,
+                api_mode=api_mode,
+                route_resolver=resolve_warm_route,
+            )
+        )
+        if not resolved_provider or not resolved_model or not resolved_base_url:
+            raise WarmResolutionError("warm route did not resolve provider, model, and base URL")
+        provider = resolved_provider
+        model = resolved_model
+        base_url_hint = resolved_base_url
+        api_key_hint = resolved_api_key
+        # Preserve an explicit mode and an inferred non-chat hint (notably an
+        # original /anthropic URL). Only a default chat hint may be replaced
+        # by the resolved provider's mode.
+        if not api_mode_explicit and api_mode == "chat_completions":
+            api_mode = resolved_api_mode or api_mode
     choice = PoolChoice(model) if provider != "moa" else None  # MoA keys stay with the preset's own resolution
     client, _resolved_model = resolve_provider_client(
         provider, model=model, raw_codex=raw_codex, explicit_base_url=base_url_hint, explicit_api_key=api_key_hint,
         api_mode=api_mode, pool_choice=choice)
+    if client is not None and warm_entry and _resolved_model:
+        # The warm alias is resolved above; carry the real model forward rather
+        # than sending the literal alias to gpud (404 model_not_found).
+        model = _resolved_model
     if client is not None and provider != "moa":
         try:
             from hermes_cli.model_normalize import normalize_model_for_provider

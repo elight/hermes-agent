@@ -1,5 +1,5 @@
 name: "✨ Feature Request"
-description: Suggest a new feature or improvement.
+description: "Write this in plain English a newcomer can follow: the first sentence says what this is and why it matters; explain every project-specific name in a short clause; spell out abbreviations; keep numbers and paths exact. Suggest a new feature or improvement."
 title: "[Feature]: "
 labels: ["enhancement"]
 body:

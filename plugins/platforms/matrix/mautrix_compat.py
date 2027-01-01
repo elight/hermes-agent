@@ -1,6 +1,6 @@
 """Version-tolerant shims over the mautrix client surface (t_5c67e78f).
 
-The fleet pins mautrix 0.21.2, where the joined-members call is
+The fleet pins mautrix 0.21.1, where the joined-members call is
 ``await client.get_joined_members(room_id)`` returning a plain ``dict[UserID, Member]``.
 The historical ``joined_members`` name (with its ``resp.members`` payload) exists in NO
 mautrix version; behind ``hasattr`` gates it skipped silently and shipped the bare-mention

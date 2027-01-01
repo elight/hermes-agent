@@ -50,7 +50,12 @@ def _adapter_html(message):
     adapter = MatrixAdapter(PlatformConfig(
         enabled=True, token="syt_test_token",
         extra={"homeserver": "https://matrix.example.org", "user_id": "@bot:example.org"}))
-    return adapter._build_text_message_content(message)["formatted_body"]
+    # An absent formatted_body is the adapter's safe plain-text fallback: the sanitizer
+    # emitted no HTML it would not contradict ``body`` with (markdown 3.10 downgrades these
+    # tex-in-href anchors to plain text entirely; the locked 3.11 keeps a sanitized anchor).
+    # Nothing is sent as HTML then, so the breakout assertions below hold vacuously — the
+    # same ``.get`` the standalone helper uses.
+    return adapter._build_text_message_content(message).get("formatted_body", "")
 
 
 def _standalone_html(message):

@@ -149,6 +149,9 @@ def arm_host_obligation(
     lines = [f"started={time.time()}", f"pid={os.getpid()}"] + ([f"expected_sha={expected_sha}"] if expected_sha else [])
     if runtimes is not None:
         lines.append("inventory=" + json.dumps({"version": 1, "runtimes": runtimes}))
+    carried = _carried_restart_passes(marker, expected_sha)
+    if carried:
+        lines.append(f"{_RESTART_PASSES_KEY}={carried}")
     hidden = ""
     try:
         replace_bytes(marker, ("\n".join(lines) + "\n").encode("utf-8"))
@@ -202,6 +205,88 @@ def _mode(path: Path, probe: Callable[[Path], os.stat_result]) -> int:
         return probe(path).st_mode
     except (FileNotFoundError, NotADirectoryError):
         return 0
+
+
+#: Breadcrumb line carrying the restart-pass count on a degraded host (no host record to amend).
+_RESTART_PASSES_KEY = "restart_passes"
+
+
+def read_marker_fields(marker: Path) -> Optional[dict[str, str]]:
+    """The breadcrumb's ``key=value`` lines as a dict; ``None`` when absent/unreadable/malformed.
+
+    The ONE parser for that format: ``update_cmd_fleet._obligation_fields``' marker branch reads
+    through here too, so the debt's terms and its ``restart_passes`` counter can never be read by
+    two contracts that drift. A line without ``=`` or a duplicate key is a malformed obligation,
+    never partially trusted.
+    """
+    try:
+        text = marker.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeError):
+        return None
+    fields: dict[str, str] = {}
+    for line in text.splitlines():
+        key, sep, value = line.partition("=")
+        if not sep or key in fields:
+            return None
+        fields[key] = value
+    return fields
+
+
+def breadcrumb_restart_passes(marker: Path) -> int:
+    """Restart passes already counted on the per-home breadcrumb (0 unless one says more).
+
+    Degraded hosts have no host record to hold :data:`update_cmd_fleet.FLEET_RESTART_MAX_PASSES`;
+    the count mirrors here instead (``bump_breadcrumb_restart_passes``). No breadcrumb, an
+    unreadable one (a debt whose terms are unknown) or a damaged counter all read 0 — the same
+    "corrupt counter reads as zero rather than blocking forever" rule the host record applies.
+    """
+    fields = read_marker_fields(marker)
+    if not fields:
+        return 0
+    try:
+        return max(0, int(fields.get(_RESTART_PASSES_KEY, "0")))
+    except ValueError:
+        return 0
+
+
+def bump_breadcrumb_restart_passes(marker: Path) -> int:
+    """Count one restart pass on the breadcrumb; the count recorded (0 when nothing is armed).
+
+    Never raises. A malformed breadcrumb is counted as 0 and left byte-intact: its terms are
+    unknown, and guessing a rewrite could erase the obligation itself. A write failure still
+    returns the counted pass — like ``amend_host_obligation`` on the host record, a lost count
+    costs a repeat restart, never the debt. Every other line (``expected_sha``, ``inventory``)
+    is rewritten verbatim so the debt's terms survive the count.
+    """
+    fields = read_marker_fields(marker)
+    if not fields:
+        return 0
+    passes = breadcrumb_restart_passes(marker) + 1
+    lines = [f"{_RESTART_PASSES_KEY}={passes}" if key == _RESTART_PASSES_KEY else f"{key}={value}"
+             for key, value in fields.items()]
+    if _RESTART_PASSES_KEY not in fields:
+        lines.append(f"{_RESTART_PASSES_KEY}={passes}")
+    try:
+        replace_bytes(marker, ("\n".join(lines) + "\n").encode("utf-8"))
+    except OSError as exc:
+        logger.debug("Could not count a fleet-restart pass on %s: %s", marker, exc)
+    return passes
+
+
+def _carried_restart_passes(marker: Path, expected_sha: str) -> int:
+    """Passes already spent on a standing breadcrumb for the SAME pulled SHA.
+
+    The host record keeps its standing record (and pass count) when a run re-arms for the same
+    pull (``_write_locked``); the breadcrumb gets the same rule. Degraded mode has no ``restarted``
+    stamp, so verification and every later update's commit point re-arm the same SHA and rewrite
+    this file — dropping the count there silently refills the budget on every pass, which is
+    exactly the 2026-11-20 restart loop. A different SHA is a new debt: a fresh budget. A
+    malformed or absent breadcrumb proves nothing: 0.
+    """
+    fields = read_marker_fields(marker)
+    if not fields or fields.get("expected_sha", "") != (expected_sha or ""):
+        return 0
+    return breadcrumb_restart_passes(marker)
 
 
 def _write_locked(path: Path, *, expected_sha: str, runtimes: Optional[list], profile: str, owner: str) -> bool:
