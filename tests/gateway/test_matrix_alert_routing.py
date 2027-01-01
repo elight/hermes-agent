@@ -628,7 +628,7 @@ async def test_live_redirect_non_ascii_matches_mautrix_wire_cap(tmp_path, monkey
 
 
 @pytest.mark.asyncio
-async def test_live_edit_non_ascii_matches_mautrix_wire_cap(tmp_path, monkeypatch):
+async def test_live_edit_non_ascii_fails_closed_at_mautrix_wire_cap(tmp_path, monkeypatch):
     from plugins.platforms.matrix.adapter import _MAX_CONTENT_BYTES
 
     adapter, _ = _adapter(tmp_path, monkeypatch, mode="off")
@@ -639,13 +639,9 @@ async def test_live_edit_non_ascii_matches_mautrix_wire_cap(tmp_path, monkeypatc
 
     edited = await adapter.edit_message(ROOM, sent.message_id, "Ā" * 7500)
 
-    assert edited.success, edited.error
-    payloads = [call[2] for call in adapter._client.calls[before:]]
-    assert payloads
-    assert all(
-        len(json.dumps(payload).encode("utf-8")) <= _MAX_CONTENT_BYTES
-        for payload in payloads
-    )
+    assert not edited.success
+    assert "content byte cap" in (edited.error or "")
+    assert adapter._client.calls[before:] == []
 
 
 @pytest.mark.asyncio
