@@ -145,3 +145,23 @@ def test_long_plain_standalone_chunks_have_consistent_part_numbers_and_caps():
         for payload in payloads
     )
     assert all(_standalone_event_bytes(payload) <= _MAX_CONTENT_BYTES for payload in payloads)
+
+
+def test_standalone_split_preserves_literal_part_like_suffix():
+    from plugins.platforms.matrix.adapter import _standalone_payloads
+
+    payloads = _standalone_payloads("word " * 4000 + " (1/2)")
+
+    assert len(payloads) > 1
+    total = len(payloads)
+    assert payloads[-1]["body"].endswith(f" (1/2) ({total}/{total})"), payloads[-1]["body"][-80:]
+
+
+def test_standalone_event_split_preserves_literal_part_like_suffix():
+    from plugins.platforms.matrix.adapter import _standalone_payloads
+
+    payloads = _standalone_payloads("界" * 4200 + " (1/2)")
+
+    assert len(payloads) > 1
+    total = len(payloads)
+    assert payloads[-1]["body"].endswith(f" (1/2) ({total}/{total})"), payloads[-1]["body"][-80:]

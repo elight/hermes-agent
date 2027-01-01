@@ -4406,6 +4406,7 @@ def _standalone_payloads(
             chunks = BasePlatformAdapter.truncate_message(
                 message, MATRIX_MAX_MESSAGE_LENGTH_CEILING, _utf8_len,
             )
+        initial_chunks = chunks
         chunks = _event_bounded_chunks(
             chunks,
             lambda chunk: _standalone_event_bytes(
@@ -4416,14 +4417,20 @@ def _standalone_payloads(
             truncate=BasePlatformAdapter.truncate_message,
             text_max_length=MATRIX_MAX_MESSAGE_LENGTH_CEILING, text_len_fn=_utf8_len,
         )
-        if len(chunks) > 1:
-            # The text splitter may already have added indicators.  When no event-size
-            # split is needed, _event_bounded_chunks returns before removing them, so
-            # strip that old suffix before adding the final sequence below.
-            chunks = [re.sub(r" \(\d+/\d+\)$", "", chunk) for chunk in chunks]
-            # Add a fresh, consistent sequence afterwards, using the largest possible
-            # indicator while checking the split so the added bytes cannot push an event
-            # over the cap.
+        already_numbered = (
+            chunks == initial_chunks
+            and len(chunks) > 1
+            and all(
+                chunk.endswith(f" ({index + 1}/{len(chunks)})")
+                for index, chunk in enumerate(chunks)
+            )
+        )
+        if len(chunks) > 1 and not already_numbered:
+            # Unchanged chunks already carry the splitter's sequence. If event
+            # sizing split them, its normalization removed those generated
+            # indicators; add a fresh sequence without stripping literal text.
+            # Use the largest possible indicator while checking the split so the
+            # added bytes cannot push an event over the cap.
             for _ in range(4):
                 total = len(chunks)
                 probe = f" ({total}/{total})"
